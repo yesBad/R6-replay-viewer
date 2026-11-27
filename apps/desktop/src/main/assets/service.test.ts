@@ -1,0 +1,625 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  type AssetStatus,
+  characterUrl,
+  createMockSoundMap,
+  defaultSettings,
+  type ExtractionProgress,
+  type JobKind,
+  MOCK_WORLD_ID,
+  mapSceneUrl,
+  mergeSettings,
+  type Settings,
+} from '@r6/shared';
+import { afterEach, describe, expect, it } from 'vitest';
+import { type ExtractExecutor, type JobEnv, mockExecutor } from './executors';
+import type { RunnableJob, WorkerProgress } from './jobRunner';
+import type { OodleBackend } from './oodle';
+import { AssetService, type AssetServiceDeps } from './service';
+import { makeGameDir, writeTestIndex } from './testing';
+
+const W = '407193663917';
+const W2 = '409325881472';
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until(cond: () => boolean, ms = 3000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error('timeout waiting for condition');
+    await sleep(5);
+  }
+}
+
+/** Stand-in for the extract worker: records runs and writes the outputs runJob would write. */
+class FakeExtract implements ExtractExecutor {
+  runs: { kind: JobKind; key?: string; force?: boolean; env: JobEnv }[] = [];
+  fail = new Map<string, string>();
+  block = new Set<JobKind>();
+  /** Kinds whose run "succeeds" without writing anything. */
+  skipWrite = new Set<JobKind>();
+  cancels = 0;
+  resets = 0;
+  private held = new Map<string, { resolve: () => void; reject: (e: Error) => void }>();
+
+  tags(): string[] {
+    return this.runs.map((r) => `${r.kind}${r.key ? `:${r.key}` : ''}`);
+  }
+
+  release(kind?: JobKind): void {
+    for (const [id, h] of this.held) {
+      if (kind && !id.startsWith(`${kind}|`)) continue;
+      this.held.delete(id);
+      h.resolve();
+    }
+  }
+
+  async run(job: RunnableJob, env: JobEnv, onProgress: (p: WorkerProgress) => void): Promise<unknown> {
+    const { kind, key, force } = job.req;
+    this.runs.push({ kind, key, force, env });
+    onProgress({ phase: 'start', done: 0, total: 2 });
+    if (this.block.has(kind)) {
+      await new Promise<void>((resolve, reject) =>
+        this.held.set(`${kind}|${job.jobId}`, { resolve, reject }),
+      );
+    }
+    const err = this.fail.get(`${kind}:${key ?? ''}`);
+    if (err) throw new Error(`${err}\n    at fake (worker.ts:1)`);
+    if (this.skipWrite.has(kind)) return { skipped: true };
+    const c = env.cacheDir;
+    const write = (rel: string, data: string) => {
+      const f = path.join(c, rel);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, data);
+    };
+    switch (kind) {
+      case 'index':
+        writeTestIndex(env.indexPath, env.gameDir, 7);
+        break;
+      case 'ui':
+        write(
+          'ui/manifest.json',
+          JSON.stringify({ version: 1, builtAt: 'x', fonts: [], operators: {}, icons: {}, mapArt: {} }),
+        );
+        break;
+      case 'mapScene':
+        write(`mapscene/${key}/geometry.bin`, 'g'.repeat(1000));
+        write(`mapscene/${key}/manifest.json`, JSON.stringify({ worldId: key }));
+        break;
+      case 'characters':
+        for (const h of (key ?? '').split(','))
+          write(`characters/${h}/manifest.json`, JSON.stringify({ heroName: h }));
+        break;
+      case 'sound':
+        write('sound/media-index.json', '{"version":1}');
+        write('sound/soundmap.json', JSON.stringify(createMockSoundMap()));
+        break;
+    }
+    onProgress({ phase: 'done', done: 2, total: 2 });
+    return { ok: kind };
+  }
+
+  async cancel(job: RunnableJob): Promise<void> {
+    this.cancels++;
+    for (const [id, h] of this.held) {
+      if (!id.endsWith(`|${job.jobId}`)) continue;
+      this.held.delete(id);
+      h.reject(new Error('extract worker exited (1)'));
+    }
+  }
+
+  async reset(): Promise<void> {
+    this.resets++;
+  }
+}
+
+const DLL = 'C:\\Games\\Other\\oo2core_8_win64.dll';
+function fakeOodle(found = true): OodleBackend & { probes: string[] } {
+  const probes: string[] = [];
+  return {
+    probes,
+    find: async ({ explicit }) => [
+      ...(explicit ? [{ path: explicit, source: 'settings' as const, version: 9, size: 10 }] : []),
+      ...(found ? [{ path: DLL, source: 'steam' as const, version: 8, size: 1234, ok: true }] : []),
+    ],
+    probe: async (p) => {
+      probes.push(p);
+      const ok = !p.includes('bad');
+      return {
+        path: p,
+        ok,
+        version: 8,
+        size: 1234,
+        error: ok ? undefined : 'OodleLZ_Decompress not exported',
+      };
+    },
+  };
+}
+
+const roots: string[] = [];
+afterEach(() => {
+  for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true });
+});
+
+function setup(o: Partial<AssetServiceDeps> & { autoExtract?: boolean; noOodle?: boolean } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-19-svc-'));
+  roots.push(root);
+  const gameDir = makeGameDir(root);
+  const cacheDir = path.join(root, 'cache');
+  let settings: Settings = defaultSettings();
+  if (o.autoExtract === false) settings = mergeSettings(settings, { assets: { autoExtract: false } });
+  const exec = new FakeExtract();
+  const oodle = fakeOodle(!o.noOodle);
+  const progress: ExtractionProgress[] = [];
+  const statuses: AssetStatus[] = [];
+  const logs: string[] = [];
+  const svc = new AssetService({
+    mock: false,
+    cacheDir: () => cacheDir,
+    settings: {
+      get: () => settings,
+      update: async (p) => {
+        settings = mergeSettings(settings, p);
+        return settings;
+      },
+    },
+    detectGameDir: async () => gameDir,
+    executor: exec,
+    oodle,
+    emit: (event, payload) => {
+      if (event === 'assets:progress') progress.push(payload as ExtractionProgress);
+      else statuses.push(payload as AssetStatus);
+    },
+    log: (m) => logs.push(m),
+    runner: { retryDelayMs: 5, progressIntervalMs: 5 },
+    statusDebounceMs: 5,
+    installCacheMs: 0,
+    ...o,
+  });
+  return { svc, exec, oodle, progress, statuses, logs, gameDir, cacheDir, settings: () => settings };
+}
+
+describe('AssetService status', () => {
+  it('reports install, Oodle and an unbuilt index before anything ran', async () => {
+    const { svc, cacheDir, gameDir } = setup();
+    const st = await svc.status();
+    expect(st.gameDir).toBe(gameDir);
+    expect(st.cacheDir).toBe(cacheDir);
+    expect(st.oodle).toMatchObject({ path: DLL, found: true, ok: true, source: 'steam', version: 8 });
+    expect(st.index).toMatchObject({ state: 'idle', message: 'not built' });
+    expect(st.ui.state).toBe('idle');
+    expect(st.sound.state).toBe('idle');
+    expect(st.mapScenes).toEqual({});
+    expect(st.cacheBytes).toBe(0);
+    expect(st.queue).toEqual([]);
+  });
+
+  it('without an Oodle DLL nothing is extracted and the reason is reported', async () => {
+    const { svc, exec } = setup({ noOodle: true });
+    const st = await svc.status();
+    expect(st.oodle.found).toBe(false);
+    expect(st.oodle.error).toMatch(/No Oodle DLL/);
+    expect(await svc.ensureMapScene(W)).toBeNull();
+    expect(await svc.getSoundMap()).toBeNull();
+    await expect(svc.startJob({ kind: 'ui' })).rejects.toThrow(/cannot extract assets: No Oodle DLL/);
+    expect(exec.runs).toEqual([]);
+  });
+});
+
+describe('AssetService forge index', () => {
+  it('builds the index before the first map, then serves the map from cache', async () => {
+    const { svc, exec, statuses } = setup();
+    const ref = await svc.ensureMapScene(W);
+    expect(ref).toEqual({ worldId: W, manifestUrl: mapSceneUrl(W) });
+    expect(exec.tags()).toEqual(['index', `mapScene:${W}`]);
+    expect(exec.runs[0].env.oodlePath).toBe(DLL);
+    expect(exec.runs[0].env.indexPath).toBe(svc.indexPath());
+    const st = await svc.status();
+    expect(st.index).toMatchObject({ state: 'done', entries: 7 });
+    expect(st.mapScenes[W]).toMatchObject({ state: 'done', progress: 1 });
+    expect(await svc.ensureMapScene(W)).toEqual(ref);
+    expect(exec.runs).toHaveLength(2);
+    await until(() => statuses.length > 0);
+  });
+
+  it('reuses a dev index (R6_FORGE_INDEX) without rebuilding or modifying it', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-19-dev-'));
+    roots.push(root);
+    const g = makeGameDir(root);
+    const dev = path.join(root, 'fixtures', 'forge-index.bin');
+    writeTestIndex(dev, g, 11);
+    const before = fs.readFileSync(dev);
+    const { svc, exec } = setup({ detectGameDir: async () => g, devIndexPath: dev });
+    expect((await svc.indexInfo()).state).toBe('fresh');
+    expect((await svc.status()).index).toMatchObject({ state: 'done', entries: 11 });
+    await svc.ensureMapScene(W);
+    expect(exec.tags()).toEqual([`mapScene:${W}`]);
+    expect(fs.readFileSync(dev).equals(before)).toBe(true);
+  });
+
+  it('a patched install makes the index and built scenes stale → rebuilt on demand', async () => {
+    const { svc, exec, gameDir } = setup();
+    await svc.ensureMapScene(W);
+    fs.writeFileSync(path.join(gameDir, 'datapc64.forge'), 'patched contents');
+    const st = await svc.status();
+    expect(st.index).toMatchObject({ state: 'idle', message: '1 forges changed' });
+    expect(st.mapScenes[W]).toMatchObject({ state: 'idle', message: 'out of date' });
+    expect((await svc.indexInfo()).state).toBe('stale');
+    await svc.ensureMapScene(W);
+    expect(exec.tags()).toEqual(['index', `mapScene:${W}`, 'index', `mapScene:${W}`]);
+  });
+
+  it('forced index rebuild drops the index file and resets the worker', async () => {
+    const { svc, exec } = setup();
+    await svc.ensureMapScene(W);
+    const resets = exec.resets;
+    // an explicit index job always reaches the worker (load + verify), without dropping the index
+    const { jobId } = await svc.startJob({ kind: 'index' });
+    await svc.runner.idle();
+    expect(svc.runner.get(jobId)?.state).toBe('done');
+    expect(exec.tags().filter((t) => t === 'index')).toHaveLength(2);
+    expect(exec.resets).toBe(resets); // fresh index: the worker's cached Forge is kept
+    await svc.startJob({ kind: 'index', force: true });
+    await svc.runner.idle();
+    expect(exec.resets).toBe(resets + 1);
+    expect(exec.tags().filter((t) => t === 'index')).toHaveLength(3);
+    expect((await svc.status()).index.state).toBe('done');
+  });
+
+  it('a stale index resets the worker so its cached Forge is reopened (and rebuilt)', async () => {
+    const { svc, exec, gameDir } = setup();
+    await svc.ensureMapScene(W);
+    const resets = exec.resets;
+    fs.writeFileSync(path.join(gameDir, 'datapc64.forge'), 'patched while running');
+    await svc.ensureMapScene(W);
+    expect(exec.resets).toBe(resets + 1);
+    expect((await svc.indexInfo()).state).toBe('fresh');
+  });
+
+  it('an index failure fails the dependent job without running it', async () => {
+    const { svc, exec } = setup();
+    exec.fail.set('index:', 'forge walk failed');
+    expect(await svc.ensureMapScene(W)).toBeNull();
+    expect(exec.tags()).toEqual(['index']);
+    const st = await svc.status();
+    expect(st.index).toMatchObject({ state: 'error', error: 'forge walk failed' });
+    expect(st.mapScenes[W]).toMatchObject({ state: 'error' });
+    expect(st.mapScenes[W].error).toMatch(/index job error: forge walk failed/);
+  });
+});
+
+describe('AssetService on-demand assets', () => {
+  it('concurrent ensureMapScene calls share one job', async () => {
+    const { svc, exec } = setup();
+    const refs = await Promise.all([svc.ensureMapScene(W), svc.ensureMapScene(W), svc.ensureMapScene(W2)]);
+    expect(refs.map((r) => r?.worldId)).toEqual([W, W, W2]);
+    expect(exec.tags().sort()).toEqual(['index', `mapScene:${W2}`, `mapScene:${W}`].sort());
+  });
+
+  it('rejects ids that are not U64 strings (no path traversal)', async () => {
+    const { svc, exec } = setup();
+    expect(await svc.ensureMapScene('../../evil')).toBeNull();
+    expect(await svc.ensureCharacters(['..\\x', '12'])).toMatchObject({ '..\\x': null });
+    await expect(svc.startJob({ kind: 'mapScene', key: 'a/b' })).rejects.toThrow(/worldId/);
+    await expect(svc.startJob({ kind: 'characters', key: '1,../2' })).rejects.toThrow(/heroName/);
+    await expect(svc.startJob({ kind: 'nope' as JobKind })).rejects.toThrow(/unknown job kind/);
+    expect(exec.tags().every((t) => !t.includes('.'))).toBe(true);
+  });
+
+  it('surfaces build errors, backs off on demand, and retries on startJob', async () => {
+    const { svc, exec, progress } = setup();
+    exec.fail.set(`mapScene:${W}`, 'mapscene: not implemented');
+    expect(await svc.ensureMapScene(W)).toBeNull();
+    const st = await svc.status();
+    expect(st.mapScenes[W]).toMatchObject({ state: 'error', error: 'mapscene: not implemented' });
+    expect(
+      progress.some((p) => p.key === W && p.state === 'error' && p.message === 'mapscene: not implemented'),
+    ).toBe(true);
+    // within the cooldown a second on-demand call doesn't hammer the worker
+    expect(await svc.ensureMapScene(W)).toBeNull();
+    expect(exec.tags().filter((t) => t === `mapScene:${W}`)).toHaveLength(1);
+    // explicit retry
+    exec.fail.clear();
+    const { jobId } = await svc.startJob({ kind: 'mapScene', key: W });
+    await svc.runner.idle();
+    expect(svc.runner.get(jobId)?.state).toBe('done');
+    expect(await svc.ensureMapScene(W)).not.toBeNull();
+    expect((await svc.status()).mapScenes[W].state).toBe('done');
+  });
+
+  it('a failed rebuild still serves the previous (stale) build', async () => {
+    const { svc, exec, settings } = setup();
+    await svc.ensureMapScene(W);
+    await svc['d'].settings.update({ assets: { textureTier: 4 } });
+    expect(settings().assets.textureTier).toBe(4);
+    exec.fail.set(`mapScene:${W}`, 'boom');
+    expect(await svc.ensureMapScene(W)).toEqual({ worldId: W, manifestUrl: mapSceneUrl(W) });
+    expect(exec.tags().filter((t) => t === `mapScene:${W}`)).toHaveLength(2);
+  });
+
+  it('characters: one job per round, only missing heroes, already-running heroes are awaited', async () => {
+    const { svc, exec } = setup();
+    const a = await svc.ensureCharacters(['2', '1', '1']);
+    expect(a).toEqual({
+      '1': { heroName: '1', manifestUrl: characterUrl('1') },
+      '2': { heroName: '2', manifestUrl: characterUrl('2') },
+    });
+    expect(exec.tags()).toEqual(['index', 'characters:1,2']);
+    const b = await svc.ensureCharacters(['2', '3']);
+    expect(Object.keys(b).sort()).toEqual(['2', '3']);
+    expect(exec.tags()).toEqual(['index', 'characters:1,2', 'characters:3']);
+
+    exec.block.add('characters');
+    const p1 = svc.ensureCharacters(['4', '5']);
+    await until(() => exec.tags().includes('characters:4,5'));
+    const p2 = svc.ensureCharacters(['5']);
+    await sleep(20);
+    exec.release('characters');
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1['4']).not.toBeNull();
+    expect(r2['5']).not.toBeNull();
+    expect(exec.tags().filter((t) => t.startsWith('characters'))).toHaveLength(3);
+    const st = await svc.status();
+    expect(Object.keys(st.characters).sort()).toEqual(['1', '2', '3', '4', '5']);
+    expect(st.characters['4'].state).toBe('done');
+  });
+
+  it('characters: a failing job still keeps heroes it finished', async () => {
+    const { svc, exec } = setup();
+    exec.fail.set('characters:7,8', 'hero 8 broke');
+    const r = await svc.ensureCharacters(['7', '8']);
+    // the fake writes no files when failing → both null, error in status
+    expect(r).toEqual({ '7': null, '8': null });
+    const st = await svc.status();
+    expect(st.characters['8']).toMatchObject({ state: 'error', error: 'hero 8 broke' });
+  });
+
+  it('getSoundMap and getManifest build on demand and memoize', async () => {
+    const { svc, exec } = setup();
+    const map = await svc.getSoundMap();
+    expect(map?.version).toBe(createMockSoundMap().version);
+    expect(Object.keys(map?.recipes ?? {}).length).toBeGreaterThan(0);
+    expect(await svc.getSoundMap()).toBe(map);
+    const m = await svc.getManifest();
+    expect(m).toMatchObject({ version: 1, fonts: [] });
+    expect(exec.tags()).toEqual(['index', 'sound', 'ui']);
+    const st = await svc.status();
+    expect(st.sound.state).toBe('done');
+    expect(st.ui.state).toBe('done');
+  });
+
+  it('autoExtract off: nothing is built on demand, explicit jobs still work', async () => {
+    const { svc, exec } = setup({ autoExtract: false });
+    expect(await svc.ensureMapScene(W)).toBeNull();
+    expect(await svc.ensureCharacters(['1'])).toEqual({ '1': null });
+    expect(exec.runs).toEqual([]);
+    await svc.startJob({ kind: 'mapScene', key: W });
+    await svc.runner.idle();
+    expect(await svc.ensureMapScene(W)).not.toBeNull();
+  });
+});
+
+describe('AssetService jobs over IPC', () => {
+  it('startJob streams progress; duplicates share a job; cancelJob aborts the worker', async () => {
+    const { svc, exec, progress } = setup();
+    exec.block.add('mapScene');
+    const { jobId } = await svc.startJob({ kind: 'mapScene', key: W });
+    const dup = await svc.startJob({ kind: 'mapScene', key: W });
+    expect(dup.jobId).toBe(jobId);
+    await until(() => exec.tags().includes(`mapScene:${W}`));
+    await until(() =>
+      progress.some((p) => p.jobId === jobId && p.state === 'running' && p.phase === 'start'),
+    );
+    const st = await svc.status();
+    expect(st.mapScenes[W]).toMatchObject({ state: 'running', jobId });
+    expect(st.queue?.[0]).toMatchObject({ jobId, kind: 'mapScene', key: W, state: 'running' });
+    svc.cancelJob(jobId);
+    await svc.runner.idle();
+    expect(exec.cancels).toBe(1);
+    expect(progress.filter((p) => p.jobId === jobId).map((p) => p.state)).toEqual(
+      expect.arrayContaining(['queued', 'running', 'cancelled']),
+    );
+    expect((await svc.status()).mapScenes[W].state).toBe('cancelled');
+    expect(fs.existsSync(path.join(svc.cacheDir(), 'mapscene', W, '.r6-stamp.json'))).toBe(false);
+  });
+
+  it('a job cancelled before it reaches the worker never starts it', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-19-slow-'));
+    roots.push(root);
+    const g = makeGameDir(root);
+    const { svc, exec } = setup({
+      detectGameDir: async () => {
+        await sleep(30);
+        return g;
+      },
+    });
+    await svc.ensureMapScene(W); // index built
+    const n = exec.runs.length;
+    const { jobId } = await svc.startJob({ kind: 'ui' });
+    svc.cancelJob(jobId); // runJob is still awaiting install detection
+    await svc.runner.idle();
+    await sleep(150); // an orphaned run would show up here
+    expect(svc.runner.get(jobId)?.state).toBe('cancelled');
+    expect(exec.runs).toHaveLength(n);
+  });
+
+  it('never stamps a leftover output the job did not rewrite', async () => {
+    const { svc, exec, cacheDir } = setup();
+    fs.mkdirSync(path.join(cacheDir, 'ui'), { recursive: true });
+    fs.writeFileSync(path.join(cacheDir, 'ui', 'manifest.json'), '{"version":1,"old":true}');
+    exec.skipWrite.add('ui');
+    expect(await svc.getManifest()).toMatchObject({ old: true }); // stale build still served
+    const st = await svc.status();
+    expect(st.ui).toMatchObject({ state: 'error' });
+    expect(st.ui.error).toMatch(/without writing its output/);
+    expect(fs.existsSync(path.join(cacheDir, 'ui', '.r6-stamp.json'))).toBe(false);
+  });
+
+  it('normalizes characters keys (trim, dedupe, sort)', () => {
+    const { svc } = setup();
+    expect(svc.normalizeRequest({ kind: 'characters', key: '20, 3,20 ,3' })).toEqual({
+      kind: 'characters',
+      key: '20,3',
+      force: undefined,
+    });
+  });
+
+  it('fresh assets complete without the worker unless forced', async () => {
+    const { svc, exec } = setup();
+    await svc.ensureMapScene(W);
+    const n = exec.runs.length;
+    const a = await svc.startJob({ kind: 'mapScene', key: W });
+    await svc.runner.idle();
+    expect(svc.runner.get(a.jobId)?.result).toEqual({ cached: true });
+    expect(exec.runs).toHaveLength(n);
+    const b = await svc.startJob({ kind: 'mapScene', key: W, force: true });
+    await svc.runner.idle();
+    expect(svc.runner.get(b.jobId)?.state).toBe('done');
+    expect(exec.runs).toHaveLength(n + 1);
+    expect(exec.runs.at(-1)?.force).toBe(true);
+  });
+
+  it('queued on-demand work is ordered map > characters > sound > ui', async () => {
+    const { svc, exec } = setup();
+    exec.block.add('index');
+    const ui = svc.getManifest();
+    await until(() => exec.tags().includes('index'));
+    const sound = svc.getSoundMap();
+    const chars = svc.ensureCharacters(['9']);
+    const scene = svc.ensureMapScene(W);
+    await sleep(20);
+    exec.release('index');
+    await Promise.all([ui, sound, chars, scene]);
+    expect(exec.tags()).toEqual(['index', `mapScene:${W}`, 'characters:9', 'sound', 'ui']);
+  });
+
+  it('on-demand requests jump ahead of background warm-up jobs', async () => {
+    const { svc, exec } = setup();
+    exec.block.add('index');
+    await svc.warmup();
+    await until(() => exec.tags().includes('index'));
+    const scene = svc.ensureMapScene(W);
+    await sleep(20);
+    exec.release('index');
+    await scene;
+    await svc.runner.idle();
+    expect(exec.tags()).toEqual(['index', `mapScene:${W}`, 'ui', 'sound']);
+  });
+});
+
+describe('AssetService cache management', () => {
+  it('reports sizes and clears a cache kind, cancelling its running jobs first', async () => {
+    const { svc, exec, cacheDir } = setup();
+    await svc.ensureMapScene(W);
+    await svc.getSoundMap();
+    const st = await svc.status();
+    expect(st.cacheByKind?.mapscene).toBeGreaterThan(1000);
+    expect(st.cacheByKind?.index).toBeGreaterThan(0);
+    expect(st.cacheBytes).toBe(Object.values(st.cacheByKind ?? {}).reduce((a, b) => a + b, 0));
+
+    exec.block.add('mapScene');
+    const pending = svc.ensureMapScene(W2);
+    await until(() => exec.tags().includes(`mapScene:${W2}`));
+    await svc.clearCache('mapscene');
+    expect(await pending).toBeNull();
+    expect(exec.cancels).toBe(1);
+    expect(fs.existsSync(path.join(cacheDir, 'mapscene'))).toBe(false);
+    expect(fs.existsSync(path.join(cacheDir, 'sound', 'soundmap.json'))).toBe(true);
+    const after = await svc.status();
+    expect(after.cacheByKind?.mapscene).toBe(0);
+    expect(after.mapScenes[W]?.state ?? 'idle').toBe('idle');
+    expect(after.mapScenes[W2]?.state).toBe('cancelled');
+
+    await svc.clearCache('all');
+    expect(fs.existsSync(path.join(cacheDir, 'sound'))).toBe(false);
+    expect(fs.existsSync(svc.indexPath())).toBe(true); // the index is kept
+    await expect(svc.clearCache('index' as 'ui')).rejects.toThrow(/unknown cache/);
+  });
+});
+
+describe('AssetService Oodle', () => {
+  it('setOodlePath validates by loading and only saves a usable DLL', async () => {
+    const { svc, settings, oodle } = setup();
+    await expect(svc.setOodlePath('D:\\bad\\oo2core_9_win64.dll')).rejects.toThrow(/Not a usable Oodle DLL/);
+    expect(settings().assets.oodlePath).toBeUndefined();
+    const good = 'D:\\Games\\X\\oo2core_9_win64.dll';
+    const st = await svc.setOodlePath(good);
+    expect(settings().assets.oodlePath).toBe(good);
+    expect(st.oodle).toMatchObject({ path: good, found: true, ok: true, source: 'settings' });
+    expect(oodle.probes).toContain(good);
+    const cleared = await svc.setOodlePath(null);
+    expect(settings().assets.oodlePath).toBe('');
+    expect(cleared.oodle.path).toBe(DLL);
+  });
+
+  it('findOodle picks up a DLL installed after startup', async () => {
+    let installed = false;
+    const backend: OodleBackend = {
+      find: async () => (installed ? [{ path: DLL, source: 'steam', version: 8, size: 1234 }] : []),
+      probe: async (p) => ({ path: p, ok: true, version: 8, size: 1234 }),
+    };
+    const { svc } = setup({ oodle: backend });
+    expect((await svc.status()).oodle.found).toBe(false);
+    installed = true;
+    const c = await svc.findOodle();
+    expect(c[0]).toMatchObject({ path: DLL, ok: true });
+    expect((await svc.status()).oodle).toMatchObject({ found: true, path: DLL });
+    expect((await svc.canExtract()).ok).toBe(true);
+  });
+
+  it('findOodle lists candidates with sizes/versions and validation results', async () => {
+    const { svc } = setup();
+    await svc.status(); // resolves + probes the best candidate
+    const c = await svc.findOodle();
+    expect(c[0]).toMatchObject({ path: DLL, version: 8, size: 1234, ok: true, source: 'steam' });
+  });
+});
+
+describe('AssetService mock mode', () => {
+  it('writes the mock MapScene/characters, serves the mock soundmap and runs mock jobs with progress', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-19-mock-'));
+    roots.push(root);
+    const cacheDir = path.join(root, 'cache');
+    const progress: ExtractionProgress[] = [];
+    const svc = new AssetService({
+      mock: true,
+      cacheDir: () => cacheDir,
+      settings: { get: () => defaultSettings(), update: async () => defaultSettings() },
+      detectGameDir: async () => undefined,
+      executor: mockExecutor({ stepMs: 5 }),
+      oodle: fakeOodle(false),
+      emit: (e, p) => {
+        if (e === 'assets:progress') progress.push(p as ExtractionProgress);
+      },
+      log: () => undefined,
+      runner: { progressIntervalMs: 0 },
+    });
+    expect(await svc.ensureMapScene('123')).toEqual({
+      worldId: MOCK_WORLD_ID,
+      manifestUrl: mapSceneUrl(MOCK_WORLD_ID),
+    });
+    expect(fs.existsSync(path.join(cacheDir, 'mapscene', MOCK_WORLD_ID, 'manifest.json'))).toBe(true);
+    const chars = await svc.ensureCharacters(['423855929']);
+    expect(chars['423855929']?.manifestUrl).toBe(characterUrl('423855929'));
+    expect(await svc.getSoundMap()).toEqual(createMockSoundMap());
+    expect(await svc.getManifest()).toBeNull();
+    expect(await svc.findOodle()).toEqual([]);
+    const st = await svc.status();
+    expect(st.sound.state).toBe('done');
+    expect(st.mapScenes[MOCK_WORLD_ID].state).toBe('done');
+    expect(st.characters['423855929'].state).toBe('done');
+
+    const { jobId } = await svc.startJob({ kind: 'mapScene', key: MOCK_WORLD_ID });
+    await svc.runner.idle();
+    const mine = progress.filter((p) => p.jobId === jobId);
+    expect(mine[0].state).toBe('queued');
+    expect(mine.filter((p) => p.state === 'running').length).toBeGreaterThan(3);
+    expect(mine.at(-1)).toMatchObject({ state: 'done', kind: 'mapScene' });
+
+    const c = await svc.startJob({ kind: 'characters', key: '1,2' });
+    await until(() => progress.some((p) => p.jobId === c.jobId && p.state === 'running'));
+    svc.cancelJob(c.jobId);
+    await svc.runner.idle();
+    expect(progress.filter((p) => p.jobId === c.jobId).at(-1)?.state).toBe('cancelled');
+  });
+});

@@ -77,6 +77,8 @@ export interface JobState {
   message?: string;
   error?: string;
   updatedAt?: string;
+  /** Job behind this state (for `assets:cancelJob`), when one is queued/running or just finished. */
+  jobId?: string;
 }
 
 export interface JobRequest {
@@ -107,7 +109,17 @@ export interface OodleCandidate {
 
 export interface AssetStatus {
   gameDir?: string;
-  oodle: { path?: string; found: boolean; source?: OodleCandidate['source'] };
+  oodle: {
+    path?: string;
+    found: boolean;
+    source?: OodleCandidate['source'];
+    /** Oodle core version from the file name (oo2core_<v>_win64.dll). */
+    version?: number;
+    /** Validated by loading the DLL. */
+    ok?: boolean;
+    /** Why no usable DLL is available (also set when the configured path failed validation). */
+    error?: string;
+  };
   index: JobState & { entries?: number };
   ui: JobState;
   sound: JobState;
@@ -115,6 +127,10 @@ export interface AssetStatus {
   characters: Record<U64, JobState>;
   cacheDir: string;
   cacheBytes?: number;
+  /** Bytes per cache sub-dir (ui, mapscene, characters, sound, index). */
+  cacheByKind?: Partial<Record<AssetKind, number>>;
+  /** Queued + running jobs, running first. */
+  queue?: ExtractionProgress[];
 }
 
 export interface MapSceneRef {
