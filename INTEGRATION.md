@@ -38,20 +38,21 @@ Per-unit reports are in `docs/units/<NN>-<slug>.md`.
 
 ## Merge log
 
-| #   | Unit           | Result                   |
-| --- | -------------- | ------------------------ |
-| 01  | match-events   | merged                   |
-| 02  | weapons        | merged                   |
-| 05  | assembly-stats | merged                   |
-| 06  | game-data      | merged                   |
-| 07  | ui-art         | merged (test helper fix) |
-| 10  | mesh           | merged                   |
-| 11  | materials      | merged                   |
-| 12  | mapscene       | merged                   |
-| 14  | sound-media    | merged                   |
-| 15  | audio-codecs   | merged                   |
-| 18  | library-main   | merged                   |
-| 19  | asset-service  | merged (test fixes)      |
+| #   | Unit              | Result                                                                                                        |
+| --- | ----------------- | ------------------------------------------------------------------------------------------------------------- |
+| 01  | match-events      | merged                                                                                                        |
+| 02  | weapons           | merged                                                                                                        |
+| 05  | assembly-stats    | merged                                                                                                        |
+| 06  | game-data         | merged                                                                                                        |
+| 07  | ui-art            | merged (test helper fix)                                                                                      |
+| 10  | mesh              | merged                                                                                                        |
+| 11  | materials         | merged                                                                                                        |
+| 12  | mapscene          | merged                                                                                                        |
+| 13  | characters-models | merged; with unit 10 merged, Thermite builds body/head/fp arms/2 weapons (103 joints, Hips 1.010 m) in 0.84 s |
+| 14  | sound-media       | merged                                                                                                        |
+| 15  | audio-codecs      | merged                                                                                                        |
+| 18  | library-main      | merged                                                                                                        |
+| 19  | asset-service     | merged (test fixes)                                                                                           |
 
 ## Open integration items
 
