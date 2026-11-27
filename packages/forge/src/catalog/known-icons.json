@@ -1,0 +1,135 @@
+{
+  "$comment": "uid -> IconKey / worldId -> map art, identified by reading GUI contact sheets (unit 08, `cli catalog`). uids only, no images. GUI textures are stored bottom-up; the decoder flips them. Notes mark confidence.",
+  "version": 1,
+  "build": "Y11S3",
+  "icons": {
+    "headshot": {
+      "uid": "384821867481",
+      "alt": ["408603848433"],
+      "note": "crosshair over a head/bust (148px; 40px alt). Medium confidence."
+    },
+    "kill": {
+      "uid": "453296753714",
+      "alt": ["364632807984"],
+      "note": "crosshair, event-icon family 4532967536xx"
+    },
+    "dbno": {
+      "uid": "453296753700",
+      "alt": ["231669506195"],
+      "note": "plus (revive / down) from the event-icon family. Low-medium confidence."
+    },
+    "death": {
+      "uid": "453296753686",
+      "alt": ["364632807973"],
+      "note": "operator crossed out, event-icon family"
+    },
+    "defuser": {
+      "uid": "381105954688",
+      "alt": ["381105954673", "34075811056"],
+      "note": "plug-shaped defuser glyph (188px); 34075811060 is the crossed-out (disabled) variant"
+    },
+    "defuserPlanted": {
+      "uid": "381105954703",
+      "note": "tall (20x52) variant of the defuser glyph. Low confidence."
+    },
+    "attack": {
+      "uid": "197499385275",
+      "alt": ["410292208972", "243267362599"],
+      "note": "crossed swords (336px)"
+    },
+    "defense": {
+      "uid": "197499385281",
+      "alt": ["410292208961", "243267362610"],
+      "note": "castle tower (336px)"
+    },
+    "roundWin.elimination": {
+      "uid": "362041482222",
+      "note": "round-outcome family 3620414822xx: operator crossed out"
+    },
+    "roundWin.time": { "uid": "362041482244", "note": "hourglass" },
+    "roundWin.objective": { "uid": "362041482233", "note": "chevron diamond with tick" },
+    "roundLoss.elimination": {
+      "uid": "362041482222",
+      "note": "same glyph as the win icon; tinted by the loser colour"
+    },
+    "roundLoss.time": { "uid": "362041482244", "note": "same glyph as the win icon" },
+    "roundLoss.objective": { "uid": "362041482233", "note": "same glyph as the win icon" },
+    "drone": { "uid": "365570915543", "note": "drone front view (wheels left/right). Medium confidence." },
+    "camera": { "uid": "372681553783", "alt": ["364306544823"], "note": "video camera" },
+    "gadget": {
+      "uid": "133651070436",
+      "note": "generic secondary gadget (frag grenade) from the gadget family 13365106xxxx/0702xx; prefer the operator's own gadget icon when known"
+    },
+    "reinforce": {
+      "uid": "133651070282",
+      "note": "stacked wall plates from the generic-gadget family. Medium confidence."
+    },
+    "score": { "uid": "364632808006", "note": "star, scoreboard family 3646328079xx" },
+    "assist": {
+      "uid": "453296753756",
+      "alt": ["364632807951"],
+      "note": "helping hand, in both the event and scoreboard families"
+    },
+    "ping": { "uid": "364632807995", "note": "signal bars, scoreboard family" },
+    "teamkill": { "uid": "453296753770", "note": "warning triangle with an operator crossed out" },
+    "suicide": { "uid": "70077334926", "note": "skull and crossbones (24px only). Low confidence." }
+  },
+  "mapArt": {
+    "439976373310": {
+      "uid": "439976406462",
+      "map": "presidential_plane",
+      "note": "3840x2160 aerial; uid = worldId + 33k"
+    },
+    "418126004176": { "uid": "418126075034", "map": "consulate", "note": "worldId + 71k" },
+    "407558616688": { "uid": "407558644247", "map": "chalet", "note": "worldId + 28k; snowy" },
+    "407987100456": { "uid": "407987143206", "map": "border", "note": "worldId + 43k" },
+    "453996545976": { "uid": "453996571515", "map": "favela", "note": "worldId + 26k" },
+    "423767322185": { "uid": "423767354159", "map": "skyscraper", "note": "worldId + 32k; rooftop helipad" },
+    "436375283234": { "uid": "436375308797", "map": "coastline", "note": "worldId + 26k; island" },
+    "430788891316": { "uid": "430788917564", "map": "theme_park", "note": "worldId + 26k" },
+    "454245490351": { "uid": "454245532740", "map": "tower", "note": "worldId + 42k" },
+    "409325881472": { "uid": "409325917738", "map": "villa", "note": "worldId + 36k; vineyards" },
+    "398899676157": { "uid": "398899708236", "map": "fortress", "note": "worldId + 32k" },
+    "441825219764": { "uid": "441825247298", "map": "outback", "note": "worldId + 28k; red desert" },
+    "418119057546": { "uid": "418119088386", "map": "nighthaven_labs", "note": "worldId + 31k; island" },
+    "417890697769": { "uid": "417890737489", "map": "lair", "note": "worldId + 40k" },
+    "447445273533": { "uid": "447445298546", "map": "stadium_alpha", "note": "worldId + 25k" },
+    "447442858240": { "uid": "447442883475", "map": "stadium_bravo", "note": "worldId + 25k" },
+    "441842102525": {
+      "uid": "441844315162",
+      "map": "emerald_plains",
+      "note": "worldId + 2.2M; country club by a river (visual)"
+    },
+    "441408792952": {
+      "uid": "441822810669",
+      "map": "kanal",
+      "alt": ["222837136514"],
+      "note": "visual: harbour, two buildings split by a canal"
+    },
+    "454336658645": { "uid": "439014300398", "map": "yacht", "note": "visual: yacht frozen in ice" },
+    "413779563590": {
+      "uid": "413789375518",
+      "map": "bank",
+      "alt": ["1922856098"],
+      "note": "visual: downtown block; worldId + 9.8M"
+    },
+    "413845419788": {
+      "uid": "413853145325",
+      "map": "kafe",
+      "note": "worldId + 7.7M; night street. Medium confidence."
+    },
+    "446546313105": {
+      "uid": "410113446792",
+      "map": "house",
+      "alt": ["1922854835"],
+      "note": "visual: suburban block"
+    },
+    "419965653950": {
+      "uid": "446938539322",
+      "map": "calypso_casino",
+      "note": "visual: neon casino resort. Medium confidence."
+    },
+    "2697268122": { "uid": "2512968292", "map": "bartlett", "note": "visual: university campus" }
+  },
+  "unresolved": []
+}
