@@ -11,6 +11,7 @@ Per-unit reports are in `docs/units/<NN>-<slug>.md`.
 | Fix forge index sub-file wrap | Sub-file numbers were 16-bit, so assets with more than 65,535 sub-files (two in `datapc64.forge`) resolved to the wrong resource. The index now stores 32-bit sub numbers (format v2; v1 still loads) and `ForgeReader.read` verifies the uid. Found by unit 07. |
 | Worker brief format           | Biome formats Markdown; `docs/units/BRIEF.md` failed `bun run lint` for every unit.                                                                                                                                                                              |
 | Test helpers                  | Units 07 and 19 test helpers updated to 32-bit `entrySub`; unit 19 test expects index v2.                                                                                                                                                                        |
+| Asset hooks                   | `useAssetManifest` / `useSoundMap` re-fetch when a ui / sound job reports done (requested by units 19, 20).                                                                                                                                                      |
 | Package exports               | `@r6/rec-parser` re-exports all of `match` and `serialize` (cached parsing, `matchOutcome`); `@r6/forge` re-exports the MapScene validator, GLB export, `MapSceneEmptyError` and `mediaLookup`. Requested by units 05, 12, 14.                                   |
 
 ## Contract changes (all additive)
@@ -24,6 +25,8 @@ Per-unit reports are in `docs/units/<NN>-<slug>.md`.
 | 12   | `MapMaterial` gains `emissive?`, `emissiveColor?`, `detail?`, `depthWrite?`, `polygonOffset?`; `MapTexture.role` gains `'emissive'`; `uv0` documented as D3D/glTF v convention (textures uploaded with `flipY = false`). |
 | 14   | `buildMediaIndex(forge, opts?)`.                                                                                                                                                                                         |
 | 15   | `PlayableAudio` gains `codec`, `channelMask`, `channelMap`, `loop`, `truncated`; `plugToPlayable` returns `{ audio, info }`.                                                                                             |
+| 20   | `Settings.ui.firstRunCompleted?`; coordinator: `InstallInfo.hubVideos?`.                                                                                                                                                 |
+| 16   | `WwiseVoice` gains `soundId`, `bankId`, `cacheId`, `attenuation`, `weight`, … (module augmentation); `resolveEvent(…, opts?)`, `loadNames(text, banks?)`. Shared event ids: always pass the weapon `bankId`.             |
 | 18   | `InstallInfo.version?`, `buildId?`, `replayCount?`; event `library:matchUpdated`.                                                                                                                                        |
 | 19   | `JobState.jobId?`; `AssetStatus.oodle.version?/ok?/error?`, `cacheByKind?`, `queue?`.                                                                                                                                    |
 | 02   | `ShotEvent.interval/slot/weaponHash/reserve`, `ReloadEvent.start/end/…`, `WeaponTrack.capacity/cadence/…` (interface augmentation in `channels/weapons/types.ts`). For a shot with `count > 1`, `t` is the last round.   |
@@ -52,8 +55,10 @@ Per-unit reports are in `docs/units/<NN>-<slug>.md`.
 | 13  | characters-models | merged; with unit 10 merged, Thermite builds body/head/fp arms/2 weapons (103 joints, Hips 1.010 m) in 0.84 s |
 | 14  | sound-media       | merged                                                                                                        |
 | 15  | audio-codecs      | merged                                                                                                        |
+| 16  | wwise             | merged; 654 banks, 395,349 HIRC objects, 0 size mismatches                                                    |
 | 18  | library-main      | merged                                                                                                        |
 | 19  | asset-service     | merged (test fixes)                                                                                           |
+| 20  | design-system     | merged; coordinator added `InstallInfo.hubVideos` (install listing of `videos/ui/*.webm`)                     |
 
 ## Open integration items
 
@@ -61,6 +66,5 @@ Per-unit reports are in `docs/units/<NN>-<slug>.md`.
 - Map art is missing for clubhouse, oregon and close_quarter; round win/loss share glyphs and need tinting (unit 08).
 - `archiveEnabled` defaults to true in the settings contract; unit 18 only auto-archives once an archive folder is chosen.
 - `WorkerClient.fail()` should ignore events from a worker it has already replaced (unit 19).
-- `useAssetManifest` / `useSoundMap` should refetch when `assets:status` reports ui/sound done (unit 19).
 - 1,878 in-memory media are only the prefetch part of a streamed sound; look up the full file by `hash32` (unit 15).
 - Double-click `.rec` to open is not wired in `main/index.ts` (unit 18).
