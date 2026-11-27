@@ -1,19 +1,94 @@
 /**
- * Map system (SCAFFOLD; unit 24): loads `round.header.worldId`'s MapScene via assets:ensureMapScene and
- * adds it under ctx.world. Falls back to a "ghost" ground grid when no scene is available.
+ * Map system (unit 24): loads `round.header.worldId`'s MapScene via assets:ensureMapScene and adds it
+ * under ctx.world; per frame (after the camera) runs culling / LOD and idle BVH building. Falls back to
+ * the ghost map (grid + pawn cloud) when no scene is available, the scene is empty, or loading fails.
+ *
+ * Also handles: breakables toggle, quality changes, static shadow refresh, context-restore reload.
+ * Test hooks: `engine.map` (load stats), `engine.loadStress(opts)`, `engine.ghost()`, `engine.reloadMap()`,
+ * `engine.raycast(origin, dir, far)`, `engine.shaderCheck()`.
  */
+import type { MapSceneManifest } from '@r6/shared';
 import * as THREE from 'three';
 import { loadMapScene } from '../../data';
-import { markReady } from '../../test/r6test';
+import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext } from './context';
-import { loadMapSceneGroup, type MapLoadResult } from './mapLoader';
+import { buildGhost } from './ghost';
+import { getLightingRig } from './lighting';
+import { buildMapMaterial } from './map/materials';
+import { loadMapSceneGroup, type MapLoadOptions, type MapSceneHandle } from './mapLoader';
+import { qualityOf } from './quality';
 import { registerSystem } from './registry';
 
+export interface SceneSource {
+  manifest: MapSceneManifest;
+  baseUrl: string;
+  fetchBytes?: MapLoadOptions['fetchBytes'];
+}
+
+/** Shader compile probe: a BC5-normal-mapped map material on a quad, compiled on the live renderer. */
+function shaderCheck(ctx: EngineContext): { ok: boolean; log: string; programs: number } {
+  const nm = new THREE.CompressedTexture(
+    [{ data: new Uint8Array(16), width: 4, height: 4 }] as never,
+    4,
+    4,
+    THREE.RED_GREEN_RGTC2_Format,
+  );
+  const dt = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1);
+  dt.needsUpdate = true;
+  const rgtc = !!ctx.renderer.getContext().getExtension('EXT_texture_compression_rgtc');
+  const normalTex = rgtc ? nm : dt;
+  normalTex.needsUpdate = true;
+  const mat = buildMapMaterial(
+    {
+      id: -100,
+      albedo: 0,
+      normal: 1,
+      color: [1, 1, 1, 1],
+      alphaMode: 'mask',
+      alphaCutoff: 0.5,
+      doubleSided: true,
+    },
+    { texture: (id) => (id === 0 ? dt : id === 1 ? normalTex : null), msaa: true },
+  );
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat);
+  const scene = new THREE.Scene();
+  scene.add(mesh, new THREE.HemisphereLight(), new THREE.DirectionalLight());
+  let log = '';
+  const prev = ctx.renderer.debug.onShaderError;
+  ctx.renderer.debug.onShaderError = (gl, program, vs, fs) => {
+    log = `${gl.getProgramInfoLog(program) ?? ''}\n${gl.getShaderInfoLog(vs) ?? ''}\n${gl.getShaderInfoLog(fs) ?? ''}`;
+  };
+  try {
+    ctx.renderer.compile(scene, ctx.camera);
+    ctx.renderer.render(scene, ctx.camera);
+  } finally {
+    ctx.renderer.debug.onShaderError = prev;
+  }
+  const props = ctx.renderer.properties.get(mat) as { currentProgram?: { program: WebGLProgram } };
+  const gl = ctx.renderer.getContext();
+  const program = props.currentProgram?.program;
+  const linked = !!program && !!gl.getProgramParameter(program, gl.LINK_STATUS);
+  mesh.geometry.dispose();
+  mat.dispose();
+  nm.dispose();
+  dt.dispose();
+  return { ok: linked && !log, log, programs: ctx.renderer.info.programs?.length ?? 0 };
+}
+
 export function register(): void {
-  let current: MapLoadResult | null = null;
-  let ghost: THREE.Object3D | null = null;
+  let current: MapSceneHandle | null = null;
+  let ghost: ReturnType<typeof buildGhost> | null = null;
   let abort: AbortController | null = null;
   let loadedWorld: string | undefined;
+  let showBreakables = true;
+  let override: SceneSource | null = null;
+  let loading: Promise<void> | null = null;
+  /** Quality parameters baked into the loaded scene (textures, anisotropy, AO); a change reloads it. */
+  let loadedQuality = '';
+  const loadQualityKey = (ctx: EngineContext) => {
+    const q = qualityOf(ctx.settings);
+    return `${q.maxTextureSize ?? 0}|${q.anisotropy}|${q.ao}`;
+  };
 
   const unload = (ctx: EngineContext) => {
     abort?.abort();
@@ -25,74 +100,213 @@ export function register(): void {
       current = null;
     }
     if (ghost) {
-      ctx.world.remove(ghost);
+      ctx.world.remove(ghost.group);
+      ghost.dispose();
       ghost = null;
     }
+    ctx.scene.userData.ghost = false;
     ctx.map = null;
   };
 
   const showGhost = (ctx: EngineContext) => {
-    const grid = new THREE.GridHelper(200, 100, 0x3a4458, 0x1f2636);
-    grid.rotation.x = Math.PI / 2; // grid lies in XZ → rotate into replay XY plane
-    grid.name = 'ghost-grid';
-    ghost = grid;
-    ctx.world.add(grid);
+    if (ghost) {
+      ctx.world.remove(ghost.group);
+      ghost.dispose();
+    }
+    ghost = buildGhost(ctx.round);
+    ctx.world.add(ghost.group);
+    ctx.scene.userData.ghost = true;
+    const rig = getLightingRig(ctx.scene);
+    if (rig) rig.shadowPending = true;
   };
 
-  const load = async (ctx: EngineContext) => {
-    const worldId = ctx.round?.header.worldId;
-    if (worldId === loadedWorld) return;
+  const attach = async (ctx: EngineContext, src: SceneSource, ac: AbortController) => {
+    const q = qualityOf(ctx.settings);
+    loadedQuality = loadQualityKey(ctx);
+    const res = await loadMapSceneGroup(src.manifest, {
+      baseUrl: src.baseUrl,
+      renderer: ctx.renderer,
+      showBreakables,
+      signal: ac.signal,
+      fetchBytes: src.fetchBytes,
+      anisotropy: q.anisotropy,
+      maxTextureSize: q.maxTextureSize,
+      aoStrength: q.ao,
+      msaa: true,
+    });
+    if (ac.signal.aborted) {
+      res.dispose();
+      return;
+    }
+    if (res.empty) {
+      res.dispose();
+      console.warn('[map] scene has no placements; showing the ghost map');
+      showGhost(ctx);
+      return;
+    }
+    // compile programs off the critical path before the map becomes visible
+    try {
+      const cam = ctx.activeCamera ?? ctx.camera;
+      res.root.updateMatrixWorld(true);
+      if (typeof ctx.renderer.compileAsync === 'function')
+        await ctx.renderer.compileAsync(res.root, cam, ctx.scene);
+    } catch {
+      /* compile on first draw instead */
+    }
+    if (ac.signal.aborted) {
+      res.dispose();
+      return;
+    }
+    current = res;
+    res.root.userData.culler = res.culler;
+    res.root.userData.raycaster = res.raycaster;
+    ctx.world.add(res.root);
+    ctx.addRaycastTarget(res.root);
+    const rig = getLightingRig(ctx.scene);
+    if (rig) rig.fitShadow(res.coreBounds);
+    ctx.map = { manifest: src.manifest, baseUrl: src.baseUrl, root: res.root };
+    ctx.emit('map', ctx.map);
+  };
+
+  const load = async (ctx: EngineContext, force = false) => {
+    const worldId = override ? `override:${override.manifest.worldId}` : ctx.round?.header.worldId;
+    if (!force && worldId === loadedWorld && (current || ghost || loading)) {
+      if (ghost && !current && !loading) showGhost(ctx); // new round, same (missing) map: new pawn cloud
+      return;
+    }
     unload(ctx);
     loadedWorld = worldId;
     markReady('map', false);
-    if (!worldId) {
-      showGhost(ctx);
-      markReady('map');
-      return;
-    }
     const ac = new AbortController();
     abort = ac;
-    try {
-      const scene = await loadMapScene(worldId);
-      if (ac.signal.aborted) return;
-      if (!scene) {
-        showGhost(ctx);
-      } else {
-        const res = await loadMapSceneGroup(scene.manifest, {
-          baseUrl: scene.baseUrl,
-          renderer: ctx.renderer,
-          showBreakables: ctx.settings.render.showBreakables,
-          signal: ac.signal,
-        });
-        if (ac.signal.aborted) {
-          res.dispose();
-          return;
+    const run = (async () => {
+      try {
+        if (override) await attach(ctx, override, ac);
+        else if (!worldId) showGhost(ctx);
+        else {
+          const scene = await loadMapScene(worldId);
+          if (ac.signal.aborted) return;
+          if (!scene) showGhost(ctx);
+          else await attach(ctx, scene, ac);
         }
-        current = res;
-        ctx.world.add(res.root);
-        ctx.addRaycastTarget(res.root);
-        ctx.map = { manifest: scene.manifest, baseUrl: scene.baseUrl, root: res.root };
-        ctx.emit('map', ctx.map);
+      } catch (e) {
+        if (!ac.signal.aborted) {
+          console.warn('[map] load failed; showing the ghost map', e);
+          showGhost(ctx);
+        }
       }
-    } catch (e) {
-      if (!ac.signal.aborted) {
-        console.warn('[map] load failed', e);
-        showGhost(ctx);
-      }
-    }
-    if (!ac.signal.aborted) markReady('map');
+      if (!ac.signal.aborted) markReady('map');
+    })();
+    loading = run;
+    await run;
+    if (loading === run) loading = null;
   };
 
   registerSystem({
     id: 'map',
     order: 0,
     init(ctx) {
-      const off = ctx.on('round', () => void load(ctx));
+      showBreakables = ctx.settings.render?.showBreakables !== false;
+      const offRound = ctx.on('round', () => void load(ctx));
+      const onRestored = () => void load(ctx, true);
+      ctx.canvas.addEventListener('webglcontextrestored', onRestored);
+
+      const offFrame = ctx.on('frame', () => {
+        const rig = getLightingRig(ctx.scene);
+        const sb = ctx.settings.render?.showBreakables !== false;
+        // only consumed with a scene loaded: a scene still loading was built with the old value and
+        // gets synced on its first frame
+        if (current && sb !== showBreakables) {
+          for (const b of current.breakables) {
+            if (sb) current.raycaster.disabled.delete(b);
+            else current.raycaster.disabled.add(b);
+          }
+          if (rig) rig.shadowPending = true;
+          showBreakables = sb;
+        }
+        if (current && !loading && loadQualityKey(ctx) !== loadedQuality) {
+          void load(ctx, true); // texture size / anisotropy / AO are baked at load time
+          return;
+        }
+        if (!current) {
+          if (rig?.shadowPending && ctx.renderer.shadowMap.enabled) {
+            ctx.renderer.shadowMap.needsUpdate = true;
+            rig.shadowPending = false;
+          }
+          return;
+        }
+        const q = qualityOf(ctx.settings);
+        const all = !!rig?.shadowPending && ctx.renderer.shadowMap.enabled;
+        current.culler.update({
+          camera: ctx.activeCamera,
+          root: current.root,
+          clipZ: Number.isFinite(ctx.clipZ) ? ctx.clipZ : Number.POSITIVE_INFINITY,
+          maxDrawDistance: ctx.settings.render?.maxDrawDistance ?? 600,
+          lodBias: q.lodBias,
+          showBreakables,
+          all,
+        });
+        if (rig?.shadowPending) {
+          if (all) {
+            ctx.renderer.shadowMap.needsUpdate = true;
+            current.culler.invalidate(); // re-cull for the camera next frame
+          }
+          rig.shadowPending = false;
+        }
+        if (!current.raycaster.ready) current.raycaster.prebuild(3);
+      });
+
+      const hooks = [
+        registerTestHook('engine.map', () =>
+          current ? { ...current.stats, cull: current.culler.stats } : null,
+        ),
+        registerTestHook('engine.ghost', () => {
+          override = null;
+          unload(ctx);
+          loadedWorld = '__ghost__';
+          showGhost(ctx);
+          markReady('map');
+          return ghost?.info.points ?? 0;
+        }),
+        registerTestHook('engine.reloadMap', (() => {
+          override = null;
+          return load(ctx, true).then(() => current?.stats ?? null);
+        }) as () => unknown),
+        registerTestHook('engine.loadStress', ((o?: Record<string, number>) =>
+          import('./testing/stressScene').then(async (m) => {
+            const s = m.createStressMapScene(o);
+            override = {
+              manifest: s.manifest,
+              baseUrl: 'mem://stress/',
+              fetchBytes: async (uri) => {
+                const f = s.files[uri];
+                if (!f) throw new Error(`stress: missing ${uri}`);
+                return f.buffer.slice(f.byteOffset, f.byteOffset + f.byteLength) as ArrayBuffer;
+              },
+            };
+            await load(ctx, true);
+            return current ? { ...current.stats, built: s.manifest.stats } : null;
+          })) as unknown as () => unknown),
+        registerTestHook('engine.raycast', ((
+          o: [number, number, number],
+          d: [number, number, number],
+          far = 200,
+        ) => {
+          const h = ctx.raycast(o, d, far);
+          return h ? { distance: h.distance, point: h.point } : null;
+        }) as unknown as () => unknown),
+        registerTestHook('engine.shaderCheck', (() => shaderCheck(ctx)) as () => unknown),
+      ];
+
       void load(ctx);
       return () => {
-        off();
+        offRound();
+        offFrame();
+        ctx.canvas.removeEventListener('webglcontextrestored', onRestored);
+        for (const h of hooks) h();
         unload(ctx);
         loadedWorld = undefined;
+        override = null;
       };
     },
   });

@@ -1,13 +1,19 @@
 /**
- * Engine (SCAFFOLD; unit 24 owns internals): one WebGL2 renderer, scene with a Z-up `world` group,
- * system loop, camera-mode dispatch, raycasts, events, stats for e2e.
+ * Engine (unit 24): one WebGL2 renderer, a scene with the Z-up `world` group, the system loop,
+ * camera-mode dispatch, raycasts, events, quality / DPR / context-loss handling and e2e stats.
  *
  * Per frame: t = playbackClock.getTime() → snapshot = getSceneAt(round, t) → systems.update (by order)
- * → active camera controller.update → render.
+ * → active camera controller.update → (test camera override) → 'frame' event (map culling / LOD)
+ * → lighting follow → render. renderer.info is reset once per frame, so stats cover every pass.
+ *
+ * Test hooks (window.__r6test.hooks): `engine` (stats), `engine.setCamera(pose|null)`,
+ * `engine.bench({ frames })` (synchronous, GPU-synced frame timing).
  */
 import {
   type CameraMode,
   type ListenerPose,
+  type Quat,
+  quatFromYawPitch,
   quatRotate,
   type RoundData,
   type Settings,
@@ -21,21 +27,77 @@ import type { EngineStats } from '../../test/r6test';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { getSceneAt } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
-import type {
-  CameraModeController,
-  CameraModeRegistry,
-  EngineContext,
-  EngineEvents,
-  EngineSystem,
-  RaycastHit,
+import {
+  applyCameraPose,
+  type CameraModeController,
+  type CameraModeRegistry,
+  type EngineContext,
+  type EngineEvents,
+  type EngineSystem,
+  type RaycastHit,
 } from './context';
+import { LightingRig, setLightingRig } from './lighting';
+import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
 import { registerAllSystems } from './systems';
 
 type Listener = (payload: never) => void;
 
+/** Free-camera override used by e2e / benchmarks (replay frame). */
+export interface CameraOverride {
+  eye: Vec3;
+  /** Look-at point; or give `q` directly. */
+  target?: Vec3;
+  q?: Quat;
+  fovDeg?: number;
+  /** Orbit `target` at the eye's horizontal radius / height, one turn per `orbitPeriod` seconds. */
+  orbitPeriod?: number;
+}
+
+export interface EngineStatsExt extends EngineStats {
+  frameMs: number;
+  fpsAvg: number;
+  frames: number;
+  dpr: number;
+  size: { width: number; height: number };
+  contextLost: boolean;
+  contextRestores: number;
+  programs: number;
+  geometries: number;
+  textures: number;
+  quality: string;
+  shadows: boolean;
+  /** Filled by the map system (root.userData): load stats, culling stats, raycast readiness. */
+  map?: unknown;
+  cull?: unknown;
+  raycastReady?: boolean;
+  ghost?: boolean;
+}
+
+export interface BenchResult {
+  frames: number;
+  /** Mean ms per frame with a GPU sync (readPixels) after each frame: CPU + GPU, no overlap. */
+  msPerFrameSynced: number;
+  /** Mean ms per frame of CPU submit only (culling + three render call). */
+  msPerFrameCpu: number;
+  fpsUncapped: number;
+  drawCalls: number;
+  triangles: number;
+}
+
+function lookQuat(eye: Readonly<Vec3>, target: Readonly<Vec3>): Quat {
+  const fx = target[0] - eye[0];
+  const fy = target[1] - eye[1];
+  const fz = target[2] - eye[2];
+  const l = Math.hypot(fx, fy, fz) || 1;
+  const yaw = Math.atan2(-fx / l, fy / l);
+  const pitch = Math.asin(Math.max(-1, Math.min(1, fz / l)));
+  return quatFromYawPitch(yaw, pitch);
+}
+
 export class Engine {
   readonly ctx: EngineContext;
+  readonly lighting: LightingRig;
   private raf = 0;
   private disposed = false;
   private lastWall = 0;
@@ -47,34 +109,41 @@ export class Engine {
   private targets = new Set<THREE.Object3D>();
   private resizeObs: ResizeObserver;
   private unsubs: (() => void)[] = [];
-  private fpsAcc = { frames: 0, since: 0, fps: 0 };
+  private fpsAcc = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
+  private frameMs = 0;
+  private override: CameraOverride | null = null;
+  private overrideT0 = 0;
+  private contextLost = false;
+  private contextRestores = 0;
+  private dprQuery: { mq: MediaQueryList; onChange: () => void } | null = null;
+  private appliedQuality = '';
+  private appliedShadows: boolean | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     registerAllSystems();
+    const settings = getSettings();
     const renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
       powerPreference: 'high-performance',
       preserveDrawingBuffer: false,
+      stencil: false,
     });
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.0;
+    renderer.toneMappingExposure = 1.05;
+    renderer.info.autoReset = false;
+    renderer.shadowMap.autoUpdate = false;
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x0c0f16);
     const world = new THREE.Group();
     world.name = 'world';
     world.rotation.x = WORLD_ROOT_ROTATION_X;
     world.scale.set(WORLD_ROOT_SCALE[0], WORLD_ROOT_SCALE[1], WORLD_ROOT_SCALE[2]);
     scene.add(world);
-    // Baseline lighting (unit 24 replaces with Siege-like rig).
-    scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x2a2622, 1.2));
-    const sun = new THREE.DirectionalLight(0xffffff, 1.6);
-    sun.position.set(40, 80, 30);
-    scene.add(sun);
+    this.lighting = new LightingRig(scene, renderer);
+    setLightingRig(scene, this.lighting);
 
-    const settings = getSettings();
-    const camera = new THREE.PerspectiveCamera(settings.camera.fovDeg, 16 / 9, 0.05, 2000);
+    const camera = new THREE.PerspectiveCamera(settings.camera.fovDeg, 16 / 9, 0.05, 2500);
     camera.position.set(0, 30, 30);
     camera.lookAt(0, 0, 0);
     scene.add(camera);
@@ -123,12 +192,30 @@ export class Engine {
       on: (ev, cb) => this.on(ev, cb),
       emit: (ev, payload) => this.emit(ev, payload),
     };
+    this.applySettings(settings);
 
     this.resizeObs = new ResizeObserver(() => this.resize());
     this.resizeObs.observe(canvas.parentElement ?? canvas);
     this.resize();
+    this.watchDpr();
+
+    const onLost = (e: Event) => {
+      e.preventDefault();
+      this.contextLost = true;
+      console.warn('[engine] WebGL context lost');
+    };
+    const onRestored = () => {
+      this.contextLost = false;
+      this.contextRestores++;
+      this.lighting.setShadows(shadowsOn(this.ctx.settings) ? qualityOf(this.ctx.settings).shadowMapSize : 0);
+      console.warn('[engine] WebGL context restored');
+    };
+    canvas.addEventListener('webglcontextlost', onLost);
+    canvas.addEventListener('webglcontextrestored', onRestored);
 
     this.unsubs.push(
+      () => canvas.removeEventListener('webglcontextlost', onLost),
+      () => canvas.removeEventListener('webglcontextrestored', onRestored),
       usePlayback.subscribe((s, prev) => {
         if (s.round !== prev.round) this.setRound(s.round);
         if (s.cameraMode !== prev.cameraMode) this.setCameraMode(s.cameraMode);
@@ -140,11 +227,18 @@ export class Engine {
       onSeek((t, from) => this.emit('seek', { t, from })),
       onSystemsChanged(() => this.syncSystems()),
       registerTestHook('engine', () => this.stats()),
+      registerTestHook('engine.setCamera', ((pose: CameraOverride | null) =>
+        this.setCameraOverride(pose)) as unknown as () => unknown),
+      registerTestHook('engine.bench', ((o?: { frames?: number }) =>
+        this.bench(o?.frames)) as unknown as () => unknown),
+      registerTestHook('engine.resetFps', () => this.resetFps()),
     );
 
     this.syncSystems();
     this.setCameraMode(pb.cameraMode, true);
     this.lastWall = performance.now();
+    this.fpsAcc.since = this.lastWall;
+    this.fpsAcc.start = this.lastWall;
     this.raf = requestAnimationFrame(this.frame);
   }
 
@@ -181,6 +275,16 @@ export class Engine {
   private applySettings(s: Settings) {
     this.ctx.settings = s;
     this.ctx.teamColors = s.ui.teamColors;
+    const q = qualityOf(s);
+    const sh = shadowsOn(s);
+    if (s.render?.quality !== this.appliedQuality) {
+      this.appliedQuality = s.render?.quality ?? 'high';
+      if (this.resizeObs) this.resize();
+    }
+    if (sh !== this.appliedShadows || (sh && this.lighting.sun.shadow.mapSize.x !== q.shadowMapSize)) {
+      this.appliedShadows = sh;
+      this.lighting.setShadows(sh ? q.shadowMapSize : 0);
+    }
   }
 
   private setCameraMode(mode: CameraMode, force = false) {
@@ -236,13 +340,35 @@ export class Engine {
     const el = this.ctx.canvas.parentElement ?? this.ctx.canvas;
     const w = Math.max(1, el.clientWidth);
     const h = Math.max(1, el.clientHeight);
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.max(0.5, Math.min(window.devicePixelRatio || 1, qualityOf(this.ctx.settings).dpr));
+    const s = this.ctx.size;
+    if (s.width === w && s.height === h && s.dpr === dpr) return;
     this.ctx.renderer.setPixelRatio(dpr);
     this.ctx.renderer.setSize(w, h, false);
     this.ctx.size = { width: w, height: h, dpr };
     this.ctx.camera.aspect = w / h;
     this.ctx.camera.updateProjectionMatrix();
     this.emit('resize', { width: w, height: h });
+  }
+
+  /** devicePixelRatio changes (window moved to another monitor) don't fire ResizeObserver. */
+  private watchDpr() {
+    if (typeof window.matchMedia !== 'function') return;
+    this.unwatchDpr();
+    const mq = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    const onChange = () => {
+      if (this.disposed) return;
+      this.resize();
+      this.watchDpr();
+    };
+    mq.addEventListener?.('change', onChange);
+    this.dprQuery = { mq, onChange };
+  }
+
+  private unwatchDpr() {
+    if (!this.dprQuery) return;
+    this.dprQuery.mq.removeEventListener?.('change', this.dprQuery.onChange);
+    this.dprQuery = null;
   }
 
   // ── raycast ──
@@ -254,6 +380,7 @@ export class Engine {
     const d = new THREE.Vector3(...dir).transformDirection(w.matrixWorld);
     this.raycaster.set(o, d);
     this.raycaster.far = maxDist;
+    this.raycaster.firstHitOnly = true;
     const hits = this.raycaster.intersectObjects([...this.targets], true);
     const h = hits[0];
     if (!h) return null;
@@ -280,12 +407,52 @@ export class Engine {
     return { position: [p.x, p.y, p.z], forward: [f.x, f.y, f.z], up: [u.x, u.y, u.z] };
   }
 
+  // ── camera override (tests / benchmarks) ──
+  setCameraOverride(pose: CameraOverride | null): EngineStats['camera'] | null {
+    this.override = pose ? { ...pose } : null;
+    this.overrideT0 = performance.now();
+    if (!pose) return null;
+    this.applyOverride(this.overrideT0);
+    const cam = this.ctx.camera;
+    return {
+      position: cam.position.toArray() as [number, number, number],
+      quaternion: cam.quaternion.toArray() as [number, number, number, number],
+    };
+  }
+
+  private applyOverride(now: number) {
+    const o = this.override;
+    if (!o) return;
+    let eye: Vec3 = [...o.eye];
+    if (o.orbitPeriod && o.target) {
+      const r = Math.hypot(o.eye[0] - o.target[0], o.eye[1] - o.target[1]);
+      const a0 = Math.atan2(o.eye[1] - o.target[1], o.eye[0] - o.target[0]);
+      const a = a0 + (((now - this.overrideT0) / 1000) * 2 * Math.PI) / o.orbitPeriod;
+      eye = [o.target[0] + r * Math.cos(a), o.target[1] + r * Math.sin(a), o.eye[2]];
+    }
+    const q = o.q ?? (o.target ? lookQuat(eye, o.target) : ([0, 0, 0, 1] as Quat));
+    const cam = this.ctx.camera;
+    applyCameraPose(cam, this.ctx.world, eye, q);
+    const fov = o.fovDeg ?? this.ctx.settings.camera.fovDeg;
+    if (Math.abs(cam.fov - fov) > 0.01) {
+      cam.fov = fov;
+      cam.updateProjectionMatrix();
+    }
+    this.ctx.activeCamera = cam;
+  }
+
   // ── loop ──
   private frame = (now: number) => {
     if (this.disposed) return;
     this.raf = requestAnimationFrame(this.frame);
+    this.tick(now);
+  };
+
+  /** One full frame (systems → camera → frame event → render). */
+  private tick(now: number, sync = false) {
     const ctx = this.ctx;
-    ctx.dt = Math.min(0.1, (now - this.lastWall) / 1000);
+    const t0 = performance.now();
+    ctx.dt = Math.min(0.1, Math.max(0, (now - this.lastWall) / 1000));
     this.lastWall = now;
     ctx.time = playbackClock.getTime();
     ctx.snapshot = ctx.round ? getSceneAt(ctx.round, ctx.time) : null;
@@ -303,11 +470,20 @@ export class Engine {
     } catch (e) {
       console.error('[engine] camera update', e);
     }
+    if (this.override) this.applyOverride(now);
     this.emit('frame', { t: ctx.time, dt: ctx.dt });
-    ctx.renderer.render(ctx.scene, ctx.activeCamera);
+    this.lighting.update(ctx.activeCamera);
+    ctx.renderer.info.reset();
+    if (!this.contextLost) ctx.renderer.render(ctx.scene, ctx.activeCamera);
+    if (sync && !this.contextLost) {
+      const gl = ctx.renderer.getContext();
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+    }
+    this.frameMs = performance.now() - t0;
     const f = this.fpsAcc;
     f.frames++;
-    if (now - f.since > 1000) {
+    f.total++;
+    if (now - f.since >= 1000) {
       f.fps = (f.frames * 1000) / (now - f.since);
       f.frames = 0;
       f.since = now;
@@ -316,33 +492,96 @@ export class Engine {
       readyMarked = true;
       markReady('engine');
     }
-  };
+  }
 
-  stats(): EngineStats {
-    const cam = this.ctx.activeCamera;
+  /** Render `frames` frames back to back (no vsync), with and without a GPU sync per frame. */
+  async bench(frames = 120): Promise<BenchResult> {
+    cancelAnimationFrame(this.raf);
+    const n = Math.max(1, Math.min(2000, frames));
+    // warm-up (program/texture uploads)
+    for (let i = 0; i < 5; i++) this.tick(performance.now(), true);
+    let t = performance.now();
+    for (let i = 0; i < n; i++) this.tick(performance.now(), true);
+    const synced = (performance.now() - t) / n;
+    t = performance.now();
+    let cpu = 0;
+    for (let i = 0; i < n; i++) {
+      this.tick(performance.now(), false);
+      cpu += this.frameMs;
+    }
+    this.tick(performance.now(), true);
     const info = this.ctx.renderer.info.render;
+    const res: BenchResult = {
+      frames: n,
+      msPerFrameSynced: synced,
+      msPerFrameCpu: cpu / n,
+      fpsUncapped: 1000 / synced,
+      drawCalls: info.calls,
+      triangles: info.triangles,
+    };
+    if (!this.disposed) {
+      this.lastWall = performance.now();
+      this.resetFps(); // the uncapped bench frames must not count towards fps / fpsAvg
+      this.raf = requestAnimationFrame(this.frame);
+    }
+    return res;
+  }
+
+  stats(): EngineStatsExt {
+    const cam = this.ctx.activeCamera;
+    const r = this.ctx.renderer;
+    const info = r.info.render;
+    const root = this.ctx.map?.root;
+    const ud = (root?.userData ?? {}) as Record<string, unknown>;
+    const now = performance.now();
+    const f = this.fpsAcc;
     return {
       cameraMode: this.ctx.cameraMode,
       drawCalls: info.calls,
       triangles: info.triangles,
-      fps: this.fpsAcc.fps,
+      fps: f.fps,
+      fpsAvg: (f.total * 1000) / Math.max(1, now - f.start),
+      frames: f.total,
+      frameMs: this.frameMs,
       mapLoaded: !!this.ctx.map,
       camera: {
         position: cam.position.toArray() as [number, number, number],
         quaternion: cam.quaternion.toArray() as [number, number, number, number],
       },
+      dpr: this.ctx.size.dpr,
+      size: { width: this.ctx.size.width, height: this.ctx.size.height },
+      contextLost: this.contextLost,
+      contextRestores: this.contextRestores,
+      programs: r.info.programs?.length ?? 0,
+      geometries: r.info.memory.geometries,
+      textures: r.info.memory.textures,
+      quality: this.ctx.settings.render?.quality ?? 'high',
+      shadows: r.shadowMap.enabled,
+      map: ud.stats,
+      cull: (ud.culler as { stats?: unknown } | undefined)?.stats,
+      raycastReady: (ud.raycaster as { ready?: boolean } | undefined)?.ready,
+      ghost: !!this.ctx.scene.userData.ghost,
     };
+  }
+
+  /** Reset the fps window (e2e measures a clean interval). */
+  resetFps(): void {
+    const now = performance.now();
+    Object.assign(this.fpsAcc, { frames: 0, since: now, total: 0, start: now });
   }
 
   dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
     this.resizeObs.disconnect();
+    this.unwatchDpr();
     for (const u of this.unsubs) u();
     this.activeController?.deactivate?.(this.ctx);
     for (const a of this.activeSystems) this.teardown(a);
     this.activeSystems = [];
     this.listeners.clear();
+    this.lighting.dispose();
+    setLightingRig(this.ctx.scene, null);
     this.ctx.renderer.dispose();
     readyMarked = false;
     markReady('engine', false);
