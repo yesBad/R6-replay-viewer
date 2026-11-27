@@ -1,0 +1,198 @@
+# Development guide
+
+How to build, run, test and package R6 Replay Viewer. For how the pieces fit together, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Prerequisites
+
+- Windows 10/11 x64 (the app and packaging target Windows only).
+- [Bun](https://bun.sh) 1.4+ (workspaces, scripts, CLIs) and Node.js 24+ (release scripts, electron-builder).
+- Git.
+- For real-data work: Rainbow Six Siege X installed, some replays in `<game>\MatchReplay`, and an Oodle DLL from another installed game. Everything also runs without the game in **mock mode** (`R6_MOCK=1`).
+
+## Setup
+
+```sh
+bun install --frozen-lockfile   # hoisted workspaces; also fetches the Electron binary (scripts/postinstall.mjs)
+node scripts/guard.mjs          # checks every workspace package resolves inside this checkout
+```
+
+Never commit `bun.lock` changes. New dependencies need the maintainers' approval.
+
+## Repository layout
+
+| Path                  | What                                                                                                                                                                                    |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/shared`     | Browser-safe contracts (`src/contracts`, frozen and additive only), math (`worldToThree`, track sampling), mocks, sound cues and stats. `@r6/shared/node` holds Node-only test helpers. |
+| `packages/rec-parser` | `.rec` replay parser: container, zstd frame stream, channel decoders → `RoundData`. Has a CLI.                                                                                          |
+| `packages/forge`      | `.forge` archive reader (Oodle via koffi), uid index, textures, meshes, materials, map scenes, characters, UI art, fonts, sound media, codecs, Wwise, sound map. Has a CLI.             |
+| `packages/game-data`  | Static ids → names: maps by `worldid`, operators, weapons and items.                                                                                                                    |
+| `apps/desktop`        | Electron app: `src/main` (domains, protocols, workers), `src/preload` (sandboxed bridge), `src/renderer` (React UI and the three.js engine), `e2e/` (Playwright).                       |
+| `scripts/`            | Repo tooling (`guard`, `typecheck`, `check-owned`, `fixtures-build`). `scripts/release/` holds the packaging helpers.                                                                   |
+| `docs/research/`      | Ground-truth format notes with byte layouts and validation numbers. `test-corpus.json` lists the reference matches.                                                                     |
+| `docs/units/`         | Work-unit brief and per-unit reports.                                                                                                                                                   |
+
+Conventions (time, coordinate frame, ids, the "plain objects and typed arrays" rule) are in [packages/shared/CONVENTIONS.md](../packages/shared/CONVENTIONS.md).
+
+## Scripts
+
+Run from the repo root.
+
+| Script                     | What it does                                                                                         |
+| -------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `bun run dev`              | electron-vite dev server with hot reload (renderer) and restart (main).                              |
+| `bun run build`            | Production bundles into `apps/desktop/out/{main,preload,renderer}`.                                  |
+| `bun run typecheck`        | Guard, then the TypeScript 7 native `tsc` over every package.                                        |
+| `bun run lint` / `format`  | Biome check, or check and write. Biome also formats Markdown, JSON and YAML.                         |
+| `bun run test`             | Vitest projects: `shared`, `rec-parser`, `game-data`, `forge`, `desktop-main`, and the renderer.     |
+| `bun run e2e [spec]`       | Builds, then runs the Playwright + Electron specs in `apps/desktop/e2e`.                             |
+| `bun run dist:dir`         | Build, then `electron-builder --win --dir` → `apps/desktop/release/win-unpacked/R6ReplayViewer.exe`. |
+| `bun run dist`             | Build, then the NSIS installer and the portable exe in `apps/desktop/release/`.                      |
+| `bun run check-owned <NN>` | Fails if the branch touches paths outside work unit NN (see `ownership.json`).                       |
+| `bun run fixtures:build`   | Regenerates `.fixtures/` (forge index, mock map scene, position clouds) from the real install.       |
+
+Package CLIs (read-only on the game; output goes to `--out` or `%TEMP%\r6-e2e\<name>`):
+
+```sh
+bun run --cwd packages/rec-parser cli dump "<file.rec>" [--decoder <name>] [--json]
+bun run --cwd packages/rec-parser cli plot-tracks "<file.rec>" out.png
+bun run --cwd packages/rec-parser cli match "<Match-folder>"
+bun run --cwd packages/forge cli oodle             # list Oodle DLL candidates
+bun run --cwd packages/forge cli index [--rebuild] # build the persistent forge index
+bun run --cwd packages/forge cli texture <uid> out.png
+```
+
+## Environment variables
+
+### App launch (`apps/desktop/src/main/launch.ts`)
+
+| Variable              | Effect                                                                                                                                                |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `R6_MOCK=1`           | Mock data everywhere (library, rounds, map scene, characters, sound map). No game needed.                                                             |
+| `R6_E2E=1`            | Test mode: no single-instance lock, no background throttling, `window.__r6test` readiness hooks.                                                      |
+| `R6_SCREEN`           | Start screen: `library`, `player`, `settings`, `firstRun` or `soundlab`.                                                                              |
+| `R6_ROUND`            | `mock:<seed>` or a path to a `.rec` file. Implies the player screen.                                                                                  |
+| `R6_OPEN_REPLAY`      | Path to a `.rec` file to open in the player. Also turns mock mode off for `--r6-selftest`.                                                            |
+| `R6_VIEW`             | Initial camera: `fpv`, `device`, `free`, `follow3p` or `overhead`.                                                                                    |
+| `R6_SEEK`             | Initial playhead in seconds.                                                                                                                          |
+| `R6_PAUSED=1`         | Start paused.                                                                                                                                         |
+| `R6_USER_DATA_DIR`    | Use this folder as Electron `userData` (settings, caches, logs). Tests always set it.                                                                 |
+| `R6_SWGL=1`           | Software GL (SwiftShader) for machines or CI runners without a usable GPU.                                                                            |
+| `--r6-selftest=<png>` | Command-line flag: opens the mock player, waits until the engine, map and HUD are ready, saves a screenshot to `<png>` and exits 0 (or 1 on timeout). |
+
+Dev runs use `userData` = `%APPDATA%\@r6\desktop`. Packaged builds use `%APPDATA%\R6 Replay Viewer` (set through `extraMetadata.productName`).
+
+### Tests and CLIs (`packages/shared/src/node/testEnv.ts`)
+
+| Variable          | Default                                                                                    |
+| ----------------- | ------------------------------------------------------------------------------------------ |
+| `R6_GAME_DIR`     | `C:\Program Files (x86)\Steam\steamapps\common\Tom Clancy's Rainbow Six Siege` (read-only) |
+| `R6_REPLAY_DIR`   | `<game>\MatchReplay`                                                                       |
+| `R6_OODLE_DLL`    | The first known Oodle DLL that exists. It is never bundled or committed.                   |
+| `R6_FIXTURES_DIR` | The nearest `.fixtures/` folder (gitignored) walking up from the working directory.        |
+| `R6_FORGE_INDEX`  | `<fixtures>\forge-index.bin`                                                               |
+| `R6_REAL=1`       | Enables real-data tests. They are slow and need the game install.                          |
+| `R6_WORKER=1`     | Fewer Vitest workers, for parallel batch runs.                                             |
+
+Tooling: `ELECTRON_OVERRIDE_DIST_PATH` points the e2e harness at another Electron build. electron-vite sets `ELECTRON_RENDERER_URL` in dev.
+
+## Tests
+
+- **Unit tests** are colocated `*.test.ts` files run with Vitest (`bun run test`). Gate them as `R6_WORKER=1 bun run test` together with `bun run typecheck && bun run lint`.
+- **Real-data tests** check against the research numbers (scoreboard kills, kill-aim error, bank counts and so on). Opt in per package: `R6_REAL=1 bunx vitest run --project forge`. They read the game install and never write to it.
+- **Fixtures** (`.fixtures/`, gitignored) are built by `bun run fixtures:build`: the full forge index, a mock map scene, and per-map pawn position clouds.
+
+### E2E harness (Playwright + Electron)
+
+Specs live in `apps/desktop/e2e/<NN>-<slug>.spec.ts` and use the frozen helpers in `e2e/helpers.ts`:
+
+```ts
+const app = await launchApp({
+  mock: true,
+  screen: 'player',
+  round: 'mock:1',
+  view: 'fpv',
+  seek: 60,
+  paused: true,
+});
+await waitForFeature(app.page, 'engine'); // window.__r6test.isReady('engine')
+expect(await canvasNonBlank(app.page)).toBe(true);
+await shot(app.page, '25-cameras', 'fpv'); // → e2e/artifacts/25-cameras/fpv.png
+expectNoConsoleErrors(app);
+await app.close();
+```
+
+Other helpers: `audioGraphStats` (the live WebAudio graph), `engineStats`, `decodeAudioInRenderer` (Chromium `decodeAudioData` on bytes), `fetchInRenderer`, `press`. Each launch gets a fresh temporary `userData`. Run with `bun run --cwd apps/desktop e2e <spec>` (it builds first). For real data, pass `env: { R6_OPEN_REPLAY: '<.rec>' }`.
+
+## Packaging
+
+Configuration: [`apps/desktop/electron-builder.yml`](../apps/desktop/electron-builder.yml). Helpers: [`scripts/release/`](../scripts/release).
+
+```sh
+bun run dist:dir                    # → apps/desktop/release/win-unpacked/R6ReplayViewer.exe
+node scripts/release/selftest.mjs   # run the packaged self-test and the asar probes
+bun run dist                        # → release/R6ReplayViewer-<v>-setup-x64.exe + -portable-x64.exe
+```
+
+### What goes into the package
+
+- `out/**` (minus source maps) and `package.json`, in `resources\app.asar`. electron-vite bundles every `@r6/*` workspace package, all renderer dependencies, and `fzstd`, `pngjs` and `chokidar` into `out/`.
+- `node_modules` holds only the externals: `koffi` with its prebuilt `@koromix/koffi-win32-x64` addon, plus `texture2ddecoder.js` and `ww2ogg-ts`. `electron.vite.config.ts` names the last two as external, but today they are bundled. Shipping them as well keeps either build layout working.
+- `asarUnpack` holds only native addons (`**/*.node`, `@koromix/**`), because Windows cannot `LoadLibrary` from an archive. Worker bundles (`out/main/chunks/*.worker-*.js`, created through `?nodeWorker`) and the texture decoder's `.wasm` load from inside `app.asar` without problems, both on the main thread and in worker threads. The asar probe checks this on every build.
+- `out/main/chunks/wasm/texture2ddecoder.{js,wasm}` is copied from `node_modules/texture2ddecoder.js/dist/wasm`, because the bundled decoder resolves `./wasm/…` relative to its chunk.
+- `resources\THIRD_PARTY_NOTICES.md` (`extraResources`). Electron adds `LICENSE.electron.txt` and `LICENSES.chromium.html`.
+- Only the `en-US` Chromium locale is kept (`electronLanguages`), which saves about 49 MB.
+- `electronDist` reuses `node_modules/electron/dist`, so packaging needs no Electron download. `npmRebuild` is off because koffi ships prebuilt binaries. The first `dist` downloads the NSIS toolchain into `%LOCALAPPDATA%\electron-builder\Cache`.
+- Nothing from the game, no Oodle DLL and no wwnames list is ever included. The `files` allow-list makes that structural.
+
+### Targets
+
+| Target   | Artifact                              | Notes                                                                                                                                                                                                                                         |
+| -------- | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| NSIS     | `R6ReplayViewer-<v>-setup-x64.exe`    | Assisted installer, per-user (`perMachine: false`, no UAC prompt by default), the user picks the folder (it asks for elevation only if that folder needs it), Start-menu and desktop shortcuts. Uninstall keeps `%APPDATA%\R6 Replay Viewer`. |
+| Portable | `R6ReplayViewer-<v>-portable-x64.exe` | Single file. It unpacks to `%TEMP%` on each start and runs as the user.                                                                                                                                                                       |
+| Dir      | `win-unpacked/R6ReplayViewer.exe`     | `--dir` only. Used for the self-test and for quick checks.                                                                                                                                                                                    |
+
+Measured on this repo at 0.1.0: `win-unpacked` is 313 MiB (mostly the Electron runtime; `app.asar` is about 2.8 MB). The NSIS installer is 108.9 MiB and the portable exe 99.2 MiB. `compression: maximum` saves less than 0.1 MiB because the Electron binaries dominate, so the config keeps `normal`. Dropping the non-English locales saved about 8 MiB per installer. See [docs/units/30-packaging.md](units/30-packaging.md) for the last measured build.
+
+### Release helpers (`scripts/release/`)
+
+| Script           | Use                                                                                                                                                                                                                                                                                                                                     |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `selftest.mjs`   | Runs the packaged exe with `--r6-selftest` (in a throw-away `userData`), checks the exit code and that the PNG is a real render, then runs `asar-probe.mjs`. `--exe`, `--out`, `--timeout`, `--no-probe`.                                                                                                                               |
+| `asar-probe.mjs` | Runs inside the packaged exe (`ELECTRON_RUN_AS_NODE=1`). It loads koffi on the main thread and in a worker, pings every worker bundle, decodes a BC1 block with the bundled WASM decoder in a worker, and checks that every bare import in `out/` resolves inside `app.asar`.                                                           |
+| `dist.mjs`       | Release wrapper (use it for releases; `bun run dist` builds the same artifacts but unstamped, FileVersion `<version>.0`): build, then electron-builder with a version stamp, then `release/build-info.json` (artifact sizes and sha256). `--dir`, `--selftest`, `--report`, `--no-stamp`; pass extra electron-builder flags after `--`. |
+| `version.mjs`    | Computes the stamp: `buildVersion` = `<semver>.<commit count>` for the Windows file version, plus `extraMetadata.r6Build` with the commit, date and dirty flag. The marketing version is `apps/desktop/package.json` `version`.                                                                                                         |
+| `make-icon.mjs`  | Regenerates `apps/desktop/build/icon.{png,ico}` from a small vector description (original artwork, no game art). `--check` verifies that the committed files are up to date.                                                                                                                                                            |
+| `notices.mjs`    | Regenerates the dependency section of `THIRD_PARTY_NOTICES.md` from `node_modules/*/package.json` and LICENSE files. `--check` fails when it is stale, and `--list` prints the licences.                                                                                                                                                |
+
+In PowerShell, quote electron-builder overrides, because PowerShell splits a bare `-c.x=y` at the dot: `node scripts/release/dist.mjs -- '-c.compression=maximum'`.
+
+### Code signing
+
+Builds are unsigned (`no code signing certificate configured, signing is skipped`). To sign:
+
+1. **A certificate file (.pfx).** Set `WIN_CSC_LINK` (a path, a `file://` URL or base64) and `WIN_CSC_KEY_PASSWORD` in the environment before running `bun run dist`. electron-builder signs the app exe, the installer, the uninstaller and the portable exe with signtool. You can also use `CSC_LINK` and `CSC_KEY_PASSWORD`.
+2. **A certificate in the Windows store or on a hardware token (EV).** Add the following to `electron-builder.yml`:
+
+   ```yaml
+   win:
+     signtoolOptions:
+       certificateSubjectName: "Your Publisher Name" # or certificateSha1: <thumbprint>
+       rfc3161TimeStampServer: http://timestamp.digicert.com
+       publisherName: "Your Publisher Name"
+   ```
+
+3. **Azure Trusted Signing.** Add a `win.azureSignOptions` block (`publisherName`, `endpoint`, `certificateProfileName`, `codeSigningAccountName`) and provide `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET`.
+
+Signing changes nothing at runtime. Keep `verifyUpdateCodeSignature: false` until an auto-updater is added. After signing, `publisherName` must match the certificate subject.
+
+### Optional hardening: Electron fuses
+
+electron-builder can flip [Electron fuses](https://www.electronjs.org/docs/latest/tutorial/fuses) with an `electronFuses` block, for example `runAsNode: false`, `enableNodeCliInspectArguments: false`, `enableEmbeddedAsarIntegrityValidation: true` and `onlyLoadAppFromAsar: true`. They are off for now because `asar-probe.mjs` relies on `ELECTRON_RUN_AS_NODE`. If you turn on `runAsNode: false`, run the probe against the build before the fuses are flipped, or use `selftest.mjs --no-probe`.
+
+## Rules worth repeating
+
+- Never write to the game install or touch the game process. Tests and CLIs only read it.
+- Never commit replays, extracted assets (images, meshes, audio), DLLs, wwnames lists or real player names. `.gitignore` blocks the common extensions. Logs and tests print counts, not names.
+- Port only MIT-compatible code (r6-dissect and its forks, 3DHeat-Ext-R6) and add an attribution header. Never copy GPL code (R6-Extractor, Reliquary, ooz) or unlicensed code (wwiser, RainbowForge, replay-tool outside `dissect/`). Learning facts from them is fine.
+- After adding or upgrading a runtime dependency, run `node scripts/release/notices.mjs` and package once (the asar probe catches a missing external).
