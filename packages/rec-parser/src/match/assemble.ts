@@ -235,6 +235,9 @@ function buildTracks(
       if (m) tr.lookAngles = { t: cut(lt, m), yaw: cut(f32(la.yaw), m), pitch: cut(f32(la.pitch), m) };
     }
     if (!tr.presence.length && poss.presence[i]?.length) tr.presence = poss.presence[i].filter((s) => s);
+    // unit 03: who the recording player spectated after death (possession 0x800)
+    const spec = (poss as { spectating?: Record<number, PlayerTrack['spectating']> }).spectating?.[i];
+    if (!tr.spectating?.length && spec?.length) tr.spectating = spec;
     if (!tr.presence.length && tr.t.length) {
       const pawn = pawnOf.get(i);
       if (pawn) tr.presence = [{ start: tr.t[0], end: tr.t[tr.t.length - 1], pawnEntityId: pawn }];

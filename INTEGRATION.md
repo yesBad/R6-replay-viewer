@@ -27,6 +27,7 @@ Per-unit reports are in `docs/units/<NN>-<slug>.md`.
 | 15   | `PlayableAudio` gains `codec`, `channelMask`, `channelMap`, `loop`, `truncated`; `plugToPlayable` returns `{ audio, info }`.                                                                                             |
 | 20   | `Settings.ui.firstRunCompleted?`; coordinator: `InstallInfo.hubVideos?`.                                                                                                                                                 |
 | 16   | `WwiseVoice` gains `soundId`, `bankId`, `cacheId`, `attenuation`, `weight`, … (module augmentation); `resolveEvent(…, opts?)`, `loadNames(text, banks?)`. Shared event ids: always pass the weapon `bankId`.             |
+| 03   | `PlayerTrack.spectating?` (recording player spectating after death). Eye heights calibrated: stand 1.64, crouch 1.23, prone 0.66 m; lean offset −0.10 / +0.13 m; view quaternion carries no lean roll.                   |
 | 18   | `InstallInfo.version?`, `buildId?`, `replayCount?`; event `library:matchUpdated`.                                                                                                                                        |
 | 19   | `JobState.jobId?`; `AssetStatus.oodle.version?/ok?/error?`, `cacheByKind?`, `queue?`.                                                                                                                                    |
 | 02   | `ShotEvent.interval/slot/weaponHash/reserve`, `ReloadEvent.start/end/…`, `WeaponTrack.capacity/cadence/…` (interface augmentation in `channels/weapons/types.ts`). For a shot with `count > 1`, `t` is the last round.   |
@@ -39,26 +40,31 @@ Per-unit reports are in `docs/units/<NN>-<slug>.md`.
 - Mesh header: LOD/part counts sit one field later than `map3d.md` says; meshes with more than 65,535 vertices add a per-part index base (unit 10).
 - Portraits and photographic UI art are stored upside down; square icons are not (unit 07).
 
+## Real-data check after units 01–03 and 05
+
+`cli match` on the Clubhouse corpus match: final 4:1, winner and win reasons per round, 35 kills with per-player K/D, headshot %, KOST, opening kills, trades, sites and operators; about 220 ms per round. Devices, health, loadouts and misc (unit 04) were still stubs.
+
 ## Merge log
 
-| #   | Unit              | Result                                                                                                        |
-| --- | ----------------- | ------------------------------------------------------------------------------------------------------------- |
-| 01  | match-events      | merged                                                                                                        |
-| 02  | weapons           | merged                                                                                                        |
-| 05  | assembly-stats    | merged                                                                                                        |
-| 06  | game-data         | merged                                                                                                        |
-| 07  | ui-art            | merged (test helper fix)                                                                                      |
-| 08  | gui-catalog       | merged; real `cli ui` on main: 26 fonts, 434 operators (702 PNG), 23/23 icons, 24 map art                     |
-| 10  | mesh              | merged                                                                                                        |
-| 11  | materials         | merged                                                                                                        |
-| 12  | mapscene          | merged                                                                                                        |
-| 13  | characters-models | merged; with unit 10 merged, Thermite builds body/head/fp arms/2 weapons (103 joints, Hips 1.010 m) in 0.84 s |
-| 14  | sound-media       | merged                                                                                                        |
-| 15  | audio-codecs      | merged                                                                                                        |
-| 16  | wwise             | merged; 654 banks, 395,349 HIRC objects, 0 size mismatches                                                    |
-| 18  | library-main      | merged                                                                                                        |
-| 19  | asset-service     | merged (test fixes)                                                                                           |
-| 20  | design-system     | merged; coordinator added `InstallInfo.hubVideos` (install listing of `videos/ui/*.webm`)                     |
+| #   | Unit              | Result                                                                                                             |
+| --- | ----------------- | ------------------------------------------------------------------------------------------------------------------ |
+| 01  | match-events      | merged                                                                                                             |
+| 02  | weapons           | merged                                                                                                             |
+| 03  | pawn-view         | merged; kill-aim p50 2.36°, all players attributed in 30/30 rounds; assembly falls back to possession `spectating` |
+| 05  | assembly-stats    | merged                                                                                                             |
+| 06  | game-data         | merged                                                                                                             |
+| 07  | ui-art            | merged (test helper fix)                                                                                           |
+| 08  | gui-catalog       | merged; real `cli ui` on main: 26 fonts, 434 operators (702 PNG), 23/23 icons, 24 map art                          |
+| 10  | mesh              | merged                                                                                                             |
+| 11  | materials         | merged                                                                                                             |
+| 12  | mapscene          | merged                                                                                                             |
+| 13  | characters-models | merged; with unit 10 merged, Thermite builds body/head/fp arms/2 weapons (103 joints, Hips 1.010 m) in 0.84 s      |
+| 14  | sound-media       | merged                                                                                                             |
+| 15  | audio-codecs      | merged                                                                                                             |
+| 16  | wwise             | merged; 654 banks, 395,349 HIRC objects, 0 size mismatches                                                         |
+| 18  | library-main      | merged                                                                                                             |
+| 19  | asset-service     | merged (test fixes)                                                                                                |
+| 20  | design-system     | merged; coordinator added `InstallInfo.hubVideos` (install listing of `videos/ui/*.webm`)                          |
 
 ## Open integration items
 
