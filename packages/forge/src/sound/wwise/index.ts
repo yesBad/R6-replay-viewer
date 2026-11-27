@@ -1,20 +1,56 @@
 /**
- * Wwise model (sound.md): HIRC v154 parser (strict size check), event → action → container resolution
- * → WwiseVoice[]; FNV-1 names from wwnames (downloaded at first run into the cache, never bundled).
- * OWNER: unit 16. SCAFFOLD STUB.
+ * Wwise model (sound.md §3–4): HIRC v154 parser (strict per-object size check), event → action →
+ * container resolution → WwiseVoice[]; FNV-1 names from wwnames (downloaded at first run into the cache,
+ * never bundled) plus names embedded in banks. OWNER: unit 16.
+ *
+ *   const bank = parseBank(payload.subarray(16, 16 + size)); // bank blob (BKHD…) or the whole payload
+ *   const banks = loadBanks(forge, { media });              // Map<bankId, WwiseBank>
+ *   resolveEvent(banks, fnv1Lower('Play_S_G_Grenade_Frag_Explo'));
+ *   eventVariants(banks, eventId);                          // SoundRecipe-shaped variants
+ *   await ensureWwnames(cacheDir);                          // first run → <cacheDir>/sound/wwnames.txt
+ *   const names = loadCachedNames(cacheDir, banks.values());
  */
-import type { WwiseBank, WwiseVoice } from '../../contracts';
+import './types';
 
-export function parseBank(bytes: Uint8Array): WwiseBank | undefined {
-  void bytes;
-  return undefined;
-}
-
-export function resolveEvent(_banks: Map<number, WwiseBank>, _eventId: number): WwiseVoice[] {
-  return [];
-}
-
-/** id → name from a wwnames-style list (lines of names; ids = fnv1Lower(name)). */
-export function loadNames(_text: string): Map<number, string> {
-  return new Map();
-}
+export {
+  BANK_CLASS,
+  type BankCheck,
+  type BankChunk,
+  bankBlob,
+  checkBank,
+  getObject,
+  type HircIndexEntry,
+  LANGUAGE_SFX,
+  type ParsedBank,
+  parseBank,
+  parseBankOrThrow,
+} from './bank';
+export { type BankRef, type LoadBanksOptions, loadBanks, readBank, scanBankRefs } from './banks';
+export * from './hirc';
+export { bankNames, loadNames, nameOf, WWNAMES_ATTRIBUTION, WWNAMES_URL, wwiseId } from './names';
+export {
+  type EnsureWwnamesOptions,
+  type EnsureWwnamesResult,
+  ensureWwnames,
+  loadCachedNames,
+  WWNAMES_CACHE_FILE,
+  wwnamesPath,
+} from './namesCache';
+export { BinReader, BinWriter, HircRangeError } from './reader';
+export {
+  attenuationInfo,
+  banksWithObject,
+  curveGainToDb,
+  type EventVariants,
+  eventVariants,
+  findObject,
+  type ResolvedAction,
+  type ResolvedEvent,
+  type ResolvedKind,
+  type ResolvedNode,
+  type ResolveOptions,
+  refreshBankIndex,
+  resolveEvent,
+  resolveEventTree,
+} from './resolve';
+export type { WwiseAttenuation } from './types';
