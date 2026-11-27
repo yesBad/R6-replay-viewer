@@ -1,33 +1,49 @@
 /**
  * Sound cue builder: RoundData + SoundMap → time-ordered SoundCue[] for the audio engine.
- * OWNER: unit 28. Signature frozen. Scaffold implementation: shots, kills and round phases only,
- * using `categories` fallbacks — the real implementation adds bursts/PLUG slices, footsteps, gadgets…
+ * OWNER: unit 28. Signature frozen; `CueOptions` extends additively.
+ *
+ * Passes (each emits cues only when the SoundMap has a recipe for them):
+ *  - shots: ms timing, multi-round events spread backwards from `t` at `interval` / weapon cadence; auto
+ *    fire on PLUG recipes cycles `slice` (index into the recipe's `kind:'shot'` slices) and ends every burst
+ *    with a `burstEnd` cue (`slice` = index into the `kind:'tail'` slices, i.e. 0) when the shot slice ends;
+ *    recipe = silenced → 1P (`opts.perspectivePlayer`) → 3P NPC → `shot.generic`; `followPlayer` = shooter
+ *  - reloads (start / mag-in / shells / end), kills + headshots, DBNO, damage
+ *  - footsteps from foot-IK plants (+ distance × stance step length where IK is missing), landings
+ *  - gadgets, explosions (frag / breach / c4 / claymore / generic, bomb detonation), drone engine
+ *    loops (`loopStart`/`loopStop`, `followEntity`) + hops
+ *  - defuser plant / disable start + complete (+ `loopStop` on cancel) and the post-plant beep cadence
+ *  - round countdown beeps, start, end, win / loss; optional map ambience loop (`opts.ambience`)
+ * Output is sorted by (t, kind rank, playerIndex) with a stable sort → deterministic for a given input.
  */
 import type { RoundData } from '../contracts/replay';
-import type { SoundCategory, SoundCue, SoundMap } from '../contracts/sound';
+import type { SoundCue, SoundMap } from '../contracts/sound';
+import { compareCues, createContext } from './context';
+import { buildFootstepCues } from './footsteps';
+import type { CueOptions } from './options';
+import { buildReloadCues, buildShotCues, createWeaponResolver } from './weapons';
+import {
+  buildAmbienceCues,
+  buildCombatCues,
+  buildDefuserCues,
+  buildDroneCues,
+  buildGadgetCues,
+  buildRoundCues,
+} from './world';
 
-export interface CueOptions {
-  /** Player index used for "player perspective" sounds (1P shots), if any. */
-  perspectivePlayer?: number;
-}
+export { detectFootPlants, type FootPlant, type FootPlantOptions } from './footsteps';
+export { type CueOptions, type CueTuning, type CueWeaponRef, DEFAULT_CUE_TUNING } from './options';
 
-function firstRecipe(map: SoundMap, cat: SoundCategory): string | undefined {
-  return map.categories[cat]?.[0];
-}
-
-export function buildSoundCues(round: RoundData, map: SoundMap, _opts: CueOptions = {}): SoundCue[] {
-  const cues: SoundCue[] = [];
-  const shot = firstRecipe(map, 'shot.generic');
-  const kill = firstRecipe(map, 'kill.confirm');
-  const beep = firstRecipe(map, 'round.countdownBeep');
-  for (const e of round.events) {
-    if (e.kind === 'shot' && shot) {
-      cues.push({ t: e.t, kind: 'shot', recipe: shot, playerIndex: e.player, followPlayer: e.player });
-    } else if (e.kind === 'kill' && kill) {
-      cues.push({ t: e.t, kind: 'kill', recipe: kill, playerIndex: e.killer });
-    } else if (e.kind === 'phase' && e.phase === 'action' && beep) {
-      cues.push({ t: e.t, kind: 'round', recipe: beep });
-    }
-  }
-  return cues.sort((a, b) => a.t - b.t);
+export function buildSoundCues(round: RoundData, map: SoundMap, opts: CueOptions = {}): SoundCue[] {
+  const ctx = createContext(round, map, opts);
+  const resolve = createWeaponResolver(ctx);
+  buildRoundCues(ctx);
+  if (opts.ambience) buildAmbienceCues(ctx);
+  const shotTimes = buildShotCues(ctx, resolve);
+  buildReloadCues(ctx, resolve, shotTimes);
+  buildCombatCues(ctx);
+  buildGadgetCues(ctx);
+  buildDroneCues(ctx);
+  buildDefuserCues(ctx);
+  if (opts.footsteps !== false) buildFootstepCues(ctx);
+  return ctx.out.sort(compareCues);
 }
