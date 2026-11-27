@@ -16,5 +16,5 @@ export * from './core/propertyTree';
 export * from './core/rawTransforms';
 export * from './core/summary';
 export * from './core/zstd';
-export { type ParsedMatch, parseMatchFolder, parseRound } from './match';
-export { decodeRound, encodeRound, ROUND_CACHE_VERSION } from './serialize';
+export * from './match';
+export * from './serialize';

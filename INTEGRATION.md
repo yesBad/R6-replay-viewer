@@ -1,0 +1,62 @@
+# Integration log
+
+How the 30 parallel units were landed on `main`. Each unit was built on its own worktree branch
+from tag `scaffold`, checked with `check-owned`, merged with `--no-ff`, and typechecked after each merge.
+Per-unit reports are in `docs/units/<NN>-<slug>.md`.
+
+## Coordinator fixes
+
+| Commit                        | Fix                                                                                                                                                                                                                                                              |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Fix forge index sub-file wrap | Sub-file numbers were 16-bit, so assets with more than 65,535 sub-files (two in `datapc64.forge`) resolved to the wrong resource. The index now stores 32-bit sub numbers (format v2; v1 still loads) and `ForgeReader.read` verifies the uid. Found by unit 07. |
+| Worker brief format           | Biome formats Markdown; `docs/units/BRIEF.md` failed `bun run lint` for every unit.                                                                                                                                                                              |
+| Test helpers                  | Units 07 and 19 test helpers updated to 32-bit `entrySub`; unit 19 test expects index v2.                                                                                                                                                                        |
+| Package exports               | `@r6/rec-parser` re-exports all of `match` and `serialize` (cached parsing, `matchOutcome`); `@r6/forge` re-exports the MapScene validator, GLB export, `MapSceneEmptyError` and `mediaLookup`. Requested by units 05, 12, 14.                                   |
+
+## Contract changes (all additive)
+
+| Unit | Change                                                                                                                                                                                                                   |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 05   | `PlayerStats.teamkills?`, `tradedDeaths?`; `RoundStats.attackerTeam?`, `site?` (declaration merging in `shared/src/stats`). `ParsedMatch` gains `stats`, `outcome`, `timings`. Round cache format v2.                    |
+| 07   | `extractOperatorImage`, `extractFonts`, `runUiJob` gain optional trailing options.                                                                                                                                       |
+| 10   | `decodeMesh(forge, uid, opts?)`.                                                                                                                                                                                         |
+| 11   | `MaterialDef` gains `emissive?`, `detail?`, `shader?`, `shaderClass?`, `albedoFromEmissive?`, `textures?` (local extension); `readTextureMap(…, opts?)`.                                                                 |
+| 12   | `MapMaterial` gains `emissive?`, `emissiveColor?`, `detail?`, `depthWrite?`, `polygonOffset?`; `MapTexture.role` gains `'emissive'`; `uv0` documented as D3D/glTF v convention (textures uploaded with `flipY = false`). |
+| 14   | `buildMediaIndex(forge, opts?)`.                                                                                                                                                                                         |
+| 15   | `PlayableAudio` gains `codec`, `channelMask`, `channelMap`, `loop`, `truncated`; `plugToPlayable` returns `{ audio, info }`.                                                                                             |
+| 18   | `InstallInfo.version?`, `buildId?`, `replayCount?`; event `library:matchUpdated`.                                                                                                                                        |
+| 19   | `JobState.jobId?`; `AssetStatus.oodle.version?/ok?/error?`, `cacheByKind?`, `queue?`.                                                                                                                                    |
+| 02   | `ShotEvent.interval/slot/weaponHash/reserve`, `ReloadEvent.start/end/…`, `WeaponTrack.capacity/cadence/…` (interface augmentation in `channels/weapons/types.ts`). For a shot with `count > 1`, `t` is the last round.   |
+
+## Findings that changed the research docs
+
+- `0x29C80A40` is magazine + reserve; the reserve is `0x3E6D5B6D`; a shot is a drop in the total (unit 02).
+- The property-tree tokenizer only reads the first section and does not follow `0x1b` links; units 01 and 02 handle this locally (`recordSections`, `walkRecord`).
+- The ~628-shot research round is Chalet `Match-2026-11-25_20-06-26-22976` R04, not Villa.
+- Mesh header: LOD/part counts sit one field later than `map3d.md` says; meshes with more than 65,535 vertices add a per-part index base (unit 10).
+- Portraits and photographic UI art are stored upside down; square icons are not (unit 07).
+
+## Merge log
+
+| #   | Unit           | Result                   |
+| --- | -------------- | ------------------------ |
+| 01  | match-events   | merged                   |
+| 02  | weapons        | merged                   |
+| 05  | assembly-stats | merged                   |
+| 06  | game-data      | merged                   |
+| 07  | ui-art         | merged (test helper fix) |
+| 10  | mesh           | merged                   |
+| 11  | materials      | merged                   |
+| 12  | mapscene       | merged                   |
+| 14  | sound-media    | merged                   |
+| 15  | audio-codecs   | merged                   |
+| 18  | library-main   | merged                   |
+| 19  | asset-service  | merged (test fixes)      |
+
+## Open integration items
+
+- `archiveEnabled` defaults to true in the settings contract; unit 18 only auto-archives once an archive folder is chosen.
+- `WorkerClient.fail()` should ignore events from a worker it has already replaced (unit 19).
+- `useAssetManifest` / `useSoundMap` should refetch when `assets:status` reports ui/sound done (unit 19).
+- 1,878 in-memory media are only the prefetch part of a streamed sound; look up the full file by `hash32` (unit 15).
+- Double-click `.rec` to open is not wired in `main/index.ts` (unit 18).

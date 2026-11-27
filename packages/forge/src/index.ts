@@ -16,12 +16,29 @@ export * from './core/texture';
 export * from './core/walker';
 export { runUiJob } from './extract';
 export { extractFonts } from './fonts';
-export { buildMapScene, writeMapSceneFiles } from './mapscene';
+export {
+  assertValidMapScene,
+  buildMapScene,
+  buildMapSceneDetailed,
+  exportMapSceneGlb,
+  forgeSource,
+  MAPSCENE_BUILD_VERSION,
+  MapSceneEmptyError,
+  MapSceneValidationError,
+  validateMapScene,
+  writeMapSceneFiles,
+} from './mapscene';
 export { readMaterial, readTextureMap } from './material';
 export { decodeMesh } from './mesh';
 export { extractOperatorImage } from './operator';
 export { type PlayableAudio, plugToPlayable, wemToPlayable } from './sound/codecs';
-export { buildMediaIndex, readMediaBytes } from './sound/media';
+export {
+  type BuildMediaIndexOptions,
+  buildMediaIndex,
+  type MediaIndexWithMeta,
+  mediaLookup,
+  readMediaBytes,
+} from './sound/media';
 export { buildSoundMap } from './sound/soundmap';
 export { loadNames, parseBank, resolveEvent } from './sound/wwise';
 export { catalogueMapForges, type MapForgeInfo, readMapPlacements } from './world';
