@@ -52,6 +52,12 @@ export interface InstallInfo {
   /** DefaultFOV from GameSettings.ini when found. */
   defaultFov?: number;
   gameSettingsPath?: string;
+  /** Game version from the newest replay header (e.g. `Y11S3_Alpha04`). */
+  version?: string;
+  /** Steam build id (appmanifest_359550.acf) when the install is a Steam one. */
+  buildId?: string;
+  /** Number of `Match-*` folders in `replayDir`. */
+  replayCount?: number;
 }
 
 export interface OpenDialogOptions {
@@ -95,6 +101,8 @@ export interface IpcInvokeMap {
 export interface IpcEventMap {
   'library:changed': MatchSummary[];
   'library:scanProgress': { done: number; total: number };
+  /** A match detail gained data (e.g. stats after its rounds were parsed in the background). */
+  'library:matchUpdated': MatchDetail;
   'settings:changed': Settings;
   'assets:progress': ExtractionProgress;
   'assets:status': AssetStatus;

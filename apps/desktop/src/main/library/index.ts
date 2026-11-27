@@ -1,95 +1,89 @@
 /**
- * Replay library. OWNER: unit 18 (scan + chokidar watch ignoring DissectTmp, summaries in the parse
- * worker + cache, opt-in archive, extra dirs, R6_OPEN_REPLAY).
- * SCAFFOLD: mock library under R6_MOCK; otherwise header-only summaries of <replayDir>/Match-* via the
- * parse worker and parseRound in the parse worker.
+ * Replay library domain (unit 18): wires LibraryService (./service.ts) to IPC, the parse worker,
+ * settings and install detection. Mock mode (R6_MOCK) serves the shared mock library as before.
+ *
+ * R6_OPEN_REPLAY / R6_ROUND=<file>: the launch round is prefetched (parsed in the worker) at startup so
+ * the player's `library:getRound({ file })` joins the in-flight parse; a folder path opens its first
+ * round, and a round outside the library still gets `library:getMatch` (its folder is summarised).
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import {
-  createMockLibrary,
-  createMockMatchDetail,
-  createMockRound,
-  type MatchDetail,
-  type MatchSummary,
-  type RoundData,
-  type RoundRef,
-} from '@r6/shared';
+import { fileURLToPath } from 'node:url';
+import type { MatchSummary, RoundData } from '@r6/shared';
+import { app } from 'electron';
 import type { MainContext } from '../context';
+import { flushOnQuit } from '../settings/quit';
+import { LibraryService } from './service';
+
+export { archiveMatchFolder, assertSafeArchiveRoot, isArchiveComplete } from './archive';
+export { listMatchFolders, readMatchFolder } from './folders';
+export { RoundCache } from './roundCache';
+export { type LibraryDeps, LibraryService, resolveRecFile } from './service';
+export { SummaryCache } from './summaryCache';
+export { LibraryWatcher, watchIgnored } from './watcher';
+
+declare module '../context' {
+  interface MainServices {
+    /** Full library service (unit 18). */
+    libraryService: LibraryService;
+  }
+}
+
+/** App version + main-bundle mtime: changes whenever the app (and its parser) is rebuilt. */
+function buildId(): string {
+  let version = '0';
+  try {
+    version = app.getVersion();
+  } catch {
+    /* tests */
+  }
+  let stamp = '';
+  try {
+    stamp = String(Math.floor(fs.statSync(fileURLToPath(import.meta.url)).mtimeMs));
+  } catch {
+    /* bundled in an archive without stat */
+  }
+  return `${version}+${stamp}`;
+}
 
 export function registerLibrary(ctx: MainContext): void {
-  let cache: MatchSummary[] | undefined;
-
-  const replayDirs = async (): Promise<string[]> => {
-    const s = ctx.use('settings').get();
-    const inst = await ctx.use('install').detect();
-    return [...new Set([...(inst.replayDir ? [inst.replayDir] : []), ...s.core.replayDirs])];
-  };
-
-  const scan = async (): Promise<MatchSummary[]> => {
-    if (ctx.mock) return createMockLibrary();
-    const out: MatchSummary[] = [];
-    for (const dir of await replayDirs()) {
-      let entries: string[] = [];
-      try {
-        entries = fs.readdirSync(dir).filter((d) => d.startsWith('Match-'));
-      } catch {
-        continue;
-      }
-      let done = 0;
-      for (const d of entries) {
-        try {
-          out.push(await ctx.workers.parse.call<MatchSummary>('summarizeMatch', [path.join(dir, d), 'game']));
-        } catch (e) {
-          ctx.log('library', `skip ${d}: ${String(e)}`);
-        }
-        ctx.emit('library:scanProgress', { done: ++done, total: entries.length });
-      }
-    }
-    return out.sort((a, b) => b.startTime - a.startTime);
-  };
-
-  const list = async () => {
-    cache ??= await scan();
-    return cache;
-  };
-
-  const getRound = async (ref: RoundRef | { mock: number }): Promise<RoundData> => {
-    if ('mock' in ref) return createMockRound(ref.mock);
-    if ('file' in ref) {
-      if (ref.file.startsWith('mock://') || ctx.mock) {
-        const m = /mock:\/\/(.+?)\/R(\d+)\.rec$/.exec(ref.file);
-        return createMockRound({ matchId: m?.[1], roundIndex: m ? Number(m[2]) - 1 : 0 });
-      }
-      return ctx.workers.parse.call<RoundData>('parseRound', [ref.file]);
-    }
-    if (ctx.mock) return createMockRound({ matchId: ref.matchId, roundIndex: ref.roundIndex });
-    const m = (await list()).find((x) => x.matchId === ref.matchId);
-    const r = m?.rounds[ref.roundIndex];
-    if (!r) throw new Error(`round not found: ${ref.matchId} #${ref.roundIndex}`);
-    return ctx.workers.parse.call<RoundData>('parseRound', [r.file]);
-  };
-
-  ctx.provide('library', { getRound });
-  ctx.handle('library', {
-    'library:list': list,
-    'library:getMatch': async (matchId): Promise<MatchDetail | null> => {
-      if (ctx.mock) return createMockMatchDetail(matchId) ?? null;
-      return (await list()).find((m) => m.matchId === matchId) ?? null;
-    },
-    'library:getRound': (ref) => getRound(ref),
-    'library:rescan': async () => {
-      cache = await scan();
-      ctx.emit('library:changed', cache);
-    },
-    'library:addReplayDir': async (dir) => {
-      const s = ctx.use('settings');
-      await s.update({ core: { replayDirs: [...new Set([...s.get().core.replayDirs, dir])] } });
-      cache = await scan();
-      ctx.emit('library:changed', cache);
-    },
-    'library:archiveMatch': async () => {
-      throw new Error('archive: not implemented yet (unit 18)');
-    },
+  const store = ctx.mock ? undefined : ctx.use('settingsStore');
+  const service = new LibraryService({
+    mock: ctx.mock,
+    // Opt-in: auto-archive (≈75 MB per match) only runs once the user picked settings.library.archiveDir;
+    // `archiveEnabled` (default true) is the on/off switch. Manual archiveMatch uses <userData>/archive.
+    autoArchiveDefault: false,
+    dataCache: ctx.paths.dataCache,
+    defaultArchiveDir: path.join(ctx.paths.userData, 'archive'),
+    buildId: buildId(),
+    getSettings: () => ctx.use('settings').get(),
+    updateSettings: (p) => ctx.use('settings').update(p),
+    onSettingsChange: store ? (cb) => store.onChange(cb) : undefined,
+    detectInstall: () => ctx.use('install').detect(),
+    summarize: (folder, source) => ctx.workers.parse.call<MatchSummary>('summarizeMatch', [folder, source]),
+    parse: (file) => ctx.workers.parse.call<RoundData>('parseRound', [file]),
+    emit: (e, p) => ctx.emit(e, p),
+    log: (m) => ctx.log('library', m),
   });
+
+  ctx.provide('library', { getRound: (ref) => service.getRound(ref) });
+  ctx.provide('libraryService', service);
+  ctx.handle('library', {
+    'library:list': () => service.list(),
+    'library:getMatch': (matchId) => service.getMatch(matchId),
+    'library:getRound': (ref) => service.getRound(ref),
+    'library:rescan': async () => {
+      await service.rescan();
+    },
+    'library:addReplayDir': (dir) => service.addReplayDir(dir),
+    'library:archiveMatch': (matchId) => service.archiveMatch(matchId),
+  });
+
+  service.start();
+  const launch = ctx.launch.round;
+  if (!ctx.mock && launch && 'file' in launch && !launch.file.startsWith('mock://')) {
+    ctx.log('library', `open replay: ${launch.file}`);
+    void service.getRound(launch).catch((e) => ctx.log('library', `open replay failed: ${String(e)}`));
+  }
+  if (!ctx.mock) flushOnQuit(() => service.dispose());
 }
