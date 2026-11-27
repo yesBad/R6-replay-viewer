@@ -1,0 +1,612 @@
+import {
+  createMockRound,
+  createMockSoundMap,
+  defaultSettings,
+  type MediaKind,
+  MOCK_MEDIA,
+  MOCK_PLUG_CADENCE,
+  MOCK_PLUG_ID,
+  MOCK_PLUG_SHOTS,
+  mockMediaWav,
+  mockPlugInfo,
+  quatRotate,
+  type SoundBus,
+  type SoundCue,
+  type SoundMap,
+  type SoundRecipe,
+  type Vec3,
+} from '@r6/shared';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getSceneAt } from '../playback/scene';
+import { MediaFetchError } from './bufferCache';
+import { AudioEngine, type AudioEngineOptions, type AudioFrame } from './engine';
+import { FakeAudioContext, type FakeBufferSource, type FakeGain, type FakePanner } from './fakeAudioContext';
+import { LOOKAHEAD_S, STALE_S } from './policy';
+import { dbToGain, distanceDb, distanceModelFor } from './spatial';
+import type { VoiceCaps } from './voicePool';
+
+const flush = async () => {
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+};
+
+interface HarnessOpts {
+  cues?: SoundCue[];
+  buildCues?: AudioEngineOptions['buildCues'];
+  map?: SoundMap;
+  caps?: VoiceCaps;
+  raycast?: AudioFrame['raycast'];
+}
+
+function harness(o: HarnessOpts = {}) {
+  let perf = 10_000;
+  const ctx = new FakeAudioContext(() => perf);
+  const fetches: string[] = [];
+  const map = o.map ?? createMockSoundMap();
+  const eng = new AudioEngine({
+    createContext: () => ctx as unknown as AudioContext,
+    now: () => perf,
+    fetchBytes: async (url) => {
+      fetches.push(url);
+      const id = Number(/(\d+)\.(?:wav|ogg)$/.exec(url)?.[1]);
+      const w = mockMediaWav(id);
+      if (!w) throw new MediaFetchError(url, 404);
+      return w.slice().buffer;
+    },
+    fetchJson: async (url) => mockPlugInfo(Number(/(\d+)\.json$/.exec(url)?.[1])),
+    buildCues: o.buildCues ?? (o.cues ? () => o.cues ?? [] : undefined),
+    caps: o.caps,
+  });
+  eng.setSoundMap(map);
+  eng.setRound(createMockRound(1));
+  const frame: AudioFrame = {
+    time: 0,
+    playing: true,
+    speed: 1,
+    audio: { ...defaultSettings().audio },
+    snapshot: null,
+    cameraMode: 'fpv',
+    followed: 0,
+    raycast: o.raycast,
+  };
+  const pump = (patch: Partial<AudioFrame> = {}) => {
+    Object.assign(frame, patch);
+    eng.pump(frame);
+  };
+  /** Move wall + audio clocks by `ms`; playback time follows at `speed` while playing. */
+  const advance = (ms: number) => {
+    perf += ms;
+    ctx.advance(ms / 1000);
+    if (frame.playing) frame.time += (ms / 1000) * frame.speed;
+  };
+  const run = async (ms: number, step = 16, each?: () => void) => {
+    for (let e = 0; e < ms; e += step) {
+      advance(step);
+      each?.();
+      pump();
+      await flush();
+    }
+  };
+  const warm = async () => {
+    const ids = [...Object.keys(MOCK_MEDIA).map(Number), MOCK_PLUG_ID];
+    for (const id of ids) await eng.cache.request(`r6snd://media/${id}.wav`);
+  };
+  const seek = (t: number) => {
+    frame.time = t;
+    eng.seek(t);
+  };
+  return { eng, ctx, frame, pump, advance, run, warm, fetches, seek };
+}
+
+const ui = (t: number, recipe = 'mock.kill.confirm', extra: Partial<SoundCue> = {}): SoundCue => ({
+  t,
+  kind: 'ui',
+  recipe,
+  ...extra,
+});
+
+function customMap(recipes: Partial<SoundRecipe>[]): SoundMap {
+  const base = createMockSoundMap();
+  for (const r of recipes) {
+    const id = r.id ?? 'x';
+    const media = 900005;
+    base.recipes[id] = {
+      id,
+      variants: [
+        [{ mediaId: media, kind: 'pcm' as MediaKind, gainDb: 0, pitchCents: 0, delayMs: 0, loop: false }],
+      ],
+      pick: 'first',
+      bus: 'ui' as SoundBus,
+      priority: 50,
+      spatial: false,
+      ...r,
+    };
+  }
+  return base;
+}
+
+const started = (ctx: FakeAudioContext): FakeBufferSource[] => ctx.sources.filter((s) => s.startArgs);
+
+let warn: ReturnType<typeof vi.spyOn>;
+beforeEach(() => {
+  warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+});
+afterEach(() => {
+  warn.mockRestore();
+});
+
+describe('AudioEngine scheduling', () => {
+  it('schedules only cues inside the lookahead window, at the mapped audio time', async () => {
+    const h = harness({ cues: [10, 10.15, 10.3, 11].map((t) => ui(t)) });
+    await h.warm();
+    const c0 = h.ctx.currentTime;
+    h.pump({ time: 10 });
+    expect(started(h.ctx)).toHaveLength(2);
+    const [a, b] = started(h.ctx);
+    expect(a.startArgs?.when).toBeCloseTo(c0 + 0.004, 4); // due now → minimum lead
+    expect(b.startArgs?.when).toBeCloseTo(c0 + 0.15, 3);
+    await h.run(112);
+    expect(started(h.ctx)).toHaveLength(3);
+    expect(started(h.ctx)[2].startArgs?.when).toBeCloseTo(c0 + 0.3, 3);
+    const st = h.eng.stats();
+    expect(st.cuesScheduled).toBe(3);
+    expect(st.voicesStarted).toBe(3);
+    expect(st.lastCueT).toBeCloseTo(10.3);
+    expect(st.contextState).toBe('running');
+    for (const r of st.recent) {
+      expect(r.t - r.at).toBeLessThanOrEqual(LOOKAHEAD_S + 1e-6);
+      expect(r.at - r.t).toBeLessThanOrEqual(STALE_S);
+    }
+    expect(Math.abs(st.driftMs)).toBeLessThan(1);
+  });
+
+  it('maps timeline to audio time at the playback speed and scales playbackRate within limits', async () => {
+    const h = harness({ cues: [ui(20), ui(20.3)] });
+    await h.warm();
+    const c0 = h.ctx.currentTime;
+    h.pump({ time: 20, speed: 2 });
+    const s = started(h.ctx);
+    expect(s).toHaveLength(2);
+    expect(s[1].startArgs?.when).toBeCloseTo(c0 + 0.15, 3);
+    expect(s[1].playbackRate.value).toBe(1.25);
+  });
+
+  it('drops cues that became stale during a stall instead of bursting them', async () => {
+    const h = harness({ cues: [ui(10.25), ui(10.3), ui(10.5)] });
+    await h.warm();
+    h.pump({ time: 10 });
+    expect(started(h.ctx)).toHaveLength(0);
+    h.advance(380); // no pumps for 380 ms (consistent clock: not a seek)
+    h.pump();
+    const st = h.eng.stats();
+    expect(st.cuesDropped).toBe(2);
+    expect(st.cuesScheduled).toBe(1);
+    expect(st.lastCueT).toBeCloseTo(10.5);
+  });
+
+  it('fetches buffers on demand and prefetches upcoming cues', async () => {
+    const h = harness({ cues: [ui(10.1), ui(14, 'mock.round.countdownBeep')] });
+    h.pump({ time: 10 });
+    // the 10.1 voice waits for its buffer (urgent); the 14 s cue is prefetched
+    expect(h.fetches).toContain('r6snd://media/900005.wav');
+    expect(h.fetches).toContain('r6snd://media/900004.wav');
+    await flush();
+    expect(started(h.ctx)).toHaveLength(1);
+    expect(h.eng.stats().buffersLoaded).toBe(2);
+  });
+});
+
+describe('AudioEngine seek / pause / scrub', () => {
+  it('seek releases every voice and re-arms the cursor without a stale burst', async () => {
+    const cues = Array.from({ length: 9 }, (_, i) => ui(10 + i * 0.05));
+    const h = harness({ cues });
+    await h.warm();
+    h.pump({ time: 10 });
+    const before = h.eng.stats();
+    expect(before.voicesActive).toBeGreaterThan(0);
+    h.seek(9);
+    expect(h.eng.stats().voicesActive).toBe(0);
+    for (const s of started(h.ctx)) expect(s.stopAt).toBeLessThanOrEqual(h.ctx.currentTime + 0.03);
+    h.pump();
+    expect(h.eng.stats().cuesScheduled).toBe(before.cuesScheduled);
+    h.advance(400);
+    h.seek(10.32);
+    h.pump();
+    const after = h.eng.stats();
+    const fresh = after.recent.slice(before.cuesScheduled);
+    expect(fresh.map((r) => r.t)).toEqual([10.35, 10.4].map((t) => expect.closeTo(t, 6)));
+    expect(after.seeks).toBe(2);
+    expect(after.scrubbing).toBe(false);
+  });
+
+  it('pause stops voices, schedules nothing, suspends after idle and resumes on play', async () => {
+    const h = harness({ cues: [ui(10.05), ui(10.1), ui(10.6)] });
+    await h.warm();
+    h.pump({ time: 10 });
+    expect(h.eng.stats().voicesActive).toBe(2);
+    h.pump({ playing: false });
+    expect(h.eng.stats().voicesActive).toBe(0);
+    for (const s of started(h.ctx)) expect(s.stopAt).toBeDefined();
+    await h.run(2600);
+    expect(h.eng.stats().cuesScheduled).toBe(2);
+    expect(h.ctx.state).toBe('suspended');
+    expect(h.eng.stats().voicesReleasing).toBe(0);
+    h.pump({ playing: true });
+    expect(h.ctx.resumeCalls).toBe(1);
+    await flush();
+    expect(h.ctx.state).toBe('running');
+    await h.run(700);
+    // playback resumes at 10.0: the two cues stopped before they were heard play again, then 10.6
+    const st = h.eng.stats();
+    expect(st.cuesScheduled).toBe(5);
+    expect(st.recent.slice(2).map((r) => r.t)).toEqual([10.05, 10.1, 10.6]);
+  });
+
+  it('mutes and schedules nothing while scrubbing, then resumes at the new playhead', async () => {
+    const cues = Array.from({ length: 40 }, (_, i) => ui(10 + i * 0.1));
+    const h = harness({ cues });
+    await h.warm();
+    h.pump({ time: 10 });
+    h.seek(11);
+    h.advance(50);
+    h.seek(11.5);
+    let st = h.eng.stats();
+    expect(st.scrubbing).toBe(true);
+    expect(st.masterGain).toBe(0);
+    const n = st.cuesScheduled;
+    await h.run(200);
+    expect(h.eng.stats().cuesScheduled).toBe(n);
+    await h.run(300);
+    st = h.eng.stats();
+    expect(st.scrubbing).toBe(false);
+    expect(st.masterGain).toBeCloseTo(0.8);
+    expect(st.cuesScheduled).toBeGreaterThan(n);
+    const fresh = st.recent.slice(n);
+    for (const r of fresh) expect(r.t).toBeGreaterThanOrEqual(r.at - STALE_S);
+  });
+
+  it('a large time jump without a seek event is handled like a seek', async () => {
+    const h = harness({ cues: [ui(10.05), ui(30.1)] });
+    await h.warm();
+    h.pump({ time: 10 });
+    expect(h.eng.stats().voicesActive).toBe(1);
+    h.advance(16);
+    h.pump({ time: 30 });
+    const st = h.eng.stats();
+    expect(st.seeks).toBe(1);
+    expect(st.lastCueT).toBeCloseTo(30.1);
+  });
+
+  it('applies the speed policy: low priority skipped at 3×, silent at 8×', async () => {
+    const h = harness({ cues: [ui(10.1), { t: 10.1, kind: 'footstep', recipe: 'mock.footstep.walk' }] });
+    await h.warm();
+    h.pump({ time: 10, speed: 3 });
+    let st = h.eng.stats();
+    expect(st.cuesScheduled).toBe(1);
+    expect(st.cuesSkipped).toBe(1);
+    const h2 = harness({ cues: [ui(10.1)] });
+    await h2.warm();
+    h2.pump({ time: 10, speed: 8 });
+    st = h2.eng.stats();
+    expect(st.cuesScheduled).toBe(0);
+  });
+});
+
+describe('AudioEngine voices', () => {
+  it('caps voices with priority stealing and rejects weaker cues', async () => {
+    const map = customMap([
+      { id: 'p10', priority: 10 },
+      { id: 'p50', priority: 50 },
+      { id: 'p30', priority: 30 },
+      { id: 'p40', priority: 40 },
+      { id: 'p5', priority: 5 },
+    ]);
+    const cues = [ui(10.05, 'p10'), ui(10.05, 'p50'), ui(10.05, 'p30'), ui(10.05, 'p40'), ui(10.06, 'p5')];
+    const h = harness({ map, cues, caps: { global: 3, bus: {}, group: {}, perSource: {} } });
+    await h.warm();
+    h.pump({ time: 10 });
+    const st = h.eng.stats();
+    expect(st.voicesActive).toBe(3);
+    expect(st.voicesStolen).toBe(1);
+    expect(st.voicesRejected).toBe(1);
+    const [first] = started(h.ctx);
+    expect(first.stopAt).toBeDefined(); // p10 was the victim
+    expect(started(h.ctx).filter((s) => s.stopAt === undefined)).toHaveLength(3);
+  });
+
+  it('holds the per-shooter gunshot cap (3) under rapid fire', async () => {
+    const cues: SoundCue[] = Array.from({ length: 6 }, (_, i) => ({
+      t: 10.01 + i * 0.02,
+      kind: 'shot',
+      recipe: 'mock.weapon.single',
+      playerIndex: 3,
+      pos: [5, 5, 1.4] as Vec3,
+    }));
+    const h = harness({ cues });
+    await h.warm();
+    h.pump({ time: 10 });
+    const st = h.eng.stats();
+    expect(st.voicesByGroup.gunshot).toBe(3);
+    expect(st.voicesStolen).toBe(3);
+    expect(st.voicesPeak).toBeLessThanOrEqual(3);
+  });
+
+  it('plays PLUG slices (offset/duration) back to back and the tail at burst end', async () => {
+    const cues: SoundCue[] = [0, 1, 2].map((k) => ({
+      t: 10 + k * MOCK_PLUG_CADENCE,
+      kind: 'shot' as const,
+      recipe: 'mock.weapon.auto',
+      slice: k,
+    }));
+    cues.push({ t: 10.19, kind: 'burstEnd', recipe: 'mock.weapon.auto' });
+    const h = harness({ cues });
+    await h.warm();
+    h.pump({ time: 10 });
+    const s = started(h.ctx);
+    expect(s).toHaveLength(4);
+    for (let k = 0; k < 3; k++) {
+      expect(s[k].startArgs?.offset).toBeCloseTo(k * MOCK_PLUG_CADENCE, 5);
+      expect(s[k].startArgs?.duration).toBeCloseTo(MOCK_PLUG_CADENCE, 5);
+    }
+    expect(s[3].startArgs?.offset).toBeCloseTo(MOCK_PLUG_SHOTS * MOCK_PLUG_CADENCE, 5);
+    expect(s[3].startArgs?.duration).toBeCloseTo(0.6, 3);
+    // edge fades on the slice gain
+    const g = [...s[1].outputs][0] as FakeGain;
+    expect(g.gain.events.filter((e) => e.type === 'linear')).toHaveLength(2);
+  });
+
+  it('starts loops, restores them at the right offset after a seek and stops them on loopStop', async () => {
+    const cues: SoundCue[] = [
+      { t: 5, kind: 'loopStart', recipe: 'mock.drone.engine', loopKey: 'drone' },
+      { t: 20, kind: 'loopStop', recipe: 'mock.drone.engine', loopKey: 'drone' },
+    ];
+    const h = harness({ cues });
+    await h.warm();
+    h.pump({ time: 4.9 });
+    let s = started(h.ctx);
+    expect(s).toHaveLength(1);
+    expect(s[0].loop).toBe(true);
+    expect(s[0].startArgs?.offset).toBeCloseTo(0, 2);
+    expect(h.eng.stats().loopsActive).toBe(1);
+
+    h.advance(400);
+    h.seek(12.25);
+    h.pump();
+    s = started(h.ctx);
+    expect(s[0].stopAt).toBeDefined();
+    expect(s).toHaveLength(2);
+    expect(s[1].loop).toBe(true);
+    expect(s[1].startArgs?.offset).toBeCloseTo(0.25, 1); // (12.25 − 5) mod 1.0 s loop
+
+    h.advance(400);
+    h.seek(19.85);
+    const c = h.ctx.currentTime;
+    h.pump();
+    s = started(h.ctx);
+    expect(s).toHaveLength(3);
+    // loopStop at t=20 is inside the lookahead: scheduled at its audio time (+ fade)
+    expect(s[2].stopAt).toBeCloseTo(c + 0.15 + 0.055, 2);
+    h.advance(400);
+    h.seek(25);
+    h.pump();
+    expect(started(h.ctx)).toHaveLength(3); // span ended: nothing restored
+  });
+
+  it('restores a loop at the buffer position implied by rate / speed', async () => {
+    const cues: SoundCue[] = [{ t: 5, kind: 'loopStart', recipe: 'mock.drone.engine', loopKey: 'd' }];
+    const h = harness({ cues });
+    await h.warm();
+    h.seek(5.4);
+    h.pump({ time: 5.4, speed: 2 }); // rate = 1.25 → 0.4 timeline s = 0.25 buffer s
+    const s = started(h.ctx);
+    expect(s).toHaveLength(1);
+    expect(s[0].startArgs?.offset).toBeCloseTo((0.4 + 0.004 * 2) * (1.25 / 2), 3);
+  });
+
+  it('does not steal voices for a cue that cannot start (PLUG slice table still loading)', async () => {
+    const map = createMockSoundMap();
+    const auto = map.recipes['mock.weapon.auto'];
+    map.recipes['mock.weapon.auto'] = { ...auto, plug: auto.plug && { ...auto.plug, slices: [] } };
+    // a low-priority footstep (30) holds the only voice; the shot (75) would normally steal it
+    const cues: SoundCue[] = [
+      { t: 10.05, kind: 'footstep', recipe: 'mock.footstep.walk' },
+      { t: 10.1, kind: 'shot', recipe: 'mock.weapon.auto', slice: 0 },
+      { t: 10.9, kind: 'shot', recipe: 'mock.weapon.auto', slice: 1 },
+    ];
+    const h = harness({ map, cues, caps: { global: 1, bus: {}, group: {}, perSource: {} } });
+    await h.warm();
+    h.pump({ time: 10 });
+    let st = h.eng.stats();
+    expect(st.voicesActive).toBe(1);
+    expect(st.voicesStolen).toBe(0); // the footstep was not cut for a shot that could not play
+    expect(started(h.ctx)[0].stopAt).toBeUndefined();
+    expect(st.cuesUnavailable).toBe(1);
+    await flush(); // plug/<id>.json arrives
+    await h.run(800);
+    st = h.eng.stats();
+    const shot = started(h.ctx).find((s) => (s.startArgs?.duration ?? 0) > 0);
+    expect(shot?.startArgs?.offset).toBeCloseTo(MOCK_PLUG_CADENCE, 5); // slice 1
+  });
+
+  it('player perspective: follow changes rebuild softly (debounced, no doubled cues)', async () => {
+    const cues = Array.from({ length: 30 }, (_, i) => ui(10 + i * 0.25));
+    const perspectives: (number | undefined)[] = [];
+    const h = harness({
+      buildCues: (_r, _m, opts) => {
+        perspectives.push(opts?.perspectivePlayer);
+        return cues;
+      },
+    });
+    await h.warm();
+    h.frame.audio.perspective = 'player';
+    h.pump({ time: 10 });
+    const b0 = perspectives.length;
+    expect(h.eng.stats().cuesScheduled).toBeGreaterThan(0);
+    // cycle the followed player quickly: nothing is rebuilt until the choice settles
+    for (const p of [1, 2, 3]) {
+      h.advance(50);
+      h.pump({ followed: p });
+    }
+    expect(perspectives).toHaveLength(b0);
+    const live = h.eng.stats().voicesActive;
+    expect(live).toBeGreaterThan(0);
+    await h.run(400);
+    expect(perspectives.slice(b0)).toEqual([3]);
+    const st = h.eng.stats();
+    expect(st.voicesStolen).toBe(0);
+    expect(started(h.ctx).filter((s) => s.stopAt !== undefined)).toHaveLength(0); // one-shots kept playing
+    const ts = st.recent.map((r) => r.t);
+    expect(new Set(ts).size).toBe(ts.length); // no cue scheduled twice across the rebuild
+    expect(st.cuesDropped).toBe(0);
+  });
+
+  it('remembers unavailable media (404) instead of refetching every cue', async () => {
+    const map = customMap([
+      {
+        id: 'missing',
+        variants: [[{ mediaId: 123456, kind: 'pcm', gainDb: 0, pitchCents: 0, delayMs: 0, loop: false }]],
+      },
+    ]);
+    const h = harness({ map, cues: [ui(10.05, 'missing'), ui(10.5, 'missing'), ui(11, 'missing')] });
+    h.pump({ time: 10 });
+    await flush();
+    await h.run(1100);
+    const url = 'r6snd://media/123456.wav';
+    expect(h.fetches.filter((f) => f === url)).toHaveLength(1);
+    const st = h.eng.stats();
+    expect(st.cuesUnavailable).toBe(2);
+    expect(st.voicesActive).toBe(0);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('AudioEngine spatial', () => {
+  const listener = { position: [0, 0, 1.6] as Vec3, forward: [0, 1, 0] as Vec3, up: [0, 0, 1] as Vec3 };
+
+  it('puts the listener on the camera pose and attenuates by distance (HRTF panner)', async () => {
+    const h = harness({ cues: [{ t: 10.05, kind: 'shot', recipe: 'mock.shot.generic', pos: [10, 0, 1.6] }] });
+    await h.warm();
+    h.eng.updateSpatial({ ...h.frame, listener });
+    const l = h.ctx.listener;
+    expect([l.positionX.value, l.positionY.value, l.positionZ.value]).toEqual([0, 0, 1.6]);
+    expect([l.forwardX.value, l.forwardY.value, l.forwardZ.value]).toEqual([0, 1, 0]);
+    expect([l.upX.value, l.upY.value, l.upZ.value]).toEqual([0, 0, 1]);
+    h.pump({ time: 10 });
+    const panner = h.ctx.created.find((n) => n.kind === 'panner') as FakePanner;
+    expect(panner.panningModel).toBe('HRTF');
+    expect(panner.rolloffFactor).toBe(0);
+    expect([panner.positionX.value, panner.positionY.value, panner.positionZ.value]).toEqual([10, 0, 1.6]);
+    const att = [...[...h.ctx.created].filter((n) => n.kind === 'gain')].find((g) =>
+      g.outputs.has(panner),
+    ) as FakeGain;
+    const model = distanceModelFor(createMockSoundMap().recipes['mock.shot.generic']);
+    expect(att.gain.value).toBeCloseTo(dbToGain(distanceDb(model, 10)), 4);
+    expect(h.eng.stats().hrtfVoices).toBe(1);
+    // turning around keeps the listener on the camera
+    h.eng.updateSpatial({ ...h.frame, listener: { ...listener, forward: [0, -1, 0] } });
+    expect(l.forwardY.value).toBe(-1);
+  });
+
+  it('uses equal-power panning when HRTF is off', async () => {
+    const h = harness({ cues: [{ t: 10.05, kind: 'shot', recipe: 'mock.shot.generic', pos: [3, 3, 1.6] }] });
+    await h.warm();
+    h.frame.audio.hrtf = false;
+    h.eng.updateSpatial({ ...h.frame, listener });
+    h.pump({ time: 10 });
+    const panner = h.ctx.created.find((n) => n.kind === 'panner') as FakePanner;
+    expect(panner.panningModel).toBe('equalpower');
+  });
+
+  it('follows moving players and occludes through floors and walls', async () => {
+    const round = createMockRound(1);
+    const snapA = getSceneAt(round, 60);
+    const snapB = getSceneAt(round, 61);
+    let rays = 0;
+    const raycast: AudioFrame['raycast'] = (_o, _d, max) => {
+      rays++;
+      return max > 2 ? { distance: 1 } : null; // one wall right in front of the listener
+    };
+    const cues: SoundCue[] = [
+      { t: 60.05, kind: 'shot', recipe: 'mock.shot.generic', followPlayer: 6, playerIndex: 6 },
+      { t: 60.05, kind: 'explosion', recipe: 'mock.explosion.frag', pos: [snapA.players[0].pos[0], 0, 8] },
+    ];
+    const h = harness({ cues, raycast });
+    await h.warm();
+    const p0 = snapA.players[0];
+    const eye: Vec3 = [p0.pos[0], p0.pos[1], p0.pos[2] + 1.6];
+    const pose = {
+      position: eye,
+      forward: quatRotate(p0.viewQ, [0, 1, 0]),
+      up: quatRotate(p0.viewQ, [0, 0, 1]),
+    };
+    h.eng.updateSpatial({ ...h.frame, snapshot: snapA, listener: pose });
+    h.pump({ time: 60, snapshot: snapA });
+    expect(rays).toBeGreaterThan(0);
+    const panners = h.ctx.created.filter((n) => n.kind === 'panner') as FakePanner[];
+    expect(panners).toHaveLength(2);
+    const p6 = snapA.players[6].pos;
+    expect(panners[0].positionX.value).toBeCloseTo(p6[0]);
+    expect(panners[0].positionZ.value).toBeCloseTo(p6[2] + 1.4);
+    // the explosion is ≥ 1 floor above the listener → floor occlusion lowpass
+    const lpfs = h.ctx.created.filter((n) => n.kind === 'biquad') as unknown as {
+      frequency: { value: number };
+    }[];
+    expect(Math.min(...lpfs.map((f) => f.frequency.value))).toBeLessThanOrEqual(1500);
+    expect(h.eng.stats().occludedVoices).toBeGreaterThan(0);
+    // next frame: the shooter moved → the panner follows
+    h.eng.updateSpatial({ ...h.frame, snapshot: snapB, listener: pose });
+    const q6 = snapB.players[6].pos;
+    expect(panners[0].positionX.value).toBeCloseTo(q6[0]);
+    expect(panners[0].positionY.value).toBeCloseTo(q6[1]);
+  });
+
+  it('flattens sources to the camera height in the overhead view (no occlusion)', async () => {
+    const h = harness({ cues: [{ t: 10.05, kind: 'shot', recipe: 'mock.shot.generic', pos: [4, 3, 1.4] }] });
+    await h.warm();
+    const top = { position: [0, 0, 40] as Vec3, forward: [0, 0, -1] as Vec3, up: [0, 1, 0] as Vec3 };
+    h.eng.updateSpatial({ ...h.frame, cameraMode: 'overhead', listener: top });
+    h.pump({ time: 10, cameraMode: 'overhead' });
+    const panner = h.ctx.created.find((n) => n.kind === 'panner') as FakePanner;
+    expect(panner.positionZ.value).toBe(40);
+    const att = h.ctx.created.filter((n) => n.kind === 'gain').find((g) => g.outputs.has(panner)) as FakeGain;
+    const model = distanceModelFor(createMockSoundMap().recipes['mock.shot.generic']);
+    expect(att.gain.value).toBeCloseTo(dbToGain(distanceDb(model, 5)), 4); // horizontal distance
+  });
+});
+
+describe('AudioEngine with the mock round', () => {
+  it('plays buildSoundCues output in sync from a seek at 64 s', async () => {
+    const round = createMockRound(1);
+    const h = harness();
+    h.seek(64);
+    h.frame.time = 64;
+    const step = () => {
+      const snap = getSceneAt(round, h.frame.time);
+      h.frame.snapshot = snap;
+      const p = snap.players[0];
+      h.eng.updateSpatial({
+        ...h.frame,
+        listener: {
+          position: [p.pos[0], p.pos[1], p.pos[2] + 1.6],
+          forward: quatRotate(p.viewQ, [0, 1, 0]),
+          up: quatRotate(p.viewQ, [0, 0, 1]),
+        },
+      });
+    };
+    h.pump();
+    await h.run(7000, 16, step);
+    const st = h.eng.stats();
+    expect(st.cuesTotal).toBeGreaterThan(0);
+    expect(st.cuesScheduled).toBeGreaterThan(0);
+    expect(st.voicesStarted).toBeGreaterThan(0);
+    expect(st.buffersLoaded).toBeGreaterThan(0);
+    expect(st.cuesDropped).toBe(0);
+    expect(st.lastCueT).toBeGreaterThanOrEqual(64);
+    expect(st.lastCueT).toBeLessThanOrEqual(h.frame.time + LOOKAHEAD_S);
+    for (const r of st.recent) {
+      expect(r.t).toBeGreaterThanOrEqual(64);
+      expect(r.t - r.at).toBeLessThanOrEqual(LOOKAHEAD_S + 1e-6);
+      expect(r.leadMs).toBeGreaterThan(-STALE_S * 1000);
+    }
+    expect(st.voicesPeak).toBeLessThanOrEqual(64);
+  });
+});
