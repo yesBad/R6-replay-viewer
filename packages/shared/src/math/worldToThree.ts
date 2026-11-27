@@ -1,15 +1,27 @@
 /**
- * Replay world frame (metres, Z up, right-handed as far as verified) → three.js frame (Y up).
+ * Replay world frame (metres, Z up, right-handed — verified by unit 09) → three.js frame (Y up).
  *
  * Mapping: (x, y, z) → (x, z, −y). This is a proper rotation (−90° about X), so triangle winding is
  * preserved. Equivalent to putting replay-frame content inside a group with `rotation.x = -Math.PI/2`.
  *
- * OWNER: unit 09 (map world & placement) verifies mirroring with readable in-game signs and may set
- * MIRROR_X = true if the game frame turns out to be left-handed; every helper below follows it.
+ * OWNER: unit 09 (map world & placement). Mirroring verification (Y11S3, docs/units/09-map-world.md):
+ *  1. Map placements vs replay: entity matrices and replay pawn positions share one frame — Clubhouse
+ *     pawn samples stand on placement tops 92 % as-is vs ≤ 73 % for any mirrored hypothesis
+ *     (Villa 89 % vs ≤ 61 %). No mirror between map and replay data.
+ *  2. Handedness of that frame: text textures (signs, labels, "Override Me Flag") are stored bottom row
+ *     first, so UV v grows upward in the authored image. Over 397 Clubhouse meshes the tangent frame
+ *     det[dP/du, dP/dv, N] is positive for 88 % of textured area (288 meshes > 90 %), which is exactly
+ *     what readable (non-mirrored) texturing gives in a right-handed frame. → MIRROR_X stays false.
+ *  V: BCn data is stored bottom row first and mesh v indexes those rows directly (v = 0 → first stored
+ *     row), which is already the GL convention. In terms of DecodedMesh.uv0 (forge contracts): the source
+ *     does not store D3D v, so its "v' = 1 − v" clause does not apply — keep v as stored, and upload BCn
+ *     raw (three.js ignores flipY for compressed textures anyway). Flipping only one of the two turns
+ *     textures upside down. Tools that write the first stored row at the top of a PNG show textures
+ *     upside down; that is an export artefact, not a reason to flip at runtime.
  */
 import type { Quat, Vec3 } from '../contracts/common';
 
-/** Set to true if verified that the game frame is mirrored relative to three.js (unit 09). */
+/** False: verified right-handed (see header). True would mirror X for a left-handed game frame. */
 export const MIRROR_X = false;
 
 /** Rotation to apply to a root group so children can use replay coordinates directly. */
