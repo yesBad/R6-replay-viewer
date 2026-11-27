@@ -13,7 +13,7 @@ import { DEFAULT_GAME_DIR } from '@r6/shared/node';
 import { app } from 'electron';
 import type { MainContext } from '../context';
 import { discoverInstall, documentsCandidates, findGameSettings, type GameSettingsHit } from './discovery';
-import { importFovOnce, replayDirInfo } from './gameInfo';
+import { hubVideos, importFovOnce, replayDirInfo } from './gameInfo';
 
 export {
   discoverInstall,
@@ -23,7 +23,7 @@ export {
   normDir,
   steamCandidatesFromRoots,
 } from './discovery';
-export { importFovOnce, replayDirInfo } from './gameInfo';
+export { hubVideos, importFovOnce, replayDirInfo } from './gameInfo';
 export { iniGet, parseIni, readDefaultFov } from './ini';
 export { parseAppManifest, parseVdf, steamLibrariesFromVdf, vdfGet } from './vdf';
 
@@ -65,6 +65,10 @@ export function registerInstall(ctx: MainContext): void {
       const rd = await replayDirInfo(info.replayDir);
       info.replayCount = rd.count;
       if (rd.version) info.version = rd.version;
+    }
+    if (info.exists && info.gameDir) {
+      const vids = await hubVideos(info.gameDir);
+      if (vids.length) info.hubVideos = vids;
     }
     const gs = readGameSettings();
     if (gs) {

@@ -7,16 +7,6 @@ import { useEffect } from 'react';
 import { create } from 'zustand';
 import { invoke } from '../bridge';
 
-declare module '@r6/shared' {
-  interface InstallInfo {
-    /**
-     * Game-relative paths (forward slashes) of the menu hub clips present in the install (the
-     * `videos/ui/*.webm` listing). Optional: when absent the shell probes known clip names.
-     */
-    hubVideos?: string[];
-  }
-}
-
 /** Fields unit 18 adds to InstallInfo; read defensively until they are in the contract. */
 export interface InstallDetails {
   version?: string;

@@ -58,6 +58,8 @@ export interface InstallInfo {
   buildId?: string;
   /** Number of `Match-*` folders in `replayDir`. */
   replayCount?: number;
+  /** Game-relative paths (forward slashes) of the menu hub clips in the install (`videos/ui/*.webm`). */
+  hubVideos?: string[];
 }
 
 export interface OpenDialogOptions {

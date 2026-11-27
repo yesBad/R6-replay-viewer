@@ -2,6 +2,7 @@
  * Electron-free install helpers: replay-dir info (match count + game version from the newest replay
  * header) and the one-time GameSettings.ini FOV import into settings.
  */
+import fs from 'node:fs';
 import path from 'node:path';
 import { openRecHeader } from '@r6/rec-parser';
 import { defaultSettings } from '@r6/shared';
@@ -27,6 +28,16 @@ export async function replayDirInfo(replayDir: string): Promise<{ count: number;
     }
   }
   return { count: folders.length };
+}
+
+/** The install's hub background clips (`videos/ui/*.webm`, relative to the game dir); read-only listing. */
+export async function hubVideos(gameDir: string): Promise<string[]> {
+  try {
+    const names = await fs.promises.readdir(path.join(gameDir, 'videos', 'ui'));
+    return names.filter((n) => /.webm$/i.test(n)).map((n) => `videos/ui/${n}`);
+  } catch {
+    return [];
+  }
 }
 
 export type FovImportResult = 'imported' | 'skipped' | 'notFound' | 'done';
