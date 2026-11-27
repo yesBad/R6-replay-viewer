@@ -47,6 +47,8 @@ export interface Settings {
     autoplay: boolean;
     followRecordingPlayer: boolean;
     defaultView: CameraMode;
+    /** Continue with the next round of the match when a round ends (unit 22; default false). */
+    autoAdvance?: boolean;
   };
   camera: {
     /** Vertical FOV in degrees (imported from GameSettings.ini DefaultFOV when available). */
