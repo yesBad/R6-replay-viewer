@@ -1,0 +1,294 @@
+/**
+ * Asset cache helpers (frozen layout in @r6/shared contracts/assets.ts):
+ *   ui/manifest.json, mapscene/<worldId>/manifest.json, characters/<heroName>/manifest.json,
+ *   sound/{media-index,soundmap}.json, index/forge-index.bin
+ *
+ * Validity: a cached asset counts as built when its manifest exists AND the stamp `.r6-stamp.json` that
+ * the asset service writes after a successful job matches the current install fingerprint (+ texture
+ * tier for meshes). A job deletes the stamp before it starts, so a cancelled / failed / half-written
+ * build is never mistaken for a complete one.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import type { AssetKind, JobKind } from '@r6/shared';
+
+export const STAMP_FILE = '.r6-stamp.json';
+/** jobId of stamps written for the R6_MOCK assets. */
+export const MOCK_JOB_ID = 'mock';
+export const INDEX_REL = path.join('index', 'forge-index.bin');
+/** Cache dirs that `assets:clearCache` may remove (the forge index is kept). */
+export const CLEARABLE = ['ui', 'mapscene', 'characters', 'sound'] as const;
+export type ClearableDir = (typeof CLEARABLE)[number];
+
+const U64_RE = /^\d{1,20}$/;
+
+/** worldId / heroName are U64 decimal strings — anything else never reaches the file system. */
+export function isU64(s: unknown): s is string {
+  return typeof s === 'string' && U64_RE.test(s);
+}
+
+/** Job kind that produces a clearable cache dir. */
+export function dirJobKind(dir: ClearableDir): JobKind {
+  return dir === 'mapscene' ? 'mapScene' : dir;
+}
+
+/** Directory holding one asset (ui, sound, mapscene/<id>, characters/<id>). */
+export function assetDir(cacheDir: string, kind: JobKind, key?: string): string {
+  switch (kind) {
+    case 'mapScene':
+      return path.join(cacheDir, 'mapscene', key ?? '');
+    case 'characters':
+      return path.join(cacheDir, 'characters', key ?? '');
+    case 'index':
+      return path.join(cacheDir, 'index');
+    default:
+      return path.join(cacheDir, kind);
+  }
+}
+
+/** The "this asset is complete" file of an asset dir. */
+export function assetMainFile(cacheDir: string, kind: JobKind, key?: string): string {
+  const dir = assetDir(cacheDir, kind, key);
+  if (kind === 'sound') return path.join(dir, 'soundmap.json');
+  if (kind === 'index') return path.join(cacheDir, INDEX_REL);
+  return path.join(dir, 'manifest.json');
+}
+
+export function mtimeOf(p: string): number | undefined {
+  try {
+    return fs.statSync(p).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
+export function exists(p: string): boolean {
+  try {
+    fs.accessSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ── stamps ──
+
+export interface AssetStamp {
+  v: 1;
+  kind: JobKind;
+  key?: string;
+  jobId: string;
+  builtAt: string;
+  /** Install fingerprint (forge names/sizes/mtimes) at build time. */
+  fingerprint?: string;
+  textureTier?: number;
+}
+
+export function readStamp(dir: string): AssetStamp | undefined {
+  try {
+    const s = JSON.parse(fs.readFileSync(path.join(dir, STAMP_FILE), 'utf8')) as AssetStamp;
+    return s && s.v === 1 ? s : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeStamp(dir: string, stamp: AssetStamp): void {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, STAMP_FILE), JSON.stringify(stamp));
+}
+
+export function removeStamp(dir: string): void {
+  fs.rmSync(path.join(dir, STAMP_FILE), { force: true });
+}
+
+export interface Freshness {
+  fingerprint?: string;
+  /** Required texture tier (meshes only). */
+  textureTier?: number;
+}
+
+/** 'fresh' = built for this install; 'stale' = built for another build/tier; 'missing' otherwise. */
+export function assetState(
+  cacheDir: string,
+  kind: JobKind,
+  key: string | undefined,
+  want: Freshness,
+): 'fresh' | 'stale' | 'missing' {
+  if (!exists(assetMainFile(cacheDir, kind, key))) return 'missing';
+  const st = readStamp(assetDir(cacheDir, kind, key));
+  if (!st) return 'stale';
+  if (st.jobId === MOCK_JOB_ID) return 'fresh'; // procedural mock assets don't depend on the install
+  // a stamp lacking a value we can now compare against counts as stale
+  if (want.fingerprint !== undefined && st.fingerprint !== want.fingerprint) return 'stale';
+  if (want.textureTier !== undefined && st.textureTier !== want.textureTier) return 'stale';
+  return 'fresh';
+}
+
+// ── install fingerprint ──
+
+export interface ForgeStat {
+  name: string;
+  size: number;
+  mtimeMs: number;
+}
+
+/** `.forge` files of the install (name, size, mtime). Empty when the dir is unreadable. */
+export function listForgeStats(gameDir: string): ForgeStat[] {
+  let names: string[];
+  try {
+    names = fs.readdirSync(gameDir).filter((f) => f.toLowerCase().endsWith('.forge'));
+  } catch {
+    return [];
+  }
+  const out: ForgeStat[] = [];
+  for (const name of names.sort()) {
+    try {
+      const st = fs.statSync(path.join(gameDir, name));
+      out.push({ name, size: st.size, mtimeMs: st.mtimeMs });
+    } catch {
+      /* vanished */
+    }
+  }
+  return out;
+}
+
+/** FNV-1a (32 bit, hex) over the forge list — changes whenever the game is patched. */
+export function fingerprintOf(forges: ForgeStat[]): string {
+  let h = 0x811c9dc5;
+  const s = forges.map((f) => `${f.name.toLowerCase()}:${f.size}:${Math.round(f.mtimeMs)}`).join(';');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `${forges.length}-${h.toString(16).padStart(8, '0')}`;
+}
+
+// ── forge index header (R6FI, see packages/forge/src/core/forgeIndex.ts) ──
+
+const INDEX_MAGIC = 0x49463652;
+
+export interface IndexHeader {
+  version: number;
+  assets: number;
+  entries: number;
+  gameDir: string;
+  builtAt: string;
+  forges: { name: string; size: number; mtimeMs: number }[];
+  fileBytes: number;
+}
+
+/** Reads only the header + metadata JSON of a persistent index (no 80 MB load, no Oodle). */
+export function readIndexHeader(file: string): IndexHeader | undefined {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, 'r');
+    const fileBytes = fs.fstatSync(fd).size;
+    const head = Buffer.alloc(24);
+    if (fs.readSync(fd, head, 0, 24, 0) !== 24) return undefined;
+    if (head.readUInt32LE(0) !== INDEX_MAGIC) return undefined;
+    const version = head.readUInt32LE(4);
+    const assets = head.readUInt32LE(8);
+    const entries = head.readUInt32LE(12);
+    const metaLen = head.readUInt32LE(16);
+    if (metaLen <= 0 || metaLen > 64 * 1024 * 1024 || 24 + metaLen > fileBytes) return undefined;
+    const meta = Buffer.alloc(metaLen);
+    if (fs.readSync(fd, meta, 0, metaLen, 24) !== metaLen) return undefined;
+    const m = JSON.parse(meta.toString('utf8')) as {
+      gameDir: string;
+      builtAt: string;
+      forges: { name: string; size: number; mtimeMs: number }[];
+    };
+    return {
+      version,
+      assets,
+      entries,
+      gameDir: m.gameDir,
+      builtAt: m.builtAt,
+      forges: m.forges ?? [],
+      fileBytes,
+    };
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+/** Forge names that are new, removed or changed relative to the index (same rule as forge `staleForges`). */
+export function staleForgeNames(header: IndexHeader, current: ForgeStat[]): string[] {
+  const known = new Map(header.forges.map((f) => [f.name.toLowerCase(), f]));
+  const stale: string[] = [];
+  for (const c of current) {
+    const f = known.get(c.name.toLowerCase());
+    if (!f || f.size !== c.size || f.mtimeMs !== c.mtimeMs) stale.push(c.name);
+    known.delete(c.name.toLowerCase());
+  }
+  for (const f of known.values()) stale.push(f.name);
+  return stale;
+}
+
+/**
+ * Seed the cache's index from a dev index (R6_FORGE_INDEX) when the cache has none: hard link when on the
+ * same volume (rebuilds replace the link via tmp+rename, never touching the source), copy otherwise.
+ */
+export function seedIndexFile(target: string, source: string | undefined): boolean {
+  if (!source || exists(target) || !exists(source)) return false;
+  if (!readIndexHeader(source)) return false;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  try {
+    fs.linkSync(source, target);
+  } catch {
+    const tmp = `${target}.seed.${process.pid}`;
+    fs.copyFileSync(source, tmp);
+    fs.renameSync(tmp, target);
+  }
+  return true;
+}
+
+// ── sizes / clearing ──
+
+/** Total bytes under a directory (0 when missing). */
+export async function dirBytes(dir: string): Promise<number> {
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  const sizes = await Promise.all(
+    entries.map(async (e): Promise<number> => {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) return dirBytes(p);
+      if (!e.isFile()) return 0;
+      try {
+        return (await fs.promises.stat(p)).size;
+      } catch {
+        return 0; // vanished
+      }
+    }),
+  );
+  return sizes.reduce((a, b) => a + b, 0);
+}
+
+export async function cacheBytesByKind(cacheDir: string): Promise<Record<AssetKind, number>> {
+  const kinds: AssetKind[] = ['ui', 'mapscene', 'characters', 'sound', 'index'];
+  const sizes = await Promise.all(kinds.map((k) => dirBytes(path.join(cacheDir, k))));
+  return Object.fromEntries(kinds.map((k, i) => [k, sizes[i]])) as Record<AssetKind, number>;
+}
+
+export function removeDir(dir: string): void {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+}
+
+/** Sub-directories (asset keys) of mapscene/ or characters/ that look like U64 ids. */
+export function listKeys(cacheDir: string, dir: 'mapscene' | 'characters'): string[] {
+  try {
+    return fs
+      .readdirSync(path.join(cacheDir, dir), { withFileTypes: true })
+      .filter((e) => e.isDirectory() && isU64(e.name))
+      .map((e) => e.name);
+  } catch {
+    return [];
+  }
+}
