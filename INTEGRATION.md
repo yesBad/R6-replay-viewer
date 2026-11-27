@@ -45,6 +45,7 @@ Per-unit reports are in `docs/units/<NN>-<slug>.md`.
 | 05  | assembly-stats    | merged                                                                                                        |
 | 06  | game-data         | merged                                                                                                        |
 | 07  | ui-art            | merged (test helper fix)                                                                                      |
+| 08  | gui-catalog       | merged; real `cli ui` on main: 26 fonts, 434 operators (702 PNG), 23/23 icons, 24 map art                     |
 | 10  | mesh              | merged                                                                                                        |
 | 11  | materials         | merged                                                                                                        |
 | 12  | mapscene          | merged                                                                                                        |
@@ -56,6 +57,8 @@ Per-unit reports are in `docs/units/<NN>-<slug>.md`.
 
 ## Open integration items
 
+- Core `decodeTextureRgba` runs the WASM decoder out of memory at about 2048×2048, after which every later decode in that process fails; unit 08 decodes in strips locally. Format code 0 is BGRA8 and code 15 is 1 byte/px in UI textures (unit 08).
+- Map art is missing for clubhouse, oregon and close_quarter; round win/loss share glyphs and need tinting (unit 08).
 - `archiveEnabled` defaults to true in the settings contract; unit 18 only auto-archives once an archive folder is chosen.
 - `WorkerClient.fail()` should ignore events from a worker it has already replaced (unit 19).
 - `useAssetManifest` / `useSoundMap` should refetch when `assets:status` reports ui/sound done (unit 19).
