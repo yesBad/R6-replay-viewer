@@ -19,7 +19,7 @@ export function writeTestIndex(file: string, gameDir: string, entries = 3): void
     assetPage: new Uint32Array(1),
     entryUid: new BigUint64Array(entries).map((_, i) => BigInt(i + 1)),
     entryAsset: new Uint32Array(entries),
-    entrySub: new Uint16Array(entries),
+    entrySub: new Uint32Array(entries),
     entrySize: new Uint32Array(entries),
   });
   fs.mkdirSync(path.dirname(file), { recursive: true });
