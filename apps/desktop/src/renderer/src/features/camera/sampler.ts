@@ -1,0 +1,689 @@
+/**
+ * ViewSampler: what a player's eyes saw at time t, computed straight from RoundData tracks.
+ *
+ * Everything is a pure function of (round, player, t, options), with no per-frame filter state, so
+ * paused frames, seeks and screenshots are deterministic and the smoothing adds **no lag** (the
+ * replay is known in advance, so the smoothing window is centred on t).
+ *
+ *   feet   centripetal Catmull-Rom through the position samples + hold rule + 3 m teleport cut
+ *   eye    feet + up·h(stance, DBNO) (eased) + right·lean offset (eased, −0.10 m left / +0.13 m right),
+ *          averaged over a centred binomial window of `settings.camera.eyeSmoothingMs`
+ *   q      view quaternion, slerp + hold rule; the lean roll is NOT in the replay quaternion (unit 03),
+ *          so it is synthesised from the lean value, only where that value clearly means left/right
+ *   fov    vertical `settings.camera.fovDeg` × the ADS zoom factor (see fov.ts)
+ *   dead   killcam-style hold: the eye drops to the floor and turns towards the killer
+ *   dbno   eye eased down to DBNO_EYE while down, back up on revive
+ *   device drone/camera POV from the DeviceSnapshot pose + possession look angles
+ */
+import {
+  type DeviceKind,
+  type DeviceSnapshot,
+  type GameEvent,
+  lerpAngle,
+  lowerIndex,
+  type PlayerTrack,
+  type Quat,
+  quatFromYawPitch,
+  quatMultiply,
+  quatRotate,
+  type RoundData,
+  sampleStep,
+  type U64,
+  type Vec3,
+  type ViewState,
+  yawPitchFromQuat,
+} from '@r6/shared';
+import {
+  buildEaseKeys,
+  type EaseKey,
+  type EaseKeys,
+  easeOutCubic,
+  evalEaseKeys,
+  type HoldRule,
+  holdFactor,
+  nominalTick,
+  SMOOTH_TAPS,
+  SMOOTH_WEIGHTS,
+  sampleQuatHold,
+  sampleScalarHold,
+  sampleVec3Smooth,
+  smoothstep,
+} from './curves';
+import { zoomToFov } from './fov';
+
+/**
+ * Eye height above feet by stance (0 stand, 1 crouch, 2 prone). Calibrated by unit 03 from 211 real
+ * kills (median kill-aim error 2.36°); prone is low confidence (12 kills).
+ */
+export const EYE_HEIGHT = [1.64, 1.23, 0.66] as const;
+/** Sideways eye offset per lean side along the view's right vector (m), unit 03 calibration. */
+export const LEAN_OFFSETS = { left: 0.1, right: 0.13 } as const;
+/** Mean lean offset magnitude (m); the per-side values are in LEAN_OFFSETS. */
+export const LEAN_OFFSET = (LEAN_OFFSETS.left + LEAN_OFFSETS.right) / 2;
+
+/** Signed sideways offset (m, + = right) for an eased lean amount (−1 left … +1 right). */
+export function leanOffsetMeters(amount: number): number {
+  return amount < 0 ? amount * LEAN_OFFSETS.left : amount * LEAN_OFFSETS.right;
+}
+
+/**
+ * How `view.lean` is read. 'classic' = 0 none / 1 left / 2 right (rec-format.md §2.2). Unit 03 found 0 to
+ * be rare in real replays, with 1/2 following ADS, so 'auto' uses the classic mapping only on tracks
+ * where 0 is the common (neutral) value and otherwise shows no lean at all.
+ */
+export type LeanMode = 'auto' | 'classic' | 'off';
+
+export function eyeHeight(stance: number): number {
+  return EYE_HEIGHT[Math.max(0, Math.min(2, Math.round(stance)))] ?? EYE_HEIGHT[0];
+}
+
+/** Tunables (seconds, metres, radians). Exported so calibration (unit 03) can adjust them in one place. */
+export const CAMERA_TUNING = {
+  /** Hold rule threshold for positions / rotations (s); the effective value is max(this, 4 ticks). */
+  holdGap: 0.25,
+  /** Position steps longer than this are teleports (m). */
+  cutDist: 3,
+  /** Stance transition durations [from][to] (s). */
+  stanceDur: [
+    [0, 0.25, 0.8],
+    [0.25, 0, 0.6],
+    [0.8, 0.6, 0],
+  ] as readonly (readonly number[])[],
+  dbnoEye: 0.35,
+  dbnoDur: 0.5,
+  reviveDur: 0.7,
+  leanDur: 0.18,
+  leanMode: 'auto' as LeanMode,
+  /** 'auto': the classic mapping needs at least this share of lean = 0 samples. */
+  leanNeutralShare: 0.5,
+  /** Lean states shorter than this (s) are ignored (no flicker). */
+  leanMinHold: 0.12,
+  /** Roll synthesised at full lean (6.5°, + = right lean, head top towards +right). */
+  leanRoll: 0.113,
+  /** A quaternion roll above this means the data already carries it: no synthetic roll (1.5°). */
+  leanRollMin: 0.026,
+  /** Death cam: hold before auto-follow (s), fall time, final eye height, turn delay/duration, roll. */
+  deathHold: 3,
+  deathFall: 0.7,
+  deathEye: 0.3,
+  deathTurnDelay: 0.25,
+  deathTurn: 0.9,
+  deathRoll: 0.2,
+  /** Zoom smoothing window (s). */
+  zoomSmooth: 0.1,
+  /** Drone camera height above the drone origin (m). */
+  droneEye: 0.12,
+};
+
+export interface ViewSamplerOptions {
+  /** Base vertical FOV (deg), `settings.camera.fovDeg`. */
+  fovDeg: number;
+  /** Centred eye smoothing window (ms), `settings.camera.eyeSmoothingMs`. */
+  eyeSmoothingMs: number;
+}
+
+export interface LifeState {
+  alive: boolean;
+  dbno: boolean;
+  /** Seconds since death (when dead). */
+  deadFor?: number;
+}
+
+/** ViewState plus the intermediate values controllers need. */
+export interface SampledView extends ViewState {
+  /** Smoothed feet position (replay frame). */
+  feet: Vec3;
+  /** Eased eye height above the feet. */
+  eyeHeight: number;
+  /** Lean offset already contained in `eye`. */
+  leanOffset: Vec3;
+  /** Eased lean amount −1 (left) … +1 (right). */
+  leanAmount: number;
+  deathT?: number;
+  killer?: number;
+  deadFor?: number;
+  device?: { entityId: U64; kind: DeviceKind };
+}
+
+interface Span {
+  start: number;
+  end: number;
+}
+
+interface PlayerCache {
+  track: PlayerTrack;
+  posRule: HoldRule;
+  rotRule: HoldRule;
+  height: EaseKeys;
+  lean: EaseKeys;
+  dbno: Span[];
+  deathT?: number;
+  killer?: number;
+}
+
+/** Classic lean value → side: 1 left (−1), 2 right (+1), else none. */
+const leanSide = (v: number): number => (v === 1 ? -1 : v === 2 ? 1 : 0);
+
+/**
+ * Eased lean keys from a view track: ignores states shorter than `leanMinHold` and, in 'auto' mode,
+ * tracks where 0 is not the common neutral value (the lean field then does not clearly mean left/right).
+ */
+export function leanKeys(
+  t: ArrayLike<number>,
+  lean: ArrayLike<number>,
+  mode: LeanMode = CAMERA_TUNING.leanMode,
+): { initial: number; keys: EaseKey[]; active: boolean } {
+  const n = Math.min(t.length, lean.length);
+  if (!n || mode === 'off') return { initial: 0, keys: [], active: false };
+  if (mode === 'auto') {
+    let zeros = 0;
+    for (let k = 0; k < n; k++) if (lean[k] === 0) zeros++;
+    if (zeros < CAMERA_TUNING.leanNeutralShare * n) return { initial: 0, keys: [], active: false };
+  }
+  // runs of constant side
+  const runs: { t: number; side: number }[] = [{ t: t[0], side: leanSide(lean[0]) }];
+  for (let k = 1; k < n; k++) {
+    const side = leanSide(lean[k]);
+    if (side !== runs[runs.length - 1].side) runs.push({ t: t[k], side });
+  }
+  // drop blips (except the last run), merging into the run before
+  const kept: { t: number; side: number }[] = [];
+  for (let r = 0; r < runs.length; r++) {
+    const dur = r + 1 < runs.length ? runs[r + 1].t - runs[r].t : Number.POSITIVE_INFINITY;
+    if (dur < CAMERA_TUNING.leanMinHold && kept.length) continue;
+    if (kept.length && kept[kept.length - 1].side === runs[r].side) continue;
+    kept.push(runs[r]);
+  }
+  return {
+    initial: kept[0]?.side ?? 0,
+    keys: kept.slice(1).map((r) => ({ t: r.t, target: r.side, dur: CAMERA_TUNING.leanDur })),
+    active: true,
+  };
+}
+
+function mergeSpans(spans: Span[]): Span[] {
+  const s = spans.filter((x) => x.end > x.start).sort((a, b) => a.start - b.start);
+  const out: Span[] = [];
+  for (const x of s) {
+    const last = out[out.length - 1];
+    if (last && x.start <= last.end) last.end = Math.max(last.end, x.end);
+    else out.push({ ...x });
+  }
+  return out;
+}
+
+function listFor<K, V>(m: Map<K, V[]>, k: K): V[] {
+  let l = m.get(k);
+  if (!l) {
+    l = [];
+    m.set(k, l);
+  }
+  return l;
+}
+
+function inSpans(spans: Span[], t: number): Span | undefined {
+  for (const s of spans) if (t >= s.start && t < s.end) return s;
+  return undefined;
+}
+
+/** Horizontal right vector of a view (yaw only) and the quaternion's roll about its forward axis. */
+function yawFrame(q: Readonly<Quat>): { yaw: number; pitch: number; right: Vec3; roll: number } {
+  const f = quatRotate(q, [0, 1, 0]);
+  const h = Math.hypot(f[0], f[1]);
+  let right: Vec3;
+  let yaw: number;
+  if (h > 1e-3) {
+    yaw = Math.atan2(-f[0], f[1]);
+    right = [Math.cos(yaw), Math.sin(yaw), 0];
+  } else {
+    const r = quatRotate(q, [1, 0, 0]);
+    const l = Math.hypot(r[0], r[1]) || 1;
+    right = [r[0] / l, r[1] / l, 0];
+    yaw = Math.atan2(right[1], right[0]);
+  }
+  const up = quatRotate(q, [0, 0, 1]);
+  const roll = Math.asin(Math.max(-1, Math.min(1, up[0] * right[0] + up[1] * right[1])));
+  return { yaw, pitch: Math.asin(Math.max(-1, Math.min(1, f[2]))), right, roll };
+}
+
+export class ViewSampler {
+  readonly round: RoundData;
+  private players = new Map<number, PlayerCache>();
+
+  constructor(round: RoundData) {
+    this.round = round;
+    const deaths = new Map<number, { t: number; killer?: number }>();
+    const dbno = new Map<number, Span[]>();
+    const open = new Map<number, number>();
+    const events: GameEvent[] = [...round.events].sort((a, b) => a.t - b.t);
+    for (const e of events) {
+      if (e.kind === 'kill' || e.kind === 'death') {
+        if (!deaths.has(e.victim))
+          deaths.set(e.victim, { t: e.t, killer: e.kind === 'kill' ? e.killer : undefined });
+        const o = open.get(e.victim);
+        if (o !== undefined) {
+          listFor(dbno, e.victim).push({ start: o, end: e.t });
+          open.delete(e.victim);
+        }
+      } else if (e.kind === 'dbno') {
+        if (!open.has(e.victim)) open.set(e.victim, e.t);
+      } else if (e.kind === 'revive') {
+        const o = open.get(e.player);
+        if (o !== undefined) {
+          listFor(dbno, e.player).push({ start: o, end: e.t });
+          open.delete(e.player);
+        }
+      }
+    }
+    for (const [p, o] of open) {
+      listFor(dbno, p).push({ start: o, end: Number.POSITIVE_INFINITY });
+    }
+    // health-track DBNO flags (unit 04) complement the events
+    for (const h of round.health ?? []) {
+      if (h.playerIndex === undefined || !h.dbno?.length) continue;
+      let start: number | undefined;
+      const list = listFor(dbno, h.playerIndex);
+      for (let k = 0; k < h.t.length; k++) {
+        if (h.dbno[k] && start === undefined) start = h.t[k];
+        else if (!h.dbno[k] && start !== undefined) {
+          list.push({ start, end: h.t[k] });
+          start = undefined;
+        }
+      }
+      if (start !== undefined) {
+        const d = deaths.get(h.playerIndex)?.t ?? Number.POSITIVE_INFINITY;
+        list.push({ start, end: d });
+      }
+    }
+
+    for (const tr of round.tracks) {
+      if (!tr) continue;
+      const idx = tr.playerIndex;
+      const spans = mergeSpans(dbno.get(idx) ?? []);
+      const posTick = nominalTick(tr.t);
+      const view = tr.view;
+      const rotTick = view?.t.length ? nominalTick(view.t) : nominalTick(tr.bodyT);
+      const tune = CAMERA_TUNING;
+      // stance → eye height keys (overridden while DBNO)
+      const hKeys: EaseKey[] = [];
+      let initialStance = 0;
+      if (view?.t.length) {
+        initialStance = view.stance[0] ?? 0;
+        for (let s = 1; s < view.t.length; s++) {
+          const a = view.stance[s - 1];
+          const b = view.stance[s];
+          if (a !== b && !inSpans(spans, view.t[s])) {
+            const from = Math.max(0, Math.min(2, a));
+            const to = Math.max(0, Math.min(2, b));
+            hKeys.push({ t: view.t[s], target: eyeHeight(b), dur: tune.stanceDur[from]?.[to] ?? 0.3 });
+          }
+        }
+      }
+      const lean = view?.t.length ? leanKeys(view.t, view.lean) : { initial: 0, keys: [], active: false };
+      // no lean while DBNO
+      const lKeys = lean.keys.filter((k) => !inSpans(spans, k.t));
+      for (const sp of spans) {
+        hKeys.push({ t: sp.start, target: tune.dbnoEye, dur: tune.dbnoDur });
+        if (lean.active) {
+          lKeys.push({ t: sp.start, target: 0, dur: tune.leanDur });
+          if (Number.isFinite(sp.end) && view?.t.length) {
+            const v = sampleStep(view.t, view.lean, sp.end) ?? 0;
+            lKeys.push({ t: sp.end, target: leanSide(v), dur: tune.leanDur });
+          }
+        }
+        if (Number.isFinite(sp.end)) {
+          const st = view?.t.length ? (sampleStep(view.t, view.stance, sp.end) ?? 0) : 0;
+          hKeys.push({ t: sp.end, target: eyeHeight(st), dur: tune.reviveDur });
+        }
+      }
+      const death = deaths.get(idx);
+      this.players.set(idx, {
+        track: tr,
+        posRule: { holdGap: Math.max(tune.holdGap, 4 * posTick), tick: posTick, cutDist: tune.cutDist },
+        rotRule: { holdGap: Math.max(tune.holdGap, 4 * rotTick), tick: rotTick },
+        height: buildEaseKeys(eyeHeight(initialStance), hKeys),
+        lean: buildEaseKeys(lean.initial, lKeys),
+        dbno: spans,
+        deathT: death?.t,
+        killer: death?.killer,
+      });
+    }
+  }
+
+  has(index: number): boolean {
+    return !!this.players.get(index)?.track.t.length;
+  }
+
+  /** Death time and killer of a player (from kill/death events). */
+  death(index: number): { t: number; killer?: number } | undefined {
+    const c = this.players.get(index);
+    return c?.deathT !== undefined ? { t: c.deathT, killer: c.killer } : undefined;
+  }
+
+  /** Life state at t derived from the round's events (used when no snapshot is given). */
+  lifeAt(index: number, t: number): LifeState {
+    const c = this.players.get(index);
+    if (!c) return { alive: true, dbno: false };
+    if (c.deathT !== undefined && t >= c.deathT) return { alive: false, dbno: false, deadFor: t - c.deathT };
+    return { alive: true, dbno: !!inSpans(c.dbno, t) };
+  }
+
+  /** Device the player views at t (possession 0x100), if any. */
+  viewingAt(index: number, t: number): U64 | undefined {
+    const v = this.players.get(index)?.track.viewing;
+    return v?.find((s) => t >= s.start && (s.end === undefined || t < s.end))?.entityId;
+  }
+
+  /** Devices the player viewed up to t, most recent first (possession spans). */
+  viewedBefore(index: number, t: number): U64[] {
+    const v = this.players.get(index)?.track.viewing ?? [];
+    return v
+      .filter((s) => s.start <= t)
+      .sort((a, b) => b.start - a.start)
+      .map((s) => s.entityId);
+  }
+
+  /** Feet position (no window smoothing). */
+  feetAt(index: number, t: number, out: Vec3 = [0, 0, 0]): Vec3 | null {
+    const c = this.players.get(index);
+    if (!c) return null;
+    return sampleVec3Smooth(c.track.t, c.track.pos, t, c.posRule, out);
+  }
+
+  /** View quaternion (slerp + hold rule), body quaternion when there is no view track. */
+  viewQAt(index: number, t: number, out: Quat = [0, 0, 0, 1]): Quat | null {
+    const c = this.players.get(index);
+    if (!c) return null;
+    const v = c.track.view;
+    if (v?.t.length) return sampleQuatHold(v.t, v.q, t, c.rotRule, out);
+    if (c.track.bodyT.length) return sampleQuatHold(c.track.bodyT, c.track.bodyQ, t, c.rotRule, out);
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 1;
+    return out;
+  }
+
+  /** Eased eye height above the feet at t. */
+  eyeHeightAt(index: number, t: number): number {
+    const c = this.players.get(index);
+    return c ? evalEaseKeys(c.height, t) : EYE_HEIGHT[0];
+  }
+
+  /** Eased lean amount at t (−1..1). */
+  leanAt(index: number, t: number): number {
+    const c = this.players.get(index);
+    return c ? evalEaseKeys(c.lean, t) : 0;
+  }
+
+  /** Unsmoothed eye at t (feet + height + lean). */
+  rawEye(index: number, t: number, out: Vec3 = [0, 0, 0]): Vec3 | null {
+    const feet = this.feetAt(index, t, out);
+    if (!feet) return null;
+    const q = this.viewQAt(index, t) ?? [0, 0, 0, 1];
+    const { right } = yawFrame(q);
+    const l = leanOffsetMeters(this.leanAt(index, t));
+    feet[0] += right[0] * l;
+    feet[1] += right[1] * l;
+    feet[2] += this.eyeHeightAt(index, t);
+    return feet;
+  }
+
+  /** Smoothed ADS zoom multiplier at t. */
+  zoomAt(index: number, t: number): number {
+    const c = this.players.get(index);
+    const v = c?.track.view;
+    if (!c || !v?.t.length) return 1;
+    let z = 0;
+    for (let k = 0; k < SMOOTH_TAPS.length; k++) {
+      const s = sampleScalarHold(v.t, v.zoom, t + SMOOTH_TAPS[k] * CAMERA_TUNING.zoomSmooth, c.rotRule) ?? 1;
+      z += SMOOTH_WEIGHTS[k] * (Number.isFinite(s) && s > 0 ? s : 1);
+    }
+    return z;
+  }
+
+  /** Possession look angles (radians) at t within the current viewing span. */
+  lookAnglesAt(index: number, t: number): { yaw: number; pitch: number } | undefined {
+    const c = this.players.get(index);
+    const la = c?.track.lookAngles;
+    if (!c || !la?.t.length) return undefined;
+    // look angles only mean something while a device is being viewed
+    const span = c.track.viewing?.find((s) => t >= s.start && (s.end === undefined || t < s.end));
+    if (!span) return undefined;
+    const from = span.start - 1e-3;
+    const i = lowerIndex(la.t, t);
+    if (i < 0 || la.t[i] < from) {
+      // no sample yet in this span: take the first one inside it
+      const j = i + 1;
+      if (j >= la.t.length || la.t[j] < from || (span.end !== undefined && la.t[j] >= span.end))
+        return undefined;
+      return { yaw: la.yaw[j], pitch: la.pitch[j] };
+    }
+    // hold the last sample of this span instead of blending towards the next span's first sample
+    if (i >= la.t.length - 1 || (span.end !== undefined && la.t[i + 1] >= span.end)) {
+      return { yaw: la.yaw[i], pitch: la.pitch[i] };
+    }
+    const u = holdFactor(t, la.t[i], la.t[i + 1], c.rotRule);
+    return {
+      yaw: lerpAngle(la.yaw[i], la.yaw[i + 1], u),
+      pitch: la.pitch[i] + (la.pitch[i + 1] - la.pitch[i]) * u,
+    };
+  }
+
+  /**
+   * The player's own view at t (pawn / DBNO / death cam). `life` (from the SceneSnapshot) overrides the
+   * event-derived alive/DBNO state so the camera agrees with the HUD.
+   */
+  sample(index: number, t: number, opts: ViewSamplerOptions, life?: LifeState): SampledView | null {
+    const c = this.players.get(index);
+    if (!c?.track.t.length) return null;
+    const st = life ?? this.lifeAt(index, t);
+    if (!st.alive) {
+      const deathT = st.deadFor !== undefined ? t - st.deadFor : (c.deathT ?? t);
+      return this.deathCam(index, t, deathT, opts);
+    }
+    return this.alive(index, t, opts, st.dbno);
+  }
+
+  private alive(index: number, t: number, opts: ViewSamplerOptions, dbno: boolean): SampledView | null {
+    const c = this.players.get(index);
+    if (!c) return null;
+    const track = c.track;
+    const view = track.view;
+    const w = Math.max(0, Math.min(0.5, (opts.eyeSmoothingMs || 0) / 1000));
+    const feet: Vec3 = [0, 0, 0];
+    const lean: Vec3 = [0, 0, 0];
+    const tmp: Vec3 = [0, 0, 0];
+    const tq: Quat = [0, 0, 0, 1];
+    let height = 0;
+    let leanAmount = 0;
+    const forcedDbno = dbno && !inSpans(c.dbno, t);
+    const taps = w > 0 ? SMOOTH_TAPS.length : 1;
+    for (let k = 0; k < taps; k++) {
+      const wt = w > 0 ? SMOOTH_WEIGHTS[k] : 1;
+      let tt = w > 0 ? t + SMOOTH_TAPS[k] * w : t;
+      if (c.deathT !== undefined && tt >= c.deathT) tt = Math.min(t, c.deathT - 1e-3);
+      sampleVec3Smooth(track.t, track.pos, tt, c.posRule, tmp);
+      feet[0] += tmp[0] * wt;
+      feet[1] += tmp[1] * wt;
+      feet[2] += tmp[2] * wt;
+      height += (forcedDbno ? CAMERA_TUNING.dbnoEye : evalEaseKeys(c.height, tt)) * wt;
+      const la = evalEaseKeys(c.lean, tt);
+      leanAmount += la * wt;
+      if (la !== 0) {
+        const { right } = yawFrame(this.viewQAt(index, tt, tq) ?? tq);
+        const m = leanOffsetMeters(la) * wt;
+        lean[0] += right[0] * m;
+        lean[1] += right[1] * m;
+      }
+    }
+    const eye: Vec3 = [feet[0] + lean[0], feet[1] + lean[1], feet[2] + height];
+
+    let q = this.viewQAt(index, t) ?? ([0, 0, 0, 1] as Quat);
+    if (Math.abs(leanAmount) > 0.01) {
+      // the replay quaternion carries no lean roll (unit 03): rotate about the local forward axis,
+      // + = right lean (head top towards +right). Skip if a decoder ever delivers the roll itself.
+      const { roll } = yawFrame(q);
+      if (Math.abs(roll) < CAMERA_TUNING.leanRollMin) {
+        const r = (leanAmount * CAMERA_TUNING.leanRoll) / 2;
+        q = quatMultiply(q, [0, Math.sin(r), 0, Math.cos(r)]);
+      }
+    }
+    const zoom = this.zoomAt(index, t);
+    const stance = view?.t.length ? (sampleStep(view.t, view.stance, t) ?? 0) : 0;
+    const leanRaw = view?.t.length ? (sampleStep(view.t, view.lean, t) ?? 0) : 0;
+    return {
+      playerIndex: index,
+      eye,
+      q,
+      fovDeg: zoomToFov(opts.fovDeg, zoom),
+      mode: dbno ? 'dbno' : 'pawn',
+      stance,
+      lean: leanRaw,
+      zoom,
+      viewing: this.viewingAt(index, t),
+      alive: true,
+      feet,
+      eyeHeight: height,
+      leanOffset: lean,
+      leanAmount,
+      deathT: c.deathT,
+      killer: c.killer,
+    };
+  }
+
+  /** Killcam-style hold: frozen at the death spot, eye falls to the floor, turns to face the killer. */
+  private deathCam(index: number, t: number, deathT: number, opts: ViewSamplerOptions): SampledView | null {
+    const c = this.players.get(index);
+    const base = this.alive(index, deathT - 1e-3, opts, !!c && !!inSpans(c.dbno, deathT - 1e-3));
+    if (!base || !c) return null;
+    const tune = CAMERA_TUNING;
+    const d = Math.max(0, t - deathT);
+    const fall = easeOutCubic(d / tune.deathFall);
+    const eye: Vec3 = [
+      base.eye[0],
+      base.eye[1],
+      base.eye[2] + (base.feet[2] + tune.deathEye - base.eye[2]) * fall,
+    ];
+    const yp = yawPitchFromQuat(base.q);
+    let yaw = yp.yaw;
+    let pitch = yp.pitch;
+    const killer = c.killer;
+    let tYaw = yaw;
+    let tPitch = Math.min(pitch, -0.3);
+    if (killer !== undefined && killer !== index && this.has(killer)) {
+      const kd = this.players.get(killer)?.deathT;
+      const kt = kd !== undefined ? Math.min(t, kd - 1e-3) : t;
+      const k = this.rawEye(killer, kt);
+      if (k) {
+        const dx = k[0] - eye[0];
+        const dy = k[1] - eye[1];
+        const dz = k[2] - eye[2];
+        if (Math.hypot(dx, dy) > 0.3) {
+          tYaw = Math.atan2(-dx, dy);
+          tPitch = Math.atan2(dz, Math.hypot(dx, dy));
+        }
+      }
+    }
+    const turn = smoothstep((d - tune.deathTurnDelay) / tune.deathTurn);
+    yaw = lerpAngle(yaw, tYaw, turn);
+    pitch = pitch + (tPitch - pitch) * turn;
+    const q = quatFromYawPitch(yaw, pitch, tune.deathRoll * fall);
+    return {
+      ...base,
+      eye,
+      q,
+      fovDeg: zoomToFov(opts.fovDeg, 1),
+      mode: 'dead',
+      zoom: 1,
+      lean: 0,
+      alive: false,
+      viewing: this.viewingAt(index, t),
+      leanOffset: [0, 0, 0],
+      leanAmount: 0,
+      eyeHeight: eye[2] - base.feet[2],
+      deathT,
+      killer,
+      deadFor: d,
+    };
+  }
+
+  /**
+   * Device POV (drone / camera / Black Eye) for the player viewing `device`:
+   *  - drone: drone yaw (its quaternion) × possession look pitch, eye = pos + 0.12 m
+   *  - camera: mount orientation × Rz(look yaw) × Rx(look pitch)
+   *  - blackEye: its full quaternion (look angles only when it has none)
+   */
+  sampleDevice(
+    index: number,
+    t: number,
+    device: DeviceSnapshot,
+    opts: ViewSamplerOptions,
+    life?: LifeState,
+  ): SampledView {
+    const st = life ?? this.lifeAt(index, t);
+    const look = this.lookAnglesAt(index, t);
+    const dq = device.q;
+    let q: Quat;
+    let lift = 0;
+    switch (device.kind) {
+      case 'drone': {
+        lift = CAMERA_TUNING.droneEye;
+        const own = dq ? yawPitchFromQuat(dq) : undefined;
+        const fallback = this.viewQAt(index, t);
+        const yaw = own?.yaw ?? look?.yaw ?? (fallback ? yawPitchFromQuat(fallback).yaw : 0);
+        const pitch = look?.pitch ?? own?.pitch ?? 0;
+        q = quatFromYawPitch(yaw, pitch);
+        break;
+      }
+      case 'camera': {
+        const mount: Quat = dq ? [dq[0], dq[1], dq[2], dq[3]] : [0, 0, 0, 1];
+        q = look ? quatMultiply(mount, quatFromYawPitch(look.yaw, look.pitch)) : mount;
+        break;
+      }
+      case 'blackEye': {
+        q = dq ? [dq[0], dq[1], dq[2], dq[3]] : look ? quatFromYawPitch(look.yaw, look.pitch) : [0, 0, 0, 1];
+        break;
+      }
+      default: {
+        lift = 0.1;
+        q = dq ? [dq[0], dq[1], dq[2], dq[3]] : (this.viewQAt(index, t) ?? [0, 0, 0, 1]);
+      }
+    }
+    const eye: Vec3 = [device.pos[0], device.pos[1], device.pos[2] + lift];
+    const c = this.players.get(index);
+    const view = c?.track.view;
+    return {
+      playerIndex: index,
+      eye,
+      q,
+      fovDeg: zoomToFov(opts.fovDeg, 1),
+      mode: 'device',
+      stance: view?.t.length ? (sampleStep(view.t, view.stance, t) ?? 0) : 0,
+      lean: 0,
+      zoom: 1,
+      viewing: device.entityId,
+      alive: st.alive,
+      feet: [device.pos[0], device.pos[1], device.pos[2]],
+      eyeHeight: lift,
+      leanOffset: [0, 0, 0],
+      leanAmount: 0,
+      deathT: c?.deathT,
+      killer: c?.killer,
+      deadFor: st.deadFor,
+      device: { entityId: device.entityId, kind: device.kind },
+    };
+  }
+}
+
+const samplers = new WeakMap<RoundData, ViewSampler>();
+
+/** Cached sampler per round object. */
+export function getViewSampler(round: RoundData): ViewSampler {
+  let s = samplers.get(round);
+  if (!s) {
+    s = new ViewSampler(round);
+    samplers.set(round, s);
+  }
+  return s;
+}
