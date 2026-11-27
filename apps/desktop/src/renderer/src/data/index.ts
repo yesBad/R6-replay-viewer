@@ -8,6 +8,7 @@ import {
   type CharacterAsset,
   type DeepPartial,
   defaultSettings,
+  type JobKind,
   type LaunchOptions,
   type MapSceneManifest,
   type MatchDetail,
@@ -165,8 +166,32 @@ export function useAssetStatus(): AsyncState<AssetStatus> {
   return useAsync(`assets:status:${ver}`, () => invoke('assets:getStatus'), { cache: false });
 }
 
+/**
+ * Re-key a cached asset hook whenever a job of `kind` finishes, so assets extracted after start-up
+ * (first-run ui/sound jobs) show up without a restart.
+ */
+const jobDone = new Map<JobKind, { ver: number; jobId: string }>();
+function useJobVersion(kind: JobKind, prefix: string): number {
+  const [ver, setVer] = useState(() => jobDone.get(kind)?.ver ?? 0);
+  useEffect(
+    () =>
+      on('assets:progress', (p) => {
+        if (p.kind !== kind || p.state !== 'done') return;
+        const cur = jobDone.get(kind);
+        if (cur?.jobId !== p.jobId) {
+          jobDone.set(kind, { ver: (cur?.ver ?? 0) + 1, jobId: p.jobId });
+          invalidate(prefix);
+        }
+        setVer(jobDone.get(kind)?.ver ?? 0);
+      }),
+    [kind, prefix],
+  );
+  return ver;
+}
+
 export function useAssetManifest(): AsyncState<AssetManifest | null> {
-  return useAsync('assets:manifest', () => invoke('assets:getManifest'));
+  const ver = useJobVersion('ui', 'assets:manifest');
+  return useAsync(`assets:manifest:${ver}`, () => invoke('assets:getManifest'));
 }
 
 export interface LoadedMapScene {
@@ -208,5 +233,6 @@ export function useCharacters(round: RoundData | undefined): AsyncState<Record<s
 }
 
 export function useSoundMap(): AsyncState<SoundMap | null> {
-  return useAsync('assets:soundmap', () => invoke('assets:getSoundMap'));
+  const ver = useJobVersion('sound', 'assets:soundmap');
+  return useAsync(`assets:soundmap:${ver}`, () => invoke('assets:getSoundMap'));
 }
