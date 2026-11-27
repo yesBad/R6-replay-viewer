@@ -64,7 +64,20 @@ export interface SoundRecipe {
   /** Present for automatic-weapon PLUG recipes. */
   plug?: { mediaId: number; slices: PlugSlice[]; rate: number };
   /** Provenance for debugging/tagging. */
-  source?: { bankId?: number; bankName?: string; eventId?: number; eventName?: string };
+  source?: {
+    bankId?: number;
+    bankName?: string;
+    eventId?: number;
+    eventName?: string;
+    /** Which soundmap rule produced the recipe (e.g. `named`, `structure:npc-auto`, `fallback`, `tag`). */
+    rule?: string;
+    /** How sure the rule is (named events = high; structural guesses = medium/low). */
+    confidence?: 'high' | 'medium' | 'low';
+  };
+  /** Primary category (for weapon recipes: `shot.generic` / `reload.generic`). */
+  category?: SoundCategory;
+  /** Human-readable label for the Sound Lab. */
+  label?: string;
 }
 
 export type SoundCategory =
@@ -113,10 +126,37 @@ export interface WeaponSound {
   bankId?: number;
   bankName?: string;
   npc: { single?: string; auto?: string; silencedSingle?: string; silencedAuto?: string };
-  player?: { single?: string; auto?: string };
+  player?: { single?: string; auto?: string; silencedSingle?: string; silencedAuto?: string };
   reload?: string[];
   /** Fire cadence in seconds between shots, if known (PLUG slice spacing). */
   cadence?: number;
+  /** In-game display name (e.g. `R4-C`). */
+  name?: string;
+  /** Weapon class from the bank name (`Assault`, `SMG`, `LMG`, `Marksmen`, `Pistol`, …). */
+  weaponClass?: string;
+  /** Curated name → bank mapping confidence. */
+  confidence?: 'high' | 'medium' | 'low';
+}
+
+/** Build report of the soundmap (unit 17). */
+export interface SoundMapStats {
+  banks: { total: number; loaded: number; weapon: number };
+  /** Weapon banks by class, from bank names alone (`BNK_S_W_<Class>_<Weapon>`). */
+  weaponBanksByName: Record<string, number>;
+  /** Structure classification over loaded weapon banks. */
+  weaponBanks: {
+    loaded: number;
+    /** Banks with an identifiable 3P fire event (single or auto). */
+    classified: number;
+    npcSingle: number;
+    npcAuto: number;
+    npcSilenced: number;
+    player: number;
+    reload: number;
+    unclassified: string[];
+  };
+  categories: { covered: number; total: number; missing: SoundCategory[] };
+  recipes: number;
 }
 
 export interface SoundMap {
@@ -129,6 +169,9 @@ export interface SoundMap {
   /** Weapon display name (lower-case) → weaponKey. */
   weaponNameToKey: Record<string, string>;
   categories: Partial<Record<SoundCategory, string[]>>;
+  /** Map key (lower snake, e.g. `clubhouse`) → `ambience.map` recipe id. */
+  ambienceByMap?: Record<string, string>;
+  stats?: SoundMapStats;
 }
 
 export type SoundCueKind =
