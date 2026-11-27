@@ -6,8 +6,10 @@
  * - MOCK_WORLD_ID writes the procedural mock scene (validated like every other output).
  * - Other worlds run the pipeline in `builder.ts` into a temp dir, validate it, then swap it in, so a
  *   cancelled or failed build never leaves a half-written scene behind.
- * - A fresh cache (same build version, options and contributing forge size+mtime) is returned as is
- *   unless `ctx.force`.
+ * - A fresh cache (same build version, options and contributing forge size+mtime) is reused unless
+ *   `ctx.force`.
+ * - Every successful build, cache hits included, writes `manifest.json` last (after every bin);
+ *   unit 19 treats an untouched manifest as a failed build.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -28,7 +30,9 @@ export { forgeSource } from './source';
 export type { MapSceneBuildOptions, MapSceneBuildReport, MapSceneSource } from './types';
 export { assertValidMapScene, MapSceneValidationError, validateMapScene } from './validate';
 
-/** Write a MapScene (manifest + files) into a directory. */
+const MANIFEST = 'manifest.json';
+
+/** Write a MapScene into a directory: every file first, `manifest.json` last. */
 export function writeMapSceneFiles(
   dir: string,
   manifest: MapSceneManifest,
@@ -36,7 +40,20 @@ export function writeMapSceneFiles(
 ): void {
   const w = dirWriter(dir);
   for (const [uri, bytes] of Object.entries(files)) w.write(uri, [bytes]);
-  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest));
+  fs.writeFileSync(path.join(dir, MANIFEST), JSON.stringify(manifest));
+}
+
+/** Atomically replace `<dir>/manifest.json` (temp file + rename, so readers never see a partial one). */
+function rewriteManifest(dir: string, manifest: MapSceneManifest): void {
+  const f = path.join(dir, MANIFEST);
+  const tmp = `${f}.tmp-${process.pid}-${Date.now().toString(36)}`;
+  fs.writeFileSync(tmp, JSON.stringify(manifest));
+  try {
+    renameRetry(tmp, f);
+  } catch (e) {
+    rmQuiet(tmp);
+    throw e;
+  }
 }
 
 export interface MapSceneBuildResult {
@@ -186,6 +203,8 @@ export async function buildMapSceneDetailed(
   if (!ctx.force) {
     const f = checkFresh(dir, worldId, oh, source);
     if (f.fresh) {
+      // every successful build rewrites the manifest (same content, fresh mtime; builtAt unchanged)
+      rewriteManifest(dir, f.manifest);
       progress('cached', 1, 1, f.info.stamp);
       return {
         manifest: f.manifest,
@@ -212,11 +231,12 @@ export async function buildMapSceneDetailed(
     });
     ctx.signal?.throwIfAborted();
     progress('validate', 0, 1);
-    fs.writeFileSync(path.join(tmp, 'manifest.json'), JSON.stringify(built.manifest));
     const validation = assertValidMapScene(built.manifest, filesFromDir(tmp));
     for (const w of validation.warnings.slice(0, 5)) ctx.log(`mapscene ${worldId}: ${w}`);
     if (built.cacheInfo) writeCacheInfo(tmp, built.cacheInfo);
     ctx.signal?.throwIfAborted();
+    // manifest last, after every bin (unit 19 keys on it); the dir swap then publishes all at once
+    fs.writeFileSync(path.join(tmp, MANIFEST), JSON.stringify(built.manifest));
     swapInto(tmp, dir);
     progress('done', 1, 1, `${built.manifest.stats.instances} instances`);
     return { manifest: built.manifest, dir, cached: false, report: built.report, validation };

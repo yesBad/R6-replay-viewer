@@ -13,6 +13,7 @@ import {
   type VertexFormat,
 } from '@r6/shared';
 import { FORMAT_INFO, type SceneFiles, safeUri } from './files';
+import { TEXTURE_KEYS } from './materials';
 import { boxContains } from './math';
 import { isBlockCompressed, mipByteLength, TEXTURE_FORMATS } from './textures';
 
@@ -31,7 +32,7 @@ export interface ValidateOptions {
 
 const KINDS = ['static', 'breakable', 'prop', 'backdrop'];
 const ALPHA = ['opaque', 'mask', 'blend'];
-const ROLES = ['albedo', 'normal', 'spec', 'mask', 'detail', 'other'];
+const ROLES = ['albedo', 'normal', 'spec', 'mask', 'detail', 'emissive', 'other'];
 
 function finiteBox(b: Box3 | undefined): boolean {
   return (
@@ -297,7 +298,7 @@ export function validateMapScene(
     const w = `material ${mat.id}`;
     if (!Number.isInteger(mat.id) || materials.has(mat.id)) err(`${w}: id invalid or duplicate`);
     materials.add(mat.id);
-    for (const k of ['albedo', 'normal', 'spec', 'mask'] as const) {
+    for (const k of TEXTURE_KEYS) {
       const ref = mat[k];
       if (ref !== undefined && !textures.has(ref)) err(`${w}.${k}: texture ${ref} not in manifest`);
     }
@@ -306,6 +307,25 @@ export function validateMapScene(
     if (!ALPHA.includes(mat.alphaMode)) err(`${w}: alphaMode ${mat.alphaMode}`);
     if (mat.alphaCutoff !== undefined && !(mat.alphaCutoff >= 0 && mat.alphaCutoff <= 1))
       err(`${w}: alphaCutoff ${mat.alphaCutoff}`);
+    if (
+      mat.emissiveColor !== undefined &&
+      !(
+        Array.isArray(mat.emissiveColor) &&
+        mat.emissiveColor.length === 3 &&
+        mat.emissiveColor.every((c) => Number.isFinite(c) && c >= 0)
+      )
+    )
+      err(`${w}: emissiveColor invalid`);
+    if (mat.depthWrite !== undefined && typeof mat.depthWrite !== 'boolean') err(`${w}: depthWrite invalid`);
+    if (
+      mat.polygonOffset !== undefined &&
+      !(
+        Array.isArray(mat.polygonOffset) &&
+        mat.polygonOffset.length === 2 &&
+        mat.polygonOffset.every(Number.isFinite)
+      )
+    )
+      err(`${w}: polygonOffset invalid`);
   }
 
   // placements

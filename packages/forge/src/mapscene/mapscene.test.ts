@@ -25,6 +25,7 @@ import {
   loadBuffers,
   lodIndices,
   readManifest,
+  viewBytes,
 } from './files';
 import {
   createSyntheticSource,
@@ -129,8 +130,8 @@ describe('mapscene builder (synthetic input)', () => {
     expect(manifest.buffers.map((b) => b.uri)).toEqual(['geometry.bin', 'instances.bin']);
     expect(manifest.textures.every((t) => /^textures\/\d+\.bin$/.test(t.uri))).toBe(true);
     expect(manifest.name).toBe('SYNTHETIC_HOUSE');
-    expect(report.entities).toBe(177);
-    expect(report.placed).toBe(173); // − 2 missing mesh, − 1 NaN matrix, − 1 culled
+    expect(report.entities).toBe(180);
+    expect(report.placed).toBe(176); // − 2 missing mesh, − 1 NaN matrix, − 1 culled
   });
 
   it('decodes each mesh uid once and shares identical content across uids', async () => {
@@ -350,6 +351,77 @@ describe('mapscene builder (synthetic input)', () => {
     expect(withFallback.reduce((s, p) => s + p.count, 0)).toBe(2);
   });
 
+  it('turns material hints into render state and wires emissive / detail maps', async () => {
+    const { manifest, files } = await buildInMemory();
+    expect(validateMapScene(manifest, filesFromRecord(files)).errors).toEqual([]);
+    const mat = (u: bigint) => manifest.materials.find((m) => m.uid === u.toString());
+    const tex = (u: bigint) => manifest.textures.find((t) => t.uid === u.toString());
+    const decal = mat(MAT.decal);
+    expect(decal).toMatchObject({
+      hint: 'decal',
+      alphaMode: 'blend',
+      depthWrite: false,
+      polygonOffset: [-1, -4],
+    });
+    expect(decal?.doubleSided).toBeUndefined(); // decals are single-sided
+    expect(decal?.albedo).toBe(tex(TEX.decalAlbedo)?.id);
+    const sign = mat(MAT.sign);
+    expect(sign?.emissive).toBe(tex(TEX.signEmissive)?.id);
+    expect(sign?.albedo).toBe(sign?.emissive); // albedoFromEmissive
+    expect(sign?.detail).toBe(tex(TEX.signDetail)?.id);
+    expect(tex(TEX.signEmissive)?.role).toBe('emissive');
+    expect(tex(TEX.signDetail)?.role).toBe('detail');
+    expect(mat(MAT.glassPlain)).toMatchObject({ alphaMode: 'blend', color: [0.8, 0.9, 1, 0.35] });
+    expect(mat(MAT.glass)?.color[3]).toBe(0.3); // own opacity kept
+    expect(mat(MAT.glass)?.doubleSided).toBe(true);
+    const concrete = mat(MAT.concrete);
+    expect(concrete?.depthWrite).toBeUndefined();
+    expect(concrete?.polygonOffset).toBeUndefined();
+    // the validator checks the new references
+    const bad = structuredClone(manifest);
+    const bs = bad.materials.find((m) => m.uid === MAT.sign.toString());
+    if (bs) bs.emissive = 999;
+    expect(validateMapScene(bad, filesFromRecord(files)).errors.join('\n')).toMatch(/emissive: texture 999/);
+  });
+
+  it('stores D3D-convention UVs with tangent handedness matching them', async () => {
+    const { manifest, files, source } = await buildInMemory({ merge: false });
+    const buffers = loadBuffers(manifest, filesFromRecord(files));
+    for (const uid of [MESH.box, MESH.crate]) {
+      const mesh = manifest.meshes.find((m) => m.uid === uid.toString());
+      const src = await source.mesh(uid);
+      if (!mesh?.attributes.uv0 || !mesh.attributes.tangent || !mesh.attributes.normal || !src?.uv0)
+        throw new Error(`mesh ${uid} lacks uv/tangent/normal`);
+      const uv = decodeAttribute(buffers, mesh.attributes.uv0, mesh.vertexCount).array;
+      for (let i = 0; i < mesh.vertexCount; i++) {
+        expect(uv[i * 2]).toBeCloseTo(src.uv0[i * 2], 3);
+        expect(uv[i * 2 + 1]).toBeCloseTo(1 - src.uv0[i * 2 + 1], 3); // DecodedMesh is GL-flipped
+      }
+      const pos = decodeAttribute(buffers, mesh.attributes.position, mesh.vertexCount).array;
+      const nrm = decodeAttribute(buffers, mesh.attributes.normal, mesh.vertexCount).array;
+      const tan = new Int8Array(viewBytes(buffers, mesh.attributes.tangent.view).buffer);
+      const idx = lodIndices(decodeIndices(buffers, mesh), mesh, 0);
+      const sub = (a: number, b: number) => [0, 1, 2].map((c) => pos[a * 3 + c] - pos[b * 3 + c]);
+      for (let t = 0; t < idx.length; t += 3) {
+        const [i0, i1, i2] = [idx[t], idx[t + 1], idx[t + 2]];
+        const e1 = sub(i1, i0);
+        const e2 = sub(i2, i0);
+        const [du1, dv1] = [uv[i1 * 2] - uv[i0 * 2], uv[i1 * 2 + 1] - uv[i0 * 2 + 1]];
+        const [du2, dv2] = [uv[i2 * 2] - uv[i0 * 2], uv[i2 * 2 + 1] - uv[i0 * 2 + 1]];
+        const r = 1 / (du1 * dv2 - du2 * dv1);
+        const dPdu = [0, 1, 2].map((c) => (e1[c] * dv2 - e2[c] * dv1) * r);
+        const dPdv = [0, 1, 2].map((c) => (e2[c] * du1 - e1[c] * du2) * r);
+        const n = [0, 1, 2].map((c) => nrm[i0 * 3 + c]);
+        const tg = [0, 1, 2].map((c) => tan[i0 * 4 + c] / 127);
+        const w = tan[i0 * 4 + 3] < 0 ? -1 : 1;
+        const b = [n[1] * tg[2] - n[2] * tg[1], n[2] * tg[0] - n[0] * tg[2], n[0] * tg[1] - n[1] * tg[0]];
+        const dot = (a: number[], c: number[]) => a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
+        expect(dot(tg, dPdu)).toBeGreaterThan(0);
+        expect(w * dot(b, dPdv)).toBeGreaterThan(0); // bitangent = cross(n, t)·w points along +v
+      }
+    }
+  });
+
   it('takes floors, key and name from @r6/game-data', async () => {
     const clubhouse = '407193663917';
     const { manifest } = await buildInMemory({}, clubhouse);
@@ -475,13 +547,25 @@ describe('buildMapScene', () => {
       expect(fs.existsSync(path.join(dir, f))).toBe(true);
     expect(fs.readdirSync(path.join(dir, 'textures')).length).toBe(r1.manifest.textures.length);
     expect(validateMapScene(readManifest(dir) as MapSceneManifest, filesFromDir(dir)).errors).toEqual([]);
+    // manifest.json is written last, after every bin and cache.json
+    const mtime = (f: string) => fs.statSync(path.join(dir, f)).mtimeMs;
+    const others = ['geometry.bin', 'instances.bin', 'cache.json', ...r1.manifest.textures.map((t) => t.uri)];
+    for (const f of others) expect(mtime('manifest.json')).toBeGreaterThanOrEqual(mtime(f));
+    const manifestText = fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8');
+    const old = new Date('2001-01-01T00:00:00Z');
+    fs.utimesSync(path.join(dir, 'manifest.json'), old, old);
+
     const r2 = await buildMapSceneDetailed(jobCtx(cache), SYNTHETIC_WORLD_ID, { source });
     expect(r2.cached).toBe(true);
     expect(source.calls.placements).toBe(1);
     expect(r2.manifest.source.stamp).toBe(r1.manifest.source.stamp);
     expect(r2.report?.placed).toBe(r1.report?.placed);
-    // no leftovers next to the scene dir
+    // a cache hit still rewrites the manifest (fresh mtime, same content)
+    expect(mtime('manifest.json')).toBeGreaterThan(old.getTime());
+    expect(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')).toBe(manifestText);
+    // no leftovers next to the scene dir or the manifest
     expect(fs.readdirSync(path.join(cache, 'mapscene'))).toEqual([SYNTHETIC_WORLD_ID]);
+    expect(fs.readdirSync(dir).filter((f) => f.startsWith('manifest.json.'))).toEqual([]);
   });
 
   it('rebuilds when a forge changes, options change or force is set', async () => {

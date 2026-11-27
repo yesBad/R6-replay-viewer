@@ -132,7 +132,16 @@ function packNormals(src: Float32Array, n: number): Int8Array {
   return out;
 }
 
-function packTangents(src: Float32Array, n: number): Int8Array {
+/**
+ * UV convention. DecodedMesh.uv0 is GL-flipped (v' = 1 - v, contract), but MapScene textures are raw
+ * BCn / RGBA8 uploaded unflipped (a CompressedTexture can't be flipped on upload), so the MapScene
+ * stores the source's D3D v (= glTF v): v = 1 - v'. Flipping v reverses dP/dv, so tangent w (the
+ * bitangent sign) is negated with it.
+ */
+export const UNFLIP_V = true;
+
+/** Tangents → snorm8x4; `negateW` mirrors the bitangent (see UNFLIP_V). */
+function packTangents(src: Float32Array, n: number, negateW: boolean): Int8Array {
   const out = new Int8Array(n * 4);
   for (let i = 0; i < n; i++) {
     const x = src[i * 4];
@@ -145,7 +154,7 @@ function packTangents(src: Float32Array, n: number): Int8Array {
       out[i * 4 + 1] = snorm8(y / l);
       out[i * 4 + 2] = snorm8(z / l);
     } else out[i * 4] = 127;
-    out[i * 4 + 3] = w < 0 ? -127 : 127;
+    out[i * 4 + 3] = w < 0 !== negateW ? -127 : 127;
   }
   return out;
 }
@@ -255,8 +264,8 @@ export function packDecodedMesh(m: DecodedMesh, o: PackOptions, stats: PackStats
     vertexCount: vc,
     position,
     normal: m.normals && m.normals.length >= vc * 3 ? packNormals(m.normals, vc) : undefined,
-    tangent: m.tangents && m.tangents.length >= vc * 4 ? packTangents(m.tangents, vc) : undefined,
-    uv0: m.uv0 && m.uv0.length >= vc * 2 ? sanitizeUv(m.uv0.subarray(0, vc * 2)) : undefined,
+    tangent: m.tangents && m.tangents.length >= vc * 4 ? packTangents(m.tangents, vc, UNFLIP_V) : undefined,
+    uv0: m.uv0 && m.uv0.length >= vc * 2 ? sanitizeUv(m.uv0.subarray(0, vc * 2), UNFLIP_V) : undefined,
     color: m.colors && m.colors.length >= vc * 4 ? m.colors.slice(0, vc * 4) : undefined,
     lods,
     bounds: finiteBox(bounds),
@@ -267,9 +276,13 @@ export function packDecodedMesh(m: DecodedMesh, o: PackOptions, stats: PackStats
   return pm;
 }
 
-function sanitizeUv(uv: Float32Array): Float32Array {
+/** Non-finite → 0; `unflipV`: v = 1 - v' (see UNFLIP_V). */
+function sanitizeUv(uv: Float32Array, unflipV: boolean): Float32Array {
   const out = new Float32Array(uv.length);
-  for (let i = 0; i < uv.length; i++) out[i] = Number.isFinite(uv[i]) ? uv[i] : 0;
+  for (let i = 0; i < uv.length; i++) {
+    const x = Number.isFinite(uv[i]) ? uv[i] : 0;
+    out[i] = unflipV && i & 1 ? 1 - x : x;
+  }
   return out;
 }
 

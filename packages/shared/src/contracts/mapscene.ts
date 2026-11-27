@@ -58,7 +58,12 @@ export interface MapMesh {
     position: VertexAttribute; // f32x3 (mesh-local, metres)
     normal?: VertexAttribute; // snorm8x4 or f32x3
     tangent?: VertexAttribute; // snorm8x4
-    uv0?: VertexAttribute; // f32x2 or f16x2
+    /**
+     * f32x2 or f16x2. D3D / glTF convention: v = 0 is the first texel row of the texture payload.
+     * Textures are uploaded unflipped (BCn CompressedTextures can't be flipped), so the writer stores
+     * the source's D3D v (DecodedMesh's GL-flipped v' is converted back: v = 1 - v', tangent w negated).
+     */
+    uv0?: VertexAttribute;
     color?: VertexAttribute; // unorm8x4
   };
   index: { view: BufferView; type: 'u16' | 'u32' };
@@ -85,7 +90,7 @@ export interface MapTexture {
   height: number;
   srgb: boolean;
   mips: MapTextureMip[];
-  role?: 'albedo' | 'normal' | 'spec' | 'mask' | 'detail' | 'other';
+  role?: 'albedo' | 'normal' | 'spec' | 'mask' | 'detail' | 'emissive' | 'other';
 }
 
 export interface MapMaterial {
@@ -95,13 +100,26 @@ export interface MapMaterial {
   normal?: number; // texture id (BC5: XY only, reconstruct Z)
   spec?: number;
   mask?: number;
-  /** Base colour multiplier / fallback colour when there's no albedo (linear RGBA 0..1). */
+  /**
+   * Base colour multiplier / fallback colour when there's no albedo (linear RGBA 0..1). Alpha is the
+   * opacity for alphaMode 'blend' (glass: 0.35).
+   */
   color: [number, number, number, number];
   alphaMode: 'opaque' | 'mask' | 'blend';
   alphaCutoff?: number;
   doubleSided?: boolean;
-  /** Free-form hint for shading (e.g. "glass", "foliage", "decal"). */
+  /** Free-form hint for shading (e.g. "glass", "foliage", "decal", "emissive", "light"). */
   hint?: string;
+  /** Emissive map (texture id), shown as emissive × emissiveColor. */
+  emissive?: number;
+  /** Linear RGB emissive multiplier; default [1, 1, 1] with an emissive map, none without. */
+  emissiveColor?: [number, number, number];
+  /** Detail map (texture id); tiling scale unknown. */
+  detail?: number;
+  /** Depth write; default `alphaMode !== 'blend'`. False for decals. */
+  depthWrite?: boolean;
+  /** Polygon offset [factor, units] (three.js polygonOffsetFactor/Units); decals pull towards the camera. */
+  polygonOffset?: [number, number];
 }
 
 export interface MapPlacementGroup {

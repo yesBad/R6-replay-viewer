@@ -1,8 +1,8 @@
 /**
  * Synthetic MapScene input (no game data): a two-storey building with slabs, walls, a two-slot wall,
  * breakable walls in two groups, instanced crates (with a content duplicate under another uid and
- * mirrored copies), 100 pillars, glass, foliage, hills at 300 m / 2 km, a far static prop, plus
- * broken input (missing mesh/material/texture, NaN matrix, degenerate triangles, bad mips, tier-ignoring
+ * mirrored copies), 100 pillars, glass, foliage, a decal, an emissive sign, hills at 300 m / 2 km, a far
+ * static prop, plus broken input (missing mesh/material/texture, NaN matrix, degenerate triangles, bad mips, tier-ignoring
  * texture). Used by the unit tests and `cli mapscene synthetic`. Counts calls for dedupe/cache tests.
  */
 import type { FloorInfo } from '@r6/shared';
@@ -36,6 +36,9 @@ export const MAT = {
   glass: 0x2004n,
   foliage: 0x2005n,
   missing: 0x2006n,
+  decal: 0x2007n,
+  sign: 0x2008n,
+  glassPlain: 0x2009n,
 } as const;
 
 export const TEX = {
@@ -47,7 +50,17 @@ export const TEX = {
   foliageMissing: 0x3006n,
   crateSpec: 0x3008n,
   oddSize: 0x3009n,
+  decalAlbedo: 0x300an,
+  signEmissive: 0x300bn,
+  signDetail: 0x300cn,
 } as const;
+
+/** MaterialDef plus the optional fields unit 11 adds at merge (read defensively by materials.ts). */
+export type SyntheticMaterialDef = MaterialDef & {
+  emissive?: bigint;
+  detail?: bigint;
+  albedoFromEmissive?: boolean;
+};
 
 export const FORGES = {
   map: 'synthetic_map.forge',
@@ -100,7 +113,8 @@ function boxMesh(uid: bigint, o: BoxOpts): DecodedMesh {
         normals[vi * 3 + a] = f.n[a];
         tangents[vi * 4 + a] = f.u[a];
       }
-      tangents[vi * 4 + 3] = 1;
+      // GL-flipped data like decodeMesh: v' runs against f.v, so the bitangent cross(n, t)·w needs w = −1
+      tangents[vi * 4 + 3] = -1;
       uv0[vi * 2] = ((su + 1) / 2) * s;
       uv0[vi * 2 + 1] = ((1 - sv) / 2) * s;
       colors.set([200 + fi * 5, 180, 160, 255], vi * 4);
@@ -293,7 +307,7 @@ export function createSyntheticSource(opts: SyntheticOptions = {}): SyntheticSou
     [MESH.degenerate, degenerateMesh(MESH.degenerate)],
     [MESH.noNormals, boxMesh(MESH.noNormals, { size: [1, 1, 1], normals: false })],
   ]);
-  const materials = new Map<bigint, MaterialDef>([
+  const materials = new Map<bigint, SyntheticMaterialDef>([
     [
       MAT.concrete,
       {
@@ -341,6 +355,33 @@ export function createSyntheticSource(opts: SyntheticOptions = {}): SyntheticSou
         hint: 'foliage',
       },
     ],
+    // decal: → single-sided, no depth write, polygon offset, blended
+    [
+      MAT.decal,
+      {
+        uid: MAT.decal,
+        albedo: TEX.decalAlbedo,
+        color: [1, 1, 1, 1],
+        alphaMode: 'opaque',
+        doubleSided: true,
+        hint: 'decal',
+      },
+    ],
+    // emissive-only sign: the emissive map doubles as albedo; detail map
+    [
+      MAT.sign,
+      {
+        uid: MAT.sign,
+        emissive: TEX.signEmissive,
+        detail: TEX.signDetail,
+        albedoFromEmissive: true,
+        color: [1, 1, 1, 1],
+        alphaMode: 'opaque',
+        hint: 'emissive',
+      },
+    ],
+    // glass without its own opacity → blended at 0.35
+    [MAT.glassPlain, { uid: MAT.glassPlain, color: [0.8, 0.9, 1, 1], alphaMode: 'opaque', hint: 'glass' }],
   ]);
   const textures = new Map<bigint, TextureData>([
     [TEX.concreteAlbedo, texture(TEX.concreteAlbedo, 'bc1', 256, { srgb: true })],
@@ -351,6 +392,9 @@ export function createSyntheticSource(opts: SyntheticOptions = {}): SyntheticSou
     [TEX.crateAlbedo, texture(TEX.crateAlbedo, 'bc7', 2048, { srgb: true, tier: 4 })],
     [TEX.crateSpec, texture(TEX.crateSpec, 'bc3', 128, { breakMip: 2 })],
     [TEX.oddSize, texture(TEX.oddSize, 'bc1', 6)],
+    [TEX.decalAlbedo, texture(TEX.decalAlbedo, 'bc3', 64, { srgb: true })],
+    [TEX.signEmissive, texture(TEX.signEmissive, 'bc1', 64, { srgb: true })],
+    [TEX.signDetail, texture(TEX.signDetail, 'bc4', 64)],
   ]);
 
   const I: PlacementInstance[] = [];
@@ -396,6 +440,10 @@ export function createSyntheticSource(opts: SyntheticOptions = {}): SyntheticSou
     add(MESH.box, trs([-2, 7.65, 5], [2, 0.05, 1.4]), [MAT.glass]);
     // foliage bush (prop, unresolved albedo, dropped spec)
     add(MESH.box, trs([-20, 0, 0.5]), [MAT.foliage], 'prop');
+    // decal on the north wall, emissive sign, plain glass pane (props: stay instanced)
+    add(MESH.box, trs([4, 7.68, 1.8], [1.2, 0.01, 0.8]), [MAT.decal], 'prop');
+    add(MESH.box, trs([-8, 7.6, 2.6], [1.6, 0.05, 0.5]), [MAT.sign], 'prop');
+    add(MESH.box, trs([2, -7.65, 5], [2, 0.05, 1.4]), [MAT.glassPlain], 'prop');
     // unresolved material and missing material slot → shared fallback
     add(MESH.crate, trs([0, -20, 0.4]), [MAT.missing], 'prop');
     add(MESH.crate, trs([2, -20, 0.4]), [], 'prop');

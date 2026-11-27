@@ -4,7 +4,8 @@
  *   1. decode each unique mesh uid once; identical content from different uids shares one MapMesh
  *   2. drop unusable matrices; derive the playable bounds; cull anything > 600 m from them; distant
  *      static/props become `backdrop` and start at the coarsest LOD they can ever be seen with
- *   3. materials + textures (tier cap, sanitised mips), one shared fallback for unresolved materials
+ *   3. materials (hints → render state, see materials.ts) + textures (tier cap, sanitised mips), one
+ *      shared fallback for unresolved materials
  *   4. culling cells (XY grid; coarser for backdrop); group by cell × kind × breakable group × mesh
  *      variant × material set → instanced placement groups
  *   5. static/backdrop singletons (and tiny repeated groups) are merged per cell × material
@@ -29,6 +30,7 @@ import {
   type MapSceneCacheInfo,
   stampForges,
 } from './cache';
+import { materialTextures, toMapMaterial } from './materials';
 import {
   boxCenter,
   boxDistance,
@@ -169,12 +171,6 @@ function compareCellKeys(a: string, b: string): number {
   const [pb, xb, yb] = b.split(':');
   if (pa !== pb) return pa === 'p' ? -1 : 1;
   return Number(ya) - Number(yb) || Number(xa) - Number(xb);
-}
-
-function cleanColor(c: unknown): [number, number, number, number] {
-  return Array.isArray(c) && c.length >= 4 && c.slice(0, 4).every((v) => Number.isFinite(v))
-    ? [c[0], c[1], c[2], c[3]]
-    : [1, 1, 1, 1];
 }
 
 function newReport(worldId: string): MapSceneBuildReport {
@@ -367,10 +363,7 @@ export async function buildSceneData(
 
   const roleOf = new Map<bigint, MapTexture['role']>();
   for (const def of defs.values())
-    for (const role of ['albedo', 'normal', 'spec', 'mask'] as const) {
-      const t = def[role];
-      if (t !== undefined && t !== 0n && !roleOf.has(t)) roleOf.set(t, role);
-    }
+    for (const [role, t] of materialTextures(def)) if (!roleOf.has(t)) roleOf.set(t, role);
   const texUids = [...roleOf.keys()];
   const textures: MapTexture[] = [];
   const texId = new Map<bigint, number>();
@@ -420,22 +413,7 @@ export async function buildSceneData(
   const matId = new Map<bigint, number>();
   for (const [uid, def] of defs) {
     const id = materials.length;
-    const mm: MapMaterial = {
-      id,
-      uid: uid.toString(),
-      color: cleanColor(def.color),
-      alphaMode: ['opaque', 'mask', 'blend'].includes(def.alphaMode) ? def.alphaMode : 'opaque',
-    };
-    for (const role of ['albedo', 'normal', 'spec', 'mask'] as const) {
-      const t = def[role];
-      const tid = t !== undefined ? texId.get(t) : undefined;
-      if (tid !== undefined) mm[role] = tid;
-    }
-    if (def.alphaCutoff !== undefined && Number.isFinite(def.alphaCutoff))
-      mm.alphaCutoff = Math.max(0, Math.min(1, def.alphaCutoff));
-    if (def.doubleSided) mm.doubleSided = true;
-    if (def.hint) mm.hint = def.hint;
-    materials.push(mm);
+    materials.push(toMapMaterial(id, uid, def, (t) => texId.get(t)));
     matId.set(uid, id);
   }
   let fallbackId: number | undefined;
