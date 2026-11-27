@@ -67,6 +67,7 @@ Per-unit reports are in `docs/units/<NN>-<slug>.md`.
 | 18  | library-main      | merged                                                                                                                                               |
 | 19  | asset-service     | merged (test fixes)                                                                                                                                  |
 | 20  | design-system     | merged; coordinator added `InstallInfo.hubVideos` (install listing of `videos/ui/*.webm`)                                                            |
+| 23  | hud               | merged; HUD reserves 104 px (`CONTROL_BAR_PX`) for the control bar                                                                                   |
 
 ## Open integration items
 
