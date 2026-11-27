@@ -1,116 +1,473 @@
 /**
- * Tactical overhead (SCAFFOLD; unit 27 owns): orthographic top-down camera centred on the followed
- * player (or map centre), floor clip via renderer clipping plane at the selected floor's top,
- * dot markers per player. `<Minimap/>` (HUD slot) is exported from ./Minimap.
+ * Tactical overhead & minimap (unit 27).
+ *
+ * Overhead (`C`): orthographic top-down camera following the followed player, the map clipped at the
+ * viewed floor's top with section caps so cut walls read as solid plan walls, everything below the floor
+ * dimmed. Floor = followed player's feet z with hysteresis (auto) or manual (`[` / `]`, `\` = auto),
+ * shown by a floor indicator. Zoom: PgUp/PgDn + wheel (at the cursor once panned). Drag pans (detaches
+ * from the player); double-click, the Recentre button or following another player recentres.
+ *
+ * Markers (both views): operator discs, FOV cones, short trails, death X, defuser, drones/cameras in
+ * team colours, dimmed when on another floor.
+ *
+ * Minimap: `<Minimap/>` (HUD slot) shows a render-target view of the real 3D map centred on the followed
+ * player and rotated with their heading (see ./minimapRender.ts).
  */
-import { type FloorInfo, type FloorKey, floorForZIn, type ViewState } from '@r6/shared';
+import type { AssetManifest, FloorKey, MapSceneManifest, RoundData, ViewState } from '@r6/shared';
 import * as THREE from 'three';
-import { markReady } from '../../test/r6test';
+import { invoke, on } from '../../bridge';
+import { bindHotkey } from '../../input/keymap';
+import { markReady, registerTestHook } from '../../test/r6test';
 import { sampleView } from '../camera';
-import { type CameraModeController, type EngineContext, setReplayPose } from '../engine/context';
+import type { CameraModeController, EngineContext } from '../engine/context';
 import { registerSystem } from '../engine/registry';
-import { usePlayback } from '../playback/store';
+import { playback, usePlayback } from '../playback/store';
+import { SectionCaps } from './caps';
+import {
+  autoFloor,
+  clipZForFloor,
+  dimZForFloor,
+  estimateSurfaces,
+  type FloorSource,
+  resolveFloors,
+  selectFloor,
+  stepFloor,
+} from './floors';
+import { MarkerLayer, type MarkerView } from './markers';
+import { activeMinimapSink, MinimapRenderer, type MinimapSink, minimapHost } from './minimapRender';
+import { OverheadOverlay } from './overlay';
+import {
+  clampHalfHeight,
+  dragToWorld,
+  metresPerPixel,
+  screenToWorld,
+  smoothing,
+  type Vec2,
+  yawOf,
+  zoomAt,
+} from './transforms';
+import { placeTopDown, setClipPlane, setOrthoFrustum } from './view';
 
+export type { MinimapProps } from './Minimap';
 export { Minimap } from './Minimap';
 
+/** Live overhead state (read by HUD / tests; mutated by the controller and input). */
 export const overhead = {
   centre: [0, 0] as [number, number],
   halfHeight: 25,
   floor: undefined as FloorKey | undefined,
+  /** Zoom target (PgUp/PgDn ease towards it). */
+  targetHalfHeight: 25,
+  /** Following the followed player (false once panned). */
+  follow: true,
+  /** Current clip height (replay z), Infinity = none. */
+  clipZ: Number.POSITIVE_INFINITY,
 };
 
-function floorsOf(ctx: EngineContext): FloorInfo[] {
-  return ctx.map?.manifest.floors ?? [];
+const ZOOM_STEP = 1.25;
+
+/** Marker styling per target: the full-screen overhead and the small minimap. */
+interface MarkerStyle {
+  iconPx: number;
+  conePx: number;
+  coneAlpha: number;
+}
+const OVERHEAD_STYLE: MarkerStyle = { iconPx: 30, conePx: 72, coneAlpha: 0.75 };
+const MINIMAP_STYLE: MarkerStyle = { iconPx: 17, conePx: 30, coneAlpha: 0.45 };
+
+type Bounds = MapSceneManifest['bounds'];
+
+/** −1 when the world root is mirrored (WORLD_ROOT_SCALE), else 1. */
+function mirrorSign(ctx: EngineContext): number {
+  return Math.sign(ctx.world.scale.x) || 1;
+}
+
+/** Map bounds when a MapScene is loaded. */
+function boundsOf(ctx: EngineContext): Bounds | null {
+  return ctx.map?.manifest.bounds ?? null;
+}
+
+/** Camera height above the clip (or the map top when unclipped). */
+function eyeHeight(ctx: EngineContext, clipZ: number, fallbackZ: number): { eyeZ: number; far: number } {
+  const b = boundsOf(ctx);
+  const top = Number.isFinite(clipZ) ? clipZ : Math.max(b?.max[2] ?? fallbackZ + 60, fallbackZ + 10);
+  const eyeZ = top + 10;
+  const bottom = Math.min(b?.min[2] ?? fallbackZ - 60, fallbackZ - 20);
+  return { eyeZ, far: Math.max(50, eyeZ - bottom + 20) };
 }
 
 export function register(): void {
   const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 2000);
-  const clip = new THREE.Plane(new THREE.Vector3(0, -1, 0), 0);
-  let markers: THREE.Group | null = null;
-  let dots: THREE.Mesh[] = [];
+  ortho.name = 'tactical-overhead';
+  const clip = new THREE.Plane(new THREE.Vector3(0, -1, 0), 1e6);
+  const miniCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 2000);
+  miniCam.name = 'tactical-minimap';
+  const miniClip = new THREE.Plane(new THREE.Vector3(0, -1, 0), 1e6);
 
+  let markers: MarkerLayer | null = null;
+  let caps: SectionCaps | null = null;
+  let overlay: OverheadOverlay | null = null;
+  const minimap = new MinimapRenderer();
+  /** Floor / zoom hotkeys, bound only while the overhead is the active view. */
+  let unbindKeys: (() => void) | null = null;
+
+  let active = false;
+  let snapNext = true;
+  let lastFollowed = -1;
+  let overheadAuto: FloorKey | undefined;
+  let minimapAuto: FloorKey | undefined;
+  let colorsKey = '';
+  let srcCache: {
+    manifest?: MapSceneManifest;
+    mapKey?: string;
+    round: RoundData | null;
+    src: FloorSource;
+  } | null = null;
+
+  /** Floors (manifest or game-data) + walking surfaces estimated from this round's player tracks. */
+  const floorSource = (ctx: EngineContext): FloorSource => {
+    const manifest = ctx.map?.manifest;
+    const mapKey = ctx.round?.mapKey ?? manifest?.mapKey;
+    const round = ctx.round;
+    const c = srcCache;
+    if (!c || c.manifest !== manifest || c.mapKey !== mapKey || c.round !== round) {
+      const src = resolveFloors(manifest?.floors, mapKey);
+      src.surfaces = round ? estimateSurfaces(src.floors, round.tracks) : undefined;
+      srcCache = { manifest, mapKey, round, src };
+      return src;
+    }
+    return c.src;
+  };
+
+  const followedFeet = (ctx: EngineContext): [number, number, number] | null => {
+    const p = ctx.snapshot?.players[ctx.followed];
+    return p ? [p.pos[0], p.pos[1], p.pos[2]] : null;
+  };
+
+  const markerView = (
+    ctx: EngineContext,
+    src: FloorSource,
+    floor: FloorKey | undefined,
+    clipZ: number,
+    mpp: number,
+    style: MarkerStyle,
+  ): MarkerView => ({
+    floors: src.floors,
+    floor,
+    clipZ,
+    mpp,
+    followed: ctx.followed,
+    ...style,
+    trails: true,
+    fovDeg: ctx.settings.camera.fovDeg,
+  });
+
+  // ── overhead camera mode ──
   const controller: CameraModeController = {
     mode: 'overhead',
     getCamera: () => ortho,
     activate(ctx) {
-      ctx.renderer.localClippingEnabled = false;
+      active = true;
+      snapNext = true;
+      overhead.follow = true;
       ctx.renderer.clippingPlanes = [clip];
-      if (markers) markers.visible = true;
+      overlay?.mount(ctx.canvas.parentElement);
+      overlay?.setVisible(true);
+      ctx.canvas.style.cursor = 'grab';
+      unbindKeys?.();
+      unbindKeys = bindKeys(ctx);
     },
     deactivate(ctx) {
+      active = false;
+      unbindKeys?.();
+      unbindKeys = null;
       ctx.renderer.clippingPlanes = [];
       ctx.clipZ = Number.POSITIVE_INFINITY;
-      if (markers) markers.visible = false;
+      overhead.clipZ = Number.POSITIVE_INFINITY;
+      if (markers) markers.group.visible = false;
+      caps?.hide();
+      overlay?.setVisible(false);
+      ctx.canvas.style.cursor = '';
     },
     update(ctx): ViewState | null {
       const v = sampleView(ctx);
-      if (v) overhead.centre = [v.eye[0], v.eye[1]];
-      const floors = floorsOf(ctx);
-      const sel = usePlayback.getState().floor;
-      const fk = sel === 'auto' ? (v ? floorForZIn(floors, v.eye[2] - 1.5, overhead.floor) : undefined) : sel;
-      overhead.floor = fk;
-      const f = floors.find((x) => x.key === fk);
-      ctx.clipZ = f ? f.zMax : Number.POSITIVE_INFINITY;
-      // replay z → three y (world root rotation −π/2 about X)
-      clip.constant = Number.isFinite(ctx.clipZ) ? ctx.clipZ : 1e6;
-      const aspect = ctx.size.width / ctx.size.height;
-      const h = overhead.halfHeight;
-      ortho.left = -h * aspect;
-      ortho.right = h * aspect;
-      ortho.top = h;
-      ortho.bottom = -h;
-      ortho.updateProjectionMatrix();
-      const [cx, cy] = overhead.centre;
-      // three frame: replay (x, y, z) → (x, z, −y); look straight down, replay +Y up on screen
-      ortho.position.set(cx, 500, -cy);
-      ortho.up.set(0, 0, -1);
-      ortho.lookAt(cx, 0, -cy);
-      ortho.updateMatrixWorld();
+      const feet = followedFeet(ctx);
+      const src = floorSource(ctx);
+      if (ctx.followed !== lastFollowed) {
+        if (lastFollowed !== -1) overhead.follow = true;
+        lastFollowed = ctx.followed;
+      }
+      // centre (glide to the followed player; snap on activate / seek)
+      if (overhead.follow && feet) {
+        const k = snapNext ? 1 : smoothing(ctx.dt, 9);
+        overhead.centre = [
+          overhead.centre[0] + (feet[0] - overhead.centre[0]) * k,
+          overhead.centre[1] + (feet[1] - overhead.centre[1]) * k,
+        ];
+      }
+      overhead.targetHalfHeight = clampHalfHeight(overhead.targetHalfHeight);
+      overhead.halfHeight = snapNext
+        ? overhead.targetHalfHeight
+        : overhead.halfHeight + (overhead.targetHalfHeight - overhead.halfHeight) * smoothing(ctx.dt, 12);
+      // floor: auto from feet z (hysteresis) or the manual selection
+      if (feet) overheadAuto = autoFloor(src, feet[2] + 0.05, overheadAuto);
+      const selection = usePlayback.getState().floor;
+      overhead.floor = selectFloor(src.floors, selection, overheadAuto);
+      const clipZ = clipZForFloor(src.floors, overhead.floor, src.surfaces);
+      overhead.clipZ = clipZ;
+      ctx.clipZ = clipZ;
+      setClipPlane(clip, ctx.world, clipZ);
+      if (ctx.renderer.clippingPlanes[0] !== clip) ctx.renderer.clippingPlanes = [clip];
+      // camera
+      const aspect = ctx.size.width / Math.max(1, ctx.size.height);
+      const { eyeZ, far } = eyeHeight(ctx, clipZ, feet?.[2] ?? 0);
+      setOrthoFrustum(ortho, overhead.halfHeight, aspect, 0.1, far);
+      placeTopDown(ortho, ctx.world, overhead.centre[0], overhead.centre[1], eyeZ, 0);
+      // markers, caps, overlay
+      const mpp = metresPerPixel(overhead.halfHeight, ctx.size.height);
+      markers?.update(ctx, markerView(ctx, src, overhead.floor, clipZ, mpp, OVERHEAD_STYLE));
+      caps?.show(dimZForFloor(src.floors, overhead.floor), boundsOf(ctx));
+      overlay?.update({ floors: src.floors, floor: overhead.floor, selection, follow: overhead.follow });
+      snapNext = false;
       return v;
     },
   };
 
-  const build = (ctx: EngineContext) => {
-    if (markers) ctx.world.remove(markers);
-    markers = new THREE.Group();
-    markers.name = 'tactical-markers';
-    markers.visible = ctx.cameraMode === 'overhead';
-    const geo = new THREE.CircleGeometry(0.45, 20);
-    dots = (ctx.round?.players ?? []).map((p) => {
-      const m = new THREE.Mesh(
-        geo,
-        new THREE.MeshBasicMaterial({ color: ctx.teamColors[p.teamIndex], depthTest: false }),
+  // ── minimap render target ──
+  const renderMinimap = (ctx: EngineContext, sink: MinimapSink, now: number) => {
+    const p = ctx.snapshot?.players[ctx.followed];
+    if (!p || !markers || !caps) return;
+    const src = floorSource(ctx);
+    minimapAuto = autoFloor(src, p.pos[2] + 0.05, minimapAuto);
+    const clipZ = clipZForFloor(src.floors, minimapAuto, src.surfaces);
+    const yaw = yawOf(p.viewQ);
+    const half = Math.max(5, sink.range);
+    const { eyeZ, far } = eyeHeight(ctx, clipZ, p.pos[2]);
+    setOrthoFrustum(miniCam, half, 1, 0.1, far);
+    placeTopDown(miniCam, ctx.world, p.pos[0], p.pos[1], eyeZ, yaw);
+    setClipPlane(miniClip, ctx.world, clipZ);
+    const mpp = (2 * half) / Math.max(1, sink.size);
+    markers.update(ctx, markerView(ctx, src, minimapAuto, clipZ, mpp, MINIMAP_STYLE));
+    caps.show(dimZForFloor(src.floors, minimapAuto), boundsOf(ctx));
+    try {
+      minimap.render(
+        {
+          renderer: ctx.renderer,
+          scene: ctx.scene,
+          camera: miniCam,
+          clipPlanes: Number.isFinite(clipZ) ? [miniClip] : [],
+          overlay: markers.group,
+          sink,
+          info: { yaw, floor: minimapAuto, centre: [p.pos[0], p.pos[1]], sx: mirrorSign(ctx) },
+        },
+        now,
       );
-      m.renderOrder = 10;
-      markers?.add(m);
-      return m;
-    });
-    ctx.world.add(markers);
+    } finally {
+      if (!active) {
+        markers.group.visible = false;
+        caps.hide();
+      }
+    }
+  };
+
+  // ── input: drag pan, wheel zoom, double-click recentre ──
+  const attachInput = (ctx: EngineContext): (() => void) => {
+    const el = ctx.canvas;
+    const isOn = () => ctx.cameraMode === 'overhead';
+    let drag: { id: number; x: number; y: number; moved: boolean } | null = null;
+    const ndcOf = (e: { clientX: number; clientY: number }): Vec2 => {
+      const r = el.getBoundingClientRect();
+      return [
+        ((e.clientX - r.left) / Math.max(1, r.width)) * 2 - 1,
+        1 - ((e.clientY - r.top) / Math.max(1, r.height)) * 2,
+      ];
+    };
+    const endDrag = () => {
+      if (drag && el.hasPointerCapture?.(drag.id)) el.releasePointerCapture(drag.id);
+      drag = null;
+      if (isOn()) el.style.cursor = 'grab';
+    };
+    const down = (e: PointerEvent) => {
+      if (!isOn() || (e.button !== 0 && e.button !== 1 && e.button !== 2)) return;
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+      // keep receiving moves / the release when the cursor leaves the canvas
+      try {
+        el.setPointerCapture?.(e.pointerId);
+      } catch {
+        // pointer already gone
+      }
+      el.style.cursor = 'grabbing';
+    };
+    const move = (e: PointerEvent) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      // released outside the window (no pointerup) or the view changed mid-drag
+      if (!isOn() || (e.buttons & 7) === 0) {
+        endDrag();
+        return;
+      }
+      const dx = e.clientX - drag.x;
+      const dy = e.clientY - drag.y;
+      if (!drag.moved && Math.hypot(dx, dy) < 3) return;
+      drag.moved = true;
+      drag.x = e.clientX;
+      drag.y = e.clientY;
+      const d = dragToWorld(dx, dy, metresPerPixel(overhead.halfHeight, ctx.size.height), mirrorSign(ctx));
+      overhead.follow = false;
+      overhead.centre = [overhead.centre[0] + d[0], overhead.centre[1] + d[1]];
+    };
+    const up = (e: PointerEvent) => {
+      if (drag && e.pointerId === drag.id) endDrag();
+    };
+    const wheel = (e: WheelEvent) => {
+      if (!isOn()) return;
+      const next = clampHalfHeight(overhead.targetHalfHeight * Math.exp(e.deltaY * 0.0015));
+      if (!overhead.follow) {
+        // zoom at the cursor (apply immediately so the anchor stays put)
+        const aspect = ctx.size.width / Math.max(1, ctx.size.height);
+        const anchor = screenToWorld(ndcOf(e), overhead.centre, overhead.halfHeight, aspect, mirrorSign(ctx));
+        overhead.centre = zoomAt(overhead.centre, overhead.halfHeight, next, anchor);
+        overhead.halfHeight = next;
+      }
+      overhead.targetHalfHeight = next;
+    };
+    const dbl = () => {
+      if (isOn()) overhead.follow = true;
+    };
+    el.addEventListener('pointerdown', down);
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', up);
+    el.addEventListener('pointercancel', up);
+    el.addEventListener('lostpointercapture', up);
+    el.addEventListener('wheel', wheel, { passive: true });
+    el.addEventListener('dblclick', dbl);
+    return () => {
+      el.removeEventListener('pointerdown', down);
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', up);
+      el.removeEventListener('pointercancel', up);
+      el.removeEventListener('lostpointercapture', up);
+      el.removeEventListener('wheel', wheel);
+      el.removeEventListener('dblclick', dbl);
+      drag = null;
+    };
+  };
+
+  // ── hotkeys (overhead only, so `[` `]` `\` PgUp/PgDn stay free for other views) ──
+  const bindKeys = (ctx: EngineContext): (() => void) => {
+    const stepTo = (dir: 1 | -1) => {
+      const next = stepFloor(floorSource(ctx).floors, overhead.floor, dir);
+      if (next) playback.setFloor(next);
+    };
+    const zoomBy = (k: number) => {
+      overhead.targetHalfHeight = clampHalfHeight(overhead.targetHalfHeight * k);
+    };
+    const keys = [
+      bindHotkey('floor.up', () => stepTo(1)),
+      bindHotkey('floor.down', () => stepTo(-1)),
+      bindHotkey('floor.auto', () => playback.setFloor('auto')),
+      bindHotkey('zoom.in', () => zoomBy(1 / ZOOM_STEP), { repeat: true }),
+      bindHotkey('zoom.out', () => zoomBy(ZOOM_STEP), { repeat: true }),
+    ];
+    return () => {
+      for (const k of keys) k();
+    };
   };
 
   registerSystem({
     id: 'tactical',
     order: 60,
     init(ctx) {
-      const offCam = ctx.cameraModes.register(controller);
-      const offRound = ctx.on('round', () => build(ctx));
-      build(ctx);
+      markers = new MarkerLayer();
+      caps = new SectionCaps();
+      overlay = new OverheadOverlay({
+        onFloor: (sel) => playback.setFloor(sel),
+        onRecentre: () => {
+          overhead.follow = true;
+        },
+      });
+      ctx.world.add(caps.group, markers.group);
+      const rebuild = () => {
+        colorsKey = ctx.teamColors.join(',');
+        markers?.build(ctx.round, ctx.teamColors);
+        overheadAuto = undefined;
+        minimapAuto = undefined;
+        lastFollowed = -1;
+        snapNext = true;
+      };
+      rebuild();
+      // operator icons: the manifest may only appear once the UI extraction job finishes
+      let alive = true;
+      let uiKey = '';
+      const loadManifest = () => {
+        invoke('assets:getManifest')
+          .then((m: AssetManifest | null) => {
+            if (alive) markers?.setManifest(m);
+          })
+          .catch(() => undefined);
+      };
+      loadManifest();
+      const offs = [
+        on('assets:status', (s) => {
+          const key = `${s.ui.state}:${s.ui.updatedAt ?? ''}`;
+          if (s.ui.state === 'done' && key !== uiKey) loadManifest();
+          uiKey = key;
+        }),
+        ctx.on('round', rebuild),
+        ctx.on('seek', () => {
+          snapNext = true;
+        }),
+        attachInput(ctx),
+        registerTestHook('tactical', () => ({
+          active,
+          floor: overhead.floor,
+          selection: usePlayback.getState().floor,
+          clipZ: Number.isFinite(overhead.clipZ) ? overhead.clipZ : null,
+          halfHeight: overhead.halfHeight,
+          centre: overhead.centre,
+          follow: overhead.follow,
+          capTwins: caps?.twinCount ?? 0,
+          minimapFrames: minimap.frames,
+          markers: markers?.debug,
+        })),
+      ];
+      // register the camera mode last: the engine activates it right away when it is the current mode
+      offs.push(ctx.cameraModes.register(controller));
+      minimapHost.set(true);
       markReady('tactical');
       return () => {
-        offCam();
-        offRound();
-        if (markers) ctx.world.remove(markers);
+        alive = false;
+        for (const o of offs) o();
+        if (active) controller.deactivate?.(ctx);
+        minimapHost.set(false);
+        minimap.dispose();
+        overlay?.unmount();
+        if (markers) {
+          ctx.world.remove(markers.group);
+          markers.dispose();
+        }
+        if (caps) {
+          ctx.world.remove(caps.group);
+          caps.dispose();
+        }
+        markers = null;
+        caps = null;
+        overlay = null;
+        srcCache = null;
         markReady('tactical', false);
       };
     },
     update(ctx) {
-      if (!markers?.visible || !ctx.snapshot) return;
-      for (const p of ctx.snapshot.players) {
-        const d = dots[p.index];
-        if (!d) continue;
-        d.visible = p.present && p.alive;
-        setReplayPose(d, [p.pos[0], p.pos[1], Math.min(p.pos[2] + 2, ctx.clipZ - 0.05)]);
+      if (!markers || !caps) return;
+      const ck = ctx.teamColors.join(',');
+      if (ck !== colorsKey) {
+        colorsKey = ck;
+        markers.setColors(ctx.teamColors);
       }
+      // the map loads / streams in after init: incremental rescan every SCAN_EVERY frames
+      caps.sync(ctx.map?.root ?? null, ctx.world);
+      const sink = activeMinimapSink();
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (sink && ctx.snapshot && minimap.due(now)) renderMinimap(ctx, sink, now);
     },
   });
 }

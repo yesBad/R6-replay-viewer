@@ -1,0 +1,276 @@
+/**
+ * Minimap render path: the tactical system renders the real 3D map (floor-clipped at the followed
+ * player's floor, section caps) top-down with an orthographic camera centred on the followed player and
+ * rotated so their heading points up, ~30 Hz:
+ *   1. scene (markers hidden) → linear HDR render target (MSAA)
+ *   2. full-screen pass applying the main view's tone mapping (three's own GLSL chunk, picked from
+ *      `renderer.toneMapping`) → sRGB render target
+ *   3. markers on top, untone-mapped like in the overhead view
+ * The sRGB pixels are read back asynchronously (PBO + fence, no stall) into the `<Minimap/>` canvas.
+ *
+ * `<Minimap/>` registers a sink (`attachMinimapSink`); `minimapHost` tells it whether an engine is
+ * rendering (else it falls back to a 2D dot map).
+ */
+import type { FloorKey } from '@r6/shared';
+import * as THREE from 'three';
+import type { Vec2 } from './transforms';
+
+export interface MinimapFrameInfo {
+  /** Heading pointing up (radians, replay yaw). */
+  yaw: number;
+  floor?: FloorKey;
+  centre: Vec2;
+  /** −1 when the world root is mirrored (WORLD_ROOT_SCALE), else 1. */
+  sx: number;
+  frames: number;
+}
+
+export interface MinimapSink {
+  canvas: HTMLCanvasElement;
+  /** CSS px (square). */
+  size: number;
+  /** Metres from centre to edge. */
+  range: number;
+  onFrame?(info: MinimapFrameInfo): void;
+}
+
+// ── host registry (module-level; shared by the engine system and the React component) ──
+
+const sinks = new Set<MinimapSink>();
+const hostListeners = new Set<() => void>();
+let hostActive = false;
+
+export function attachMinimapSink(sink: MinimapSink): () => void {
+  sinks.add(sink);
+  return () => {
+    sinks.delete(sink);
+  };
+}
+
+/** The sink to render into this frame (last attached, still in the DOM). */
+export function activeMinimapSink(): MinimapSink | undefined {
+  let found: MinimapSink | undefined;
+  for (const s of sinks) if (s.canvas.isConnected) found = s;
+  return found;
+}
+
+export const minimapHost = {
+  get active(): boolean {
+    return hostActive;
+  },
+  set(active: boolean): void {
+    if (hostActive === active) return;
+    hostActive = active;
+    for (const l of hostListeners) l();
+  },
+  subscribe(cb: () => void): () => void {
+    hostListeners.add(cb);
+    return () => hostListeners.delete(cb);
+  },
+};
+
+// ── tone mapping pass ──
+
+/** GLSL function in three's `tonemapping_pars_fragment` chunk for a renderer tone mapping mode. */
+export function toneMappingFunction(mode: THREE.ToneMapping): string | null {
+  switch (mode) {
+    case THREE.LinearToneMapping:
+      return 'LinearToneMapping';
+    case THREE.ReinhardToneMapping:
+      return 'ReinhardToneMapping';
+    case THREE.CineonToneMapping:
+      return 'CineonToneMapping';
+    case THREE.ACESFilmicToneMapping:
+      return 'ACESFilmicToneMapping';
+    case THREE.AgXToneMapping:
+      return 'AgXToneMapping';
+    case THREE.NeutralToneMapping:
+      return 'NeutralToneMapping';
+    default:
+      return null;
+  }
+}
+
+function toneMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    name: 'tactical-minimap-tone',
+    uniforms: { tHDR: { value: null }, toneMappingExposure: { value: 1 } },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = vec4(position.xy, 0.0, 1.0);
+      }`,
+    fragmentShader: /* glsl */ `
+      uniform sampler2D tHDR;
+      varying vec2 vUv;
+      ${THREE.ShaderChunk.tonemapping_pars_fragment}
+      void main() {
+        vec3 c = texture2D(tHDR, vUv).rgb;
+        #ifdef TONE_FN
+        c = TONE_FN(c);
+        #endif
+        gl_FragColor = vec4(c, 1.0);
+      }`,
+    depthTest: false,
+    depthWrite: false,
+    toneMapped: false,
+  });
+}
+
+// ── renderer ──
+
+export interface MinimapRenderRequest {
+  renderer: THREE.WebGLRenderer;
+  scene: THREE.Scene;
+  camera: THREE.OrthographicCamera;
+  clipPlanes: THREE.Plane[];
+  /** Drawn after tone mapping (markers); hidden during the scene pass. */
+  overlay: THREE.Object3D | null;
+  sink: MinimapSink;
+  info: Omit<MinimapFrameInfo, 'frames'>;
+}
+
+export class MinimapRenderer {
+  private hdr: THREE.WebGLRenderTarget | null = null;
+  private out: THREE.WebGLRenderTarget | null = null;
+  private pixels = new Uint8Array(0);
+  private image: ImageData | null = null;
+  private quad: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial> | null = null;
+  private quadScene = new THREE.Scene();
+  private quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  private toneFn: string | null | undefined;
+  private busy = false;
+  private last = Number.NEGATIVE_INFINITY;
+  private gen = 0;
+  frames = 0;
+  /** Minimum wall ms between renders. */
+  interval = 33;
+
+  /** True when a new minimap frame should be rendered now. */
+  due(now: number): boolean {
+    return !this.busy && now - this.last >= this.interval;
+  }
+
+  private ensure(renderer: THREE.WebGLRenderer, w: number) {
+    if (!this.hdr || !this.out || this.out.width !== w) {
+      this.hdr?.dispose();
+      this.out?.dispose();
+      this.gen++;
+      const float = renderer.extensions.has('EXT_color_buffer_float');
+      this.hdr = new THREE.WebGLRenderTarget(w, w, {
+        samples: 4,
+        type: float ? THREE.HalfFloatType : THREE.UnsignedByteType,
+        depthBuffer: true,
+      });
+      this.out = new THREE.WebGLRenderTarget(w, w, {
+        samples: 4,
+        colorSpace: THREE.SRGBColorSpace,
+        depthBuffer: false,
+      });
+      this.pixels = new Uint8Array(w * w * 4);
+      this.image = null;
+    }
+    if (!this.quad) {
+      this.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), toneMaterial());
+      this.quad.frustumCulled = false;
+      this.quadScene.add(this.quad);
+    }
+    const fn = toneMappingFunction(renderer.toneMapping);
+    const mat = this.quad.material;
+    if (fn !== this.toneFn) {
+      this.toneFn = fn;
+      mat.defines = fn ? { TONE_FN: fn } : {};
+      mat.needsUpdate = true;
+    }
+    mat.uniforms.tHDR.value = this.hdr.texture;
+    mat.uniforms.toneMappingExposure.value = renderer.toneMappingExposure;
+    return { hdr: this.hdr, out: this.out };
+  }
+
+  /** Render one frame and schedule the read-back into the sink canvas. */
+  render(req: MinimapRenderRequest, now: number): void {
+    const { renderer, sink, overlay } = req;
+    this.last = now;
+    const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
+    const w = Math.max(16, Math.round(sink.size * dpr));
+    const { hdr, out } = this.ensure(renderer, w);
+    const prevTarget = renderer.getRenderTarget();
+    const prevClip = renderer.clippingPlanes;
+    const prevAutoClear = renderer.autoClear;
+    const overlayWas = overlay?.visible ?? false;
+    try {
+      // 1. map → HDR
+      if (overlay) overlay.visible = false;
+      renderer.autoClear = true;
+      renderer.clippingPlanes = req.clipPlanes;
+      renderer.setRenderTarget(hdr);
+      renderer.render(req.scene, req.camera);
+      // 2. tone map → sRGB
+      renderer.clippingPlanes = [];
+      renderer.setRenderTarget(out);
+      renderer.render(this.quadScene, this.quadCam);
+      // 3. markers on top
+      if (overlay && overlayWas) {
+        overlay.visible = true;
+        renderer.autoClear = false;
+        renderer.render(overlay, req.camera);
+      }
+    } finally {
+      if (overlay) overlay.visible = overlayWas;
+      renderer.autoClear = prevAutoClear;
+      renderer.setRenderTarget(prevTarget);
+      renderer.clippingPlanes = prevClip;
+    }
+    const gen = this.gen;
+    this.busy = true;
+    const done = () => {
+      this.busy = false;
+    };
+    const blit = () => {
+      if (gen !== this.gen) return;
+      this.blit(sink, w);
+      this.frames++;
+      sink.onFrame?.({ ...req.info, frames: this.frames });
+    };
+    renderer
+      .readRenderTargetPixelsAsync(out, 0, 0, w, w, this.pixels)
+      .then(blit, () => {
+        if (gen !== this.gen) return;
+        renderer.readRenderTargetPixels(out, 0, 0, w, w, this.pixels);
+        blit();
+      })
+      .finally(done);
+  }
+
+  private blit(sink: MinimapSink, w: number): void {
+    const c = sink.canvas;
+    if (!c.isConnected) return;
+    if (c.width !== w || c.height !== w) {
+      c.width = w;
+      c.height = w;
+    }
+    const g = c.getContext('2d');
+    if (!g) return;
+    if (!this.image || this.image.width !== w) this.image = g.createImageData(w, w);
+    this.image.data.set(this.pixels);
+    // rows come bottom-up; the canvas is flipped with CSS (scaleY(-1))
+    g.putImageData(this.image, 0, 0);
+  }
+
+  dispose(): void {
+    this.gen++;
+    this.hdr?.dispose();
+    this.out?.dispose();
+    this.hdr = null;
+    this.out = null;
+    if (this.quad) {
+      this.quad.geometry.dispose();
+      this.quad.material.dispose();
+      this.quadScene.remove(this.quad);
+      this.quad = null;
+    }
+    this.toneFn = undefined;
+    this.busy = false;
+  }
+}
