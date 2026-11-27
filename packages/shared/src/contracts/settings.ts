@@ -38,6 +38,8 @@ export interface Settings {
     scale: number;
     reducedMotion: boolean;
     showIntroVideo: boolean;
+    /** Set by the first-run flow when the user finishes (or skips) setup. Undefined = never ran. */
+    firstRunCompleted?: boolean;
   };
   hud: { elements: Record<HudElementKey, boolean> };
   playback: {
