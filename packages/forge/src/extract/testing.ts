@@ -60,7 +60,7 @@ export function createFakeForge(spec: FakeForgeSpec): Forge {
     assetPage: Uint32Array.from(assetPage),
     entryUid: BigUint64Array.from(rows.map((r) => r.uid)),
     entryAsset: Uint32Array.from(rows.map((r) => r.asset)),
-    entrySub: Uint16Array.from(rows.map((r) => r.sub)),
+    entrySub: Uint32Array.from(rows.map((r) => r.sub)),
     entrySize: Uint32Array.from(rows.map((r) => r.size)),
   });
   const readAsset = (a: number) => {
