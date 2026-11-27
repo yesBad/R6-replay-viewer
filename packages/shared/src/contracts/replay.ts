@@ -241,6 +241,8 @@ export interface PlayerTrack {
   viewing?: { start: number; end?: number; entityId: U64; viewType?: number }[];
   /** Possession 0x1000 look angles (radians) while viewing a device. */
   lookAngles?: { t: Float32Array; yaw: Float32Array; pitch: Float32Array };
+  /** Possession 0x800: the teammate this (dead) player is spectating, sparse segments. */
+  spectating?: { start: number; end?: number; playerIndex?: number; playerId: U64 }[];
 }
 
 export type DeviceKind = 'drone' | 'blackEye' | 'camera' | 'gadget' | 'projectile' | 'unknown';
