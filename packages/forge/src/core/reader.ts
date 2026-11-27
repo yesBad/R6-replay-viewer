@@ -87,7 +87,9 @@ export class ForgeReader {
   read(uid: bigint, loc = this.locate(uid)): Resource | undefined {
     if (!loc) return undefined;
     const a = this.readAsset(loc.asset);
-    const sub = a.subs[loc.sub] ?? a.subs.find((s) => s.uid === uid);
+    // The index sub number is a hint: verify the uid (v1 indexes wrapped sub numbers at 65,536).
+    const hinted = a.subs[loc.sub];
+    const sub = hinted && hinted.uid === uid ? hinted : a.subs.find((s) => s.uid === uid);
     if (!sub) return undefined;
     return { ...sub, location: loc, assetData: a.data, siblings: a.subs };
   }

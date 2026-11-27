@@ -3,12 +3,15 @@
 This brief applies to every unit's prompt, alongside it. Read it fully before starting.
 
 ## Goal
+
 We are building a desktop app that plays back **Rainbow Six Siege X match replays** (`<game>/MatchReplay/Match-*/*-Rxx.rec`) and looks and feels like the in-game Match Replay. It reuses the game's **installed assets**, extracted locally at runtime. The user has made three things **mandatory**:
+
 - **working game sound**
 - a **first-person camera**
 - the **real 3D map**
 
 ## Repo and toolchain
+
 - Bun workspaces monorepo (hoisted linker): `packages/{shared,rec-parser,forge,game-data}` and `apps/desktop`.
 - TypeScript strict ESM. TypeScript 7 native `tsc` runs via `bun run typecheck`.
 - Biome is the linter (`bun run lint`). Vitest runs as projects (`bun run test`). E2E uses Playwright with Electron.
@@ -17,12 +20,14 @@ We are building a desktop app that plays back **Rainbow Six Siege X match replay
 - The research docs (ground truth, with byte layouts and validation numbers) are `docs/research/{rec-format,forge-format,map3d,characters,sound,ux-style}.md`. Corpus: `docs/research/test-corpus.json`.
 
 ## Setup (in your worktree root)
+
 ```
 bun install --frozen-lockfile      # ~30 s, hardlinks from D:/.bun-cache
 node scripts/guard.mjs             # must pass (packages resolve inside your worktree)
 ```
 
 ## Gates (all must pass before you commit)
+
 ```
 bun run typecheck && bun run lint && R6_WORKER=1 bun run test
 bun run check-owned <NN>           # your unit number, e.g. 07
@@ -30,17 +35,19 @@ bun run check-owned <NN>           # your unit number, e.g. 07
 Real-data tests are opt-in with `R6_REAL=1`. Run them **for your own package only**.
 
 ## Environment (already the defaults in `packages/shared/src/node/testEnv.ts`)
-| Env | Value |
-|---|---|
-| `R6_GAME_DIR` | `C:\Program Files (x86)\Steam\steamapps\common\Tom Clancy's Rainbow Six Siege` |
-| `R6_REPLAY_DIR` | `<game>\MatchReplay` |
-| `R6_OODLE_DLL` | `D:\SteamLibrary\steamapps\common\Battlefield 2042\oo2core_8_win64.dll` |
+
+| Env               | Value                                                                                                                                                                   |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `R6_GAME_DIR`     | `C:\Program Files (x86)\Steam\steamapps\common\Tom Clancy's Rainbow Six Siege`                                                                                          |
+| `R6_REPLAY_DIR`   | `<game>\MatchReplay`                                                                                                                                                    |
+| `R6_OODLE_DLL`    | `D:\SteamLibrary\steamapps\common\Battlefield 2042\oo2core_8_win64.dll`                                                                                                 |
 | `R6_FIXTURES_DIR` | `D:\Git\R6ReplayViewer\.fixtures`. Contains `forge-index.bin` (all 314 forges indexed), `mock-mapscene/`, and `clouds/<map>.json` (pawn position clouds per corpus map) |
-| `R6_FORGE_INDEX` | `D:\Git\R6ReplayViewer\.fixtures\forge-index.bin` |
+| `R6_FORGE_INDEX`  | `D:\Git\R6ReplayViewer\.fixtures\forge-index.bin`                                                                                                                       |
 
 Use `testEnv()`, `corpus()`, `corpusRounds()`, `primaryRound()` and `scratchDir(name)` from `@r6/shared/node`. Write outputs to `%TEMP%\r6-e2e\<NN>`, never to the repo or the game folder.
 
 ## Rules
+
 1. **Ownership.** Edit only your unit's owned paths (`ownership.json`), plus `docs/units/<NN>-<slug>.md` and `apps/desktop/e2e/<NN>-<slug>.spec.ts`.
    - Frozen files are coordinator-only: package.json files, bun.lock, all configs, `scripts/*`, `e2e/helpers.ts`, `engine/{context,registry,systems}.ts`, `App.tsx`, `main.tsx`.
    - `bun run check-owned <NN>` enforces this.
@@ -61,6 +68,7 @@ Use `testEnv()`, `corpus()`, `corpusRounds()`, `primaryRound()` and `scratchDir(
 6. **Style.** Colocated `*.test.ts`. Public APIs use `@r6/shared` contract types. Keep the existing exported names and signatures of your stubs; they are what other units call.
 
 ## Mocks available (from `@r6/shared`)
+
 - `createMockRound(seed)`: 10 players; kills, DBNO, plant/defuse, shots, reloads, view, stance and lean; 2 drones, a camera, a frag.
 - `createMockMapScene()`: a textured two-floor building in the mock round's frame.
 - `createMockCharacter()`, `MOCK_SKELETON`, `BONE_HASH`.
@@ -70,6 +78,7 @@ Use `testEnv()`, `corpus()`, `corpusRounds()`, `primaryRound()` and `scratchDir(
 The desktop app runs fully on mocks with `R6_MOCK=1`.
 
 ## E2E recipe (by unit group)
+
 - **Replay units 01–06.** Run `bun run --cwd packages/rec-parser cli dump --decoder <yours> "<.rec>"` on corpus rounds (unit 05: `cli match <folder>`; units 03 and 06: `cli plot-tracks` → PNG, which you then Read). Check the plausibility thresholds from your research doc:
   - kills ≈ scoreboard
   - 10 players attributed
@@ -88,7 +97,9 @@ The desktop app runs fully on mocks with `R6_MOCK=1`.
 - **Unit 30.** Run `bun run dist:dir`, then `release\win-unpacked\<exe> --r6-selftest=%TEMP%\r6-e2e\30\shot.png`, and Read the result.
 
 ## Report
+
 Write `docs/units/<NN>-<slug>.md` covering:
+
 - what you built
 - key findings and numbers
 - e2e evidence (paths to screenshots/PNGs in `%TEMP%`)

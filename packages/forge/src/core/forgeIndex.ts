@@ -1,7 +1,7 @@
 /**
  * Persistent index of every resource in every forge: uid → (forge, asset page, sub-file index, size).
  * Stored as sorted typed arrays (binary search), keyed per forge by size + mtime so rebuilds only
- * re-walk changed forges. File format "R6FI" v1 (little-endian, 8-byte aligned sections).
+ * re-walk changed forges. File format "R6FI" v2 (v1 had 16-bit sub numbers; still readable) (little-endian, 8-byte aligned sections).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,7 +9,7 @@ import { PAGE } from './container';
 import type { Oodle } from './oodle';
 import { type ForgeFileInfo, readForgeInfo, walkForge } from './walker';
 
-export const INDEX_VERSION = 1;
+export const INDEX_VERSION = 2;
 
 export interface ForgeLocation {
   entry: number;
@@ -31,7 +31,8 @@ export interface ForgeIndexData {
   assetPage: Uint32Array;
   entryUid: BigUint64Array;
   entryAsset: Uint32Array;
-  entrySub: Uint16Array;
+  /** Sub-file index within the asset (32-bit: some assets hold >65,535 sub-files). */
+  entrySub: Uint32Array;
   entrySize: Uint32Array;
 }
 
@@ -205,7 +206,7 @@ export function buildIndex(gameDir: string, opts: BuildIndexOptions = {}): Forge
   const assetPage = new Uint32Array(nAssets);
   const uid = new BigUint64Array(nEntries);
   const asset = new Uint32Array(nEntries);
-  const sub = new Uint16Array(nEntries);
+  const sub = new Uint32Array(nEntries);
   const size = new Uint32Array(nEntries);
   let ao = 0;
   let eo = 0;
@@ -241,7 +242,7 @@ export function buildIndex(gameDir: string, opts: BuildIndexOptions = {}): Forge
     assetPage,
     entryUid: new BigUint64Array(nEntries),
     entryAsset: new Uint32Array(nEntries),
-    entrySub: new Uint16Array(nEntries),
+    entrySub: new Uint32Array(nEntries),
     entrySize: new Uint32Array(nEntries),
   };
   for (let i = 0; i < nEntries; i++) {
@@ -278,7 +279,7 @@ export function serializeIndex(idx: ForgeIndex): Uint8Array {
     new Uint8Array(d.entryAsset.buffer, d.entryAsset.byteOffset, nE * 4),
     new Uint8Array(d.entrySize.buffer, d.entrySize.byteOffset, nE * 4),
     new Uint8Array(d.assetForge.buffer, d.assetForge.byteOffset, nA * 2),
-    new Uint8Array(d.entrySub.buffer, d.entrySub.byteOffset, nE * 2),
+    new Uint8Array(d.entrySub.buffer, d.entrySub.byteOffset, nE * 4),
   ];
   let total = align8(24 + meta.length);
   for (const s of sections) total += align8(s.length);
@@ -304,7 +305,7 @@ export function deserializeIndex(buf: Uint8Array, gameDirOverride?: string): For
   const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
   if (dv.getUint32(0, true) !== MAGIC) throw new Error('not a forge index');
   const ver = dv.getUint32(4, true);
-  if (ver !== INDEX_VERSION) throw new Error(`forge index version ${ver} != ${INDEX_VERSION}`);
+  if (ver !== INDEX_VERSION && ver !== 1) throw new Error(`forge index version ${ver} != ${INDEX_VERSION}`);
   const nA = dv.getUint32(8, true);
   const nE = dv.getUint32(12, true);
   const metaLen = dv.getUint32(16, true);
@@ -329,7 +330,8 @@ export function deserializeIndex(buf: Uint8Array, gameDirOverride?: string): For
   const entryAsset = take(Uint32Array, nE, 4);
   const entrySize = take(Uint32Array, nE, 4);
   const assetForge = take(Uint16Array, nA, 2);
-  const entrySub = take(Uint16Array, nE, 2);
+  // v1 stored 16-bit sub numbers (wrapped for huge assets; the reader verifies uids).
+  const entrySub = ver === 1 ? Uint32Array.from(take(Uint16Array, nE, 2)) : take(Uint32Array, nE, 4);
   return new ForgeIndex({
     gameDir,
     builtAt: meta.builtAt,
