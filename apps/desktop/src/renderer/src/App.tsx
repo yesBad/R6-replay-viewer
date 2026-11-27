@@ -1,0 +1,55 @@
+/** App root (coordinator-owned): launch options → initial screen; screen switch; theme hooks. */
+import { useEffect, useRef } from 'react';
+import { useAssetManifest, useLaunchOptions, useTeamColors } from './data';
+import { FirstRunScreen } from './features/firstRun';
+import { LibraryScreen } from './features/library';
+import { PlayerScreen } from './features/player';
+import { SettingsScreen } from './features/settings';
+import { SoundLabScreen } from './features/soundlab';
+import { navigate, useScreen } from './screens';
+import { AppShell } from './shell/AppShell';
+import { markReady } from './test/r6test';
+import { applyTeamColors, loadGameFonts } from './theme';
+
+export function App() {
+  const { data: launch } = useLaunchOptions();
+  const { screen, params } = useScreen();
+  const colors = useTeamColors();
+  const { data: manifest } = useAssetManifest();
+  const started = useRef(false);
+
+  useEffect(() => {
+    if (!launch || started.current) return;
+    started.current = true;
+    if (launch.round) navigate('player', { round: launch.round });
+    else if (launch.screen) navigate(launch.screen);
+    markReady('app');
+  }, [launch]);
+
+  useEffect(() => applyTeamColors(colors), [colors]);
+  useEffect(() => {
+    void loadGameFonts(manifest);
+  }, [manifest]);
+
+  if (!launch) return <div className="h-full bg-bg" />;
+  if (screen === 'player' && params.round) {
+    return (
+      <AppShell bare>
+        <PlayerScreen round={params.round} />
+      </AppShell>
+    );
+  }
+  return (
+    <AppShell>
+      {screen === 'settings' ? (
+        <SettingsScreen />
+      ) : screen === 'firstRun' ? (
+        <FirstRunScreen />
+      ) : screen === 'soundlab' ? (
+        <SoundLabScreen />
+      ) : (
+        <LibraryScreen matchId={params.matchId} />
+      )}
+    </AppShell>
+  );
+}

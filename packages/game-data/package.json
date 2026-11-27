@@ -1,0 +1,13 @@
+{
+  "name": "@r6/game-data",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@r6/shared": "workspace:*",
+    "@zerobertoo/r6operators": "^2.0.0"
+  }
+}

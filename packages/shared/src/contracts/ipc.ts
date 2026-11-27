@@ -1,0 +1,121 @@
+/**
+ * Typed IPC contract between Electron main and the renderer. The preload bridge is generic
+ * (`window.r6.invoke(channel, ...args)` / `window.r6.on(event, cb)`), gated by IPC_CHANNEL_PATTERN,
+ * so adding channels never requires preload edits. Main registers handlers per domain typed as
+ * `IpcHandlers<'library'>` etc. Units may add channels via declaration merging on these interfaces.
+ */
+
+import type {
+  AssetManifest,
+  AssetStatus,
+  CharacterRef,
+  ExtractionProgress,
+  JobRequest,
+  MapSceneRef,
+  OodleCandidate,
+} from './assets';
+import type { CameraMode } from './camera';
+import type { DeepPartial, MatchId, RoundRef, U64 } from './common';
+import type { MatchDetail, MatchSummary } from './library';
+import type { RoundData } from './replay';
+import type { Settings } from './settings';
+import type { SoundCatalogPage, SoundCatalogQuery, SoundMap, SoundTagPatch } from './sound';
+
+export type ScreenId = 'library' | 'player' | 'settings' | 'firstRun' | 'soundlab';
+
+export interface LaunchOptions {
+  screen?: ScreenId;
+  /** Round to open on launch (R6_ROUND=mock:<seed> → {mock:seed}; R6_OPEN_REPLAY=<file> → {file}). */
+  round?: RoundRef | { mock: number };
+  view?: CameraMode;
+  seek?: number;
+  paused?: boolean;
+  e2e: boolean;
+  mock: boolean;
+}
+
+export interface AppInfo {
+  version: string;
+  electron: string;
+  chrome: string;
+  node: string;
+  platform: string;
+  userData: string;
+  isPackaged: boolean;
+}
+
+export interface InstallInfo {
+  gameDir?: string;
+  replayDir?: string;
+  source?: 'settings' | 'steam' | 'ubisoft' | 'env' | 'default';
+  exists: boolean;
+  /** DefaultFOV from GameSettings.ini when found. */
+  defaultFov?: number;
+  gameSettingsPath?: string;
+}
+
+export interface OpenDialogOptions {
+  title?: string;
+  directory?: boolean;
+  filters?: { name: string; extensions: string[] }[];
+  defaultPath?: string;
+}
+
+export interface IpcInvokeMap {
+  'app:getLaunchOptions': { args: []; result: LaunchOptions };
+  'app:getInfo': { args: []; result: AppInfo };
+  'app:showOpenDialog': { args: [OpenDialogOptions]; result: string[] | null };
+  'app:openExternal': { args: [string]; result: void };
+  'app:openPath': { args: [string]; result: void };
+  'install:detect': { args: []; result: InstallInfo };
+  'library:list': { args: []; result: MatchSummary[] };
+  'library:getMatch': { args: [MatchId]; result: MatchDetail | null };
+  'library:getRound': { args: [RoundRef | { mock: number }]; result: RoundData };
+  'library:rescan': { args: []; result: void };
+  'library:addReplayDir': { args: [string]; result: void };
+  'library:archiveMatch': { args: [MatchId]; result: void };
+  'settings:get': { args: []; result: Settings };
+  'settings:update': { args: [DeepPartial<Settings>]; result: Settings };
+  'assets:getStatus': { args: []; result: AssetStatus };
+  'assets:getManifest': { args: []; result: AssetManifest | null };
+  'assets:findOodle': { args: []; result: OodleCandidate[] };
+  'assets:setOodlePath': { args: [string | null]; result: AssetStatus };
+  'assets:startJob': { args: [JobRequest]; result: { jobId: string } };
+  'assets:cancelJob': { args: [string]; result: void };
+  /** Resolves when the MapScene for worldId is available (building it if needed); null if impossible. */
+  'assets:ensureMapScene': { args: [U64]; result: MapSceneRef | null };
+  /** Resolves when character assets for the given heroName uids are available. */
+  'assets:ensureCharacters': { args: [U64[]]; result: Record<U64, CharacterRef | null> };
+  'assets:getSoundMap': { args: []; result: SoundMap | null };
+  'assets:clearCache': { args: ['ui' | 'mapscene' | 'characters' | 'sound' | 'all']; result: void };
+  'sound:catalog': { args: [SoundCatalogQuery]; result: SoundCatalogPage };
+  'sound:saveTags': { args: [SoundTagPatch]; result: void };
+}
+
+export interface IpcEventMap {
+  'library:changed': MatchSummary[];
+  'library:scanProgress': { done: number; total: number };
+  'settings:changed': Settings;
+  'assets:progress': ExtractionProgress;
+  'assets:status': AssetStatus;
+}
+
+export type IpcChannel = keyof IpcInvokeMap;
+export type IpcEvent = keyof IpcEventMap;
+export type IpcDomain = 'app' | 'install' | 'library' | 'settings' | 'assets' | 'sound';
+export const IPC_CHANNEL_PATTERN = /^(app|install|library|settings|assets|sound):[A-Za-z]+$/;
+
+export type ChannelsOf<D extends IpcDomain> = Extract<IpcChannel, `${D}:${string}`>;
+export type IpcArgs<C extends IpcChannel> = IpcInvokeMap[C]['args'];
+export type IpcResult<C extends IpcChannel> = IpcInvokeMap[C]['result'];
+
+/** Handler object a main-process domain module must implement. */
+export type IpcHandlers<D extends IpcDomain> = {
+  [C in ChannelsOf<D>]: (...args: IpcArgs<C>) => Promise<IpcResult<C>> | IpcResult<C>;
+};
+
+/** Shape of `window.r6` exposed by the preload. */
+export interface R6Bridge {
+  invoke<C extends IpcChannel>(channel: C, ...args: IpcArgs<C>): Promise<IpcResult<C>>;
+  on<E extends IpcEvent>(event: E, cb: (payload: IpcEventMap[E]) => void): () => void;
+}

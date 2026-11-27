@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.bin binary
+*.glb binary
+*.wasm binary
+*.ico binary

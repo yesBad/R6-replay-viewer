@@ -1,0 +1,41 @@
+{
+  "name": "r6-replay-viewer",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "trustedDependencies": [
+    "electron",
+    "esbuild",
+    "koffi",
+    "@biomejs/biome"
+  ],
+  "scripts": {
+    "postinstall": "node scripts/postinstall.mjs",
+    "guard": "node scripts/guard.mjs",
+    "typecheck": "node scripts/guard.mjs && node scripts/typecheck.mjs",
+    "lint": "biome check .",
+    "format": "biome check --write",
+    "test": "node scripts/guard.mjs && vitest run",
+    "test:watch": "vitest",
+    "build": "bun run --cwd apps/desktop build",
+    "dev": "bun run --cwd apps/desktop dev",
+    "e2e": "bun run --cwd apps/desktop e2e",
+    "dist": "bun run --cwd apps/desktop dist",
+    "dist:dir": "bun run --cwd apps/desktop dist:dir",
+    "check-owned": "node scripts/check-owned.mjs",
+    "fixtures:build": "bun scripts/fixtures-build.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.9",
+    "@playwright/test": "^1.65.1",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.13",
+    "@types/node": "^26.6.11",
+    "happy-dom": "^21.0.4",
+    "typescript": "7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

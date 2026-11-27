@@ -1,0 +1,21 @@
+node_modules/
+out/
+release/
+dist/
+.cache/
+.fixtures/
+.claude/
+coverage/
+*.log
+*.tmp.*
+apps/desktop/e2e/artifacts/
+apps/desktop/test-results/
+apps/desktop/playwright-report/
+# game data must never be committed
+*.rec
+*.tmprec
+*.forge
+*.dll
+*.wem
+*.bnk
+extracted/

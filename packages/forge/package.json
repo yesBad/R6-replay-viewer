@@ -1,0 +1,25 @@
+{
+  "name": "@r6/forge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "cli": "bun src/cli.ts"
+  },
+  "dependencies": {
+    "@gltf-transform/core": "^4.5.1",
+    "@r6/game-data": "workspace:*",
+    "@r6/shared": "workspace:*",
+    "fzstd": "^0.1.1",
+    "koffi": "^3.3.8",
+    "pngjs": "^7.0.0",
+    "texture2ddecoder.js": "^1.1.0",
+    "ww2ogg-ts": "^0.2.0"
+  },
+  "devDependencies": {
+    "@types/pngjs": "^6.0.5"
+  }
+}

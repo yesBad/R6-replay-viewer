@@ -1,0 +1,157 @@
+/**
+ * Extracted-asset contracts. Assets are extracted on the user's machine into the asset cache dir
+ * (default `<userData>/assets`) and served to the renderer via the `r6asset://` protocol.
+ *
+ * On-disk layout under the cache dir (frozen):
+ *   ui/manifest.json                     AssetManifest
+ *   ui/operators/<uid>_<tier>.png        operator icon / portrait tiers (uid = roleimage/roleportrait)
+ *   ui/fonts/<file>                      extracted fonts (.ttf/.otf)
+ *   ui/icons/<IconKey>.png               known HUD icons
+ *   ui/mapart/<worldId>.png              map art / thumbnails
+ *   mapscene/<worldId>/manifest.json     MapSceneManifest (+ geometry.bin, instances.bin, textures/*.bin)
+ *   characters/<heroName>/manifest.json  CharacterAsset (+ *.glb)
+ *   sound/…                              sound index / soundmap (served by r6snd://)
+ *   index/forge-index.bin                persistent forge index
+ */
+import type { U64 } from './common';
+
+export type AssetKind = 'ui' | 'mapscene' | 'characters' | 'sound' | 'index';
+
+export type IconKey =
+  | 'headshot'
+  | 'kill'
+  | 'dbno'
+  | 'death'
+  | 'defuser'
+  | 'defuserPlanted'
+  | 'attack'
+  | 'defense'
+  | 'roundWin.elimination'
+  | 'roundWin.time'
+  | 'roundWin.objective'
+  | 'roundLoss.elimination'
+  | 'roundLoss.time'
+  | 'roundLoss.objective'
+  | 'drone'
+  | 'camera'
+  | 'gadget'
+  | 'reinforce'
+  | 'score'
+  | 'assist'
+  | 'ping'
+  | 'teamkill'
+  | 'suicide';
+
+export interface FontEntry {
+  family: string; // e.g. "ScoutCond"
+  weight: number; // 400, 700…
+  style: 'normal' | 'italic';
+  file: string; // path relative to the cache dir, e.g. "ui/fonts/ScoutCond-Bold.otf"
+  url: string; // r6asset URL
+}
+
+export interface ImageEntry {
+  url: string;
+  w: number;
+  h: number;
+}
+
+export interface AssetManifest {
+  version: 1;
+  builtAt: string;
+  gameBuild?: string;
+  fonts: FontEntry[];
+  /** keyed by roleimage / roleportrait uid; tiers smallest → largest */
+  operators: Record<U64, { tiers: ImageEntry[] }>;
+  icons: Partial<Record<IconKey, ImageEntry>>;
+  mapArt: Record<U64, ImageEntry>;
+}
+
+export type JobKind = 'index' | 'ui' | 'mapScene' | 'characters' | 'sound';
+
+export type JobPhase = 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+
+export interface JobState {
+  state: 'idle' | JobPhase;
+  progress?: number; // 0..1
+  message?: string;
+  error?: string;
+  updatedAt?: string;
+}
+
+export interface JobRequest {
+  kind: JobKind;
+  /** worldId for mapScene, heroName list (comma separated) for characters. */
+  key?: string;
+  force?: boolean;
+}
+
+export interface ExtractionProgress {
+  jobId: string;
+  kind: JobKind;
+  key?: string;
+  state: JobPhase;
+  phase: string; // free-form sub-phase, e.g. "fonts", "operators", "meshes"
+  done: number;
+  total: number;
+  message?: string;
+}
+
+export interface OodleCandidate {
+  path: string;
+  version?: number; // 6, 8, 9…
+  size?: number;
+  source: 'settings' | 'env' | 'steam' | 'manual';
+  ok?: boolean;
+}
+
+export interface AssetStatus {
+  gameDir?: string;
+  oodle: { path?: string; found: boolean; source?: OodleCandidate['source'] };
+  index: JobState & { entries?: number };
+  ui: JobState;
+  sound: JobState;
+  mapScenes: Record<U64, JobState>;
+  characters: Record<U64, JobState>;
+  cacheDir: string;
+  cacheBytes?: number;
+}
+
+export interface MapSceneRef {
+  worldId: U64;
+  manifestUrl: string;
+}
+
+export interface CharacterRef {
+  heroName: U64;
+  manifestUrl: string;
+}
+
+// ─────────────── r6asset:// URL builders (frozen) ───────────────
+
+export const R6ASSET_SCHEME = 'r6asset';
+export const R6SND_SCHEME = 'r6snd';
+
+/** URL for a file in the asset cache dir (path uses forward slashes). */
+export function cacheUrl(relPath: string): string {
+  return `${R6ASSET_SCHEME}://cache/${relPath.split('/').map(encodeURIComponent).join('/')}`;
+}
+/** URL for an allow-listed file inside the game install (videos only). */
+export function gameFileUrl(relPath: string): string {
+  return `${R6ASSET_SCHEME}://game/${relPath.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/')}`;
+}
+export function operatorImageUrl(uid: U64, tier: number): string {
+  return cacheUrl(`ui/operators/${uid}_${tier}.png`);
+}
+export function iconUrl(key: IconKey): string {
+  return cacheUrl(`ui/icons/${key}.png`);
+}
+export function mapArtUrl(worldId: U64): string {
+  return cacheUrl(`ui/mapart/${worldId}.png`);
+}
+export function mapSceneUrl(worldId: U64, file = 'manifest.json'): string {
+  return cacheUrl(`mapscene/${worldId}/${file}`);
+}
+export function characterUrl(heroName: U64, file = 'manifest.json'): string {
+  return cacheUrl(`characters/${heroName}/${file}`);
+}

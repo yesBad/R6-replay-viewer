@@ -1,0 +1,148 @@
+/**
+ * Engine contracts (FROZEN; unit 24 owns the implementation behind them).
+ *
+ * The engine owns one three.js renderer/scene. Features plug in as **systems** (registerSystem) and
+ * **camera mode controllers** (ctx.cameraModes.register). World content lives under `ctx.world`, a group
+ * in the REPLAY FRAME (metres, Z up; `rotation.x = −π/2`), so features position objects with raw replay
+ * coordinates. Use `setReplayPose(obj, pos, q)` / `applyCameraPose(camera, eye, q)` for transforms.
+ */
+import type {
+  CameraMode,
+  ListenerPose,
+  MapSceneManifest,
+  Quat,
+  RoundData,
+  SceneSnapshot,
+  Settings,
+  Vec3,
+  ViewState,
+} from '@r6/shared';
+import * as THREE from 'three';
+
+export interface RaycastHit {
+  distance: number;
+  /** Hit point (replay frame). */
+  point: Vec3;
+  object?: THREE.Object3D;
+}
+
+export interface LoadedMap {
+  manifest: MapSceneManifest;
+  baseUrl: string;
+  /** Group (child of ctx.world) holding the map meshes. */
+  root: THREE.Group;
+}
+
+export interface EngineEvents {
+  round: RoundData | null;
+  map: LoadedMap | null;
+  cameraMode: CameraMode;
+  seek: { t: number; from: number };
+  resize: { width: number; height: number };
+  frame: { t: number; dt: number };
+}
+
+export interface CameraModeController {
+  mode: CameraMode;
+  /** Camera to render with while active (default ctx.camera). */
+  getCamera?(ctx: EngineContext): THREE.Camera;
+  activate?(ctx: EngineContext, previous: ViewState | null): void;
+  deactivate?(ctx: EngineContext): void;
+  /** Per frame: position the camera and return the view (used by HUD/audio/aim). */
+  update(ctx: EngineContext): ViewState | null;
+}
+
+export interface CameraModeRegistry {
+  register(controller: CameraModeController): () => void;
+  get(mode: CameraMode): CameraModeController | undefined;
+  readonly modes: CameraMode[];
+}
+
+export interface EngineSystem {
+  id: string;
+  /** Lower runs first (default 100). Camera controllers run after all systems. */
+  order?: number;
+  init?(ctx: EngineContext): void | (() => void);
+  update?(ctx: EngineContext): void;
+  dispose?(ctx: EngineContext): void;
+}
+
+export interface EngineContext {
+  readonly canvas: HTMLCanvasElement;
+  readonly renderer: THREE.WebGLRenderer;
+  readonly scene: THREE.Scene;
+  /** Replay-frame root (Z up). */
+  readonly world: THREE.Group;
+  /** Default perspective camera. */
+  readonly camera: THREE.PerspectiveCamera;
+  /** Camera used to render this frame. */
+  activeCamera: THREE.Camera;
+  size: { width: number; height: number; dpr: number };
+  round: RoundData | null;
+  map: LoadedMap | null;
+  snapshot: SceneSnapshot | null;
+  /** Playback time (s) and frame delta (wall seconds). */
+  time: number;
+  dt: number;
+  playing: boolean;
+  speed: number;
+  followed: number;
+  cameraMode: CameraMode;
+  /** View produced by the active camera controller this frame. */
+  view: ViewState | null;
+  settings: Settings;
+  teamColors: [string, string];
+  cameraModes: CameraModeRegistry;
+  /** Raycast in the replay frame against registered targets (map by default). */
+  raycast(origin: Vec3, dir: Vec3, maxDist?: number): RaycastHit | null;
+  addRaycastTarget(obj: THREE.Object3D): void;
+  removeRaycastTarget(obj: THREE.Object3D): void;
+  listenerPose(): ListenerPose;
+  on<K extends keyof EngineEvents>(event: K, cb: (payload: EngineEvents[K]) => void): () => void;
+  emit<K extends keyof EngineEvents>(event: K, payload: EngineEvents[K]): void;
+  /** Floor clip height (replay z) for overhead views; Infinity = none. */
+  clipZ: number;
+}
+
+// ── frame helpers (replay frame ↔ three) ──
+
+/** Rotation that maps a three camera (looks −Z, up +Y) onto replay view axes (forward +Y, up +Z). */
+export const CAMERA_TO_REPLAY = new THREE.Quaternion().setFromAxisAngle(
+  new THREE.Vector3(1, 0, 0),
+  Math.PI / 2,
+);
+
+/** Set an object (child of ctx.world) to a replay-frame position/orientation. */
+export function setReplayPose(obj: THREE.Object3D, pos: Readonly<Vec3>, q?: Readonly<Quat>): void {
+  obj.position.set(pos[0], pos[1], pos[2]);
+  if (q) obj.quaternion.set(q[0], q[1], q[2], q[3]);
+}
+
+const _m = new THREE.Matrix4();
+const _q = new THREE.Quaternion();
+const _p = new THREE.Vector3();
+const _s = new THREE.Vector3(1, 1, 1);
+
+/** Place a camera (scene child, three frame) at a replay-frame eye with a replay view quaternion. */
+export function applyCameraPose(
+  camera: THREE.Camera,
+  world: THREE.Object3D,
+  eye: Readonly<Vec3>,
+  q: Readonly<Quat>,
+): void {
+  world.updateMatrixWorld();
+  _q.set(q[0], q[1], q[2], q[3]).multiply(CAMERA_TO_REPLAY);
+  _p.set(eye[0], eye[1], eye[2]);
+  _m.compose(_p, _q, _s).premultiply(world.matrixWorld);
+  _m.decompose(camera.position, camera.quaternion, _s.set(1, 1, 1));
+  camera.updateMatrixWorld();
+}
+
+/** Replay-frame position of a three world-space point. */
+export function threePointToReplay(world: THREE.Object3D, p: THREE.Vector3, out: Vec3 = [0, 0, 0]): Vec3 {
+  const v = world.worldToLocal(p.clone());
+  out[0] = v.x;
+  out[1] = v.y;
+  out[2] = v.z;
+  return out;
+}

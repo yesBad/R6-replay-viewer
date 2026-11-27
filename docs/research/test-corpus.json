@@ -1,0 +1,47 @@
+{
+  "$comment": "Real-data test corpus (read-only, in <gameDir>/MatchReplay). Paths are relative to the MatchReplay folder. No player names here. All Y11S3_Alpha04, ranked bomb (gamemodeid 327933806).",
+  "matches": [
+    {
+      "folder": "Match-2026-11-26_21-21-48-3440",
+      "map": "villa",
+      "worldId": "409325881472",
+      "rounds": 8,
+      "primaryRound": "Match-2026-11-26_21-21-48-3440-R01.rec",
+      "notes": "Worked example in rec-format.md; R04 has 628 shots; Villa 2F z≈14.6"
+    },
+    {
+      "folder": "Match-2026-11-26_20-57-31-3440",
+      "map": "clubhouse",
+      "worldId": "407193663917",
+      "rounds": 5,
+      "notes": "Clubhouse = map3d.md reference map (23.4k instances)"
+    },
+    {
+      "folder": "Match-2026-11-24_19-09-07-8824",
+      "map": "border",
+      "worldId": "407987100456",
+      "rounds": 6
+    },
+    {
+      "folder": "Match-2026-11-26_19-44-10-3440",
+      "map": "oregon",
+      "worldId": "434715462383",
+      "rounds": 5
+    },
+    {
+      "folder": "Match-2026-11-25_21-44-36-22976",
+      "map": "chalet",
+      "worldId": "407558616688",
+      "rounds": 6
+    }
+  ],
+  "edgeCases": [
+    {
+      "folder": "Match-2026-11-26_19-40-42-3440",
+      "map": "kafe",
+      "worldId": "413845419788",
+      "rounds": 1,
+      "notes": "Single-round match (abandoned / early end) — must parse without errors"
+    }
+  ]
+}

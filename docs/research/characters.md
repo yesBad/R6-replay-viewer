@@ -1,0 +1,89 @@
+# First-person view data & character/weapon models
+
+## 1. View data in the replay (see rec-format.md §2 for byte layouts)
+
+Decoding sample: `Match-2026-11-22_16-09-54-21624` R01 — 60,195 frames over 207 s; 123 zstd chunks at file offset 739746 → 63,700,041 B; 10 sections; `E3C4A520` = 55 MB, 6074 records. Pawn update every ~10 frames (~28.6 Hz, 35 ms). Validation set: 42 kills from 4 matches.
+
+| Data                                  | Source                                                 | Confidence                              |
+| ------------------------------------- | ------------------------------------------------------ | --------------------------------------- |
+| Feet position (world, Z up)           | `E3C4A520` class `0xFE857360`, mask `0x180`            | High                                    |
+| Body facing (yaw only)                | mask `0x280` quaternion                                | High (= view yaw ±0.5° in 96 %)         |
+| **View direction (yaw, pitch, roll)** | camera block flag `0x2` quaternion                     | **High** (kill aim p50 2.4°, p90 11.7°) |
+| Eye position                          | feet + up × h(stance) + right × lean                   | Medium — calibrate heights              |
+| Stance 0/1/2                          | camera block `0x4000`                                  | Probable                                |
+| Lean 0/1/2 (tilt = quaternion roll)   | camera block `0x8000`                                  | Probable                                |
+| ADS zoom multiplier                   | camera block `0x8`                                     | High that it's zoom                     |
+| Speed m/s                             | camera block `0x80000`                                 | High                                    |
+| Foot IK targets (walk cycle)          | `0x58988870` LeftFoot / `0x9B14362C` RightFoot         | High                                    |
+| Hand IK → held item entity            | `0xB675F36C` LeftHand / `0x75F94D30` RightHand         | High (switch), medium (which weapon)    |
+| Shots                                 | property tree magazine decrements (rec-format.md §4.2) | Medium-high                             |
+| Reload                                | magazine increases                                     | High (end), start unknown               |
+| Kill / death                          | kill feed + possession `0x400` → 0                     | High                                    |
+| DBNO / health                         | not decoded                                            | Unknown                                 |
+| Viewed device                         | possession `0x100` (+ `0x1000` look angles)            | High                                    |
+| Drone pose                            | masks `1c0`/`1e0`/`3c0`/`3e0`                          | Medium                                  |
+| Black Eye / fixed cameras             | `3c0`/`3e0` then `0x280`; fixed cams `0x420` (no pose) | Medium / low                            |
+| Player → operator                     | header `heroname` → archive                            | High                                    |
+
+Example: B-A-D weapon switch at frame 25971: hand targets change from `f00cfdda` to L `f00ce260` / R `f00cfdb8`.
+Walk cycle (B-A-D, R01, walking −Y at ~3.0 m/s; cycle ≈ 200 frames = 0.69 s):
+
+```
+frame  LeftFoot(x,y,z)       RightFoot(x,y,z)      root
+31905  (-0.16,-0.14,0.09)    (-0.14,-0.40,0.22)    21.23,28.02,31.30
+31974  (-0.20,-0.59,0.24)    (-0.03, 0.06,0.10)    21.40,27.31,31.30
+32062  (-0.17, 0.23,0.12)    (-0.02,-0.60,0.20)    21.49,26.48,31.30
+```
+Kill-time references (R01): kills at frames 27252, 28974, 38192, 44926, 50779, 53138, 57690, 59385.
+Validation targets (unit 03): R01 exact numbers above; no exceptions on any round incl. payloads < 6 B; ≥ 92 % camera blocks and ≥ 99 % possession records parse exactly; every kill maps to an attacker body; kill aim p50 ≤ 2.5°, p90 ≤ 12° over ≥ 40 kills; body vs view yaw ≥ 95 % within 0.5°; speed field vs measured r > 0.95.
+
+## 2. Camera recommendations
+
+- Time from the frame table; replay → always interpolate between neighbours (no render delay).
+- Position: centripetal Catmull-Rom through feet positions; cut when gap > 0.25 s or > 3 m.
+- Rotation: slerp (short path). Hold-last rule: insert a copy of the previous value at (next sample − 35 ms) after still gaps (> 1.6 s).
+- Eye = feet + up·h(stance) + right·lean; smooth ~120 ms. Heights: stand 1.60–1.70, crouch ~1.10, prone ~0.40, lean ±0.30 — calibrate by minimising kill-aim error per stance (`cli calibrate-eye`).
+- Lean roll already in the quaternion — don't add synthetic roll.
+- FOV: three.js `fov` is vertical degrees like Siege. Game default 60; user's `C:\Users\<user>\Documents\My Games\Rainbow Six - Siege\<profileId>\GameSettings.ini` `DefaultFOV` (90 on this machine). ADS: `fov = 2·atan(tan(base/2)·zoom)` (keep a switch to `base·zoom`). Near plane 0.05 m.
+- Death: freeze at the kill frame, show killer view ~2 s or follow possession `0x100`. DBNO (once decoded): camera ~0.35 m + vignette.
+- Drone/cam: drone pos + 0.12 m, rotation = drone yaw × possession `0x1000` pitch (verify); Black Eye full quat; fixed cams: mount orientation × (`0x1000` yaw, pitch).
+- Free cam: pointer lock, WASD, Space/E up, Ctrl/Q down, Shift ×4, Alt ×0.25, wheel = base speed; third-person 2.5 m back with raycast.
+- Aim indicator (Y11S4): ray from eye along view dir, stopped at first wall hit (three-mesh-bvh), dot + 3 m cone; flash on shot; kill line attacker→victim.
+
+## 3. Models (forge chain, verified for all 9 operators of R01)
+
+Files: `datapc64.forge` (77 MB: names, operators, items, appearances; scan ~1 s), `datapc64_ondemand.forge` (622 MB: model containers, animations), `datapc64_ondemand_playgo.forge` (512 MB: model containers), `datapc64_merged_playgo_bnk_mesh.forge` (86 MB: mesh geometry).
+
+1. Header `heroname` = uid of a name record (type `0xD0EC9CCC`) in `datapc64.forge` (Thermite = 423855929 = 0x19438739).
+2. Operator record (type `0x11A20649`): u32 dependency count at +4; base = 8 + count×8; name uid = u64 at base+888.
+3. 23 slots at base + 32 + s×37, each tagged `0xC0D41B08`, item uid u64 at +4, slot index at +12: slot 0 body (`0x03590DC3`), 1 head (`0x9095ABAE`), 2/3/12 weapons (`0x1C5C0E2D`; 12 melee), 5/6/8/10 type `0x963A496D` (gadgets?).
+4. Item +8 → appearance record (`0x7FE5F877`); at +79: 7 groups of `{u32 n, n × u64 modelUid}`.
+5. Model container (`0x590E73FB`, ondemand forges) contains: mesh binding `0x7DFEB735` (u32 bone count at +8; from +20, 80-byte records `{u32 0xF8321ADC, u32 boneId, 16 × f32 inverse bind}`; then a separator byte and the u64 geometry uid), skeleton `0x8A6E72CB`, materials `0x505A2021`, specs `0x87CE3D94` / `0x07CA0C90`.
+6. Geometry = CompiledMeshObject `0xABEB2DFB` in `datapc64_merged_playgo_bnk_mesh.forge`.
+
+| Operator / item                                           | Model uids                                                    | Notes                                                                                                                                                                                                                                                                                                               |
+| --------------------------------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Thermite op `0x37802D16D4`, body appearance `0x8FB56AA94` | group 0 `0x156B7354B0`; group 2 `0x156B7354AF`                | group 0 in ondemand @207266433 (also ondemand_playgo @70230554): 103-bone binding, geometry `0xF1318FA82` @ bnk_mesh 24973359, skeleton 107 nodes (69,691 B). Group 2 (ondemand_playgo @70214099) = probably first-person body: 3 bindings 92 (arms/hands/fingers), 30 (shoulders/spine/head), 19 (hips/legs/feet). |
+| Mute / Valkyrie / Snake                                   | `0x156B735329/…328`, `0x156B735314/…313`, `0x64BF1AE60F/…610` | same structure                                                                                                                                                                                                                                                                                                      |
+| Weapon item `0x37802D20BE` → appearance `0xB7931A1D`      | groups 0–3 → `0x5F5BD877ED`                                   | ondemand_playgo @287572027: 4-bone binding, geometry `0x53984EB76` @ bnk_mesh 12505135                                                                                                                                                                                                                              |
+| Weapon item `0x37802D20BF`                                | `0x5F5C24E9B2`                                                | —                                                                                                                                                                                                                                                                                                                   |
+
+Skeleton: bone ids = CRC32 of Mixamo-style names; 50/103 identified (Hips, Spine, Spine1, Spine2, Head `0x07C159A2`, shoulders, arms, forearms, hands, fingers 1–3, up/low legs, feet, toes). Same hashes as the replay IK targets. Bind pose (A-pose, Z up, +Y forward): Hips z=1.010, Spine2 1.222, LeftShoulder 1.486, Head 1.641, Hands (±0.489, 0.154, 1.138), Feet (±0.228, −0.014, 0.114). Parent indices in `0x8A6E72CB` not decoded — rebuild from Mixamo names.
+Vertex format (from reading R6-Extractor — reimplement, don't copy): CompiledMesh `0xFC9E1595` followed by 20 × u32 header (field 3 bytes/vertex: 0x24/0x28/0x2C float positions, 0x18/0x1C int16 × scale; 4 vertex data size; 5 faces; 13 LOD count; 15 mesh pieces); attributes stored planar: positions, normal/tangent/binormal 4 B each (b/127.5−1), UV half2 (v flipped), joints + weights at the end (4 or 8 u8); u16 triangles; pieces 9 × u32 (first tri = rec[3]×64, count = rec[4]×64, material = rec[5]); bone palettes 268-byte records.
+
+| Asset                                             | Feasibility                                                                                                                                                                                                                                                            |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Operator → model uids                             | Done (9/9)                                                                                                                                                                                                                                                             |
+| Mesh geometry, skin joints/weights, inverse binds | Feasible / done                                                                                                                                                                                                                                                        |
+| Bone hierarchy                                    | Partial (rebuild from names)                                                                                                                                                                                                                                           |
+| Textures                                          | Probably (same chain as maps)                                                                                                                                                                                                                                          |
+| 3P weapon mesh                                    | Feasible                                                                                                                                                                                                                                                               |
+| 1P arms + viewmodel                               | Probable                                                                                                                                                                                                                                                               |
+| Gadget/drone meshes                               | Likely same pipeline                                                                                                                                                                                                                                                   |
+| **Animations**                                    | **Not feasible short-term**: type `0x47B2697D` (15,131 records, 396 MB in ondemand; header `[u32 type][f32 duration][u32 hash][f32 1.0][u32 0][u16 keyCount][u16 key times 1/120 s][tracks: 0x6FC3B59D + boneId…]`), keyframe compression undecoded, no public decoder |
+
+Character rendering tiers: T0 capsule (r 0.3 m, height by stance) + view arrow + name tag; T1 static bind-pose mesh rotated by body yaw + fixed crouch/prone poses; **T2 procedural rig**: two-bone leg IK driven by replay LeftFoot/RightFoot targets (same hashes as skeleton bones), spine/neck pitch from view pitch, lean = spine roll, weapon on RightHand. First-person viewmodel: static arms + weapon at fixed camera offset with bob (speed), sway (turn), recoil kick per shot, ADS centering; no reload animation.
+
+Validation targets (unit 13): all 9 R01 operators found; Thermite body 103 joints, Hips z = 1.010 ± 0.005, Head 1.641, hands ±0.489; indices < vertex count; normals 1 ± 0.02; weights sum 1 ± 0.01; body height 1.7–1.9 m; weapon `0x5F5BD877ED` 0.5–1.0 m long; 10 operators < 60 s, cached.
+
+Licences: R6-Extractor GPL-3.0 (facts only), RainbowForge none (don't copy `Magic.cs`), replay-tool facts only, r6-dissect forks MIT, 3DHeat MIT, three-mesh-bvh MIT. Mixamo clips must not be bundled.

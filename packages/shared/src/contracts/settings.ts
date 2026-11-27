@@ -1,0 +1,126 @@
+import type { CameraMode } from './camera';
+import type { SoundBus } from './sound';
+
+export type HudElementKey =
+  | 'topBar'
+  | 'killFeed'
+  | 'casterCards'
+  | 'minimap'
+  | 'fpvHud'
+  | 'controlBar'
+  | 'aimIndicators'
+  | 'nameTags'
+  | 'crosshair';
+
+export interface Settings {
+  core: {
+    /** Siege install dir; auto-detected when undefined. */
+    gameDir?: string;
+    /** Extra replay folders (besides <gameDir>/MatchReplay and the archive). */
+    replayDirs: string[];
+  };
+  library: {
+    /** Copy new matches to the archive (the game keeps only 30). */
+    archiveEnabled: boolean;
+    archiveDir?: string;
+    watch: boolean;
+  };
+  assets: {
+    oodlePath?: string;
+    cacheDir?: string;
+    /** Max texture tier for map scenes (0 = 128 px … 4 = 4096 px). */
+    textureTier: 0 | 1 | 2 | 3 | 4;
+    autoExtract: boolean;
+  };
+  ui: {
+    /** CSS colours by team index. Defaults: blue / orange. */
+    teamColors: [string, string];
+    scale: number;
+    reducedMotion: boolean;
+    showIntroVideo: boolean;
+  };
+  hud: { elements: Record<HudElementKey, boolean> };
+  playback: {
+    defaultSpeed: number;
+    autoplay: boolean;
+    followRecordingPlayer: boolean;
+    defaultView: CameraMode;
+  };
+  camera: {
+    /** Vertical FOV in degrees (imported from GameSettings.ini DefaultFOV when available). */
+    fovDeg: number;
+    freeCamSpeed: number;
+    mouseSensitivity: number;
+    invertY: boolean;
+    eyeSmoothingMs: number;
+  };
+  render: {
+    quality: 'low' | 'medium' | 'high' | 'ultra';
+    shadows: boolean;
+    maxDrawDistance: number;
+    showBreakables: boolean;
+    outlines: boolean;
+    trails: boolean;
+  };
+  audio: {
+    master: number; // 0..1
+    buses: Record<SoundBus, number>;
+    hrtf: boolean;
+    occlusion: boolean;
+    muteWhenScrubbing: boolean;
+    perspective: 'spectator' | 'player';
+  };
+}
+
+export function defaultSettings(): Settings {
+  return {
+    core: { replayDirs: [] },
+    library: { archiveEnabled: true, watch: true },
+    assets: { textureTier: 2, autoExtract: true },
+    ui: { teamColors: ['#2499FF', '#F58223'], scale: 1, reducedMotion: false, showIntroVideo: true },
+    hud: {
+      elements: {
+        topBar: true,
+        killFeed: true,
+        casterCards: true,
+        minimap: true,
+        fpvHud: true,
+        controlBar: true,
+        aimIndicators: true,
+        nameTags: true,
+        crosshair: true,
+      },
+    },
+    playback: { defaultSpeed: 1, autoplay: true, followRecordingPlayer: true, defaultView: 'fpv' },
+    camera: { fovDeg: 60, freeCamSpeed: 6, mouseSensitivity: 1, invertY: false, eyeSmoothingMs: 120 },
+    render: {
+      quality: 'high',
+      shadows: true,
+      maxDrawDistance: 600,
+      showBreakables: true,
+      outlines: true,
+      trails: false,
+    },
+    audio: {
+      master: 0.8,
+      buses: { weapons: 1, foley: 0.9, gadgets: 1, ui: 0.7, ambience: 0.6, voice: 0.9, music: 0.5 },
+      hrtf: true,
+      occlusion: true,
+      muteWhenScrubbing: true,
+      perspective: 'spectator',
+    },
+  };
+}
+
+/** Deep-merge a partial settings patch (arrays replace). */
+export function mergeSettings<T>(base: T, patch: unknown): T {
+  if (patch === undefined || patch === null) return base;
+  if (Array.isArray(base) || typeof base !== 'object' || base === null) return patch as T;
+  if (typeof patch !== 'object' || Array.isArray(patch)) return patch as T;
+  const out: Record<string, unknown> = { ...(base as Record<string, unknown>) };
+  for (const [k, v] of Object.entries(patch as Record<string, unknown>)) {
+    if (v === undefined) continue;
+    out[k] = mergeSettings((base as Record<string, unknown>)[k], v);
+  }
+  return out as T;
+}

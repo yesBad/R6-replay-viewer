@@ -1,0 +1,27 @@
+/** @r6/forge — Siege `.forge` reader and asset extraction (Node: fs + koffi). */
+
+export { buildGuiCatalog, extractKnownIcons, type KnownIcons } from './catalog';
+export { buildCharacter } from './character';
+export * from './contracts';
+export * from './core/bytes';
+export * from './core/container';
+export * from './core/forge';
+export * from './core/forgeIndex';
+export * from './core/jobs';
+export * from './core/oodle';
+export * from './core/png';
+export * from './core/preview';
+export * from './core/reader';
+export * from './core/texture';
+export * from './core/walker';
+export { runUiJob } from './extract';
+export { extractFonts } from './fonts';
+export { buildMapScene, writeMapSceneFiles } from './mapscene';
+export { readMaterial, readTextureMap } from './material';
+export { decodeMesh } from './mesh';
+export { extractOperatorImage } from './operator';
+export { type PlayableAudio, plugToPlayable, wemToPlayable } from './sound/codecs';
+export { buildMediaIndex, readMediaBytes } from './sound/media';
+export { buildSoundMap } from './sound/soundmap';
+export { loadNames, parseBank, resolveEvent } from './sound/wwise';
+export { catalogueMapForges, type MapForgeInfo, readMapPlacements } from './world';

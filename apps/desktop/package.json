@@ -1,0 +1,47 @@
+{
+  "name": "@r6/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Rainbow Six Siege X replay viewer",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "e2e": "electron-vite build && playwright test",
+    "dist": "electron-vite build && electron-builder --win",
+    "dist:dir": "electron-vite build && electron-builder --win --dir"
+  },
+  "dependencies": {
+    "@fontsource-variable/archivo": "^5.3.0",
+    "@fontsource/barlow-condensed": "^5.3.0",
+    "@fontsource/ibm-plex-mono": "^5.3.0",
+    "@r6/forge": "workspace:*",
+    "@r6/game-data": "workspace:*",
+    "@r6/rec-parser": "workspace:*",
+    "@r6/shared": "workspace:*",
+    "@tanstack/react-virtual": "^3.14.28",
+    "chokidar": "^6.0.0",
+    "clsx": "^2.1.1",
+    "koffi": "^3.3.8",
+    "motion": "^14.14.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "three": "^0.187.0",
+    "three-mesh-bvh": "^0.10.0",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@types/three": "^0.187.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "electron": "45.5.0",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "tailwindcss": "^4.3.5",
+    "vite": "^8.4.0"
+  }
+}

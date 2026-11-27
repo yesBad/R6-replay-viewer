@@ -1,0 +1,21 @@
+{
+  "name": "@r6/rec-parser",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "cli": "bun src/cli.ts"
+  },
+  "dependencies": {
+    "@r6/game-data": "workspace:*",
+    "@r6/shared": "workspace:*",
+    "fzstd": "^0.1.1",
+    "pngjs": "^7.0.0"
+  },
+  "devDependencies": {
+    "@types/pngjs": "^6.0.5"
+  }
+}
