@@ -4,16 +4,16 @@
 
 All code is in `packages/game-data/src/`. The package is browser-safe; `learn.ts` and `learn/*` are Node-only and are not exported from `index.ts`.
 
-| File | Contents |
-|---|---|
-| `operators.ts` | Table of 79 operators: key, in-game display name, side, squad, release season, and property-tree id (ported from r6-dissect, MIT). Learned header uids (`heroname`, `roleimage`, `roleportrait`) are merged in from `learned.ts`. Lookups: `operatorByKey`, `operatorById`, `operatorByUid` (any of the three header uids), `findOperator` (no side effects), `resolveOperator`, `operatorsBySide`, `tableSide`, `registerOperator`. |
-| `maps.ts` | 33 maps. Current world ids and package names were read from the installed forge trailers. Pre-rework world ids are ported from r6-dissect. Also: `forgeStem`, bomb-site names (3DHeat-Ext-R6, MIT), ranked flag, per-map floor list, `genericFloorsFor`, `floorLabel`, `MAP_FLOOR_KEYS`. |
-| `floors.ts` | Floor derivation: `histPeaks`, `deriveFloorLevels`, `floorsFromLevels`, `FLOOR_LABELS`. |
-| `weapons.ts` | Weapon catalogue (`WEAPON_TYPES`: class and full-auto), operator `LOADOUTS`, `weaponCandidates`, and 55 kill-feed hash → name rows tagged `derived` or `likely`. Also `weaponByHash` (decimal or `0x` hex), `weaponType`, `normalizeWeaponHash`. |
-| `misc.ts` | `floorsFor`, `floorsForWorld`, `floorForZ`. Game modes (Bomb, Secure Area, Hostage, QM Bomb), match types (1/2/3/4/8/9), `PLAYLIST_CATEGORIES`. `TEAM_COLORS` (the game's 9 options), 6 `TEAM_COLOR_PRESETS`, `teamColorPreset`. Re-exports the weapon API. |
-| `svg.ts` | Original placeholder glyphs: `operatorGlyphSvg` (square badge with initials, side marker and a per-operator hue bar) and `mapGlyphSvg` (16:9 blueprint seeded by the map key, with the name). Plus `svgDataUrl`, `initials`, `hashKey`. |
-| `learned.ts` | **Generated** by `bun packages/game-data/src/learn.ts --write`. Holds operator uids, sides and ids, floor levels per map, and kill counts per weapon hash. It contains no player names. |
-| `learn.ts`, `learn/scan.ts`, `learn/png.ts` | The learning CLI, the replay scanner, and a minimal PNG writer for the debug plots. |
+| File                                        | Contents                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `operators.ts`                              | Table of 79 operators: key, in-game display name, side, squad, release season, and property-tree id (ported from r6-dissect, MIT). Learned header uids (`heroname`, `roleimage`, `roleportrait`) are merged in from `learned.ts`. Lookups: `operatorByKey`, `operatorById`, `operatorByUid` (any of the three header uids), `findOperator` (no side effects), `resolveOperator`, `operatorsBySide`, `tableSide`, `registerOperator`. |
+| `maps.ts`                                   | 33 maps. Current world ids and package names were read from the installed forge trailers. Pre-rework world ids are ported from r6-dissect. Also: `forgeStem`, bomb-site names (3DHeat-Ext-R6, MIT), ranked flag, per-map floor list, `genericFloorsFor`, `floorLabel`, `MAP_FLOOR_KEYS`.                                                                                                                                             |
+| `floors.ts`                                 | Floor derivation: `histPeaks`, `deriveFloorLevels`, `floorsFromLevels`, `FLOOR_LABELS`.                                                                                                                                                                                                                                                                                                                                              |
+| `weapons.ts`                                | Weapon catalogue (`WEAPON_TYPES`: class and full-auto), operator `LOADOUTS`, `weaponCandidates`, and 55 kill-feed hash → name rows tagged `derived` or `likely`. Also `weaponByHash` (decimal or `0x` hex), `weaponType`, `normalizeWeaponHash`.                                                                                                                                                                                     |
+| `misc.ts`                                   | `floorsFor`, `floorsForWorld`, `floorForZ`. Game modes (Bomb, Secure Area, Hostage, QM Bomb), match types (1/2/3/4/8/9), `PLAYLIST_CATEGORIES`. `TEAM_COLORS` (the game's 9 options), 6 `TEAM_COLOR_PRESETS`, `teamColorPreset`. Re-exports the weapon API.                                                                                                                                                                          |
+| `svg.ts`                                    | Original placeholder glyphs: `operatorGlyphSvg` (square badge with initials, side marker and a per-operator hue bar) and `mapGlyphSvg` (16:9 blueprint seeded by the map key, with the name). Plus `svgDataUrl`, `initials`, `hashKey`.                                                                                                                                                                                              |
+| `learned.ts`                                | **Generated** by `bun packages/game-data/src/learn.ts --write`. Holds operator uids, sides and ids, floor levels per map, and kill counts per weapon hash. It contains no player names.                                                                                                                                                                                                                                              |
+| `learn.ts`, `learn/scan.ts`, `learn/png.ts` | The learning CLI, the replay scanner, and a minimal PNG writer for the debug plots.                                                                                                                                                                                                                                                                                                                                                  |
 
 All existing exports are kept with the same signatures (`genericFloors`, `MAPS`, `mapByWorldId`, `mapByKey`, `mapName`, `OPERATORS`, `operatorKeyFromName`, `resolveOperator`, `floorsFor`, `floorForZ`, `GAME_MODES`, `MATCH_TYPES`, `gameModeName`, `matchTypeName`, `WeaponInfo`, `WEAPONS`, `weaponByHash`, `TeamColorPreset`, `TEAM_COLOR_PRESETS`, `DEFAULT_TEAM_COLORS`). `OperatorInfo` and `WeaponInfo` only gained optional fields.
 
@@ -54,20 +54,20 @@ It reads `R6_REPLAY_DIR` only (read-only) and takes about 36 s for all 171 round
 
 Floor levels are the strongest peaks of the pawn feet-height histogram, at least 2.4 m apart. They are named bottom-up from each map's real floor list. The roof is the strongest peak at least 2.8 m above the top floor. Each band starts 1.5 m below its level, or at the midpoint between levels if that is higher. Parked or dead pawns (z ≈ −100) are ignored.
 
-| Map | Levels (m), with share of samples |
-|---|---|
-| villa | B 6.04 · 1F 10.22 · 2F **14.50** (60.8 %) · R 19.88 |
-| clubhouse | B −4.47 · 1F 0.47 · 2F 4.50 · R 7.99 |
-| border | 1F −0.02 · 2F 4.01 · R 9.47 |
-| oregon | B −3.41 · 1F 0.45 · 2F 4.03 · 3F 7.48 · R 11.98 |
-| chalet | B −3.48 · 1F −0.01 · 2F 4.49 · R 7.58 |
-| kafe | 1F −0.16 · 2F 4.51 · 3F 9.01 · R 12.52 |
-| kanal | B 0.51 · 1F 3.99 · 2F 7.52 · 3F 10.93 |
-| lair | B 27.02 · 1F 31.02 · 2F 35.01 · R 39.96 |
-| nighthaven_labs | B 28.01 · 1F 32.50 · 2F 36.51 · R 41.49 |
-| calypso_casino | B 27.02 · 1F 31.01 · 2F 35.50 · R 39.99 |
-| outback | 1F 31.46 · 2F 35.51 · R 39.95 |
-| fortress | 1F 22.51 · 2F 27.00 · R 30.52 |
+| Map             | Levels (m), with share of samples                   |
+| --------------- | --------------------------------------------------- |
+| villa           | B 6.04 · 1F 10.22 · 2F **14.50** (60.8 %) · R 19.88 |
+| clubhouse       | B −4.47 · 1F 0.47 · 2F 4.50 · R 7.99                |
+| border          | 1F −0.02 · 2F 4.01 · R 9.47                         |
+| oregon          | B −3.41 · 1F 0.45 · 2F 4.03 · 3F 7.48 · R 11.98     |
+| chalet          | B −3.48 · 1F −0.01 · 2F 4.49 · R 7.58               |
+| kafe            | 1F −0.16 · 2F 4.51 · 3F 9.01 · R 12.52              |
+| kanal           | B 0.51 · 1F 3.99 · 2F 7.52 · 3F 10.93               |
+| lair            | B 27.02 · 1F 31.02 · 2F 35.01 · R 39.96             |
+| nighthaven_labs | B 28.01 · 1F 32.50 · 2F 36.51 · R 41.49             |
+| calypso_casino  | B 27.02 · 1F 31.01 · 2F 35.50 · R 39.99             |
+| outback         | 1F 31.46 · 2F 35.51 · R 39.95                       |
+| fortress        | 1F 22.51 · 2F 27.00 · R 30.52                       |
 
 - `floorForZ('villa', 14.6)` returns `2F`.
 - Levels derived from the corpus `.fixtures/clouds` histograms match the committed ones within 0.35 m. This is a test.

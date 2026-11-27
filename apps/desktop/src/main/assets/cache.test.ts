@@ -91,7 +91,7 @@ describe('forge index header', () => {
     const file = path.join(tmp, 'cache', 'index', 'forge-index.bin');
     writeTestIndex(file, g, 5);
     const h = readIndexHeader(file);
-    expect(h).toMatchObject({ version: 1, entries: 5, assets: 1, gameDir: g });
+    expect(h).toMatchObject({ version: 2, entries: 5, assets: 1, gameDir: g });
     expect(h?.forges.map((f) => f.name)).toEqual(['datapc64.forge', 'datapc64_merged_bnk_mesh.forge']);
     expect(staleForgeNames(h!, listForgeStats(g))).toEqual([]);
     fs.writeFileSync(path.join(g, 'new.forge'), 'n');
