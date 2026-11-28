@@ -4,8 +4,11 @@
  *
  * Tone curve: the map's Hable / Uncharted 2 filmic curve, f(x·s) / f(W). The game's exposure model is
  * not decoded, so `s` anchors the curve where the ACES curve it replaces put the metered key (0.2): the
- * overall brightness stays, the shape (toe, shoulder, white point) is the map's.
- * LUT: 16³ strip 256×16 (texel (r + 16·g, b)), applied to sRGB-encoded colour after the curve.
+ * overall brightness stays, the shape (toe, shoulder, white point) is the map's. The post chain applies
+ * it only with engine.tune({ dataTone: 1 }): anchored this way, the shared PvP curve has half the ACES
+ * contrast at the key and measured farther from the map art (docs/units/47-lighting-match.md).
+ * LUT: 16³ strip 256×16 (texel (r + 16·g, b)), applied to sRGB-encoded colour after the curve (on by
+ * default).
  */
 import type { MapToneCurve } from '@r6/shared';
 import * as THREE from 'three';

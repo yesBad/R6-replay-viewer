@@ -90,8 +90,12 @@ export class PostPipeline {
   bloomThreshold = 1.0;
   aoStrength = 0.55;
   aoRadius = 0.6;
-  /** Look-dev switches (engine.tune): use the map's tone curve / LUT when it has them. */
-  dataTone = true;
+  /**
+   * Look-dev switches (engine.tune): use the map's tone curve / LUT when it has them. The tone curve is
+   * decoded but off by default: without the game's exposure model (not decoded) the anchored curve
+   * halves contrast and saturation against the map art (docs/units/47-lighting-match.md).
+   */
+  dataTone = false;
   dataLut = true;
   private hableKey: HableParams | null = null;
   private hableS = 1;
@@ -459,7 +463,10 @@ export class PostPipeline {
     this.grade.vignette = n('vignette') ?? this.grade.vignette;
     if (n('dataTone') !== undefined) this.dataTone = n('dataTone') !== 0;
     if (n('dataLut') !== undefined) this.dataLut = n('dataLut') !== 0;
-    if ('reset' in p) this.dataTone = this.dataLut = true;
+    if ('reset' in p) {
+      this.dataTone = false;
+      this.dataLut = true;
+    }
   }
 
   stats(): PostStats {

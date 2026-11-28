@@ -1,9 +1,9 @@
-# Map lighting in the forges (unit 38)
+# Map lighting in the forges (units 38, 47)
 
 What Siege X stores for map lighting, where it is, and how the viewer uses it. Findings come from the
 real install (corpus maps: Outback, Villa, Clubhouse, Border, Oregon, Chalet, Kafe) and are checked by
 `packages/forge/src/lighting/lighting.real.test.ts` (`R6_REAL=1`). Parsers:
-`packages/forge/src/lighting/{lights,gi,sky,extract}.ts`. Renderer: `apps/desktop/src/renderer/src/features/engine/lighting*.ts`
+`packages/forge/src/lighting/{lights,gi,sky,environment,extract}.ts`. Renderer: `apps/desktop/src/renderer/src/features/engine/lighting*.ts`
 and `engine/post/`.
 
 Summary:
@@ -12,8 +12,10 @@ Summary:
 | ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
 | Local lights (point, spot)                       | **decoded**: position, direction, colour, lumens, range, cone, source radius, clip box    |
 | Baked GI (DDGI probe volumes, blob `0xDA9D16FF`) | **decoded**: irradiance, visibility (distance), probe offsets / states, grid placement    |
-| Sun, sky, fog, exposure, colour grading          | **not found** in the map forges; the renderer estimates the sun and sky from the GI       |
-| Reflection probes                                | **not identified**; reflections come from the GI inside volumes and a sky env map outside |
+| Sun, sky ambient, haze colour                    | **decoded** (unit 47): sky-settings resource `0xC0B4A68F` named by the GI manager         |
+| Tone curve, colour-grading LUT                   | **decoded** (unit 47): post-settings resource `0x06D0D040` (Hable curve, 16³ LUT)        |
+| Exposure / adaptation, fog density               | raw floats kept; meaning not decoded                                                      |
+| Reflection probes                                | **not found**; reflections come from the GI inside volumes and a sky env map outside      |
 
 ## Frames and conventions
 
@@ -31,8 +33,8 @@ Entities with the light component **`0x0D6DBCA9`**. Offsets are relative to the 
 | Offset          | Type | Meaning                                                                                                                   |
 | --------------- | ---- | ------------------------------------------------------------------------------------------------------------------------- |
 | +89             | u8   | type: 3 = point, 2 = spot                                                                                                 |
-| +93             | u8   | mode 0..2 (unknown: shadow / mobility?) — kept as `raw.mode`                                                              |
-| +97, +101, +105 | f32  | colour, linear RGB (max component ≈ 1; warm 2700–3000 K whites dominate)                                                  |
+| +93             | u8   | mode 0..2 — `raw.mode`; mode-2 lamps are in the GI bake (unit 47), modes 0 / 1 are not                                    |
+| +97, +101, +105 | f32  | colour, linear RGB (max component ≈ 1; warm whites dominate); scales the power as is (unit 47)                            |
 | +109            | f32  | 0 / 1 flag (unknown) — `raw.flag`                                                                                         |
 | +113            | f32  | **luminous power, lumens**: 120 / 240 / 450 / 800 / 1600 / 3000 bulb ratings; 4π·2ⁿ values for lights authored in candela |
 | +123            | f32  | 25..354, a distance (fade / draw distance?) — `raw.fade`                                                                  |
@@ -59,10 +61,33 @@ Entities with the light component **`0x0D6DBCA9`**. Offsets are relative to the 
 
 Extraction takes 0.3–0.8 s per map (lights + GI + sky estimate), plus 1–2 s for the CPU probe summaries.
 
-**Lamps are not in the GI.** Interior probe irradiance is about 400× (8.6 stops) below the open sky,
-even in rooms full of lamps, and lamp positions show no irradiance peak. The game lights rooms with the
-realtime lights and bakes only sun and sky bounce (plus the bake-only fills). So the renderer must draw
-the lamps directly and cannot calibrate lumens against the probes. The lamp scale is an estimate (below).
+**Lamps are mostly not in the GI** (unit 38): interior probe irradiance is about 400× (8.6 stops)
+below the open sky, even in rooms full of lamps. The game lights rooms with the realtime lights, so the
+renderer draws the lamps directly.
+
+**Lamps in the GI (unit 47).** Unit 38 found no irradiance peak at lamp positions; a controlled
+measurement finds a small, consistent one for the **mode-2** lamps (`raw.mode` 2, about half of the
+realtime lights) and none for modes 0 / 1 or the bake-only fills. Method (`docs/units/47-lighting-match.md`):
+for every active fine-volume probe 0.75–3 m from a lamp, inside its clip box and spot cone, whose own
+distance texel towards the lamp says it can see it, take E(towards the lamp) − E(away) over the lamp's
+Φ·lum(colour)/(4π d²). Control: the same lamps moved by 3–4 m.
+
+| Map        | Probes | Median k (GI units per lux) | Control (moved 3 m / 4 m) |
+| ---------- | ------ | --------------------------- | ------------------------- |
+| Outback    | 3,952  | 1.02e-4                     | −0.21e-4 / −0.01e-4       |
+| Clubhouse  | 1,660  | 0.95e-4                     | −0.02e-4 / 0.30e-4        |
+| Villa      | 1,785  | 1.01e-4                     | 0.20e-4 / 0.09e-4         |
+| Bank       | 1,253  | 1.47e-4                     | 0.10e-4 / 0.12e-4         |
+| Nighthaven | 6,133  | 0.56e-4                     | 0.00e-4 / 0.01e-4         |
+
+- The same constant on every map: the engine converts lumens to GI units with one factor, about
+  **1.0e-4 GI units per lux** (±40 %). The renderer uses it for every map (`LAMP_GI_PER_LUX`).
+- With colours normalised to unit luminance instead (unit 38) the medians spread more (0.42–1.02e-4),
+  and colours such as (0.119, 0.017, 0.028) at 1,019 lm or (0.11, 0.07, 0.06) at 1,042 lm only make
+  sense if the engine multiplies the stored colour by the power as is. A saturated lamp therefore emits
+  Φ·lum(colour): a 1,600 lm (0.006, 0.133, 1.0) blue lamp emits 270 lm, not 1,600 lm of blue.
+- The bake signal falls off more slowly than 1/d² for bright lamps (k rises from 0.75–1.5 m to 1.5–3 m),
+  so part of it is bounce light; the constant may be high by that share.
 
 ## Baked GI: DDGI probe volumes (blob `0xDA9D16FF`)
 
@@ -115,45 +140,94 @@ trailer: 6, 0xFFFFFFFF, 7, 2, 3, x, y, f32 nx, f32 ny, f32 nz, u32 8, u32 16
 Units are the bake's own linear units: open-sky irradiance looking up is about 0.03–0.08 (Outback
 0.052). The values are relative; there is no absolute photometric scale.
 
-## Sun, sky, fog, exposure
+## Environment: sun, sky, haze, tone curve, grading (unit 47)
 
-None of the map's forge entities carries a directional (sun) light, sky parameters, fog, exposure or a
-colour-grading LUT. The type-3 and type-2 lights are all local. The scene presumably gets them from
-shared environment / weather presets that this unit did not find.
+The GI manager entity of the world (the one carrying the `0x45D40DE0` volume links) names two settings
+resources: `u32 0x9B40740A, u64 post settings, u64 sky settings`. Every PvP world holds 3–6 such links;
+the others name shared defaults (`2757717776` / `2757717943` in the menu world, `2919996110` /
+`2919996073` in `datapc64.forge`). The parser (`environment.ts`) keeps links whose resources have the
+right kinds and prefers, in order: settings in the world's own forge, the entity with the most GI links,
+the lowest entity uid. On Plane and Tower a GI manager names the shared set, hence the forge rule first;
+Chalet has two local GI managers (the lower uid is the original map).
 
-The renderer therefore **estimates** the sun from the GI (`sky.ts`, `MapSkyEstimate`):
+**Sky settings `0xC0B4A68F`** (1,004 B; a few maps 1 MB). Offsets from the payload start (the kind):
 
-- **Volume**: the coarsest and largest volume, top probe layer (the open sky).
-- **Azimuth**: the irradiance of 24 directions at elevation z = 0.35 around the horizon gives a
-  circular mean. The sun side of a clear sky is brighter. Outback 82°, Villa 55°, Clubhouse 57°,
-  Border 20°, Oregon −143°, Chalet −38°, Kafe 29° (0 = +X, counter-clockwise).
-- **Asymmetry** (brightest / darkest horizon direction) measures how clear the sky is: Clubhouse 2.15,
-  Oregon 2.0 (dusk), Outback 4.4, Chalet 6.3, Kafe 9.9.
-- **Sky colours**: E(+Z) / E(−Z) of the top layer give the sky and the ground bounce. Villa's sky is
-  very red (sunset) and Oregon's is dark.
+| Offset | Type   | Meaning                                                                                       |
+| ------ | ------ | --------------------------------------------------------------------------------------------- |
+| @4     | f32    | sun compass azimuth, degrees; replay-frame azimuth (0 = +X, CCW) = 90° − az                   |
+| @8     | f32    | sun elevation, degrees (Outback 50, Clubhouse 45, Villa 4, Border 4, Kafe 1.2, Tower −20)     |
+| @12    | f32 ×3 | sun colour at the ground, linear: reddened as the sun gets low (Villa (0.31, 0.11, 0.02))     |
+| @24…32 | f32 ×3 | unknown (@28 0.05–0.9, @32 2⁻⁶-like)                                                          |
+| @48    | f32 ×3 | sun colour above the atmosphere (same red as @12)                                             |
+| @60…68 | f32 ×3 | 1, 90 (Bank 40), 5–45: unknown                                                                |
 
-The rig derives (`lighting.ts` `sunFromSky`):
+Components (`u16 seq, u16 0xFBF8, u32 0, u32 class`):
 
-- sun illuminance = E_up · clamp(1.5 · (asymmetry − 1), 0.4, 6);
-- elevation 50° by default, 32° for a reddish sky (r/b > 1.4) and 18° for a red one (r/b > 2.5);
-- colour = warm white tinted by the sky.
+- `0xAA44A2BA` **sky ambient SH**: 27 f32 in Unity's packing (SHAr, SHAg, SHAb = L1 xyz + L0; SHBr/g/b;
+  SHC.rgb), evaluating to irradiance / π, Z up. Outback's SH gives sky-up irradiance (0.028, 0.033,
+  0.045), the probes (0.042, 0.052, 0.065): the same hue, 0.65× — the settings are in GI units.
+- `0x3EDFDB99` **haze**: after 3 bytes, f32s; #29..31 are a colour picked in 8 bits (/255, sRGB):
+  Outback (255, 209, 156) dust, Border (242, 211, 174), Clubhouse (199, 196, 193) grey. The other
+  floats (20 / 200 / 0.25 / 0.5 …, 300 ×3, 400 ×3, 0.01, 0.02 …) look like distances and densities;
+  their meaning is not decoded.
+- `0x811E60C1` volumetric fog (64×64×32 froxels …), `0x49C8DC5F` the sky dome (a 4096×2048 BC6H
+  panorama, e.g. Outback's TextureMap `447053687717`), `0x0D6DBCA9` (not the local-light layout).
 
-**Elevation, intensity and colour are guesses**; only the azimuth comes from data.
+Per-map sun (azimuth in the replay frame vs the unit-38 GI estimate): Border 19.4° / 20.5°, Kafe 25 / 29,
+Villa 60 / 55, Clubhouse 54 / 56.8, Oregon −133.7 / −142.5, Chalet −45 / −37.6; Outback 52.9 / 81.9
+(the GI estimate was 29° off). The colour @12 is read in the SH's convention (Unity's light colour:
+irradiance / π, the reading under which the SH matches the probes), so the sun's irradiance at normal
+incidence is π · colour in GI units: Outback (0.17, 0.137, 0.098) → 0.443 (unit-38 estimate 0.261), sun :
+sky ≈ 6.8 : 1 on the ground. Against the map art, π reads closer than 1 on every exposure-free metric
+except contrast, which it overshoots by about as much as 1 undershoots (docs/units/47-lighting-match.md).
+
+**Post settings `0x06D0D040`** (2,648 B):
+
+- `0x2F050A23` **tone curve**: u8, u32 operator, then f32 500, 1, **A B C D E F**, **W** = 100, …
+  Operator 6 on every PvP map is the Hable / Uncharted 2 curve f(x) = (x(Ax + CB) + DE) / (x(Ax + B) + DF)
+  − E/F, output f(x)/f(W): Clubhouse, Chalet and Viperstrike carry Hable's published constants (0.22,
+  0.3, 0.1, 0.2, 0.01, 0.3), Kafe a variant (D 0.1, F 0.15), and most maps (Outback, Oregon, Villa,
+  Border, Bank, Consulate, Nighthaven …) share a much flatter curve (0.002, 0.075, 0.25, 0.02, 0.175,
+  5). Kanal, Morocco and the stadiums use (0.1, 0.2, 0.1, 0.01, 0.05, 1); operators 4 (defaults) and 3
+  (one stadium) are not decoded. The rest of the component is the adaptation, not decoded: f32 1 / 1.25,
+  0 / 0.11, 0.05–0.5, 1, 0, 0.18, 0.18, 1, 0.99, u8 1, then 33 f32 that are zero on most maps and a
+  bump on others (House, Oregon, Australia, Temple, Theme Park: 0.15 0.6 0.6 1.2 1.2 0.8 0.6 0.6 0.15 at
+  bins 12–20; Border negative, −0.25 … −1; Nighthaven 0.5 … 2): an exposure compensation per metered
+  EV bin, by the look of it. Then 3 f32 (1 4 13, Bank 1.5 5.5 13.5, Kanal 0.5 1 0), 0, 0, 0.75. Without
+  the game's meter in absolute units these cannot be turned into an exposure.
+- `0xDD20F8A5` **grading**: `u32 0x3B9A54D9`, 8 bytes, u64 TextureMapSpec → TextureMap (first tier uid at
+  +105) → a 256×16 BGRA8 texture (format 0): a **16³ LUT**, texel (r + 16·g, b) = graded colour of
+  (r, g, b)/15, applied to display (sRGB) colour; the grey diagonal is an identity ramp. Outback: mean
+  |Δ| 6.3/255 (warm shadows, cool highlights), Villa 9.5, Kafe 9.3, Nighthaven 10.9, Oregon 21.7 (lifted,
+  faded), Chalet 25.1. Clubhouse, Border, Bank and Consulate have none.
+- Other components: lens flares, bloom-like parameters (`0x1B7CA120`: Outback 3, 1, 0.5, 0.05, 2, 4.5) and
+  a 128×128×32 volume (`0x3D4101A6`): not decoded.
+
+**Not found**: the game's exposure model (how the meter maps to the curve) and fog density in usable
+form. The renderer keeps its metered adaptation and anchors the map's curve at the metered key (below).
+
+The unit-38 estimate (`sky.ts`, `MapSkyEstimate`) stays for the sky irradiance and as the fallback:
+azimuth from the brightest low sky of the coarsest volume's top probe layer, asymmetry (brightest /
+darkest horizon direction), sky up / down; `sunFromSky` turns it into a sun when a map has no settings.
 
 ## Reflection probes
 
-No reflection-probe or cubemap entity was identified in the map forges (no cube texture is referenced
-from the GI manager or the volume entities). Reflections in the viewer come from:
+Searched for and not found (unit 47). In Outback's forge, none of the 304 TextureMap headers (`0x07CA0C90`)
+has a depth or face count above 1: no cube or cube-array texture. Byte 10 of the header is a usage
+category. The HDR (BC6H) textures are the sky panorama `447053687717` (4096×2048) and 3 others, none
+referenced from the GI manager, the volume entities, or a per-room entity. The settings resources (sky,
+post) name no reflection texture. The game probably builds its specular captures at run time, or takes them
+from the DDGI volumes plus screen-space reflections, but that is a guess. Reflections in the viewer still
+come from:
 
 - the GI irradiance along the reflection vector inside probe volumes;
 - a prefiltered analytic sky (PMREM) outside them.
 
-Finding the game's reflection captures is open work.
+## How the viewer renders it (units 38, 47)
 
-## How the viewer renders it (unit 38)
-
-- **Cache**: the MapScene build writes `lighting.json` (lights, volumes, sky estimate) and
-  `lighting-gi.bin` (atlases + per-probe summaries) next to the scene. The manifest gets
+- **Cache**: the MapScene build writes `lighting.json` (lights, volumes, sky estimate, environment) and
+  `lighting-gi.bin` (atlases + per-probe summaries, then the 16 KiB LUT strip) next to the scene
+  (`LIGHTING_VERSION` 2). The manifest gets
   `lighting: MapLightingRef` (`packages/shared/src/contracts/lighting.ts`).
 - **GPU**:
   - the irradiance atlases stay BC6H (`EXT_texture_compression_bptc`, uploaded as-is);
@@ -162,12 +236,17 @@ Finding the game's reflection captures is open work.
     through walls;
   - all volumes are packed into one atlas set and sampled per fragment with the RTXGI weights;
   - the shader patch goes in after three's `lights_fragment_maps` (`lightingShader.ts`).
+- **Sun and sky** (unit 47): the map's sun when its sky settings have one (direction, colour, π · lum(colour)
+  in GI units), else the unit-38 estimate from the GI sky (`sunFromSky`); Tower (night) and the private
+  casino store a black sun and keep the estimate. Sky up / down irradiance: the probes, else the SH.
 - **Lamps**: the nearest / strongest N per frame (`lightingPool.ts`).
-  - Intensity I = Φ/4π for points and spots (Frostbite convention), × lamp scale.
+  - Intensity I = Φ/4π · lum(colour) for points and spots (Frostbite convention, colour as stored:
+    unit 38 normalised colours to unit luminance, which made saturated blue lamps 4–6× too strong),
+    × lamp scale.
   - Range window `(1 − (d/r)⁴)²`, clip box, spot smoothstep.
   - Near-field clamp at 0.3 m.
-- **Lamp scale** (GI units per lux): an 800 lm lamp at 2 m (≈ 16 lx) equals the median interior probe
-  irradiance. This is an estimate, tuned by eye.
+- **Lamp scale** (GI units per lux): `LAMP_GI_PER_LUX` = 1.0e-4 on every map with GI, measured from the
+  mode-2 lamps baked into the probes (§ Local lights). Without GI: unit 38's per-map rule.
 - **Exposure**: the post chain meters the HDR frame (centre-weighted log average, async read-back). The
   rig adapts partially:
   - EV = EV_ext + 0.82 · (EV_scene − EV_ext), key 0.2;
@@ -177,4 +256,13 @@ Finding the game's reflection captures is open work.
   - the result is folded into the light intensities, so unlit markers and outlines are not exposed.
   - Overhead / orthographic views use the exterior level plus an ambient floor (30 % of the open-air
     irradiance) so floors under the clipped storeys stay readable.
-- **Tone curve**: ACES (Hill fit, same pre-scale as three), mild grade, vignette, bloom, SSAO.
+- **Haze**: fog colour = the map's haze hue (sRGB pick → linear, unit luminance) × the horizon luminance;
+  density is still unit 38's guess.
+- **Tone curve**: ACES (Hill fit, same pre-scale as three), mild grade, vignette, bloom, SSAO. The map's
+  Hable curve (operator 6) is in the composite behind `engine.tune({ dataTone: 1 })`, anchored so the
+  metered key lands where ACES puts it. It is off by default: without the game's exposure model the
+  shared PvP curve has a log-log slope of 0.51 at the key (ACES 1.19) and halves contrast and saturation
+  against the map art.
+- **Grading**: the map's 16³ LUT is applied to the display colour after the sRGB encode (2 texture
+  fetches, post pass only, so the material sampler budget is unchanged); maps without one skip it. The
+  low preset (no post chain) has neither.

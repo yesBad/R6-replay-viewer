@@ -9,7 +9,8 @@
  *    `LAMP_GI_PER_LUX` (measured in the GI bakes, unit 47) with the stored colours as is;
  *  - a hemisphere light fed by the GI at the camera, for objects that do not run the GI shader;
  *  - an analytic sky dome and exponential haze tinted by the GI sky (haze hue from the map when known).
- * The map's tone curve and grading LUT go to the post chain (post/look.ts).
+ * The map's tone curve and grading LUT go to the post chain (post/look.ts): the LUT is applied, the curve
+ * only with engine.tune({ dataTone: 1 }) (the game's exposure model that goes with it is not decoded).
  *
  * Eye adaptation: the GI is physically scaled (interiors ≈ 5–9 stops darker than the open sky), so the
  * rig estimates the luminance around the camera from the probes and scales every light source by
@@ -104,9 +105,12 @@ export function shIrradiance(sh: readonly number[], n: Readonly<Vec3>): Vec3 {
 }
 
 /**
- * Sun from the map's sky settings (unit 47): direction as stored, colour = the stored ground colour,
- * strength = its luminance read as irradiance at normal incidence in GI units (the settings' sky SH is
- * in GI units: Outback's SH sky-up is 0.65× the probes'). Sky up / down stay the probes' (else the SH).
+ * Sun from the map's sky settings (unit 47): direction as stored, colour = the stored ground colour.
+ * The colour is read in the convention of the sky SH stored beside it (Unity's: irradiance / π, which
+ * matches the probes once × π: Outback's SH sky-up is 0.65× the probes'), so the strength is
+ * π · lum(colour) = irradiance at normal incidence in GI units (Outback 0.44: sun : sky ≈ 6.8 : 1 on the
+ * ground). Measured against the map art (docs/units/47-lighting-match.md), π reads closer than 1 on
+ * contrast shape, chroma, saturation and shadow registration. Sky up / down stay the probes' (else the SH).
  */
 export function sunFromEnvironment(env: MapEnvironment, sky?: MapSkyEstimate): SunSky | undefined {
   const s = env.sun;
@@ -120,7 +124,7 @@ export function sunFromEnvironment(env: MapEnvironment, sky?: MapSkyEstimate): S
   return {
     azimuth: Math.atan2(dy, dx),
     elevation: Math.asin(Math.max(-1, Math.min(1, dz))),
-    sunE: L,
+    sunE: Math.PI * L,
     sunColor: new THREE.Color(s.color[0] / L, s.color[1] / L, s.color[2] / L),
     skyUp: up ? new THREE.Color(up[0], up[1], up[2]) : base.skyUp.clone(),
     skyDown: down ? new THREE.Color(down[0], down[1], down[2]) : base.skyDown.clone(),

@@ -32,7 +32,7 @@ describe('map sun', () => {
     expect(s?.source).toBe('data');
     expect(((s?.azimuth ?? 0) * 180) / Math.PI).toBeCloseTo(90 - 37.1145, 4);
     expect(((s?.elevation ?? 0) * 180) / Math.PI).toBeCloseTo(50, 4);
-    expect(s?.sunE).toBeCloseTo(lum([0.17, 0.1368, 0.098]), 6);
+    expect(s?.sunE).toBeCloseTo(Math.PI * lum([0.17, 0.1368, 0.098]), 6); // SH convention: × π
     const c = s?.sunColor ?? new THREE.Color();
     expect(lum([c.r, c.g, c.b])).toBeCloseTo(1, 6);
     expect(c.r).toBeGreaterThan(c.b); // warm
