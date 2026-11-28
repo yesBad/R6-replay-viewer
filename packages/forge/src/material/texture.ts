@@ -5,7 +5,13 @@
  * normal 1024²: t0 128²/8 mips, t1 256², t2 512², t4 1024² → cap 4 = 11 levels.
  */
 import type { TextureData } from '../contracts';
-import { type BcFormat, decodeTextureRgba, parseTexturePayload, type TexturePayload } from '../core/texture';
+import {
+  type BcFormat,
+  decodeTextureRgba,
+  parseTexturePayload,
+  swapRedBlue,
+  type TexturePayload,
+} from '../core/texture';
 import {
   chainBytes,
   type FormatInfo,
@@ -191,6 +197,7 @@ export function resolveTextureMap(
     mips.push({ byteOffset: off, byteLength: l.byteLength, width: l.width, height: l.height });
     off += l.byteLength;
   }
+  if (main.info.bgra) swapRedBlue(data);
   return {
     uid,
     tier: topTier,
@@ -205,7 +212,8 @@ export function resolveTextureMap(
 
 /**
  * Decode one mip of a TextureData to RGBA8 (BCn via texture2ddecoder.js; BC5 → normal map with
- * rebuilt Z; BC4 → grey; RGBA16F → Reinhard preview; RGBA8 → copy).
+ * rebuilt Z; BC4 → grey; RGBA16F → Reinhard preview; RGBA8 → copy, already RGBA: `resolveTextureMap`
+ * swaps the stored BGRA of format code 0). Big BCn mips are strip-decoded by core.
  */
 export async function decodeTextureData(
   t: TextureData,

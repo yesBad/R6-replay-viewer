@@ -9,7 +9,7 @@
  */
 import { indexOfBytes, toUid } from '../core/bytes';
 import type { Forge } from '../core/forge';
-import { bytesPerBlock, decodeTextureRgba, parseTexturePayload, type TexturePayload } from '../core/texture';
+import { decodeTextureRgba, parseTexturePayload, type TexturePayload } from '../core/texture';
 
 export const KIND_GUI_IMAGE = 0x87ce3d94;
 export const KIND_GUI_DESCRIPTOR = 0x07ca0c90;
@@ -181,7 +181,7 @@ export async function decodeGuiImage(
       } catch {
         tex = undefined;
       }
-      cache.set(uid, tex && (tex.mips.length || tex.formatCode === 0) ? tex : null);
+      cache.set(uid, tex?.mips.length ? tex : null);
     }
     return cache.get(uid) ?? undefined;
   };
@@ -216,62 +216,18 @@ export async function decodeGuiImage(
 }
 
 /**
- * Format code 0 (not in core's FORMAT_CODES): uncompressed 8-bit, 4 bytes per pixel, one mip — seen on
- * a few GUI tiers (e.g. 80x80 357729108926). Returns undefined for anything else.
- */
-export function decodeUncompressed(
-  tex: TexturePayload,
-): { rgba: Uint8Array; width: number; height: number } | undefined {
-  const { width, height } = tex;
-  if (tex.formatCode !== 0 || tex.data.length < width * height * 4) return undefined;
-  const rgba = tex.data.slice(0, width * height * 4);
-  for (let i = 0; i < rgba.length; i += 4) {
-    const b = rgba[i];
-    rgba[i] = rgba[i + 2];
-    rgba[i + 2] = b;
-  }
-  return { rgba, width, height };
-}
-
-/** Max decoded pixels per decoder call: texture2ddecoder.js aborts (OOM) around 2048² and stays dead. */
-export const STRIP_PIXELS = 1 << 20;
-
-/**
- * `decodeTextureRgba` in horizontal strips of block rows (BCn blocks are independent and stored
- * row-major) so large GUI images never exceed the WASM decoder's heap. Picks the largest stored mip
- * whose width ≤ `maxWidth` (default: mip 0).
+ * Decode the largest stored mip whose width ≤ `maxWidth` (default: mip 0; else the smallest mip).
+ * Core `decodeTextureRgba` handles every format and strip-decodes big BCn mips.
  */
 export async function decodeTextureSafe(
   tex: TexturePayload,
   maxWidth?: number,
 ): Promise<{ rgba: Uint8Array; width: number; height: number } | undefined> {
-  if (!tex.mips.length) return decodeUncompressed(tex);
+  if (!tex.mips.length) return undefined;
   let mip = 0;
   if (maxWidth !== undefined) {
     const k = tex.mips.findIndex((m) => m.width <= maxWidth);
     mip = k >= 0 ? k : tex.mips.length - 1;
   }
-  const m = tex.mips[mip];
-  if (tex.format === 'rgba16f' || tex.format === 'unknown' || m.width * m.height <= STRIP_PIXELS)
-    return decodeTextureRgba(tex, mip);
-  const bpb = bytesPerBlock(tex.format);
-  const blocksW = Math.ceil(m.width / 4);
-  const rowBytes = blocksW * bpb;
-  const rowsPerStrip = Math.max(1, Math.floor(STRIP_PIXELS / (blocksW * 16)));
-  const rgba = new Uint8Array(m.width * m.height * 4);
-  const src = tex.data.subarray(m.offset, m.offset + m.byteLength);
-  for (let y0 = 0; y0 < m.height; y0 += rowsPerStrip * 4) {
-    const h = Math.min(rowsPerStrip * 4, m.height - y0);
-    const off = (y0 / 4) * rowBytes;
-    const len = Math.ceil(h / 4) * rowBytes;
-    const strip: TexturePayload = {
-      ...tex,
-      data: src.subarray(off, off + len),
-      mips: [{ offset: 0, byteLength: len, width: m.width, height: h }],
-    };
-    const d = await decodeTextureRgba(strip, 0);
-    if (!d) return undefined;
-    rgba.set(d.rgba, y0 * m.width * 4);
-  }
-  return { rgba, width: m.width, height: m.height };
+  return decodeTextureRgba(tex, mip);
 }

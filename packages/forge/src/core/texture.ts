@@ -10,10 +10,18 @@ import { indexOfBytes } from './bytes';
 export const TEXTURE_DATA_MAGIC = 0xc30c4b3d;
 const MAGIC_BYTES = Uint8Array.of(0x3d, 0x4b, 0x0c, 0xc3);
 
-export type BcFormat = 'bc1' | 'bc3' | 'bc4' | 'bc5' | 'bc7' | 'rgba16f' | 'unknown';
+/** Compiled texture format (the name predates the uncompressed ones). */
+export type BcFormat = 'bc1' | 'bc3' | 'bc4' | 'bc5' | 'bc6h' | 'bc7' | 'bgra8' | 'rgba16f' | 'unknown';
 
-/** Measured format codes → format (forge-format.md §4). */
+/**
+ * Measured format codes → format (forge-format.md §4).
+ *   0: uncompressed BGRA8, 4 B/px. Verified by colour on GUI tier 357397358966 (only the B/R swap
+ *      gives the right colours) and on the 256×16 colour-grading LUTs (byte 2 is the x = red axis).
+ *   15: HDR. 8 B/px is RGBA16F; 1 B/px (16-byte 4×4 blocks) is BC6H, which `parseTexturePayload`
+ *      infers from the data length (e.g. GUI tiers 431312594273/274, 696×528 and 1392×1056).
+ */
 export const FORMAT_CODES: Record<number, BcFormat> = {
+  0: 'bgra8',
   2: 'bc1',
   3: 'bc1',
   4: 'bc3',
@@ -24,6 +32,12 @@ export const FORMAT_CODES: Record<number, BcFormat> = {
   16: 'bc7',
 };
 
+/** True for 4×4 block-compressed formats (decoded by texture2ddecoder.js). */
+export function isBlockFormat(f: BcFormat): boolean {
+  return f !== 'bgra8' && f !== 'rgba16f' && f !== 'unknown';
+}
+
+/** Bytes per 4×4 block (block formats only). */
 export function bytesPerBlock(f: BcFormat): number {
   return f === 'bc1' || f === 'bc4' ? 8 : 16;
 }
@@ -31,7 +45,29 @@ export function bytesPerBlock(f: BcFormat): number {
 /** Byte size of one mip level. */
 export function mipByteSize(f: BcFormat, w: number, h: number): number {
   if (f === 'rgba16f') return w * h * 8;
+  if (f === 'bgra8') return w * h * 4;
   return Math.max(1, Math.ceil(w / 4)) * Math.max(1, Math.ceil(h / 4)) * bytesPerBlock(f);
+}
+
+/** Byte size of a full mip chain from w×h down to 1×1. */
+export function chainByteSize(f: BcFormat, w: number, h: number): number {
+  let n = 0;
+  for (;;) {
+    n += mipByteSize(f, w, h);
+    if (w <= 1 && h <= 1) return n;
+    w = Math.max(1, w >> 1);
+    h = Math.max(1, h >> 1);
+  }
+}
+
+/** Swap bytes 0 and 2 of every 4-byte pixel in place (BGRA ↔ RGBA). */
+export function swapRedBlue(px: Uint8Array): Uint8Array {
+  for (let i = 0; i + 3 < px.length; i += 4) {
+    const b = px[i];
+    px[i] = px[i + 2];
+    px[i + 2] = b;
+  }
+  return px;
 }
 
 export interface TexturePayload {
@@ -63,10 +99,15 @@ export function parseTexturePayload(bytes: Uint8Array): TexturePayload | undefin
   const mipShift = dv.getUint32(tr + 16, true);
   const formatCode = dv.getUint32(tr + 32, true);
   const texType = dv.getUint32(tr + 44, true);
-  const format = FORMAT_CODES[formatCode] ?? 'unknown';
   const width = Math.max(1, rawWidth >> mipShift);
   const height = Math.max(1, rawHeight >> mipShift);
   const data = bytes.subarray(dataAt, dataAt + size);
+  let format = FORMAT_CODES[formatCode] ?? 'unknown';
+  // Code 15 holds RGBA16F (8 B/px) or BC6H (1 B/px). Over every code-15 texture of the Y11S3 texture
+  // forges (2,766), the 95 whose top mip does not fit as RGBA16F are exactly one BC6H mip or a full
+  // BC6H chain; anything longer than a BC6H chain stays unknown rather than decoding garbage.
+  if (format === 'rgba16f' && mipByteSize('rgba16f', width, height) > data.length)
+    format = data.length <= chainByteSize('bc6h', width, height) ? 'bc6h' : 'unknown';
   const mips: TexturePayload['mips'] = [];
   if (format !== 'unknown') {
     let off = 0;
@@ -101,6 +142,7 @@ async function getDecoders(): Promise<Partial<Record<BcFormat, DecoderFn>>> {
     bc3: T.decodeBc3.bind(T),
     bc4: T.decodeBc4.bind(T),
     bc5: T.decodeBc5.bind(T),
+    bc6h: T.decodeBc6.bind(T),
     bc7: T.decodeBc7.bind(T),
   };
   return decoders;
@@ -116,8 +158,55 @@ function halfToFloat(h: number): number {
 }
 
 /**
+ * Max decoded pixels per decoder call. texture2ddecoder.js has a fixed 16 MB WASM heap: one call near
+ * 2048² aborts with OOM and the cached instance stays dead for the rest of the process, so block
+ * formats decode in strips of block rows of at most this many pixels (4 MB of output per call).
+ */
+export const STRIP_PIXELS = 1 << 20;
+
+/**
+ * Decode a block-compressed mip to RGBA8 in horizontal strips of block rows (blocks are independent
+ * and stored row-major), so no decoder call exceeds `STRIP_PIXELS`. Undefined when `src` is short.
+ */
+async function decodeBlocks(
+  dec: DecoderFn,
+  format: BcFormat,
+  src: Uint8Array,
+  width: number,
+  height: number,
+): Promise<Uint8Array | undefined> {
+  const blocksW = Math.max(1, Math.ceil(width / 4));
+  const blocksH = Math.max(1, Math.ceil(height / 4));
+  const rowBytes = blocksW * bytesPerBlock(format);
+  if (src.length < blocksH * rowBytes) return undefined;
+  const bw = blocksW * 4; // decoders need block-aligned dimensions
+  const rowsPerStrip = Math.max(1, Math.floor(STRIP_PIXELS / (bw * 4)));
+  const rgba = new Uint8Array(width * height * 4);
+  for (let by = 0; by < blocksH; by += rowsPerStrip) {
+    const rows = Math.min(rowsPerStrip, blocksH - by);
+    const bgra = await dec(src.subarray(by * rowBytes, (by + rows) * rowBytes), bw, rows * 4);
+    const y0 = by * 4;
+    const y1 = Math.min(height, y0 + rows * 4);
+    for (let y = y0; y < y1; y++) {
+      let s = (y - y0) * bw * 4;
+      let d = y * width * 4;
+      for (let x = 0; x < width; x++, s += 4, d += 4) {
+        rgba[d] = bgra[s + 2];
+        rgba[d + 1] = bgra[s + 1];
+        rgba[d + 2] = bgra[s];
+        rgba[d + 3] = bgra[s + 3];
+      }
+    }
+  }
+  return rgba;
+}
+
+/**
  * Decode one mip (default: the first/largest) to RGBA8. BC5 → (R, G, reconstructed Z, 255) as a normal
- * map; BC4 → grey. Returns undefined for unknown formats.
+ * map; BC4 → grey; BC6H → the decoder's clamped 8-bit output; RGBA16F → Reinhard preview; BGRA8 → B/R
+ * swap. Block formats decode in strips (`STRIP_PIXELS`), so any size decodes and the WASM decoder stays
+ * healthy. Branches on `format` only (callers build BCn payloads with a placeholder `formatCode`).
+ * Returns undefined for unknown formats or truncated data.
  */
 export async function decodeTextureRgba(
   tex: TexturePayload,
@@ -127,7 +216,12 @@ export async function decodeTextureRgba(
   if (!m) return undefined;
   const src = tex.data.subarray(m.offset, m.offset + m.byteLength);
   const { width, height } = m;
+  if (tex.format === 'bgra8') {
+    if (src.length < width * height * 4) return undefined;
+    return { rgba: swapRedBlue(src.slice(0, width * height * 4)), width, height };
+  }
   if (tex.format === 'rgba16f') {
+    if (src.length < width * height * 8) return undefined;
     const dv = new DataView(src.buffer, src.byteOffset, src.byteLength);
     const rgba = new Uint8Array(width * height * 4);
     for (let i = 0; i < width * height; i++) {
@@ -139,23 +233,11 @@ export async function decodeTextureRgba(
     }
     return { rgba, width, height };
   }
+  if (!isBlockFormat(tex.format)) return undefined;
   const dec = (await getDecoders())[tex.format];
   if (!dec) return undefined;
-  // decoders need block-aligned dimensions
-  const bw = Math.max(4, Math.ceil(width / 4) * 4);
-  const bh = Math.max(4, Math.ceil(height / 4) * 4);
-  const bgra = await dec(src, bw, bh);
-  const rgba = new Uint8Array(width * height * 4);
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const s = (y * bw + x) * 4;
-      const d = (y * width + x) * 4;
-      rgba[d] = bgra[s + 2];
-      rgba[d + 1] = bgra[s + 1];
-      rgba[d + 2] = bgra[s];
-      rgba[d + 3] = bgra[s + 3];
-    }
-  }
+  const rgba = await decodeBlocks(dec, tex.format, src, width, height);
+  if (!rgba) return undefined;
   if (tex.format === 'bc5') {
     for (let i = 0; i < width * height; i++) {
       const nx = rgba[i * 4] / 127.5 - 1;

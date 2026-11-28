@@ -323,6 +323,20 @@ describe('resolveTextureMap', () => {
     expect(img?.width).toBe(4);
     expect(img?.rgba[2]).toBeGreaterThan(240);
   });
+
+  it('returns format code 0 (stored BGRA) as RGBA', async () => {
+    const m = world();
+    const p = compiled(0, 2, 0, 1); // 2×2 × 4 B/px = 16 bytes (one "block")
+    p.set([10, 20, 30, 255, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 12);
+    m.set(U(8), { kind: LOW_TIER_KIND, payload: p });
+    const t = resolveTextureMap(memorySource(m), U(8), 0);
+    expect(t).toMatchObject({ format: 'rgba8', width: 2, height: 2 });
+    expect(Array.from(t?.data.subarray(0, 8) ?? [])).toEqual([30, 20, 10, 255, 3, 2, 1, 4]);
+    const img = await decodeTextureData(t as NonNullable<typeof t>);
+    expect(Array.from(img?.rgba.subarray(8) ?? [])).toEqual([7, 6, 5, 8, 11, 10, 9, 12]);
+    // the source payload is not modified
+    expect(Array.from(p.subarray(12, 16))).toEqual([10, 20, 30, 255]);
+  });
 });
 
 describe('format table', () => {
