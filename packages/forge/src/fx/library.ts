@@ -13,6 +13,7 @@ import type { Forge } from '../core/forge';
 import { decodeTextureData, mipForSize, readTextureMap } from '../material';
 import { forgeSource } from '../material/source';
 import { effectLuts, effectTextureRefs, type FxRefSource, KIND_EFFECT, sampleLut } from './effect';
+import { effectEmitters } from './emitters';
 import {
   blitCell,
   cellFilled,
@@ -23,10 +24,13 @@ import {
   type Rgba,
   subsample,
 } from './sheet';
-import { FX_SPRITE_TABLE, type FxSpriteSpec } from './sprites';
+import { FX_DECODED_EFFECTS, FX_SPRITE_TABLE, type FxSpriteSpec } from './sprites';
 
-/** Bump when the library output changes for the same install (readers treat other versions as stale). */
-export const FX_LIBRARY_VERSION = 1;
+/**
+ * Bump when the library output changes for the same install (readers treat other versions as stale).
+ * 2 (unit 50): decoded emitters and roles per effect, blood sprites.
+ */
+export const FX_LIBRARY_VERSION = 2;
 export const FX_LIBRARY_DIRNAME = 'fx';
 export const FX_LIBRARY_FILE = 'library.json';
 export const FX_ATLAS_FILE = 'atlas.bin';
@@ -62,6 +66,8 @@ export interface FxBuildOptions {
   fingerprint?: string;
   /** Sprite table (default FX_SPRITE_TABLE). */
   table?: readonly FxSpriteSpec[];
+  /** Effects decoded for the renderer, by role (default FX_DECODED_EFFECTS). */
+  decoded?: Readonly<Record<string, bigint>>;
   signal?: AbortSignal;
   progress?: (phase: string, done: number, total: number) => void;
 }
@@ -72,20 +78,36 @@ export interface FxBuildResult {
   atlas: Uint8Array;
 }
 
-/** Research data of one effect: texture references and colour tables (undefined when unreadable). */
-export function readEffectInfo(src: FxRefSource, uid: bigint): FxEffectInfo | undefined {
+/**
+ * Research data of one effect: texture references, colour tables and (unit 50) its decoded emitters, with
+ * each emitter's sheet named by the sprite key `spriteOf` gives its map (undefined when unreadable).
+ */
+export function readEffectInfo(
+  src: FxRefSource,
+  uid: bigint,
+  spriteOf?: (map: string) => FxSpriteSpec['key'] | undefined,
+): FxEffectInfo | undefined {
   const r = src.read(uid, KIND_EFFECT);
   if (!r || r.kind !== KIND_EFFECT) return undefined;
-  return {
+  const refs = effectTextureRefs(src, r.payload, uid);
+  const emitters = effectEmitters(r.payload, refs);
+  if (spriteOf)
+    for (const e of emitters) {
+      const k = e.map ? spriteOf(e.map) : undefined;
+      if (k) e.sprite = k;
+    }
+  const info: FxEffectInfo = {
     uid: uid.toString(),
     size: r.payload.length,
-    textures: effectTextureRefs(src, r.payload, uid).map((t) => ({
+    textures: refs.map((t) => ({
       map: t.map.toString(),
       role: t.role,
       at: t.at,
     })),
     luts: effectLuts(r.payload).map((l) => ({ at: l.at, n: l.n, samples: sampleLut(l) })),
   };
+  if (emitters.length) info.emitters = emitters;
+  return info;
 }
 
 /** Mip whose frames are at least `cell` px (the smallest such), else the largest mip. */
@@ -129,13 +151,19 @@ export async function buildFxLibrary(src: FxBuildSource, opts: FxBuildOptions = 
   const missing: string[] = [];
   const unverified: string[] = [];
   const effects = new Map<string, FxEffectInfo | null>();
+  // one sprite per map (the first table entry wins), so decoded emitters can name their sheet
+  const keyOfMap = new Map<string, FxSpriteSpec['key']>();
+  for (const s of table) if (!keyOfMap.has(s.map.toString())) keyOfMap.set(s.map.toString(), s.key);
+  for (const s of table)
+    for (const m of s.stands ?? []) if (!keyOfMap.has(m.toString())) keyOfMap.set(m.toString(), s.key);
+  const spriteOf = (map: string) => keyOfMap.get(map);
   let next = FX_ATLAS_RESERVED;
   const capacity = FX_ATLAS_GRID * FX_ATLAS_GRID;
   for (const [i, spec] of table.entries()) {
     opts.signal?.throwIfAborted();
     opts.progress?.('sprites', i, table.length);
     const ek = spec.effect.toString();
-    if (!effects.has(ek)) effects.set(ek, readEffectInfo(src, spec.effect) ?? null);
+    if (!effects.has(ek)) effects.set(ek, readEffectInfo(src, spec.effect, spriteOf) ?? null);
     const eff = effects.get(ek);
     const verified = !!eff?.textures.some((t) => t.map === spec.map.toString());
     const t = await src.texture(spec.map, tier);
@@ -157,7 +185,7 @@ export async function buildFxLibrary(src: FxBuildSource, opts: FxBuildOptions = 
     }
     const sheet = sheetFrames(img, cols, rows, spec.mode);
     const all = spec.frames && spec.mode === 'flipbook' ? sheet.slice(0, spec.frames) : sheet;
-    const frames = subsample(all, FX_MAX_FRAMES);
+    const frames = subsample(all, Math.min(FX_MAX_FRAMES, spec.max ?? FX_MAX_FRAMES));
     if (!frames.length || next + frames.length > capacity) {
       missing.push(spec.key);
       continue;
@@ -204,6 +232,19 @@ export async function buildFxLibrary(src: FxBuildSource, opts: FxBuildOptions = 
     });
   }
   opts.progress?.('sprites', table.length, table.length);
+  // unit 50: the effects the renderer's recipes come from, decoded, with their role
+  const roles = opts.decoded ?? FX_DECODED_EFFECTS;
+  for (const [role, uid] of Object.entries(roles)) {
+    opts.signal?.throwIfAborted();
+    const ek = uid.toString();
+    if (!effects.has(ek)) effects.set(ek, readEffectInfo(src, uid, spriteOf) ?? null);
+    const e = effects.get(ek);
+    if (e && !e.role) e.role = role;
+  }
+  // sprites whose map is gone are not in the atlas: drop their keys from the emitters
+  const present = new Set(sprites.map((s) => s.key as string));
+  for (const e of effects.values())
+    for (const em of e?.emitters ?? []) if (em.sprite && !present.has(em.sprite)) delete em.sprite;
   const lib: FxLibrary = {
     format: 'r6-fx',
     version: FX_LIBRARY_VERSION,

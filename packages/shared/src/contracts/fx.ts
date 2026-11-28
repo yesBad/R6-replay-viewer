@@ -44,7 +44,11 @@ export type FxSpriteKey =
   | 'arc'
   | 'spark'
   | 'sparkBurst'
-  | `impact.${string}.${'dust' | 'debris'}`;
+  | `impact.${string}.${'dust' | 'debris'}`
+  /** Unit 50: the player-hit effect's sheets (spray flipbooks tinted by its red colour table, droplets). */
+  | `blood.${string}`
+  /** Unit 50: other sheets the decoded emitters draw (fire-smoke column, nitro fireball, …). */
+  | `fx.${string}`;
 
 /** How the cells of a sprite are used. */
 export type FxSpriteMode =
@@ -100,6 +104,94 @@ export interface FxEffectLut {
   samples: [number, number, number, number][];
 }
 
+/** A game parameter `(base, random range)`: value = base + rand · range (unit 50). */
+export type FxRand = [number, number];
+
+/**
+ * A curve over normalised particle life (unit 50), sampled at `samples.length` evenly spaced u ∈ [0, 1]
+ * with the curve's output multiplier `k` applied. Each sample holds per component `[base, range]` when
+ * `rand` (value = base + rand · range, one draw per particle) or `[value]`.
+ */
+export interface FxCurve {
+  dim: number;
+  rand: boolean;
+  /** Source domain (normalised life; the curve holds its ends outside), multiplier and key count. */
+  t0: number;
+  t1: number;
+  k: number;
+  n: number;
+  samples: number[][];
+  /**
+   * The samples span particle age 0 … `age` s instead of normalised life (size curves: their domain is
+   * seconds of age, see docs/research/fx.md); held at the last sample after that.
+   */
+  age?: number;
+}
+
+/**
+ * Decoded parameters of one emitter of a particle effect (unit 50; layout in docs/research/fx.md).
+ * Times in s, lengths in m (effect frame: local Z = up for gadgets, the surface normal for impacts),
+ * angles in rad unless named `…deg`. Fields are absent when the emitter has no such module.
+ */
+export interface FxEmitterInfo {
+  uid: U64;
+  /** Module classes (8-hex), in the emitter's order. */
+  modules: string[];
+  /** TextureMap of the emitter's sheet (first spec slot of its renderer module). */
+  map?: U64;
+  /** Sprite key of `map` in this library, when the library carries that sheet. */
+  sprite?: FxSpriteKey;
+  /** No spawn module: a sub-emitter spawned by another emitter's particles. */
+  child?: boolean;
+  /** Its particles spawn another emitter. */
+  spawnsChild?: boolean;
+  spawn?: {
+    /** All particles at once (flag 1); otherwise `rate` per s over `duration`. */
+    burst: boolean;
+    count: FxRand;
+    rate: FxRand;
+    duration: number;
+    /** Third float parameter of the spawn module (1 + 0 almost everywhere; 0 + 2 on the smoke grenade). */
+    extra?: FxRand;
+  };
+  life?: FxRand;
+  speed?: FxRand;
+  /** Velocity module mode (0 = cone around the axis, 4 = mostly from the spawn shape) and cone half-angle. */
+  velocityMode?: number;
+  cone?: number;
+  /** Constant acceleration [base xyz, range xyz] (m/s²). */
+  accel?: [number[], number[]];
+  /** Velocity damping (1/s). */
+  drag?: FxRand;
+  /** Scalar curve over life of the 6713F006 module (meaning not settled). */
+  lifeCurve?: FxCurve;
+  /** Velocity streak module present: its first float. */
+  stretch?: number;
+  /** Size vector (x = width, y = height): the size when there is no size curve. */
+  size?: { base: [number, number]; range: [number, number] };
+  /** Absolute size over the particle's age (x, y components; `age` set), when the emitter animates it. */
+  sizeCurve?: FxCurve;
+  sizeMode?: number;
+  /** Initial sprite roll and roll speed, degrees and degrees per s. */
+  rotation?: FxRand;
+  spin?: FxRand;
+  /** Colour over life, [A, R, G, B] (dim 4, no random range). */
+  color?: FxCurve;
+  /** Fourth float of the colour module (0.2 … 5; an emissive scale on additive emitters — interpretation). */
+  colorFactor?: number;
+  sheet?: {
+    /** Frames play in order (mode 2); otherwise one random frame per particle. */
+    animated: boolean;
+    /** Frames per s. */
+    rate: FxRand;
+    grid: [number, number];
+    /** A frame-over-life curve drives the frames instead of `rate`. */
+    overLife: boolean;
+  };
+  /** Emitter transform and spawn shape: type 0 point, 2 box, 3 sphere, 6 cone; offset in the effect frame. */
+  shape?: { type: number; radius: number; angle: number; offset: number[]; axis: number[] };
+}
+
 /** Research data per source effect (provenance of the sprites). */
 export interface FxEffectInfo {
   uid: U64;
@@ -107,6 +199,10 @@ export interface FxEffectInfo {
   /** TextureMap uids the effect references, in payload order (with the spec role). */
   textures: { map: U64; role: number; at: number }[];
   luts: FxEffectLut[];
+  /** Unit 50: what the renderer uses the effect for (`frag`, `blood`, `impact.wood`, …). */
+  role?: string;
+  /** Unit 50: decoded emitters, in effect order (absent when the effect layout does not parse). */
+  emitters?: FxEmitterInfo[];
 }
 
 export interface FxLibraryStats {

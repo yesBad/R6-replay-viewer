@@ -206,6 +206,26 @@ function applySprite(p: Particle, tile: number, key: string | undefined, u: numb
   p.blend = _pick.blend;
   if (_pick.colored) p.r = p.g = p.b = lum([p.r, p.g, p.b]);
 }
+/** Value of an n × 4 table over u ∈ [0, 1] (linear between samples), component k. */
+export function sample4(t: Float32Array, u: number, k: number): number {
+  const n = t.length >> 2;
+  if (n <= 1) return t[k] ?? 0;
+  const f = Math.min(1, Math.max(0, u)) * (n - 1);
+  const i = Math.min(n - 2, Math.floor(f));
+  const w = f - i;
+  return t[i * 4 + k] * (1 - w) + t[(i + 1) * 4 + k] * w;
+}
+
+/** Sheet position (0..1, < 0 = random variant) of a particle of layer L at age τ, life fraction u. */
+function sheetU(L: Layer, key: string | undefined, u: number, tau: number): number {
+  if (L.frame === 'random') return -1;
+  if (L.frame === 'fps' && L.fps && key) {
+    const frames = sprites().get(key)?.frames ?? 0;
+    if (frames > 1) return Math.min(1, (tau * L.fps) / frames);
+  }
+  return u;
+}
+
 const _dir: Vec3 = [0, 0, 0];
 const _off: Vec3 = [0, 0, 0];
 const _pos: Vec3 = [0, 0, 0];
@@ -230,8 +250,8 @@ function emitLayer(
   let color0 = L.color0;
   let color1 = L.color1;
   let key = L.key;
-  // impacts: the surface's own dust / debris sprites and colours (unit 44)
-  if (ev.kind === 'impactPuff' && ev.surface) {
+  // impacts: the surface's own dust / debris sprites and colours (unit 44; decoded layers carry their own)
+  if (ev.kind === 'impactPuff' && ev.surface && !L.src) {
     if (L.tiles[0] === TILE.dust[0]) {
       color0 = color1 = SURFACE_DUST[ev.surface];
       key = sprites().impactKey(ev.surface, 'dust') ?? key;
@@ -267,7 +287,8 @@ function emitLayer(
       }
     }
     const u = tau / life;
-    const a = L.alpha * lifeAlpha(L, u) * env2;
+    const lut = L.lut;
+    const a = L.alpha * lifeAlpha(L, u) * env2 * (lut ? sample4(lut, u, 0) : 1);
     if (a <= 0.002) continue;
     direction(L, rng, ev.normal, _dir);
     const speed = rng.range(L.speed[0], L.speed[1]) * vs;
@@ -281,25 +302,53 @@ function emitLayer(
     } else _off[0] = _off[1] = _off[2] = 0;
     ballistic(_v0, L.drag, L.accel, tau, _pos, _vel);
     const s0 = rng.range(L.size[0], L.size[1]) * scale;
-    const grow = 1 + (L.grow - 1) * (1 - (1 - u) * (1 - u));
-    const size = s0 * grow;
-    let z = ev.pos[2] + _off[2] * off + _pos[2];
-    if (z < ground + size * 0.3) z = ground + size * 0.3;
-    const col = lerp3(color0, color1, u);
+    let w: number;
+    let h: number;
+    if (L.sizeCurve) {
+      // decoded: absolute size over age (or life), one random draw per particle for both axes
+      const sr = rng.next();
+      const su = L.sizeSpan ? tau / L.sizeSpan : u;
+      w = (sample4(L.sizeCurve, su, 0) + sr * sample4(L.sizeCurve, su, 1)) * scale;
+      h = (sample4(L.sizeCurve, su, 2) + sr * sample4(L.sizeCurve, su, 3)) * scale;
+    } else {
+      w = s0 * (1 + (L.grow - 1) * (1 - (1 - u) * (1 - u)));
+      h = w * (L.aspect ?? 1);
+    }
+    let lx = 0;
+    let ly = 0;
+    let lz = 0;
+    if (L.lift) {
+      const n = L.dir === 'normal' ? (ev.normal ?? UP) : UP;
+      lx = n[0] * L.lift * scale;
+      ly = n[1] * L.lift * scale;
+      lz = n[2] * L.lift * scale;
+    }
+    let z = ev.pos[2] + _off[2] * off + _pos[2] + lz;
+    if (z < ground + h * 0.3) z = ground + h * 0.3;
+    const ls = L.lutScale ?? 1;
+    const col: [number, number, number] = lut
+      ? [sample4(lut, u, 1) * ls, sample4(lut, u, 2) * ls, sample4(lut, u, 3) * ls]
+      : lerp3(color0, color1, u);
     const rot = rng.next() * TAU + rng.range(-L.spin, L.spin) * tau;
     const p = _p;
-    p.x = ev.pos[0] + _off[0] * off + _pos[0];
-    p.y = ev.pos[1] + _off[1] * off + _pos[1];
+    p.x = ev.pos[0] + _off[0] * off + _pos[0] + lx;
+    p.y = ev.pos[1] + _off[1] * off + _pos[1] + ly;
     p.z = z;
-    p.w = size;
-    p.h = size;
+    p.w = w;
+    p.h = h;
     p.rot = rot;
     p.r = col[0];
     p.g = col[1];
     p.b = col[2];
     p.a = a;
     const r = rng.next();
-    applySprite(p, L.tiles[0] + Math.floor(r * (L.tiles[1] - L.tiles[0] + 1)), key, u, r);
+    applySprite(
+      p,
+      L.tiles[0] + Math.floor(r * (L.tiles[1] - L.tiles[0] + 1)),
+      key,
+      sheetU(L, key, u, tau),
+      r,
+    );
     p.add = L.add;
     p.lit = L.lit;
     p.sun = sun;
@@ -385,7 +434,7 @@ function emitCloud(ev: FxEvent, c: CloudSpec, age: number, env: EmitEnv, sink: S
 /** Emit every particle of an event at `age` s after its start. Returns -1 when the sink filled up. */
 export function emitEvent(ev: FxEvent, age: number, env: EmitEnv, sink: Sink): number {
   if (age < 0 || ev.t + age > ev.end) return 0;
-  const r = recipeOf(ev.kind);
+  const r = recipeOf(ev.kind, ev.surface);
   let n = 0;
   if (r.cloud) {
     const c = emitCloud(ev, r.cloud, age, env, sink);

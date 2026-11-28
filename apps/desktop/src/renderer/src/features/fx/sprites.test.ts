@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ATLAS_GRID, ATLAS_PX, mergeProcedural, TILE_PX } from './atlas';
 import { PRIORITY, type Surface } from './catalog';
 import { emitEvent, FLAT_ENV, type Particle, type Sink } from './emit';
-import { fxUrl, loadFxLibrary, parseFxLibrary } from './library';
+import { FX_LIBRARY_READER_VERSION, fxUrl, loadFxLibrary, parseFxLibrary } from './library';
 import { TILE } from './recipes';
 import { type SpritePick, SpriteTable, setSprites, TILE_KEYS } from './sprites';
 import { durationOf, type FxEvent } from './timeline';
@@ -54,7 +54,7 @@ const SPRITES: FxLibrarySprite[] = [
 function library(over: Partial<FxLibrary> = {}): FxLibrary {
   return {
     format: 'r6-fx',
-    version: 1,
+    version: FX_LIBRARY_READER_VERSION,
     builtAt: '2026-11-28T00:00:00.000Z',
     textureTier: 2,
     atlas: {

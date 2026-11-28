@@ -7,11 +7,14 @@
  *        unit 44: build the particle sprite library into <dir>/fx/ (default %TEMP%/r6-e2e/fx-library) and a
  *        top-down preview <dir>/fx/atlas.png with the sprite keys
  *   bun packages/forge/src/fx/cli.ts effect <effectUid…>         texture refs + colour tables of effects
+ *   bun packages/forge/src/fx/cli.ts emitters <effectUid…> [--json]
+ *        unit 50: decoded emitters (spawn, life, speed, size, colour, sheet, shape) of effects
  *
  * `uids.json` is an array of uid strings or of objects with an `asset` field (e.g. a device survey).
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import type { FxCurve, FxEmitterInfo, FxRand } from '@r6/shared';
 import { drawText } from '../catalog/pixelFont';
 import { type CliContext, makeCliContext, takeOpt } from '../core/cliUtil';
 import { writePng } from '../core/png';
@@ -93,13 +96,79 @@ async function effect(args: string[], ctx: CliContext): Promise<number> {
   return 0;
 }
 
+const rand = (r?: FxRand) => (r ? (r[1] ? `${r[0]}+${r[1]}` : `${r[0]}`) : '-');
+function curveStr(c?: FxCurve, comp = 0): string {
+  if (!c) return '-';
+  const per = c.rand ? 2 : 1;
+  const v = (i: number) => c.samples[i][comp * per];
+  return `${v(0)}→${v(c.samples.length >> 1)}→${v(c.samples.length - 1)} [${c.t0}..${c.t1}]×${c.k}`;
+}
+
+/** One line per emitter: what the renderer's recipes take from it. */
+export function emitterLine(e: FxEmitterInfo, i: number): string {
+  const sp = e.spawn;
+  const spawn = sp
+    ? `${sp.burst ? 'burst' : 'rate'} n=${rand(sp.count)} rate=${rand(sp.rate)} dur=${sp.duration}`
+    : 'child';
+  const size = e.sizeCurve
+    ? `size x ${curveStr(e.sizeCurve, 0)} y ${curveStr(e.sizeCurve, 1)}`
+    : e.size
+      ? `size ${e.size.base.join('×')}+${e.size.range.join('×')}`
+      : 'size -';
+  const col = e.color
+    ? `col A ${curveStr(e.color, 0)} RGB ${e.color.samples[0].slice(1).join(',')}→${e.color.samples[e.color.samples.length - 1].slice(1).join(',')} f${e.colorFactor}`
+    : '';
+  const sheet = e.sheet
+    ? `sheet ${e.sheet.grid.join('×')} ${e.sheet.animated ? (e.sheet.overLife ? 'over-life' : `${rand(e.sheet.rate)}/s`) : 'variant'}`
+    : '';
+  const shape = e.shape ? `shape t${e.shape.type} r${e.shape.radius} @${e.shape.offset.join(',')}` : '';
+  return [
+    `E${i} ${e.sprite ?? e.map ?? '-'}`,
+    spawn,
+    `life ${rand(e.life)}`,
+    `speed ${rand(e.speed)} cone ${e.cone ?? '-'} m${e.velocityMode ?? '-'}`,
+    e.accel ? `accel ${e.accel[0].join(',')}+${e.accel[1].join(',')}` : '',
+    e.drag ? `drag ${rand(e.drag)}` : '',
+    size,
+    e.rotation ? `rot ${rand(e.rotation)}° spin ${rand(e.spin)}°/s` : '',
+    sheet,
+    col,
+    shape,
+  ]
+    .filter(Boolean)
+    .join(' | ');
+}
+
+async function emitters(args: string[], ctx: CliContext): Promise<number> {
+  const json = args.includes('--json');
+  const forge = await ctx.forge();
+  const src = forgeFxSource(forge);
+  for (const u of args.filter((a) => /^\d+$/.test(a))) {
+    const e = readEffectInfo(src, BigInt(u));
+    if (!e) {
+      console.log(`${u}: not an effect (kind 94329D73)`);
+      continue;
+    }
+    if (json) {
+      console.log(JSON.stringify(e));
+      continue;
+    }
+    console.log(
+      `${u} ${e.size} B, ${e.emitters?.length ?? 0} emitters${e.emitters ? '' : ' (layout not parsed)'}`,
+    );
+    for (const [i, em] of (e.emitters ?? []).entries()) console.log(`  ${emitterLine(em, i)}`);
+  }
+  return 0;
+}
+
 export async function run(args: string[], ctx: CliContext): Promise<number> {
   const [cmd, ...rest] = args;
   if (cmd === 'library') return library(rest, ctx);
   if (cmd === 'effect') return effect(rest, ctx);
+  if (cmd === 'emitters') return emitters(rest, ctx);
   if (cmd !== 'resolve' && cmd !== 'table') {
     console.error(
-      'usage: fx resolve <assetUid…> | fx table <uids.json | uid…> | fx library [--cache <dir>] [--tier N] | fx effect <uid…>',
+      'usage: fx resolve <assetUid…> | fx table <uids.json | uid…> | fx library [--cache <dir>] [--tier N] | fx effect <uid…> | fx emitters <uid…> [--json]',
     );
     return 2;
   }

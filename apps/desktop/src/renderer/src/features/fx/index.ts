@@ -25,6 +25,7 @@ import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext } from '../engine/context';
 import { registerSystem } from '../engine/registry';
 import type { FxKind, Surface } from './catalog';
+import { buildDecodedRecipes } from './decoded';
 import {
   blindAt,
   cloudDensityAt,
@@ -39,7 +40,7 @@ import {
 } from './emit';
 import { type LoadedFxLibrary, loadFxLibrary } from './library';
 import { CharacterMuzzles, muzzleAt, nearest } from './muzzle';
-import { MUZZLE, recipeOf } from './recipes';
+import { decodedRecipes, MUZZLE, recipeOf, setDecodedRecipes } from './recipes';
 import {
   LightPool,
   ParticleBatch,
@@ -84,6 +85,17 @@ export interface FxStats {
    * asset cache), `procedural` (unit 42's fallback atlas) or `loading`.
    */
   sprites: { source: 'game' | 'procedural' | 'loading'; count: number; cells: number; keys: string[] };
+  /** Unit 50: recipes from the game's decoded emitters (`on` = in use; roles = kinds / impact surfaces). */
+  decoded: { on: boolean; roles: string[] };
+}
+
+/** Unit 50 test hook result: the decoded recipes in use, with each layer's provenance and count. */
+export interface FxDecodedInfo {
+  on: boolean;
+  roles: Record<
+    string,
+    { layers: { src: string; key: string; count: number; life: number[] }[]; cloud?: unknown }
+  >;
 }
 
 export interface FxInjectSpec {
@@ -140,7 +152,12 @@ class FxSystem {
   /** Launch options say R6_MOCK (undefined until known). */
   private mock: boolean | undefined = undefined;
   private libraryAbort: AbortController | null = null;
-  private st: Omit<FxStats, 'events' | 'counts' | 'atlasDone' | 'atlasMs' | 'checksum' | 'sprites'> = {
+  /** Unit 50: decoded recipes switched on (the `fx.decoded` hook turns them off for A/B shots). */
+  private useDecoded = true;
+  private st: Omit<
+    FxStats,
+    'events' | 'counts' | 'atlasDone' | 'atlasMs' | 'checksum' | 'sprites' | 'decoded'
+  > = {
     active: {},
     particles: 0,
     dropped: 0,
@@ -196,6 +213,7 @@ class FxSystem {
       ),
       registerTestHook('fx.viewpoint', ((id: number, dist?: number) =>
         this.viewpoint(id, dist)) as unknown as () => unknown),
+      registerTestHook('fx.decoded', ((on?: boolean) => this.decoded(on)) as unknown as () => unknown),
     );
     this.setRound(ctx.round);
     invoke('app:getLaunchOptions').then(
@@ -355,7 +373,11 @@ class FxSystem {
     const t = ctx.time;
     // the game atlas replaces the texture once the procedural tiles (its cells 0–15) are painted; the
     // sprite table switches on the same frame so particle cells always match the texture
-    if (this.batch.buildAtlas() && this.library) setSprites(new SpriteTable(this.library.lib));
+    if (this.batch.buildAtlas() && this.library) {
+      setSprites(new SpriteTable(this.library.lib));
+      // unit 50: the game's decoded emitters replace the estimated recipes on the same frame
+      if (this.useDecoded) setDecodedRecipes(buildDecodedRecipes(this.library.lib));
+    }
     if (!this.ready && this.batch.atlasDone && this.libState !== 'loading' && !this.batch.libraryPending) {
       this.ready = true;
       markReady('fx');
@@ -601,6 +623,27 @@ class FxSystem {
     return flashExposure(spec, eye, fwd, to, los);
   }
 
+  /** Unit 50: switch the decoded recipes on / off (A/B against unit 42's estimates) and list them. */
+  decoded(on?: boolean): FxDecodedInfo {
+    if (on !== undefined && on !== this.useDecoded) {
+      this.useDecoded = on;
+      const lib = sprites().library ? this.library?.lib : undefined;
+      setDecodedRecipes(on && lib ? buildDecodedRecipes(lib) : new Map());
+    }
+    const roles: FxDecodedInfo['roles'] = {};
+    for (const [role, r] of decodedRecipes())
+      roles[role] = {
+        layers: r.layers.map((l) => ({
+          src: l.src ?? 'estimate',
+          key: l.key ?? '',
+          count: l.count,
+          life: [...l.life],
+        })),
+        ...(r.cloud ? { cloud: r.cloud } : {}),
+      };
+    return { on: decodedRecipes().size > 0, roles };
+  }
+
   stats(): FxStats {
     return {
       events: this.tl.events.length,
@@ -609,6 +652,7 @@ class FxSystem {
       atlasMs: this.batch.atlasMs,
       checksum: this.batch.checksum(),
       sprites: this.spriteStats(),
+      decoded: { on: decodedRecipes().size > 0, roles: [...decodedRecipes().keys()] },
       ...this.st,
     };
   }
@@ -632,6 +676,7 @@ class FxSystem {
     this.libraryAbort = null;
     this.libState = 'idle';
     setSprites(new SpriteTable(null));
+    setDecodedRecipes(new Map());
     for (const o of this.offs) o();
     this.offs = [];
     this.ctx.world.remove(this.batch.mesh, this.pool.group);

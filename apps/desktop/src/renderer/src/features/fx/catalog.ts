@@ -100,7 +100,7 @@ export const DURATION: Record<FxKind, number> = {
   cluster: 3.5,
   pellet: 3,
   smallBlast: 3.5,
-  smoke: 13,
+  smoke: 14.5,
   microSmoke: 9,
   gas: 11.5,
   stun: 3.2,
@@ -115,8 +115,8 @@ export const DURATION: Record<FxKind, number> = {
   bomb: 9,
   generic: 3,
   sparks: 1.2,
-  impactPuff: 0.9,
-  blood: 0.7,
+  impactPuff: 1.6,
+  blood: 1.05,
   debris: 4.5,
 };
 
