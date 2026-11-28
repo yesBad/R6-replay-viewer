@@ -8,7 +8,7 @@ import { buildIndex } from '../../core/forgeIndex';
 import { ForgeReader } from '../../core/reader';
 import { CLASS_BANK, CLASS_MEDIA, LANGUAGE_SFX, skimBank } from './bank';
 import { deserializeMediaIndex, type MediaIndexWithMeta, serializeMediaIndex } from './cache';
-import { buildMediaIndex, mediaLookup, readMediaBytes } from './index';
+import { buildMediaIndex, mediaLookup, type PrefetchHead, readMediaBytes } from './index';
 import { parseMediaHeader } from './riff';
 import { scanSoundMedia } from './scan';
 
@@ -387,6 +387,11 @@ describe('buildMediaIndex (synthetic install)', () => {
   let forge: Forge;
   let riffOffsets: number[];
   const HEAD = wemVorbis({ channels: 2, rate: 48000, samples: 48000, hash: 0xbbbb, dataLen: 64 });
+  // full soundmedia files; prefetch heads are their first bytes (RIFF size field intact)
+  const FULL_B = wemVorbis({ channels: 2, rate: 48000, samples: 48000, hash: 0xbbbb, dataLen: 5000 });
+  const FULL_E = wemVorbis({ channels: 1, rate: 24000, samples: 4000, hash: 0xeeee });
+  const FULL_BC = wemVorbis({ channels: 1, rate: 48000, samples: 900, hash: 0xbcbc, dataLen: 3000 });
+  const prefix = (full: Uint8Array, cut: number) => full.slice(0, full.length - cut);
 
   beforeAll(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-media-'));
@@ -402,31 +407,37 @@ describe('buildMediaIndex (synthetic install)', () => {
         { sourceId: 3, stream: 1, cacheId: 0xbbbb },
         { sourceId: 8, stream: 2, cacheId: 0xdddd },
         { sourceId: 9, stream: 1, cacheId: 0xf0f0 }, // prefetch head with no stream copy
+        { sourceId: 12, stream: 1, cacheId: 0xbcbc }, // prefetch head declaring another size than its RIFF
         { sourceId: 11, stream: 0, cacheId: 0xabab }, // in-memory source only found by cacheID
         { sourceId: 6, stream: 0, cacheId: 0, plugin: 0x03200802 },
       ],
       music: [[{ sourceId: 4, stream: 2, cacheId: 0xcccc }]],
     });
-    // prefetch head: RIFF declares more bytes than the in-memory blob holds
-    const head = riff(
-      [
-        chunk(
-          'fmt ',
-          HEAD.subarray(20, 20 + 0x42), // reuse the vorbis fmt body
-        ),
-        hashChunk(0xbbbb),
-        chunk('data', new Uint8Array(16)),
-      ],
-      100000,
-    );
+    // prefetch heads: the RIFF declares more bytes than the in-memory blob holds
+    const truncatedHead = (hash: number, declaredExtra: number) =>
+      riff(
+        [
+          chunk(
+            'fmt ',
+            HEAD.subarray(20, 20 + 0x42), // reuse the vorbis fmt body
+          ),
+          hashChunk(hash),
+          chunk('data', new Uint8Array(16)),
+        ],
+        declaredExtra,
+      );
     writeForgeFile(base, [
       asset(0x1001n, subFile(0x1001n, CLASS_BANK, 100, bankV1)),
       asset(
         0x2001n,
         subFile(0x2001n, CLASS_MEDIA, 1, wemVorbis({ channels: 1, rate: 48000, samples: 10, hash: 0x11 })),
       ),
-      asset(0x2003n, subFile(0x2003n, CLASS_MEDIA, 3, head)),
-      asset(0x2009n, subFile(0x2009n, CLASS_MEDIA, 9, head)),
+      asset(0x2003n, subFile(0x2003n, CLASS_MEDIA, 3, prefix(FULL_B, 4000))),
+      asset(0x2009n, subFile(0x2009n, CLASS_MEDIA, 9, truncatedHead(0xf0f0, 100000))),
+      // same hash as RIFF 0xbcbc, but declares 100000 more bytes than that RIFF has
+      asset(0x2012n, subFile(0x2012n, CLASS_MEDIA, 12, truncatedHead(0xbcbc, 100000))),
+      // head of RIFF 0xeeee that no bank source links: resolves by its own hash32
+      asset(0x2013n, subFile(0x2013n, CLASS_MEDIA, 13, prefix(FULL_E, 32))),
       asset(
         0x2005n,
         subFile(0x2005n, CLASS_MEDIA, 5, wemPcm({ channels: 2, rate: 48000, frames: 480, hash: 0x55 })),
@@ -469,16 +480,19 @@ describe('buildMediaIndex (synthetic install)', () => {
     riffOffsets = writeForgeFile(media, [
       wemVorbis({ channels: 2, rate: 48000, samples: 1000, hash: 0xaaaa, dataLen: 9000 }), // spans pages
       'gap',
-      wemVorbis({ channels: 2, rate: 48000, samples: 48000, hash: 0xbbbb, dataLen: 5000 }),
+      FULL_B,
       'junk',
       wemVorbis({ channels: 6, rate: 48000, samples: 2000, hash: 0xcccc }),
       wemVorbis({ channels: 1, rate: 48000, samples: 3000, hash: 0xdddd }),
-      wemVorbis({ channels: 1, rate: 24000, samples: 4000, hash: 0xeeee }),
+      FULL_E,
       wemVorbis({ channels: 1, rate: 22050, samples: 5000, hash: 0xabab }),
     ]);
     setMtime(media, '2026-07-15T00:00:00Z');
     const mediaPatch = path.join(dir, 'datapc64_merged_bnk_117497391_soundmedia.forge');
-    writeForgeFile(mediaPatch, [wemVorbis({ channels: 2, rate: 44100, samples: 3000, hash: 0xdddd })]);
+    writeForgeFile(mediaPatch, [
+      wemVorbis({ channels: 2, rate: 44100, samples: 3000, hash: 0xdddd }),
+      FULL_BC,
+    ]);
     setMtime(mediaPatch, '2026-09-22T00:00:00Z');
     forge = makeForge(dir);
   });
@@ -498,8 +512,19 @@ describe('buildMediaIndex (synthetic install)', () => {
   });
 
   it('indexes banks, in-memory media and RIFFs with newest-forge precedence', async () => {
-    const idx = (await buildMediaIndex(forge)) as MediaIndexWithMeta;
-    expect(idx.stats).toEqual({ banks: 1, inMemory: 6, riff: 7, streamedResolved: 4, streamedTotal: 5 });
+    const heads = new Map<number, [PrefetchHead, MediaIndexEntry | undefined]>();
+    const idx = (await buildMediaIndex(forge, {
+      onPrefetchHead: (h, e) => heads.set(h.id, [h, e]),
+    })) as MediaIndexWithMeta;
+    expect([...heads.keys()].sort((a, b) => a - b)).toEqual([3, 9, 12, 13]);
+    expect(heads.get(3)?.[0]).toMatchObject({
+      hash32: 0xbbbb,
+      size: FULL_B.length,
+      length: FULL_B.length - 4000,
+    });
+    expect(heads.get(3)?.[1]).toMatchObject({ id: 3, source: 'prefetch', length: FULL_B.length });
+    expect(heads.get(9)?.[1]).toBeUndefined();
+    expect(idx.stats).toEqual({ banks: 1, inMemory: 8, riff: 8, streamedResolved: 5, streamedTotal: 6 });
     expect(idx.banks).toHaveLength(1);
     expect(idx.banks[0]).toMatchObject({
       id: 100,
@@ -511,7 +536,13 @@ describe('buildMediaIndex (synthetic install)', () => {
     expect(get(1)).toMatchObject({ kind: 'vorbis', source: 'inmemory', channels: 1, bankId: 100 });
     expect(get(2)).toMatchObject({ source: 'stream', resourceUid: '0', hash32: 0xaaaa, samples: 1000 });
     // prefetch → the complete stream RIFF, not the in-memory head
-    expect(get(3)).toMatchObject({ source: 'prefetch', resourceUid: '0', hash32: 0xbbbb });
+    expect(get(3)).toMatchObject({
+      source: 'prefetch',
+      resourceUid: '0',
+      hash32: 0xbbbb,
+      length: FULL_B.length,
+      forge: 'datapc64_merged_bnk_soundmedia.forge',
+    });
     expect(get(4)).toMatchObject({ source: 'stream', channels: 6 });
     // newest soundmedia forge wins for hash 0xdddd
     expect(get(8)).toMatchObject({ forge: 'datapc64_merged_bnk_117497391_soundmedia.forge', rate: 44100 });
@@ -524,7 +555,27 @@ describe('buildMediaIndex (synthetic install)', () => {
     expect(byHash.get(0xcccc)?.id).toBe(4);
     expect(idx.media.map((e) => e.id)).toEqual([...idx.media.map((e) => e.id)].sort((a, b) => a - b));
     expect(new Set(idx.media.map((e) => e.id)).size).toBe(idx.media.length);
-    expect(idx.extra?.prefetchHeads).toBe(2);
+    expect(idx.extra?.prefetchHeads).toBe(4);
+    // head 3 links to a RIFF of the size it declares; head 12's RIFF has another size, and the bank's
+    // cacheID still wins (the RIFF is a complete file on its own)
+    expect(idx.extra?.prefetchLinked).toBe(1);
+    expect(idx.extra?.prefetchSizeMismatch).toBe(1);
+    expect(idx.extra?.prefetchHashMismatch).toBe(0);
+    expect(get(12)).toMatchObject({
+      source: 'prefetch',
+      resourceUid: '0',
+      hash32: 0xbcbc,
+      length: FULL_BC.length,
+    });
+    // a head no bank links resolves by its own hash32 (same declared size); the RIFF keeps its hash-id
+    expect(get(13)).toMatchObject({
+      source: 'prefetch',
+      resourceUid: '0',
+      hash32: 0xeeee,
+      length: FULL_E.length,
+    });
+    expect(get(0xeeee)).toMatchObject({ source: 'stream', length: FULL_E.length });
+    expect(idx.extra?.prefetchHeadsByHash).toBe(1);
     // a truncated prefetch head alone is not playable; an in-memory source resolved by cacheID gets no
     // second hash-id entry
     expect(byId.has(9)).toBe(false);
