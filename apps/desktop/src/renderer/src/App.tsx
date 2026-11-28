@@ -1,5 +1,6 @@
 /** App root (coordinator-owned): launch options → initial screen; screen switch; theme hooks. */
 import { useEffect, useRef } from 'react';
+import { on } from './bridge';
 import { useAssetManifest, useLaunchOptions, useTeamColors } from './data';
 import { FirstRunScreen } from './features/firstRun';
 import { LibraryScreen } from './features/library';
@@ -17,12 +18,27 @@ export function App() {
   const colors = useTeamColors();
   const { data: manifest } = useAssetManifest();
   const started = useRef(false);
+  const opened = useRef(false);
+
+  // A replay opened from the OS while running (main also makes it the launch round for a renderer
+  // that has not loaded its launch options yet). Subscribed in the same effect pass that requests them;
+  // once one arrived it is the newest request, so the launch round below must not replace it.
+  useEffect(
+    () =>
+      on('app:openReplay', (ref) => {
+        opened.current = true;
+        navigate('player', { round: ref });
+      }),
+    [],
+  );
 
   useEffect(() => {
     if (!launch || started.current) return;
     started.current = true;
-    if (launch.round) navigate('player', { round: launch.round });
-    else if (launch.screen) navigate(launch.screen);
+    if (!opened.current) {
+      if (launch.round) navigate('player', { round: launch.round });
+      else if (launch.screen) navigate(launch.screen);
+    }
     markReady('app');
   }, [launch]);
 

@@ -101,6 +101,12 @@ export interface IpcInvokeMap {
 }
 
 export interface IpcEventMap {
+  /**
+   * The OS asked the running app to open a replay (double-click / "Open with" on a `.rec` while it runs,
+   * macOS `open-file`). Main also sets it as `app:getLaunchOptions().round`, so a renderer that has not
+   * loaded its launch options yet opens it from there.
+   */
+  'app:openReplay': RoundRef;
   'library:changed': MatchSummary[];
   'library:scanProgress': { done: number; total: number };
   /** A match detail gained data (e.g. stats after its rounds were parsed in the background). */

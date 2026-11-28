@@ -77,6 +77,17 @@ asarUnpack:
 
 compression: normal
 
+# Double-click / "Open with" for .rec rounds: the exe receives the path in argv (main/launch.ts
+# replayFromArgv; a running instance gets it via `second-instance`). Only the NSIS installer registers
+# the association (per-user, HKCU\Software\Classes); the portable exe cannot, so there it only works by
+# dragging a .rec onto the exe or "Open with" → browse to it.
+fileAssociations:
+  - ext: rec
+    name: R6 Replay
+    description: Rainbow Six Siege replay round
+    icon: build/icon.ico
+    role: Viewer
+
 win:
   target:
     - target: nsis
