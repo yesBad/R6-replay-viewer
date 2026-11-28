@@ -92,3 +92,9 @@ None. It uses only the already installed `@tanstack/react-virtual`, `zustand`, `
 - In the mock library every round's win reason is `defuse` (from `createMockRound`), so the strip shows only the objective icon.
 - The mode filter keys on `playlist ?? gameMode`. Real playlist names depend on unit 05/06 tables.
 - There is no "open folder" action (`app:openPath`). It would be easy to add, but it wasn't requested.
+
+## Follow-up: map art for legacy and alternate world ids
+
+Map art is extracted only under each map's primary world id, but replays can carry a legacy or alternate one (Clubhouse `837214085`, Oregon `231702797556`, and others). `resolveMapArt` in `MapArt.tsx` now tries the replay's exact world id, then every world id of the same map (`mapByWorldId(worldId).worldIds`, then `mapByKey(mapKey).worldIds`). It falls back to `MapGlyph` only when none of them is in `manifest.mapArt`, or when every candidate's image fails to load. `MapArt` is the only renderer consumer of `manifest.mapArt`. `data-art-world` on `[data-testid="map-art"]` names the world id whose art is shown. Tests are in `MapArt.test.tsx`.
+
+The `21-library-ui` e2e has a real-mode test (`R6_REAL=1`) that checks every replay world id in the corpus against the manifest. The current corpus (30 matches, 12 world ids) records only primary world ids, so every map with art shows it directly. Clubhouse and Oregon still show the glyph because their art is not extracted yet; see INTEGRATION.md.
