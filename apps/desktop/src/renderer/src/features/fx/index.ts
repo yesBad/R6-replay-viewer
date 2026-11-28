@@ -405,8 +405,11 @@ class FxSystem {
           if (m) {
             const exact = self ? null : nearest(spots, m.pos, 1);
             const pose: MuzzlePose = exact ? { pos: exact, fwd: m.fwd } : m;
+            // a visible characters sprite is already a flash at the weapon model's muzzle: fx adds only the
+            // light and wisp there, so the flash is not drawn twice
             if (!self) {
-              if (emitMuzzleFlash(pose, age, p * 100_003 + i, this.batch) < 0) return { flashes, wisps };
+              if (!exact && emitMuzzleFlash(pose, age, p * 100_003 + i, this.batch) < 0)
+                return { flashes, wisps };
               flashes++;
             }
             if (!lit && age <= MUZZLE.light.dur) {

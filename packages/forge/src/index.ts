@@ -18,6 +18,7 @@ export * from './core/walker';
 export * from './decal';
 export { runUiJob } from './extract';
 export { extractFonts } from './fonts';
+export { archetypeParents, type GadgetFx, gadgetFxTable, type ResolvedGadgetFx, resolveGadgetFx } from './fx';
 export {
   buildGadget,
   buildGadgets,

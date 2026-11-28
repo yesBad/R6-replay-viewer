@@ -1,5 +1,5 @@
 /**
- * Unit 42 forge CLI (`fx`). Not yet wired into packages/forge/src/cli.ts (coordinator); runs standalone:
+ * Unit 42 forge CLI (`fx`). Wired into packages/forge/src/cli.ts as `fx`; also runs standalone:
  *
  *   bun packages/forge/src/fx/cli.ts resolve <assetUid…>        archetype + effect per asset uid
  *   bun packages/forge/src/fx/cli.ts table <uids.json | uid…>   TS table `{ assetUid: fx }` for the renderer
