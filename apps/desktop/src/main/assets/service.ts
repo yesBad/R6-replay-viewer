@@ -89,7 +89,7 @@ const DEMAND_BOOST: Record<JobKind, number> = {
 };
 const demand = (kind: JobKind) => PRIORITY.demand + DEMAND_BOOST[kind];
 const OODLE_RETRY_MS = 30_000;
-/** On-demand kinds a replay waits for, and the background kinds that yield to them (`preemptWarmup`). */
+/** Kinds the loading screen waits for, and the kinds that yield to them (`preemptWarmup`). */
 const YIELDS_TO: ReadonlySet<JobKind> = new Set(['mapScene', 'characters', 'gadgets']);
 const WARMUP_KINDS: ReadonlySet<JobKind> = new Set(['ui', 'sound']);
 
@@ -452,18 +452,21 @@ export class AssetService {
     }
     const h = this.runner.submit(req, { priority, after });
     // after queueing, so the demanded job is what runs next once the warm-up job has stopped
-    if (priority >= PRIORITY.demand && YIELDS_TO.has(req.kind)) this.preemptWarmup(req.kind);
+    if (priority >= PRIORITY.demand && YIELDS_TO.has(req.kind)) this.preemptWarmup(req.kind, priority);
     return h;
   }
 
   /**
-   * A replay is waiting for `kind`: a running background warm-up job (menu art, sound map; nobody waiting
-   * on it at on-demand priority) goes back to the queue so the replay's map / operators build first.
-   * Unit 32 measured the open round queued ~15 s behind the menu-art job on a cold first run.
+   * A replay is waiting for `kind` (it blocks the loading screen): a running menu-art or sound-map job of
+   * lower priority goes back to the queue (same job, waiters keep waiting) so the map / operators build
+   * first; sound loads in the background of the loading screen anyway. A job past 60 % of its current
+   * phase finishes instead (re-running it would cost more than it saves). Unit 32 measured the open round
+   * queued ~15 s behind menu art on a cold first run; a soundmap rebuild queues it ~30 s.
    */
-  private preemptWarmup(kind: JobKind): void {
+  private preemptWarmup(kind: JobKind, priority: number): void {
     const run = this.runner.active()[0];
-    if (run?.state !== 'running' || run.priority >= PRIORITY.user || !WARMUP_KINDS.has(run.kind)) return;
+    if (run?.state !== 'running' || run.priority >= priority || !WARMUP_KINDS.has(run.kind)) return;
+    if (run.total > 0 && run.done / run.total >= 0.6) return;
     if (this.runner.preempt(run.jobId)) this.d.log(`warm-up ${run.kind} job yields to on-demand ${kind}`);
   }
 

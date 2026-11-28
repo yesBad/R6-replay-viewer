@@ -41,6 +41,8 @@ class FakeExtract implements ExtractExecutor {
   skipWrite = new Set<JobKind>();
   cancels = 0;
   resets = 0;
+  /** Progress (done of 2) a run reports before it blocks. */
+  startDone = new Map<JobKind, number>();
   private held = new Map<string, { resolve: () => void; reject: (e: Error) => void }>();
 
   tags(): string[] {
@@ -58,7 +60,7 @@ class FakeExtract implements ExtractExecutor {
   async run(job: RunnableJob, env: JobEnv, onProgress: (p: WorkerProgress) => void): Promise<unknown> {
     const { kind, key, force } = job.req;
     this.runs.push({ kind, key, force, env });
-    onProgress({ phase: 'start', done: 0, total: 2 });
+    onProgress({ phase: 'start', done: this.startDone.get(kind) ?? 0, total: 2 });
     if (this.block.has(kind)) {
       await new Promise<void>((resolve, reject) =>
         this.held.set(`${kind}|${job.jobId}`, { resolve, reject }),
@@ -546,19 +548,31 @@ describe('AssetService jobs over IPC', () => {
     ).toEqual(['done']);
   });
 
-  it('a warm-up job someone is waiting on at on-demand priority is not preempted', async () => {
+  it('an on-demand sound job yields too, and its waiter still gets the result', async () => {
+    const { svc, exec } = setup();
+    exec.block.add('sound');
+    const sound = svc.getSoundMap();
+    await until(() => exec.tags().includes('sound'));
+    const scene = svc.ensureMapScene(W);
+    exec.block.delete('sound');
+    await Promise.all([sound, scene]);
+    expect(exec.tags()).toEqual(['index', 'sound', `mapScene:${W}`, 'sound']);
+    expect(exec.cancels).toBe(1);
+    expect(await sound).toBeTruthy();
+  });
+
+  it('a job past 60 % of its phase is not preempted', async () => {
     const { svc, exec } = setup();
     exec.block.add('ui');
+    exec.startDone.set('ui', 2);
     await svc.warmup();
     await until(() => exec.tags().includes('ui'));
-    const manifest = svc.getManifest();
-    await sleep(10);
     const scene = svc.ensureMapScene(W);
-    await sleep(10);
+    await sleep(20);
     expect(exec.cancels).toBe(0);
     exec.release('ui');
     exec.block.delete('ui');
-    await Promise.all([manifest, scene]);
+    await scene;
     expect(exec.tags().slice(0, 3)).toEqual(['index', 'ui', `mapScene:${W}`]);
   });
 });
