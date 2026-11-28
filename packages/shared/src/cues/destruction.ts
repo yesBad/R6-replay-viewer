@@ -230,14 +230,34 @@ export function buildDestructionCues(ctx: CueContext): void {
   const dEvents = round.events.filter((e): e is DestructionEvent => e.kind === 'destruction');
   const dHits: Pending[] = [];
   const brokenBarricades = new Map<U64, number>();
+  // known hit points per object (destruction hits and impact decals), for breaks that carry no position
+  // of their own (collateral breaks, unit 33): the object's latest hit at or before the break
+  const hitPoints = new Map<U64, { t: number; pos: Vec3 }[]>();
+  const addPoint = (id: U64 | undefined, t: number, p: Vec3 | undefined) => {
+    if (id === undefined || !p) return;
+    const l = hitPoints.get(id) ?? [];
+    l.push({ t, pos: p });
+    hitPoints.set(id, l);
+  };
+  for (const e of dEvents) addPoint(e.target ?? e.entityId, e.t, vec(e.pos));
+  for (const m of impacts) addPoint(m.entityId, m.t, vec(m.pos));
+  const lastHitPos = (id: U64 | undefined, t: number): Vec3 | undefined => {
+    const l = id !== undefined ? hitPoints.get(id) : undefined;
+    if (!l?.length) return undefined;
+    let best: { t: number; pos: Vec3 } | undefined;
+    for (const x of l) if (x.t <= t + 0.05 && (!best || x.t > best.t)) best = x;
+    return best?.pos;
+  };
   for (const e of dEvents) {
     const pos =
       vec(e.pos) ??
       (e.entityId !== undefined ? barricades.get(e.entityId)?.pos : undefined) ??
+      lastHitPos(e.target ?? e.entityId, e.t) ??
       playerPos(ctx, e.player, e.t, 1);
-    const recipe = destructionEventRecipe(ctx, e, barricades, stateOf, decalNear, meleeNear, pos);
     if (e.action === 'break' && e.entityId !== undefined && barricades.has(e.entityId))
       brokenBarricades.set(e.entityId, e.t);
+    if (!pos) continue; // nowhere to place the sound (no hit, no barricade, no player)
+    const recipe = destructionEventRecipe(ctx, e, barricades, stateOf, decalNear, meleeNear, pos);
     if (!recipe) continue;
     dHits.push({
       t: e.t,

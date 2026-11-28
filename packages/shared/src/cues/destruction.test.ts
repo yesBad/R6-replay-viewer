@@ -223,7 +223,7 @@ describe('destruction cues', () => {
         [
           destruction(61, { action: 'break', entityId: 'b1', pieces: [0], cause: 'melee' }),
           melee(61, { player: 0, target: 'b1', hit: true }),
-          destruction(70, { action: 'damage', target: '441825224559', cause: 'melee' }),
+          destruction(70, { action: 'damage', target: '441825224559', cause: 'melee', pos: [1, 2, 3] }),
         ],
         [barricade('b1')],
       ),

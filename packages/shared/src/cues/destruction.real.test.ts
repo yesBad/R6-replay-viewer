@@ -67,7 +67,14 @@ describe.skipIf(!env.real || !fs.existsSync(soundmapFile))('unit 40 cues on real
       const breaks = cues.filter(
         (c) => c.kind === 'destruction' && map.recipes[c.recipe]?.destructionCategory === 'barricade.break',
       );
-      expect(breaks.length).toBe(despawns);
+      // barricade breaks are voiced from `destruction` break events (unit 33), plus despawns that no break
+      // explains; every one of them is at least one cue (merging can fold near-simultaneous ones)
+      const barricadeIds = new Set(round.misc.filter((m) => m.kind === 'barricade').map((m) => m.entityId));
+      const barricadeBreaks = round.events.filter(
+        (e) => e.kind === 'destruction' && e.action === 'break' && barricadeIds.has(e.entityId),
+      ).length;
+      expect(breaks.length).toBeGreaterThanOrEqual(Math.min(1, barricadeBreaks + despawns));
+      expect(breaks.length).toBeLessThanOrEqual(barricadeBreaks + despawns);
       expect(impactCues.length).toBeLessThanOrEqual(impacts.length);
       rounds.push({
         file: path.basename(file),
