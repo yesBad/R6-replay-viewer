@@ -12,7 +12,7 @@ All files are in `packages/forge/src/catalog/`.
 | `pixelFont.ts`     | An original 3×5 bitmap font (digits, A–Z, symbols) for captions. No third-party font.                                                                                                                                                                                                                                             |
 | `sheet.ts`         | Contact sheets. It computes the grid layout, fits and resizes thumbnails (box filter), and classifies each image as glyph, alpha, opaque or empty. Thumbnails render over a dark checkerboard so white HUD glyphs stay visible.                                                                                                   |
 | `known.ts`         | The `KnownIconsFile` schema, `ICON_KEYS` (checked at compile time to cover every `IconKey`) and `validateKnownIcons`.                                                                                                                                                                                                             |
-| `known-icons.json` | Curated, uids only: all **23/23 IconKeys** and **24 map art** images keyed by worldId. Each entry carries an `alt` fallback list and a confidence note. `unresolved: []`.                                                                                                                                                         |
+| `known-icons.json` | Curated, uids only: all **23/23 IconKeys** and **24 map art** images keyed by worldId (27 after the follow-up at the end). Each entry carries an `alt` fallback list and a confidence note. `unresolved: []`.                                                                                                                     |
 | `index.ts`         | See the API list below.                                                                                                                                                                                                                                                                                                           |
 | `cli.ts`           | The `cli catalog` command (subcommands below).                                                                                                                                                                                                                                                                                    |
 
@@ -107,7 +107,7 @@ For ui_playgo:
 
 ### Map art
 
-Map art is the 3840×2160 aerial key art in ondemand_playgo. For 16 of the 24 maps the art uid is **worldId + 25k…71k** (16 hits in a (worldId, worldId+300k] window), each confirmed visually. The other 8 were matched by eye:
+Map art is the 3840×2160 aerial key art in ondemand_playgo. For 16 of the 24 maps the art uid is **worldId + 25k…71k** (16 hits in a (worldId, worldId+300k] window), each confirmed visually. The other 8 were matched by eye (house and yacht were wrong; see the follow-up at the end):
 
 - kanal
 - yacht
@@ -172,7 +172,7 @@ Everything is under `%TEMP%\r6-e2e\08\`.
    - Use `iconUrl(key)` and `mapArtUrl(worldId)`.
    - The `roundWin.*` and `roundLoss.*` icons are the same glyphs; tint them with the team colour.
    - Icons are white on transparent; tint with CSS (`mask-image`) or a canvas.
-   - Map art is missing for clubhouse, oregon and close_quarter, so a fallback is needed there.
+   - Map art was missing for clubhouse, oregon and close_quarter. The follow-up at the end adds it, but keep the fallback for maps that still have no art.
 4. **`docs/research/forge-format.md` §5** (coordinator) could take the descriptor layout, the tier kinds, the bottom-up storage and format code 0 from the findings above.
 
 ## Dependencies needed
@@ -186,8 +186,43 @@ None. `pngjs` and `texture2ddecoder.js` were already dependencies of `@r6/forge`
   - `defuserPlanted`: the tall 20×52 variant of the defuser plug.
   - `dbno`: a plus sign.
 - **Medium-confidence icons**: `drone`, `headshot`, `gadget` (a generic frag; an operator's own gadget icon is better when known) and `reinforce`.
-- **Map art not found** for clubhouse (407193663917), oregon (434715462383) and close_quarter (376550097074). Unconfirmed candidates: 129822637043 and 305979381870.
+- **Map art not found** for clubhouse, oregon and close_quarter: resolved, and house and yacht corrected. See the follow-up at the end.
 - **Medium-confidence map art**: kafe and calypso_casino.
 - **One GUI image fails to decode**: 431312594271, format code 15, which needs the core fix above.
 - **Build-specific uids.** The uids are only verified on Y11S3. After a game update, stale uids show up in `extractKnownIcons(...).missing` and in `cli catalog validate`/`extract`. Re-curate them with `cli catalog --uids …` and the contact sheets.
 - **Map art is aerial key art**, not an in-game minimap or blueprint.
+
+## Follow-up: map art for clubhouse, oregon and close_quarter (unit 2a)
+
+All three maps now have art. This section supersedes the "Map art not found" gap above and corrects two earlier entries (house, yacht).
+
+### How the art was found
+
+Every pvp/tdm map forge (`datapc64_<package>.forge`, where the package comes from `@r6/game-data` `MAPS`) holds **exactly one 3840×2160 GUI descriptor**: that map's aerial key art. Next to it are a 2640×1616 and a 2560×1536 loading-screen render of the same map. Earlier searches only enumerated `ondemand_playgo`, so they never saw this per-map provenance.
+
+- **Method**: read every asset of the 30 map forges (plus `ondemand_set01/02`, `menuworld`, `mtx_playgo`, `dmtx`), keep the GUI descriptors that are not power-of-two sized, and look for 3840×2160. The scan takes about 0.1 s per forge.
+- **Cross-check**: 22 of the 24 curated uids resolve to the one aerial in their own map's forge. The other two were wrong (see the corrections below).
+- **Uids**: an image object (kind 0x87CE3D94) in `ondemand_playgo` points at each aerial descriptor. The table stores that object uid, like the other entries.
+- **Visual check**: every new PNG was read at 1920×1080. The loading screens from the same forges confirm the maps: the "Die Vier Reiter" biker gate with German Polizei cars is Clubhouse, and the red "Never Surrender" barn with silos is Oregon.
+
+| Map           | worldId      | Uid (object) | Descriptor   | Content                                                   |
+| ------------- | ------------ | ------------ | ------------ | --------------------------------------------------------- |
+| oregon        | 434715462383 | 436363592771 | 436363592808 | farm compound, silos, greenhouses, school bus             |
+| clubhouse     | 407193663917 | 410113446792 | 410113446793 | walled yard in a German block; alt 1922854835 (older art) |
+| close_quarter | 376550097074 | 383526967061 | 383526967059 | construction site with a cut-away floor plan (TDM style)  |
+| house         | 446546313105 | 446928548891 | 446928548922 | house by a river at dusk (replaces the clubhouse art)     |
+| yacht         | 454336658645 | 454375803214 | 454375803260 | ice floes around the yacht, submarine top left            |
+
+### Corrections
+
+- **house**: the old uid 410113446792 (and its alt 1922854835) is the aerial in `pvp04_clubhouse_mod.forge`, so it is **Clubhouse**, not House. Both uids moved to clubhouse.
+- **yacht**: the old uid 439014300398 is in no map forge. It shows a rectangular platform in ice, not a yacht, so it was dropped.
+- **Unconfirmed candidates**: 129822637043 and 305979381870 were not needed. None of the new uids follow the worldId + 25k…71k offset rule. For example, clubhouse worldId + 51,804 = 407193715721, which is its 2640×1616 loading screen, not the aerial.
+
+### Notes
+
+- **Close Quarter's style**: its art is a sharper top-down render that shows the building's floor plan. The PvP aerials instead shade the building in dark. It is still the only 3840×2160 image in the map's own forge.
+- **Alts outside the map forges**: kanal 222837136514 and bank 1922856098 are older renders of the same maps (checked by eye). They stay as fallbacks.
+- **Onboarding forges have no aerial**: the shooting range and tutorial forges hold no 3840×2160 descriptor.
+- **Test**: `catalog.real.test.ts` now checks the forge-provenance rule for all 27 pvp/tdm maps. It lists each map whose curated uid does not resolve to the pixels of its forge's only 3840×2160 image. It also checks that every map art uid, alts included, is 3840×2160. It fails when a curated uid stops resolving to its map's aerial, for example after a game update. It also checks that the three new maps extract at 1920×1080.
+- **Primary worldId only**: art is keyed by the primary worldId. The corpus Clubhouse and Oregon matches use primary worldIds. A replay that reports a secondary worldId (clubhouse 837214085, oregon 231702797556) only gets art if the renderer maps it to the primary one.
