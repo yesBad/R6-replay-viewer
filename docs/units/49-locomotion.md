@@ -200,11 +200,25 @@ All files are under `%TEMP%\r6-e2e\49\`. The HUD shows player names, so nothing 
   - They were made with a scratch harness, which is not committed. It reuses the renderer modules with
     the real round, the CLI-built library (`lib\anims`) and real operator skeletons.
   - The drift and headless CPU numbers above come from the same harness (console output).
-- **Unchanged-threshold gates:** `e2e-24-46.log` and `e2e-24-45.log`.
-  - `46-frame-cost.spec.ts`: passed (its real-round test is skipped without `R6_REAL`).
-  - `24-engine.spec.ts` › stress scene: see "Known gaps / gate status".
-  - The other `24-engine` tests and `45-animations.spec.ts` (mock: the library is still not fetched
-    before a melee): see the commit message for the final run.
+- **Unchanged-threshold gates:** `e2e-24-46.log`, `e2e-24-45.log` and `e2e-base-ab.log`. Thresholds were
+  not touched.
+  - `46-frame-cost.spec.ts`: "stress scene: per-pass frame cost" passed. The CPU-profile and real-round
+    tests are skipped without their flags.
+  - `24-engine.spec.ts`: "mock MapScene …" and "WebGL context loss → restore" passed twice.
+  - `24-engine.spec.ts` › "stress scene … holds 60 fps": **not passing on this machine right now, at base
+    either.**
+    - The game itself was running throughout (since 19:32) and used 78–81 % of the GPU.
+    - This branch measured aerial 41.9, 31.4 and 21.1 fps (≥ 58 required).
+    - The same test with the base `characters/` files (checked out from `phase4-close` into this tree,
+      then restored) measured 16.0 fps.
+    - The stress scene has no characters: its profile shows `sys:characters` at 0.00 ms CPU, so none of
+      this unit's code runs there. It needs a re-run on an idle GPU.
+  - `45-animations.spec.ts` › mock round: **fails at base too, the same way.** It expects `animLibrary`
+    `'idle'` before the injected melees, but the mock round has had melee events of its own since unit
+    35 (`mockDestruction`). So unit 45's melee-gated fetch loads the mock library on the first frame
+    (`'ready'`).
+    - Base `characters/` files: same failure.
+    - This unit's locomotion fetch never runs on a mock round (unit test).
 
 ## Decisions
 
@@ -271,12 +285,22 @@ All files are under `%TEMP%\r6-e2e\49\`. The HUD shows player names, so nothing 
 Nothing in unit 48's files (`materials`, `textures`, `assets`, `effects`, `character`, `proxy`, forge
 `character/**`) was touched.
 
+For the coordinator:
+
+- Re-run `24-engine.spec.ts` › stress scene on an idle GPU.
+- Decide on the pre-existing `45-animations.spec.ts` mock assertion (see "Known gaps").
+- After the merge, a cached v1 animation library is rebuilt on the first real round (about 1–5 s once
+  the characters are ensured). The renderer picks it up on its next locomotion fetch (20 s apart, 3 per
+  round); until then the procedural rig plays.
+
 ## Known gaps
 
-- **Gate status: `24-engine.spec.ts` › stress scene (holds 60 fps).**
-  - It failed once on this shared machine: aerial 41.9 fps, then 31.4 on retry, against ≥ 58.
-  - The stress scene has no characters: its profile shows `sys:characters` at 0.00 ms CPU, so none of
-    this unit's code runs there. The final status is in the commit message.
+- **Gate status: `24-engine.spec.ts` › stress scene (holds 60 fps).** It is unverified here: the game
+  was using the GPU, and base and branch failed alike (16.0 vs 21.1–41.9 fps; see "E2E evidence"). It
+  needs a re-run on an idle machine.
+- **`45-animations.spec.ts` › mock round** fails at base (`'ready'` vs `'idle'`, because the mock round
+  has melee events). The assertion belongs to unit 45 and was left as is: either the spec drops it, or
+  the mock round's melee events stop counting.
 - **Blend parameters guessed by metadata.** The walk / run / sprint thresholds are the clips' own
   measured speeds. The game's thresholds, its blend curves and its sync groups are not decoded.
 - **Aim from the clip sweep.** The sweep's mapping is not decoded, so aim pitch and yaw are procedural on

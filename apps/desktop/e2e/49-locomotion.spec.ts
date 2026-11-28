@@ -79,10 +79,11 @@ test('unit 49: clip locomotion A/B on real data', async () => {
   const stats = () =>
     page.evaluate(() => window.__r6test?.call('characters') as Record<string, unknown> | undefined);
   const setLoco = (on: boolean) =>
-    page.evaluate((o) => (window.__r6test?.hooks['characters.animLoco'] as Hook)(o), on) as Promise<{
-      calls: number;
-      ms: number;
-    }>;
+    page.evaluate((o) => {
+      const h = window.__r6test?.hooks['characters.animLoco'] as Hook | undefined;
+      if (!h) throw new Error('hook characters.animLoco missing');
+      return h(o);
+    }, on) as Promise<{ calls: number; ms: number }>;
 
   // the library (v2, with locomotion) is rebuilt by the app from an older cache: reload until it plays
   const first = SEQ.split(';')[0].split(':');
@@ -90,7 +91,7 @@ test('unit 49: clip locomotion A/B on real data', async () => {
   let live = false;
   const t0 = Date.now();
   while (!live && Date.now() - t0 < 600_000) {
-    await page.evaluate(() => (window.__r6test?.hooks['characters.animReload'] as Hook)());
+    await page.evaluate(() => (window.__r6test?.hooks['characters.animReload'] as Hook | undefined)?.());
     await page.waitForTimeout(1500);
     const s = await stats();
     live = Number(s?.animLoco ?? 0) > 0;

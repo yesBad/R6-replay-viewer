@@ -32,7 +32,6 @@ import {
   sampleRotInto,
 } from './anim';
 import type { DriveState } from './drive';
-import { isMockRound } from './mockMelee';
 import {
   clamp,
   type Delta,
@@ -49,6 +48,7 @@ import {
   vlerp,
   vsub,
 } from './math3';
+import { isMockRound } from './mockMelee';
 import {
   blendPose,
   DEFAULT_SIGHT_HEIGHT,

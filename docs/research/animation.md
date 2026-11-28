@@ -234,7 +234,7 @@ height and loop error separate the stance sets and the cycles from transitions. 
 | prone  | idle   | `0x962D3E58` (state `Moving` of `0x3B3626D781`, no foot slide)                                              | 0           | 1.0 s      |
 | prone  | crawl  | `0x2D32C5F6B1` 0°, `…6B8` 90°, `…6C6` 180°, `…6BF` −90°                                                     | 0.33–0.54   | 1.0 s      |
 
-- Speeds are re-measured at build time on the reference rig (`anim loco` prints them). The measured
+- Speeds are re-measured at build time on the reference rig (`character anim loco` prints them). The measured
   directions are within 3° of the nominal ones except the forward crawl (−9°).
 - The machine also holds variants that were not picked: a second right / left run (`0xD8A733350`,
   `0xD8A73334B`), low-motion runs (`0xD8A73333C`, `0xD8A733337`, feet barely lifted), a fast left walk
