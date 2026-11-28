@@ -1,0 +1,117 @@
+# electron-builder config for the Windows desktop app (unit 30).
+#   bun run dist:dir   → release/win-unpacked/R6ReplayViewer.exe (no installer; fastest)
+#   bun run dist       → release/R6ReplayViewer-<version>-setup-x64.exe (NSIS, per-user)
+#                        release/R6ReplayViewer-<version>-portable-x64.exe (single-file portable)
+# Both run `electron-vite build` first (apps/desktop/package.json). Then verify the build with
+# `node scripts/release/selftest.mjs` (see docs/DEVELOPMENT.md § Packaging).
+#
+# Legal: nothing from the game is packaged. Game assets, fonts and audio are extracted on the user's
+# machine at runtime; the Oodle DLL and the wwnames list are never bundled. `files` below only ships
+# our own build output plus the few npm packages that stay external at runtime.
+appId: app.r6replayviewer.desktop
+productName: R6 Replay Viewer
+executableName: R6ReplayViewer
+copyright: Copyright © 2026 R6 Replay Viewer contributors. Not affiliated with or endorsed by Ubisoft.
+
+directories:
+  output: release
+  buildResources: build
+
+# Reuse the Electron binary that `bun install` already downloaded (no network, same build as dev/e2e).
+electronDist: ../../node_modules/electron/dist
+
+# The UI is English-only; drop the other ~50 MB of Chromium locale packs.
+electronLanguages: [en-US]
+
+# koffi ships prebuilt N-API binaries (@koromix/koffi-win32-x64); nothing to rebuild.
+npmRebuild: false
+nodeGypRebuild: false
+buildDependenciesFromSource: false
+
+# Written into the packaged package.json. productName makes userData %APPDATA%\R6 Replay Viewer
+# (dev runs use %APPDATA%\@r6\desktop); author is the publisher shown by the NSIS uninstaller.
+extraMetadata:
+  productName: R6 Replay Viewer
+  author:
+    name: R6 Replay Viewer contributors
+
+files:
+  - package.json
+  - out/**
+  - "!**/*.map"
+  # electron-vite bundles every @r6/* workspace package and all renderer deps. Only the packages that
+  # electron.vite.config.ts keeps external need to be in node_modules: koffi (native FFI used to load
+  # the user's Oodle DLL), plus texture2ddecoder.js and ww2ogg-ts, which the config names as external
+  # (today they are bundled into out/main; shipping them too keeps either build layout working).
+  - "!node_modules/**"
+  - node_modules/koffi/{package.json,index.js,index.cjs,indirect.js,indirect.cjs,LICENSE.txt}
+  - node_modules/koffi/src/koffi/**/*.{js,cjs}
+  - node_modules/@koromix/koffi-win32-x64/**
+  - node_modules/texture2ddecoder.js/{package.json,LICENSE}
+  - node_modules/texture2ddecoder.js/dist/{index.mjs,index.cjs}
+  - node_modules/texture2ddecoder.js/dist/wasm/*.{js,wasm}
+  - node_modules/ww2ogg-ts/{package.json,LICENSE}
+  - node_modules/ww2ogg-ts/dist/*.js
+  - "!node_modules/ww2ogg-ts/dist/{cli,smoke}.js"
+  # When texture2ddecoder.js is bundled into out/main/chunks/<chunk>.js it loads its emscripten glue
+  # and .wasm relative to that chunk (`new URL('./wasm/texture2ddecoder.js', import.meta.url)`), so
+  # the two files must sit in out/main/chunks/wasm/.
+  - from: ../../node_modules/texture2ddecoder.js/dist/wasm
+    to: out/main/chunks/wasm
+    filter: ["*.js", "*.wasm"]
+
+# Licence notices for everything bundled above (MIT/BSD/OFL require shipping them). Electron adds its
+# own LICENSE.electron.txt and LICENSES.chromium.html next to the executable.
+extraResources:
+  - from: ../../THIRD_PARTY_NOTICES.md
+    to: THIRD_PARTY_NOTICES.md
+
+asar: true
+# Only native addons must be real files (LoadLibrary cannot read from an archive). Worker bundles
+# (out/main/chunks/*.worker-*.js, started via `?nodeWorker`) and the .wasm decoder load fine from
+# inside app.asar, in the main process and in worker threads; scripts/release/asar-probe.mjs checks
+# this on every packaged build.
+asarUnpack:
+  - "**/*.node"
+  - node_modules/@koromix/**
+
+compression: normal
+
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: portable
+      arch: [x64]
+  icon: build/icon.ico
+  # Unsigned by default: no certificate is configured, so signing is skipped. To sign, set
+  # WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD (or a `win.signtoolOptions` / Azure Trusted Signing block);
+  # see docs/DEVELOPMENT.md § Code signing.
+  signAndEditExecutable: true
+  verifyUpdateCodeSignature: false
+  requestedExecutionLevel: asInvoker
+
+nsis:
+  oneClick: false
+  perMachine: false
+  # Per-user by default (no UAC prompt). If the user picks a folder they cannot write to (e.g. under
+  # Program Files), the installer asks for elevation instead of failing halfway.
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: R6 Replay Viewer
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  installerHeaderIcon: build/icon.ico
+  uninstallDisplayName: R6 Replay Viewer
+  # Keep settings and the extracted-asset cache (%APPDATA%\R6 Replay Viewer) on uninstall; rebuilding
+  # the forge index and map caches is slow. Users can clear them in Settings first.
+  deleteAppDataOnUninstall: false
+  artifactName: R6ReplayViewer-${version}-setup-${arch}.${ext}
+
+portable:
+  artifactName: R6ReplayViewer-${version}-portable-${arch}.${ext}
+  requestExecutionLevel: user
+
+publish: null
