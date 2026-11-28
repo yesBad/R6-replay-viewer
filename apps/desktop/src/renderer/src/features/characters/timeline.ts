@@ -36,6 +36,8 @@ export interface PlayerTimeline {
   shots: Float64Array;
   /** Melee swing (impact) times, ascending. */
   melees: Float64Array;
+  /** Outcome per swing (same order as `melees`): 1 connected, 0 missed, −1 unknown. */
+  meleeHit: Int8Array;
   /** Melee hits taken, ascending by t. */
   meleeHits: MeleeHit[];
   reloads: ReloadSpan[];
@@ -56,10 +58,11 @@ type MaybeTimed = { start?: number; end?: number; interval?: number };
 export function buildTimeline(round: RoundData): RoundTimeline {
   const n = round.players.length;
   const shots: number[][] = Array.from({ length: n }, () => []);
-  const melees: number[][] = Array.from({ length: n }, () => []);
+  const melees: { t: number; hit: number }[][] = Array.from({ length: n }, () => []);
   const players: PlayerTimeline[] = Array.from({ length: n }, () => ({
     shots: new Float64Array(0),
     melees: new Float64Array(0),
+    meleeHit: new Int8Array(0),
     meleeHits: [],
     reloads: [],
     switches: [],
@@ -98,7 +101,10 @@ export function buildTimeline(round: RoundData): RoundTimeline {
         break;
       case 'melee':
         if (!valid(e.player) || !Number.isFinite(e.t)) break;
-        melees[e.player].push(e.t);
+        melees[e.player].push({
+          t: e.t,
+          hit: e.hit === true || (e.hit === undefined && valid(e.victim)) ? 1 : e.hit === false ? 0 : -1,
+        });
         if (valid(e.victim) && e.victim !== e.player && e.hit !== false)
           players[e.victim].meleeHits.push({ t: e.t, from: e.player });
         break;
@@ -112,7 +118,9 @@ export function buildTimeline(round: RoundData): RoundTimeline {
   }
   for (let i = 0; i < n; i++) {
     players[i].shots = Float64Array.from(shots[i].sort((a, b) => a - b));
-    players[i].melees = Float64Array.from(melees[i].sort((a, b) => a - b));
+    const sw = melees[i].sort((a, b) => a.t - b.t);
+    players[i].melees = Float64Array.from(sw, (m) => m.t);
+    players[i].meleeHit = Int8Array.from(sw, (m) => m.hit);
     players[i].meleeHits.sort((a, b) => a.t - b.t);
     players[i].reloads.sort((a, b) => a.start - b.start);
     players[i].switches.sort((a, b) => a.t - b.t);
@@ -265,6 +273,22 @@ export function meleeSwing(u: number): { windup: number; strike: number } {
     windup: bump(0, k * 0.55, k, u),
     strike: smoothstep(k * 0.5, k, u) * (1 - smoothstep(k + 0.12, 1, u)),
   };
+}
+
+/**
+ * Game melee clip in progress at t (unit 45): the latest swing whose clip has started, with the clip
+ * placed so its impact (`impact` s into the clip) falls on the swing time. Null when that clip is over.
+ */
+export function meleeClipAt(
+  melees: ArrayLike<number>,
+  t: number,
+  impact: number,
+  duration: number,
+): { index: number; t: number } | null {
+  const i = lowerIndex(melees, t + impact);
+  if (i < 0) return null;
+  const u = t - (melees[i] - impact);
+  return u >= 0 && u <= duration ? { index: i, t: u } : null;
 }
 
 export const FLINCH_TIME = 0.45;
