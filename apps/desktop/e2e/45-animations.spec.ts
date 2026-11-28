@@ -80,9 +80,10 @@ test('mock round: the melee swing plays the library clip', async () => {
   try {
     for (const f of ['engine', 'map', 'camera', 'characters']) await waitForFeature(app.page, f);
     const before = await stats(app.page);
-    // no melee events on the mock round yet: nothing played, and the library is not even fetched
+    // the mock round has melee events (unit 35's mock), so the library is fetched from the first frame;
+    // none is playing at this time
     expect(before.animClips).toBe(0);
-    expect(before.animLibrary).toBe('idle');
+    expect(['loading', 'ready']).toContain(before.animLibrary);
     const events = (await app.page.evaluate(() =>
       window.__r6test?.call('characters.mockMelee'),
     )) as unknown[];
