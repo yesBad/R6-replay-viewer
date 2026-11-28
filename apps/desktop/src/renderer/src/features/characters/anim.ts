@@ -175,7 +175,7 @@ export const animLibrary = new AnimLibraryStore();
 
 // ── skeleton binding ──
 
-interface Binding {
+export interface Binding {
   rot: Int16Array;
   pos: Int16Array;
 }
@@ -198,7 +198,7 @@ export interface ClipSkeleton {
 
 const skCache = new WeakMap<RigSkeleton, ClipSkeleton | null>();
 
-function qmulInto(
+export function qmulInto(
   o: Float64Array,
   oi: number,
   a: ArrayLike<number>,
@@ -221,7 +221,7 @@ function qmulInto(
 }
 
 /** o[oi..] = rotate(q[qi..], v) */
-function qrotInto(
+export function qrotInto(
   o: Float64Array,
   oi: number,
   q: ArrayLike<number>,
@@ -294,7 +294,7 @@ export function clipSkeleton(sk: RigSkeleton): ClipSkeleton | null {
   return cs;
 }
 
-function bindingOf(cs: ClipSkeleton, clip: AnimClipData): Binding {
+export function bindingOf(cs: ClipSkeleton, clip: AnimClipData): Binding {
   let b = cs.bindings.get(clip);
   if (!b) {
     b = { rot: new Int16Array(cs.n).fill(-1), pos: new Int16Array(cs.n).fill(-1) };
@@ -328,7 +328,7 @@ function locate(times: Float32Array, t: number): [number, number, number] {
   return [lo, hi, b > a ? (t - a) / (b - a) : 0];
 }
 
-function sampleRotInto(o: Float64Array, oi: number, tr: AnimTrackData, t: number) {
+export function sampleRotInto(o: Float64Array, oi: number, tr: AnimTrackData, t: number) {
   const [i, j, u] = locate(tr.times, t);
   const v = tr.values;
   let bx = v[4 * j];
@@ -356,7 +356,7 @@ function sampleRotInto(o: Float64Array, oi: number, tr: AnimTrackData, t: number
   o[oi + 3] = w / l;
 }
 
-function samplePosInto(o: Float64Array, oi: number, tr: AnimTrackData, t: number) {
+export function samplePosInto(o: Float64Array, oi: number, tr: AnimTrackData, t: number) {
   const [i, j, u] = locate(tr.times, t);
   const v = tr.values;
   for (let c = 0; c < 3; c++) o[oi + c] = v[3 * i + c] + (v[3 * j + c] - v[3 * i + c]) * u;

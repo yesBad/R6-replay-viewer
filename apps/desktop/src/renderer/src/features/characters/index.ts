@@ -31,6 +31,7 @@ import { eyeHeight, sampleView } from '../camera';
 import type { EngineContext } from '../engine/context';
 import { registerSystem } from '../engine/registry';
 import { animLibrary, clipSkeleton, type MeleePlay, meleeLayer, meleePosture } from './anim';
+import { animatePose, footMarks, footPhase } from './animLoco';
 import { clearGltfCache, type LoadedCharacter, loadRoundCharacters } from './assets';
 import { CharacterView, disposeCapsuleGeometry, disposeSharedWeaponResources, showFlash } from './character';
 import { DeviceProxies } from './devices';
@@ -70,6 +71,8 @@ export interface CharactersStats {
   /** Unit 45: animation library state and drawn characters playing a game clip this frame. */
   animLibrary: string;
   animClips: number;
+  /** Unit 49: drawn characters posed by the game's locomotion / death clips this frame. */
+  animLoco: number;
   flinches: number;
   aimRays: number;
   killLines: number;
@@ -105,8 +108,7 @@ class CharacterSystem {
   private flashes = 0;
   private melees = 0;
   private animClips = 0;
-  /** The round's own events have a melee (the animation library is fetched only then). */
-  private roundMelee = false;
+  private animLoco = 0;
   private flinches = 0;
   private tagCount = 0;
 
@@ -159,7 +161,6 @@ class CharacterSystem {
   private setRound(round: RoundData | null) {
     const gen = ++this.gen;
     this.timeline = round ? buildTimeline(round) : null;
-    this.roundMelee = !!round?.events.some((e) => e.kind === 'melee');
     this.weapons = round ? weaponIndex(round) : new Map();
     this.drive = (round?.players ?? []).map(() => newDriveState());
     this.fp = null;
@@ -283,11 +284,11 @@ class CharacterSystem {
     this.flashes = 0;
     this.melees = 0;
     this.animClips = 0;
+    this.animLoco = 0;
     this.flinches = 0;
     this.tagCount = 0;
-    // fetched only for a round with melee events (a missing library is a logged 404); the mock melees
-    // of `characters.mockMelee` don't count (`characters.animReload` loads explicitly)
-    if (this.roundMelee) animLibrary.poll();
+    // unit 49: every round (locomotion); a missing library is retried every 20 s
+    animLibrary.poll();
 
     for (const p of snap.players) {
       const view = this.views[p.index];
@@ -327,7 +328,18 @@ class CharacterSystem {
           const input = play ? { ...d.input, weapon: { ...d.input.weapon, melee: -1 } } : d.input;
           if (view.tier === 2 && ((d.input.weapon.melee ?? -1) >= 0 || play)) this.melees++;
           if (view.tier === 2 && d.input.flinch) this.flinches++;
-          let pose = solveRig(view.skeleton, view.tier === 1 ? staticInput(input) : input);
+          // unit 49: the game's locomotion / death clips on tier 2, else the procedural rig
+          const clipPose =
+            view.tier === 2
+              ? animatePose(view.skeleton, input, {
+                  store: animLibrary,
+                  time: t,
+                  phase: footPhase(footMarks(round, p.index), t),
+                  st,
+                })
+              : null;
+          if (clipPose) this.animLoco++;
+          let pose = clipPose ?? solveRig(view.skeleton, view.tier === 1 ? staticInput(input) : input);
           if (play) {
             pose = meleeLayer(view.skeleton, pose, play, input.aimYaw);
             this.animClips++;
@@ -503,6 +515,7 @@ class CharacterSystem {
       melees: this.melees,
       animLibrary: animLibrary.state,
       animClips: this.animClips,
+      animLoco: this.animLoco,
       flinches: this.flinches,
       aimRays: this.aim?.visibleCount ?? 0,
       killLines: this.kills.count,

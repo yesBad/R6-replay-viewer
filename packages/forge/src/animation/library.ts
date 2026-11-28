@@ -16,8 +16,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  AnimActionClip,
   AnimClipInfo,
   AnimLibrary,
+  AnimLocoClip,
   AnimMeleeClip,
   AnimMeleeKind,
   AnimMeleeOutcome,
@@ -25,12 +27,20 @@ import type {
 } from '@r6/shared';
 import { ANIM_CLIP_MAGIC, crc32 } from '@r6/shared';
 import { forEachSubOfForge, kindOf, readSub } from '../character/forgeRead';
+import { translationOf } from '../character/math';
+import { collectModel, resolveOperator } from '../character/resolve';
+import { buildRig } from '../character/rig';
 import type { Forge } from '../core/forge';
 import { type AnimClip, CLIP_TICK_RATE, type ClipTrack, clipPhases, KIND_ANIM_CLIP, parseClip } from './clip';
 import { hasStateNames, KIND_STATE_MACHINE, type NamedClipRef, namedClipRefs } from './graph';
+import { ACTION_TABLE, LOCO_MACHINE, LOCO_TABLE, measureLocoClip } from './locomotion';
+import { clipPose, type PoseRig, poseRigFromNodes } from './sheet';
 
-/** Bump when the library output changes for the same install (readers treat other versions as stale). */
-export const ANIM_LIBRARY_VERSION = 1;
+/**
+ * Bump when the library output changes for the same install (readers treat other versions as stale).
+ * 2 (unit 49): locomotion cycles, death clips and the reference skeleton.
+ */
+export const ANIM_LIBRARY_VERSION = 2;
 export const ANIM_LIBRARY_FILE = 'library.json';
 export const ANIM_LIBRARY_BIN = 'clips.bin';
 
@@ -46,7 +56,33 @@ export interface AnimBuildSource {
   kindOf(uid: bigint): number | undefined;
   /** State-machine records of the main data forge, for finding the melee machine when its uid moved. */
   stateMachines?(fn: (uid: bigint, payload: Uint8Array) => void): void;
+  /** Reference skeleton the locomotion clips are measured on (unit 49; Thermite's body rig). */
+  rig?(): PoseRig | undefined;
   gameBuild?: string;
+}
+
+/** Hero whose body skeleton measures the locomotion clips (the rig of the clip contact sheets). */
+export const REFERENCE_HERO = '423855929';
+
+/** Body rig of a hero (undefined when the hero or its body model can't be resolved). */
+export function heroPoseRig(forge: Forge, hero = REFERENCE_HERO): PoseRig | undefined {
+  try {
+    const op = resolveOperator(forge, hero);
+    const body = op?.items.find((i) => i.slot === 0);
+    if (!body?.groups[0]) return undefined;
+    const m = collectModel(forge, body.groups[0]);
+    return poseRigFromNodes(buildRig(m.bindings, m.skeletons).nodes);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Bind Hips height of a rig (m). */
+export function rigHipsHeight(rig: PoseRig): number | undefined {
+  const i = rig.name.indexOf('Hips');
+  if (i < 0) return undefined;
+  const bind = clipPose(rig, { duration: 0, tracks: [] } as unknown as AnimClip, 0);
+  return translationOf(bind[i])[2];
 }
 
 export function forgeAnimSource(forge: Forge): AnimBuildSource {
@@ -61,6 +97,7 @@ export function forgeAnimSource(forge: Forge): AnimBuildSource {
         if (s.kind === KIND_STATE_MACHINE) fn(s.uid, s.payload);
       });
     },
+    rig: () => heroPoseRig(forge),
   };
 }
 
@@ -244,18 +281,17 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
   const parts: Uint8Array[] = [];
   let offset = 0;
   const melee: AnimMeleeClip[] = [];
-  for (const [i, p] of sel.picks.entries()) {
-    opts.signal?.throwIfAborted();
-    let ci = index.get(p.clip);
+  const add = (uid: bigint, name: string): number | undefined => {
+    let ci = index.get(uid);
     if (ci === undefined) {
-      const c = clipOf(p.clip);
-      if (!c) continue;
+      const c = clipOf(uid);
+      if (!c) return undefined;
       const bytes = packClip(c);
       ci = clips.length;
-      index.set(p.clip, ci);
+      index.set(uid, ci);
       clips.push({
-        uid: p.clip.toString(),
-        name: p.name,
+        uid: uid.toString(),
+        name,
         duration: c.duration,
         offset,
         length: bytes.length,
@@ -265,8 +301,62 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
       parts.push(bytes);
       offset += bytes.length; // packed clips are 4-byte multiples
     }
+    return ci;
+  };
+  for (const [i, p] of sel.picks.entries()) {
+    opts.signal?.throwIfAborted();
+    const ci = add(p.clip, p.name);
+    if (ci === undefined) continue;
     melee.push({ kind: p.kind, posture: p.posture, outcome: p.outcome, clip: ci });
     opts.progress?.('clips', i + 1, sel.picks.length);
+  }
+
+  // unit 49: locomotion cycles (measured on the reference rig when there is one) and death clips
+  opts.progress?.('locomotion', 0, LOCO_TABLE.length);
+  const rig = src.rig?.();
+  const refHips = rig ? rigHipsHeight(rig) : undefined;
+  const locoRefs = new Set<bigint>();
+  const lm = src.read(LOCO_MACHINE);
+  if (lm?.kind === KIND_STATE_MACHINE)
+    for (const r of namedClipRefs(lm.payload, isClip)) locoRefs.add(r.clip);
+  const locomotion: AnimLocoClip[] = [];
+  const measured = LOCO_TABLE.map((e) => {
+    const c = clipOf(e.uid);
+    return c && rig ? measureLocoClip(rig, c, e.dir) : undefined;
+  });
+  // ground: standing / crouched clips put their lowest joint where the standing idle has it; lying
+  // cycles take the Hips height of their set's idle (the crawl clips sit ~0.25 m lower in their root)
+  const idleOf = (set: string) => LOCO_TABLE.findIndex((e) => e.set === set && e.gait === 'idle');
+  const ground0 = measured[idleOf('stand')]?.ground;
+  const liftOf = (i: number): number => {
+    const m = measured[i];
+    if (!m || ground0 === undefined) return 0;
+    const own = ground0 - m.ground;
+    const e = LOCO_TABLE[i];
+    if (e.set !== 'prone' || e.gait === 'idle') return own;
+    const idle = measured[idleOf(e.set)];
+    return idle ? ground0 - idle.ground + idle.hips - m.hips : own;
+  };
+  for (const [i, e] of LOCO_TABLE.entries()) {
+    opts.signal?.throwIfAborted();
+    const ci = add(e.uid, `${e.set}_${e.gait}_${e.dir}`);
+    if (ci === undefined) continue;
+    const m = measured[i];
+    locomotion.push({
+      set: e.set,
+      gait: e.gait,
+      dir: e.dir,
+      speed: e.gait === 'idle' ? 0 : round3(m?.speed ?? e.speed),
+      lead: round3(m?.lead ?? 0),
+      lift: round3(liftOf(i)),
+      clip: ci,
+    });
+    opts.progress?.('locomotion', i + 1, LOCO_TABLE.length);
+  }
+  const actions: AnimActionClip[] = [];
+  for (const a of ACTION_TABLE) {
+    const ci = add(a.uid, a.name);
+    if (ci !== undefined) actions.push({ action: a.action, clip: ci });
   }
   const bin = new Uint8Array(offset);
   let o = 0;
@@ -281,6 +371,8 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
     bin: ANIM_LIBRARY_BIN,
     clips,
     melee,
+    locomotion,
+    actions,
     stats: {
       meleeMachine: Number(sm.uid & 0xffffffffffffn),
       clipRefs: refs.length,
@@ -289,12 +381,19 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
       variantBlocks: sel.variants,
       clips: clips.length,
       bytes: bin.length,
+      locomotion: locomotion.length,
+      locoInMachine: LOCO_TABLE.filter((e) => locoRefs.has(e.uid)).length,
+      actions: actions.length,
+      measured: measured.filter(Boolean).length,
     },
   };
+  if (refHips !== undefined) library.reference = { hips: round3(refHips) };
   if (src.gameBuild) library.gameBuild = src.gameBuild;
   if (opts.fingerprint) library.fingerprint = opts.fingerprint;
   return { library, bin };
 }
+
+const round3 = (x: number) => Math.round(x * 1000) / 1000;
 
 function rmQuiet(p: string) {
   try {

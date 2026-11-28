@@ -61,6 +61,41 @@ export interface AnimMeleeClip {
   clip: number;
 }
 
+/** Locomotion clip set (unit 49): the body posture the clip is authored in. */
+export type AnimLocoSet = 'stand' | 'crouch' | 'prone';
+/** Locomotion gait (unit 49). `idle` clips stand still; the others are in-place cycles. */
+export type AnimLocoGait = 'idle' | 'walk' | 'run' | 'sprint' | 'crawl';
+
+/**
+ * A locomotion cycle (unit 49). The game's locomotion clips are authored in place (the Hips do not
+ * travel); travel speed and direction are measured from the planted foot's slide on the reference
+ * skeleton (`AnimLibrary.reference`), because the blend-tree parameters of the locomotion graph are not
+ * decoded (docs/research/animation.md).
+ */
+export interface AnimLocoClip {
+  set: AnimLocoSet;
+  gait: AnimLocoGait;
+  /** Travel direction in the body frame, degrees: 0 = forward (+Y), +90 = right (+X), ±180 = backward. */
+  dir: number;
+  /** Travel speed (m/s) on the reference skeleton (0 for idle). */
+  speed: number;
+  /** Normalised clip time (0..1) where the left foot leads furthest along the travel direction. */
+  lead: number;
+  /** Metres to raise the clip so it stands on the ground like the standing idle (reference skeleton). */
+  lift: number;
+  /** Index into `AnimLibrary.clips`. */
+  clip: number;
+}
+
+/** One-shot clip triggered by a replay event (unit 49). */
+export type AnimActionKind = 'death';
+
+export interface AnimActionClip {
+  action: AnimActionKind;
+  /** Index into `AnimLibrary.clips`. */
+  clip: number;
+}
+
 export interface AnimLibrary {
   format: 'r6-anims';
   /** Builder version; a reader treats another value as stale. */
@@ -75,6 +110,15 @@ export interface AnimLibrary {
   bin: string;
   clips: AnimClipInfo[];
   melee: AnimMeleeClip[];
+  /** Unit 49: locomotion cycles (absent in libraries built before version 2). */
+  locomotion?: AnimLocoClip[];
+  /** Unit 49: event-triggered clips (death). */
+  actions?: AnimActionClip[];
+  /**
+   * Unit 49: the skeleton the locomotion speeds were measured on, by its bind Hips height (m). A skeleton
+   * plays the clips with root height and speeds scaled by its own bind Hips height / this.
+   */
+  reference?: { hips: number };
   stats?: Record<string, number>;
 }
 

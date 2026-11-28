@@ -1,6 +1,8 @@
 /**
- * Procedural rig (T2) — the game's animation clips cannot be decoded (docs/research/characters.md §3), so
- * every pose is synthesised from replay state:
+ * Procedural rig (T2): every pose synthesised from replay state. Since unit 49 the tier-2 body plays the
+ * game's locomotion / death clips (animLoco.ts, reusing `holdWeapon`, `solveLeg`, `fallPose`,
+ * `solveDbnoPose` from here); this rig remains the fallback without the animation library, the tier-1
+ * static pose, DBNO and lying deaths:
  *   - legs: two-bone IK toward the replay foot targets (`PlayerSnapshot.ik`, body frame) or a procedural
  *     gait from speed / stance; knees follow a forward pole
  *   - spine / neck / head: pitch from view pitch, twist from view-vs-body yaw, lean roll from the lean enum
@@ -525,7 +527,8 @@ function solveProne(sk: RigSkeleton, inp: RigInput, relaxed = false): RigPose {
   return finish(sk, D, weapon);
 }
 
-function solveDbno(sk: RigSkeleton, inp: RigInput): RigPose {
+/** Procedural DBNO pose (also blended over the clip locomotion, animLoco.ts). */
+export function solveDbnoPose(sk: RigSkeleton, inp: RigInput): RigPose {
   const C = sk.canon;
   const s = bodyScale(sk);
   const D: Delta[] = new Array(CANON.length);
@@ -563,7 +566,6 @@ function solveDbno(sk: RigSkeleton, inp: RigInput): RigPose {
 // ── death ──
 
 function solveDead(sk: RigSkeleton, inp: RigInput, deadFor: number): RigPose {
-  const s = bodyScale(sk);
   const dc = deathCurves(deadFor);
   const lying = Math.max(inp.prone, inp.dbno);
   if (lying > 0.5) {
@@ -577,13 +579,24 @@ function solveDead(sk: RigSkeleton, inp: RigInput, deadFor: number): RigPose {
     { ...inp, speed: 0, aimPitch: 0, aimYaw: 0, lean: 0, feet: null, weapon: NO_WEAPON },
     limp,
   );
+  return fallPose(sk, inp, base.deltas, deadFor);
+}
+
+/**
+ * The fall of a dead body about its feet toward `inp.fallDir` (deathCurves(deadFor)), applied to a base
+ * body (the limp procedural body, or the last pose of the game's death clip — animLoco.ts), arms settled
+ * under gravity, weapon dropped beside it.
+ */
+export function fallPose(sk: RigSkeleton, inp: RigInput, base: readonly Delta[], deadFor: number): RigPose {
+  const s = bodyScale(sk);
+  const dc = deathCurves(deadFor);
   const theta = dc.fall * (Math.PI / 2 - 0.06) - dc.bounce;
   const toward: Vec3 = [Math.sin(inp.fallDir), -Math.cos(inp.fallDir), 0];
   const axis = vnorm(vcross([0, 0, 1], toward), [1, 0, 0]);
   const R = qaxis(axis, theta);
   const F: Vec3 = [0, 0, 0.05];
   const lift = 0.11 * s * dc.fall;
-  const D = base.deltas.map((d) => {
+  const D = base.map((d) => {
     const r = deltaRotateAbout(d, R, F);
     r.p[2] += lift;
     return r;
@@ -654,7 +667,7 @@ export function solveRig(sk: RigSkeleton, inp: RigInput): RigPose {
   if (inp.deadFor !== undefined && Number.isFinite(inp.deadFor)) return solveDead(sk, inp, inp.deadFor);
   let pose = solveUpright(sk, inp);
   if (inp.prone > 0.001) pose = blendPose(pose, solveProne(sk, inp), clamp(inp.prone, 0, 1));
-  if (inp.dbno > 0.001) pose = blendPose(pose, solveDbno(sk, inp), clamp(inp.dbno, 0, 1));
+  if (inp.dbno > 0.001) pose = blendPose(pose, solveDbnoPose(sk, inp), clamp(inp.dbno, 0, 1));
   return pose;
 }
 
