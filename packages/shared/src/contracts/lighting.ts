@@ -179,6 +179,33 @@ export interface MapColorLut {
 }
 
 /**
+ * Sky panorama of the world's sky dome (unit 53): the HDR texture of the sky-settings dome component's
+ * material. Shared dome mesh (a full sphere, standard lat-long UVs); the texture holds the upper
+ * hemisphere only: row 0 (`v` = 0) is the horizon, the last row the zenith, `v` = elevation / 90°. The
+ * first two rows are black on every map (a border, not sky); nothing covers the lower hemisphere (the
+ * renderer fades to a ground colour there). Every map's panorama has its sun at `u` = 0.5; the dome turns so
+ * that column faces the compass azimuth `rotationDeg` (it matches the data sun within ~4° on 6 of 8 maps
+ * checked): compass(u) = rotationDeg + 360° · (u − 0.5), `u` growing clockwise seen from above.
+ */
+export interface MapSkyPanorama {
+  /** TextureMap uid of the panorama, and the dome material uid. */
+  uid: U64;
+  material: U64;
+  /** Compass azimuth (deg) of the panorama's centre column (material f32 @162). */
+  rotationDeg: number;
+  /**
+   * Radiance multiplier (material f32 @166): texel × intensity ≈ GI units. Over 7 maps with a sky, the
+   * panorama's upward irradiance × intensity is 0.5–4.8× the sky SH (median 1.8×) across a 400× range of
+   * intensities (0.0005 Oregon … 0.2 Border).
+   */
+  intensity: number;
+  /** The material's other floats kept for research: f32 @170, @174 (unknown). */
+  raw?: number[];
+  /** BC6H unsigned blocks, one mip, in `MapLighting.buffers[data.buffer]` (its own file). */
+  data: MapLightingView & { format: 'bc6h-uf16'; width: number; height: number };
+}
+
+/**
  * Environment settings of the world (unit 47): the sky-settings and post-settings resources its GI
  * manager entity names. Every field is optional; readers keep their estimates for missing ones.
  */
@@ -197,6 +224,8 @@ export interface MapEnvironment {
   haze?: { color: Vec3; raw: number[] };
   tone?: MapToneCurve;
   lut?: MapColorLut;
+  /** Sky panorama (lighting v3, unit 53). */
+  sky?: MapSkyPanorama;
 }
 
 export interface MapLighting {

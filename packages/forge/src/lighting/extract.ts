@@ -1,7 +1,8 @@
 /**
  * Extract a map's lighting from the install: local lights and the baked GI probe volumes of every GI
  * manager entity in the World. Output: one `MapLighting` JSON plus one binary file with every volume's
- * irradiance / distance / probe-data atlas (copied byte for byte from the blobs).
+ * irradiance / distance / probe-data atlas (copied byte for byte from the blobs), and the sky panorama's
+ * BC6H blocks in a file of their own (unit 53: loaded after the map, not on the GI's critical path).
  */
 import type { MapGiVolume, MapLight, MapLighting } from '@r6/shared';
 import type { Forge } from '../core/forge';
@@ -20,7 +21,7 @@ import {
 } from './gi';
 import { parseLightEntity } from './lights';
 import { estimateSky, probeSummary } from './sky';
-import { LIGHTING_BIN, LIGHTING_VERSION } from './version';
+import { LIGHTING_BIN, LIGHTING_SKY_BIN, LIGHTING_VERSION } from './version';
 
 export interface LightingBuild {
   lighting: MapLighting;
@@ -150,27 +151,50 @@ export function extractLighting(
     }
   }
   const sky = gi.length ? estimateSky(bin, gi) : undefined;
+  const buffers: MapLighting['buffers'] = offset ? [{ uri: LIGHTING_BIN, byteLength: offset }] : [];
+  const files: LightingBuild['files'] = offset ? [{ uri: LIGHTING_BIN, chunks: [bin] }] : [];
+  const skyBytes = env?.skyBytes;
+  const skyBuffer = skyBytes && env?.environment.sky ? buffers.length : -1;
+  if (skyBytes && skyBuffer >= 0) {
+    // buffer 0 is always the GI file when present; the panorama follows it
+    buffers.push({ uri: LIGHTING_SKY_BIN, byteLength: skyBytes.length });
+    files.push({ uri: LIGHTING_SKY_BIN, chunks: [skyBytes] });
+  }
   const lighting: MapLighting = {
     format: 'r6-lighting',
     version: LIGHTING_VERSION,
     worldId,
     frame: 'replay-zup',
     builtAt: new Date().toISOString(),
-    buffers: offset ? [{ uri: LIGHTING_BIN, byteLength: offset }] : [],
+    buffers,
     lights,
     gi,
     notes,
   };
   if (sky) lighting.sky = sky;
   if (env) {
-    const { lut, ...rest } = env.environment;
+    const { lut, sky: pano, ...rest } = env.environment;
     lighting.environment = rest;
     if (lut && lutView)
       lighting.environment.lut = { ...lut, data: { ...lutView, format: 'rgba8', width: 256, height: 16 } };
+    if (pano && skyBytes && skyBuffer >= 0) {
+      const { width, height, ...meta } = pano;
+      lighting.environment.sky = {
+        ...meta,
+        data: {
+          buffer: skyBuffer,
+          byteOffset: 0,
+          byteLength: skyBytes.length,
+          format: 'bc6h-uf16',
+          width,
+          height,
+        },
+      };
+    }
   }
   return {
     lighting,
-    files: offset ? [{ uri: LIGHTING_BIN, chunks: [bin] }] : [],
+    files,
     forges: [...forges].sort(),
   };
 }

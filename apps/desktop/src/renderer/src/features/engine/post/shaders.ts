@@ -145,6 +145,24 @@ void main() {
 	gl_FragColor = vec4( a.r / max( a.g, 1e-6 ), a.g, 0.0, 1.0 );
 }`;
 
+/**
+ * Read-back of the HDR frame (unit 53, e2e only): 8×8 bilinear taps per output texel (a box filter over
+ * the destination pixel), divided by the light scale so the result is scene radiance in GI units.
+ */
+export const READBACK_FRAG = /* glsl */ `
+uniform sampler2D tColor;
+uniform vec2 cell; // output texel in uv
+uniform float scale;
+varying vec2 vUv;
+void main() {
+	vec3 s = vec3( 0.0 );
+	for ( int y = 0; y < 8; y ++ ) for ( int x = 0; x < 8; x ++ ) {
+		vec2 o = ( vec2( float( x ), float( y ) ) + 0.5 ) / 8.0 - 0.5;
+		s += texture2D( tColor, vUv + o * cell ).rgb;
+	}
+	gl_FragColor = vec4( s / 64.0 * scale, 1.0 );
+}`;
+
 /** 4-tap box downsample. */
 export const DOWN_FRAG = /* glsl */ `
 uniform sampler2D tSrc;

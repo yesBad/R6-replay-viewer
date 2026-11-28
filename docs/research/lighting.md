@@ -1,4 +1,4 @@
-# Map lighting in the forges (units 38, 47)
+# Map lighting in the forges (units 38, 47, 53)
 
 What Siege X stores for map lighting, where it is, and how the viewer uses it. Findings come from the
 real install (corpus maps: Outback, Villa, Clubhouse, Border, Oregon, Chalet, Kafe) and are checked by
@@ -14,7 +14,10 @@ Summary:
 | Baked GI (DDGI probe volumes, blob `0xDA9D16FF`) | **decoded**: irradiance, visibility (distance), probe offsets / states, grid placement |
 | Sun, sky ambient, haze colour                    | **decoded** (unit 47): sky-settings resource `0xC0B4A68F` named by the GI manager      |
 | Tone curve, colour-grading LUT                   | **decoded** (unit 47): post-settings resource `0x06D0D040` (Hable curve, 16³ LUT)      |
-| Exposure / adaptation, fog density               | raw floats kept; meaning not decoded                                                   |
+| Sky panorama                                     | **decoded** (unit 53): the sky dome's BC6H texture, rotation and intensity             |
+| Exposure / adaptation                            | not decoded; a global model fitted to game frames stands in (unit 53)                  |
+| Fog density                                      | raw floats kept; meaning not decoded                                                   |
+| Material blend code                              | **found** (unit 53): material header byte 33; 4 and 10 are alpha-blended cards         |
 | Reflection probes                                | **not found**; reflections come from the GI inside volumes and a sky env map outside   |
 
 ## Frames and conventions
@@ -170,8 +173,15 @@ Components (`u16 seq, u16 0xFBF8, u32 0, u32 class`):
   Outback (255, 209, 156) dust, Border (242, 211, 174), Clubhouse (199, 196, 193) grey. The other
   floats (20 / 200 / 0.25 / 0.5 …, 300 ×3, 400 ×3, 0.01, 0.02 …) look like distances and densities;
   their meaning is not decoded.
-- `0x811E60C1` volumetric fog (64×64×32 froxels …), `0x49C8DC5F` the sky dome (a 4096×2048 BC6H
-  panorama, e.g. Outback's TextureMap `447053687717`), `0x0D6DBCA9` (not the local-light layout).
+- `0x811E60C1` volumetric fog (64×64×32 froxels …), `0x0D6DBCA9` (not the local-light layout).
+- `0x49C8DC5F` **sky dome** (unit 53): u64 at +8 = the dome material. Material f32 @162 = compass
+  azimuth of the panorama's centre column, f32 @166 = radiance multiplier, u64 @142 = TextureMapSpec →
+  TextureMap → a BC6H texture (Outback's `447053687717`, 4096×2048). The texture holds the upper
+  hemisphere (row 0 = horizon, last row = zenith, rows 0–1 black on every map), lat-long on the shared
+  sphere mesh. Every map's panorama has its sun disc at `u` = 0.5, and @162 matches the data sun's
+  azimuth within ~4° on 6 of 8 maps. Texel × @166 is in GI units: the panorama's upward irradiance ×
+  intensity is 0.5–4.8× the sky SH (median 1.8×) over 7 maps, across a 400× range of intensities
+  (Oregon 0.0005 … Border 0.2). The material's f32 @170 / @174 are kept raw.
 
 Per-map sun (azimuth in the replay frame vs the unit-38 GI estimate): Border 19.4° / 20.5°, Kafe 25 / 29,
 Villa 60 / 55, Clubhouse 54 / 56.8, Oregon −133.7 / −142.5, Chalet −45 / −37.6; Outback 52.9 / 81.9
@@ -204,7 +214,16 @@ except contrast, which it overshoots by about as much as 1 undershoots (docs/uni
   a 128×128×32 volume (`0x3D4101A6`): not decoded.
 
 **Not found**: the game's exposure model (how the meter maps to the curve) and fog density in usable
-form. The renderer keeps its metered adaptation and anchors the map's curve at the metered key (below).
+form. Unit 53 fits a global exposure law to game frames instead (§ How the viewer renders it). The
+33-float tail is still undecoded: with the frames available (3 maps, one with a non-zero bump) a
+per-EV compensation cannot be separated from the slope of the law.
+
+**Material blend code** (unit 53): material header byte 33. 0 on ordinary materials; 4 on
+alpha-blended cards (hill and fog strips around the maps, glow cards, decals, one glass); 1 on glass; 6
+on Calypso's gradient light cards (they look additive); 10 on a glow card. The material's own alpha mode
+left the code-4 hill cards opaque: on Villa they rendered as white slabs that cast shadows across the
+map. The map materials blend codes 4 and 10 (`BLENDED_CODES`, `mapscene/materials.ts`); code 6 stays
+opaque, since the scene contract has no additive mode.
 
 The unit-38 estimate (`sky.ts`, `MapSkyEstimate`) stays for the sky irradiance and as the fallback:
 azimuth from the brightest low sky of the coarsest volume's top probe layer, asymmetry (brightest /
@@ -223,12 +242,12 @@ come from:
 - the GI irradiance along the reflection vector inside probe volumes;
 - a prefiltered analytic sky (PMREM) outside them.
 
-## How the viewer renders it (units 38, 47)
+## How the viewer renders it (units 38, 47, 53)
 
 - **Cache**: the MapScene build writes `lighting.json` (lights, volumes, sky estimate, environment) and
   `lighting-gi.bin` (atlases + per-probe summaries, then the 16 KiB LUT strip) next to the scene
-  (`LIGHTING_VERSION` 2). The manifest gets
-  `lighting: MapLightingRef` (`packages/shared/src/contracts/lighting.ts`).
+  (`LIGHTING_VERSION` 3), and the sky panorama's BC6H blocks in `lighting-sky.bin` (unit 53). The
+  manifest gets `lighting: MapLightingRef` (`packages/shared/src/contracts/lighting.ts`).
 - **GPU**:
   - the irradiance atlases stay BC6H (`EXT_texture_compression_bptc`, uploaded as-is);
   - the distance atlases are resampled from 16² to 8² per probe on low, medium and high (native 16² on
@@ -239,6 +258,14 @@ come from:
 - **Sun and sky** (unit 47): the map's sun when its sky settings have one (direction, colour, π · lum(colour)
   in GI units), else the unit-38 estimate from the GI sky (`sunFromSky`); Tower (night) and the private
   casino store a black sun and keep the estimate. Sky up / down irradiance: the probes, else the SH.
+  Since unit 53 a black sun with a valid direction is data (Calypso: the sun sits on the horizon).
+- **Visible sky and environment map** (unit 53): the map's panorama, turned to its stored azimuth and
+  scaled by its intensity, is the sky dome and the source of the outdoor env / reflection map (PMREM);
+  below the horizon the dome fades to the ground colour. Maps without one keep the analytic dome
+  (`engine.tune({ dataSky: 0 })` forces it).
+- **Sun shadow coverage** (unit 53): the static shadow map covers the map core plus a margin of
+  12 m / tan(elevation) − 20 m (0–200 m), so the long shadows of a low sun land: Villa (4°) 152 m,
+  texel 0.08 → 0.18 m at 2048²; Outback (50°) none. `engine.tune({ shadowReach })` overrides it.
 - **Lamps**: the nearest / strongest N per frame (`lightingPool.ts`).
   - Intensity I = Φ/4π · lum(colour) for points and spots (Frostbite convention, colour as stored:
     unit 38 normalised colours to unit luminance, which made saturated blue lamps 4–6× too strong),
@@ -247,22 +274,30 @@ come from:
   - Near-field clamp at 0.3 m.
 - **Lamp scale** (GI units per lux): `LAMP_GI_PER_LUX` = 1.0e-4 on every map with GI, measured from the
   mode-2 lamps baked into the probes (§ Local lights). Without GI: unit 38's per-map rule.
-- **Exposure**: the post chain meters the HDR frame (centre-weighted log average, async read-back). The
-  rig adapts partially:
-  - EV = EV_ext + 0.82 · (EV_scene − EV_ext), key 0.2;
-  - interiors stay darker than the open map, as in the game;
-  - without the post chain (low) the scene level is estimated from the probes plus the lamps around
-    the camera, with the lamp weight 0.33 fitted against the meter (1.0 stop RMS);
-  - the result is folded into the light intensities, so unlit markers and outlines are not exposed.
-  - Overhead / orthographic views use the exterior level plus an ambient floor (30 % of the open-air
-    irradiance) so floors under the clipped storeys stay readable.
+- **Exposure**: the post chain meters the HDR frame (centre-weighted log average, async read-back,
+  current for 8 chain frames). The result is folded into the light intensities, so unlit markers and
+  outlines are not exposed. Two models:
+  - **game model** (unit 53, default where the map has a Hable curve and the post chain runs):
+    E = 2^A · L^−α on the metered scene luminance L (GI units), A = 3.81, α = 0.521, then the map's
+    curve unscaled. One global fit to 4 game frames on 3 maps (Calypso hub gameplay, Calypso / Outback /
+    Villa map art), 0.36 EV RMS; Calypso alone would give α ≈ 0.77
+    (docs/units/53-lighting-reference.md). No interior game frame is among them.
+  - **key model** (units 38 / 47; low preset, maps without a curve, `dataTone: 0`):
+    EV = EV_ext + 0.82 · (EV_scene − EV_ext), key 0.2, eye-tuned; ACES + grade.
+  - Without the post chain (low) the scene level is estimated from the probes plus the lamps around the
+    camera. The lamp weight was refitted at the unit-47 lamp scale: 0.02 (was 0.33), 0.81 EV RMS
+    over 56 player-camera frames of Outback and Villa. It is near zero because the bakes already hold
+    the lamps' light.
+  - Overhead / orthographic views use the exterior level (× `orthoKey`) plus an ambient floor (30 % of
+    the open-air irradiance) so floors under the clipped storeys stay readable.
 - **Haze**: fog colour = the map's haze hue (sRGB pick → linear, unit luminance) × the horizon luminance;
   density is still unit 38's guess.
-- **Tone curve**: ACES (Hill fit, same pre-scale as three), mild grade, vignette, bloom, SSAO. The map's
-  Hable curve (operator 6) is in the composite behind `engine.tune({ dataTone: 1 })`, anchored so the
-  metered key lands where ACES puts it. It is off by default: without the game's exposure model the
-  shared PvP curve has a log-log slope of 0.51 at the key (ACES 1.19) and halves contrast and saturation
-  against the map art.
+- **Tone curve**: the map's Hable curve (operator 6) with the game model (unit 53, default); ACES (Hill
+  fit, same pre-scale as three) with a mild grade on maps without one, on low and with
+  `dataTone: 0`. Vignette, bloom, SSAO either way. Unit 47 kept the curve off because, anchored at the
+  ACES key, the flat PvP curve halved contrast. With the fitted exposure the curve sits where the game
+  puts it: the histogram distance to the game frames drops from 6–10 to about 1 on Calypso and Villa
+  (Outback 1.3 → 1.5, less saturated than its map art).
 - **Grading**: the map's 16³ LUT is applied to the display colour after the sRGB encode (2 texture
   fetches, post pass only, so the material sampler budget is unchanged); maps without one skip it. The
   low preset (no post chain) has neither.

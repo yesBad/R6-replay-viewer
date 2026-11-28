@@ -39,7 +39,7 @@ describe('map sun', () => {
     expect(s?.skyUp.b).toBeCloseTo(0.06, 6); // the probes' sky
   });
 
-  it('falls back to the sky SH without probes, and to nothing without a sun', () => {
+  it('falls back to the sky SH without probes; a black sun is no sunlight', () => {
     // L0 only: irradiance = π · L0 in every direction
     const sh = Array.from({ length: 27 }, () => 0);
     sh[3] = 0.01;
@@ -51,7 +51,12 @@ describe('map sun', () => {
     // L1 z term brightens up and darkens down
     sh[2] = 0.005;
     expect(shIrradiance(sh, [0, 0, 1])[0]).toBeGreaterThan(shIrradiance(sh, [0, 0, -1])[0]);
-    expect(sunFromEnvironment({ ...env, sun: { ...env.sun!, color: [0, 0, 0] } })).toBeUndefined();
+    // a black sun is data (Calypso: sun on the horizon, night): no sunlight, not a GI estimate
+    const night = sunFromEnvironment({ ...env, skySH: sh, sun: { ...env.sun!, color: [0, 0, 0] } });
+    expect(night?.source).toBe('data');
+    expect(night?.sunE).toBe(0);
+    expect(night?.skyUp.r).toBeCloseTo((0.01 + 0.005) * Math.PI, 6); // L0 + the L1 z term set above
+    expect(sunFromEnvironment({ ...env, sun: { ...env.sun!, color: [Number.NaN, 0, 0] } })).toBeUndefined();
     expect(sunFromEnvironment({ entity: '1', skySettings: '2', postSettings: '3' })).toBeUndefined();
   });
 });

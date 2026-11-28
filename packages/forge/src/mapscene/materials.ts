@@ -20,9 +20,10 @@ import { isNeutralTint, srgbToLinear, type TintSet, tintFactor, tintKey } from '
 
 /**
  * Version of the MaterialDef → MapMaterial mapping (unit 37). Caches built by an older mapping lack
- * layers / tints / UV transforms and must be rebuilt: fold it into the MapScene build version.
+ * layers / tints / UV transforms and must be rebuilt: fold it into the MapScene build version. 3: header
+ * blend codes (unit 53).
  */
-export const MAP_MATERIAL_VERSION = 2;
+export const MAP_MATERIAL_VERSION = 3;
 
 /** Optional MaterialDef fields from units 11 / 37 (absent from the frozen contract). */
 interface MaterialDefExtra {
@@ -46,7 +47,21 @@ interface MaterialDefExtra {
   defaultTints?: unknown;
   shaderFlags?: unknown;
   specPacking?: unknown;
+  /** Raw material header byte 33 (mapscene source, unit 53): see `BLENDED_CODES`. */
+  blendCode?: unknown;
 }
+
+/**
+ * Header blend codes that make an otherwise opaque material alpha-blended (unit 53). Byte 33 is 0 on
+ * every ordinary surface (989 of 1,169 Villa materials) and set only on see-through cards: 4 on
+ * Villa's distant-hill / haze strips (albedo alpha = hill silhouette and haze; rendered opaque they were
+ * the white slabs over the outer terrain, casting 100 m shadows under the 4° sun), light-glow cards, some
+ * decals and one glass; 10 on a glow card sharing a code-4 card's texture. Read from where the codes
+ * occur on three maps (Villa, Outback, Calypso), not a decoded enum. Code 1 (glass) is blended by its
+ * shader class already; code 6 (Calypso's gradient light cards, alpha 1, black = no light) looks
+ * additive and is left opaque (no additive mode in the contract).
+ */
+export const BLENDED_CODES: ReadonlySet<number> = new Set([4, 10]);
 
 export const GLASS_ALPHA = 0.35;
 export const DECAL_POLYGON_OFFSET: [number, number] = [-1, -4];
@@ -212,6 +227,8 @@ export function toMapMaterial(
     color: unit37 ? [...linear3([c[0], c[1], c[2]]), c[3]] : c,
     alphaMode: ALPHA_MODES.includes(def.alphaMode) ? def.alphaMode : 'opaque',
   };
+  if (mm.alphaMode === 'opaque' && typeof x.blendCode === 'number' && BLENDED_CODES.has(x.blendCode))
+    mm.alphaMode = 'blend';
   for (const k of TEXTURE_KEYS) {
     const u = texUid(x[k]);
     const t = u !== undefined ? textureId(u) : undefined;

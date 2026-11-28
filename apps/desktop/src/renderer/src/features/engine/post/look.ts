@@ -2,11 +2,11 @@
  * Map look (unit 47): the tone curve and colour-grading LUT of the map's post settings, handed from the
  * lighting rig to the post chain through the renderer both share (no engine wiring needed).
  *
- * Tone curve: the map's Hable / Uncharted 2 filmic curve, f(x·s) / f(W). The game's exposure model is
- * not decoded, so `s` anchors the curve where the ACES curve it replaces put the metered key (0.2): the
- * overall brightness stays, the shape (toe, shoulder, white point) is the map's. The post chain applies
- * it only with engine.tune({ dataTone: 1 }): anchored this way, the shared PvP curve has half the ACES
- * contrast at the key and measured farther from the map art (docs/units/47-lighting-match.md).
+ * Tone curve: the map's Hable / Uncharted 2 filmic curve, f(x·s) / f(W), on by default (engine.tune
+ * `dataTone`, 0 = ACES + grade). Under the game exposure model (unit 53, the rig's default with a curve)
+ * `s` = 1: the rig's adaptation is fitted to game frames with this curve (docs/units/53-lighting-reference.md).
+ * While the rig runs its key model instead, `s` = `hableScale`, which anchors the curve where the ACES
+ * curve put the metered key (0.2; unit 47).
  * LUT: 16³ strip 256×16 (texel (r + 16·g, b)), applied to sRGB-encoded colour after the curve (on by
  * default).
  */
@@ -18,6 +18,11 @@ export type HableParams = MapToneCurve['hable'];
 export interface PostLook {
   /** Map tone curve (null: ACES + the unit-38 grade). */
   hable: HableParams | null;
+  /**
+   * Scale on the exposed colour before the curve: 1 under the game exposure model (unit 53, the rig's
+   * adaptation is the game's exposure), `hableScale(hable)` under the key-anchored model (unit 47).
+   */
+  scale?: number;
   /** Grading LUT (null: none — the map has no grading, or no data). */
   lut: THREE.DataTexture | null;
 }

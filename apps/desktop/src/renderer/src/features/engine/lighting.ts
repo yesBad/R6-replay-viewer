@@ -8,15 +8,22 @@
  *  - the map's local lights, nearest N per frame (lightingPool.ts), clipped to the artists' boxes, at
  *    `LAMP_GI_PER_LUX` (measured in the GI bakes, unit 47) with the stored colours as is;
  *  - a hemisphere light fed by the GI at the camera, for objects that do not run the GI shader;
- *  - an analytic sky dome and exponential haze tinted by the GI sky (haze hue from the map when known).
- * The map's tone curve and grading LUT go to the post chain (post/look.ts): the LUT is applied, the curve
- * only with engine.tune({ dataTone: 1 }) (the game's exposure model that goes with it is not decoded).
+ *  - the map's sky panorama (lighting v3, unit 53) as the visible sky and the outdoor environment /
+ *    reflection map; maps without one keep the analytic dome tinted by the GI sky. Exponential haze
+ *    (haze hue from the map when known).
+ * The map's tone curve and grading LUT go to the post chain (post/look.ts).
  *
  * Eye adaptation: the GI is physically scaled (interiors ≈ 5–9 stops darker than the open sky), so the
- * rig estimates the luminance around the camera from the probes and scales every light source by
- * `adapt` (exposure folded into the lights). Unlit / emissive materials (markers, outlines, HUD-like
- * meshes) therefore stay display-referred and never blow out. Overhead / orthographic views use the
- * exterior level and an ambient floor so interiors seen through clipped floors stay readable.
+ * rig meters the luminance around the camera (post chain meter; probe estimate without one) and scales
+ * every light source by `adapt` (exposure folded into the lights). Unlit / emissive materials (markers,
+ * outlines, HUD-like meshes) therefore stay display-referred and never blow out. Two models:
+ *  - game exposure (unit 53, default with a map Hable curve on the post chain): adapt = 2^A · L^−slope
+ *    on the metered scene luminance L, then the map's curve unscaled. A and slope are one global fit to
+ *    game frames of three maps (docs/units/53-lighting-reference.md §exposure);
+ *  - key model (units 38/47; low preset, maps without a curve, `dataTone: 0`): partial adaptation
+ *    around the exterior level, mid-grey key, ACES + grade.
+ * Overhead / orthographic views use the exterior level (× orthoKey) and an ambient floor so interiors
+ * seen through clipped floors stay readable.
  *
  * The shadow map is static (`shadowMap.autoUpdate = false`): the map system re-renders it with every
  * instance visible after a load / quality change (`shadowPending`).
@@ -24,7 +31,7 @@
 import type { MapEnvironment, MapSkyEstimate, Vec3 } from '@r6/shared';
 import { worldToThree } from '@r6/shared';
 import * as THREE from 'three';
-import { markReady } from '../../test/r6test';
+import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext, LoadedMap } from './context';
 import { loadMapLighting, type MapLightingState, type ProbeSummary } from './lightingData';
 import { LightPool, type PoolStats } from './lightingPool';
@@ -36,7 +43,7 @@ import {
   lightingUniforms,
   setLightingShaderConfig,
 } from './lightingShader';
-import { HABLE_TONE_TYPE, lutTexture, setPostLook, validHable } from './post/look';
+import { HABLE_TONE_TYPE, hableScale, lutTexture, type PostLook, setPostLook, validHable } from './post/look';
 import type { MeterReading } from './post/PostPipeline';
 import type { QualityPreset } from './quality';
 
@@ -117,15 +124,18 @@ export function sunFromEnvironment(env: MapEnvironment, sky?: MapSkyEstimate): S
   if (!s) return undefined;
   const [dx, dy, dz] = s.direction;
   const L = lum(s.color);
-  if (!(L > 0) || ![dx, dy, dz].every(Number.isFinite)) return undefined;
+  if (!(L >= 0) || ![dx, dy, dz].every(Number.isFinite)) return undefined;
   const up = sky?.up ?? (env.skySH ? shIrradiance(env.skySH, [0, 0, 1]) : undefined);
   const down = sky?.down ?? (env.skySH ? shIrradiance(env.skySH, [0, 0, -1]) : undefined);
   const base = DEFAULT_SUNSKY;
+  // a black ground colour is data too (unit 53): Calypso's sun sits on the horizon, fully extinguished
+  // (night map); it used to fall back to a GI-estimated sun at 50° that lit the map like day
   return {
     azimuth: Math.atan2(dy, dx),
     elevation: Math.asin(Math.max(-1, Math.min(1, dz))),
     sunE: Math.PI * L,
-    sunColor: new THREE.Color(s.color[0] / L, s.color[1] / L, s.color[2] / L),
+    sunColor:
+      L > 0 ? new THREE.Color(s.color[0] / L, s.color[1] / L, s.color[2] / L) : new THREE.Color(1, 1, 1),
     skyUp: up ? new THREE.Color(up[0], up[1], up[2]) : base.skyUp.clone(),
     skyDown: down ? new THREE.Color(down[0], down[1], down[2]) : base.skyDown.clone(),
     source: 'data',
@@ -175,21 +185,43 @@ void main() {
 	gl_Position.z = gl_Position.w;
 }`;
 
-/** Analytic sky (three frame, +Y up): zenith → horizon gradient, haze band, sun disk + aureole. HDR. */
+/**
+ * Sky (three frame, +Y up), HDR. Analytic: zenith → horizon gradient, haze band, sun disk + aureole.
+ * USE_PANO: the map's panorama (MapSkyPanorama: lat-long upper hemisphere, v = elevation / 90°, centre
+ * column at compass `panoRot`, u clockwise), × `panoScale`, clamped to `panoClamp` (the env-map bake
+ * clips the sun glow, which the sun light already reflects); below the horizon it fades to the ground.
+ * `panoV0` skips the panorama's first two rows: they are black on every map (a border, not sky).
+ */
 const SKY_FS = /* glsl */ `
 uniform vec3 zenith;
 uniform vec3 horizon;
 uniform vec3 ground;
 uniform vec3 sunDir;
 uniform vec3 sunColor;
+#ifdef USE_PANO
+uniform sampler2D pano;
+uniform float panoRot;
+uniform float panoScale;
+uniform float panoClamp;
+uniform float panoV0;
+#endif
 varying vec3 vDir;
 void main() {
 	vec3 d = normalize( vDir );
 	float h = d.y;
+#ifdef USE_PANO
+	// three (x, y, z) = replay (x, z, -y); compass = 90° - atan2(replay y, replay x)
+	float compass = 1.5707963 - atan( -d.z, d.x );
+	float u = fract( ( compass - panoRot ) / 6.2831853 + 0.5 );
+	float v = clamp( asin( clamp( h, -1.0, 1.0 ) ) / 1.5707963, panoV0, 1.0 );
+	vec3 c = min( texture2D( pano, vec2( u, v ) ).rgb * panoScale, vec3( panoClamp ) );
+	c = mix( c, ground, smoothstep( 0.0, 0.25, -h ) );
+#else
 	vec3 c = h > 0.0 ? mix( horizon, zenith, pow( smoothstep( 0.0, 1.0, h ), 0.5 ) )
 		: mix( horizon, ground, smoothstep( 0.0, 0.25, -h ) );
 	float s = max( dot( d, sunDir ), 0.0 );
 	c += sunColor * ( smoothstep( 0.99985, 0.99995, s ) * 40.0 + pow( s, 64.0 ) * 0.6 + pow( s, 6.0 ) * 0.12 ) * step( -0.02, h );
+#endif
 	gl_FragColor = vec4( c, 1.0 );
 	#include <tonemapping_fragment>
 	#include <colorspace_fragment>
@@ -226,6 +258,21 @@ export interface LightingTune {
   dataSun: number;
   lampData: number;
   dataHaze: number;
+  /** The map's sky panorama (unit 53; 0 = the analytic dome). */
+  dataSky: number;
+  /**
+   * The map's tone curve with the game exposure model (unit 53, `GAME_EXPOSURE`; 0 = ACES with the
+   * key / partial-adaptation model). Maps without a Hable curve and the low preset (no post chain) keep
+   * ACES either way. The post chain reads the same key (0 there = ACES).
+   */
+  dataTone: number;
+  /** Game exposure model: log2 exposure at a metered luminance of 1 GI unit, and the adaptation slope. */
+  expoA: number;
+  expoSlope: number;
+  /**
+   * Sun shadow reach beyond the map core, metres (unit 53; NaN = by sun elevation, see `shadowMargin`).
+   */
+  shadowReach: number;
 }
 
 export const DEFAULT_TUNE: LightingTune = {
@@ -246,12 +293,43 @@ export const DEFAULT_TUNE: LightingTune = {
   dataSun: 1,
   lampData: 1,
   dataHaze: 1,
+  dataSky: 1,
+  dataTone: 1,
+  expoA: 3.81,
+  expoSlope: 0.521,
+  shadowReach: Number.NaN,
 };
+
+/** Height of the casters whose shadows the sun shadow map must hold around the core (trees, two storeys). */
+export const SHADOW_CASTER_HEIGHT = 12;
+/** Margin added around the core box before the shadow map grows (m): high suns keep the core fit. */
+export const SHADOW_MARGIN_FREE = 20;
+/** Largest margin (m) around the core box (the map gets coarser as it grows). */
+export const SHADOW_MARGIN_MAX = 200;
+
+/**
+ * Margin (m) around the core box for the static sun shadow map (unit 53): the throw of a
+ * `SHADOW_CASTER_HEIGHT` caster, h / tan(elevation), beyond the first `SHADOW_MARGIN_FREE` metres. 0 for
+ * suns above ~30°; Villa's 4° sun throws 171 m, so terrain within ~150 m of the core gets shadows instead of
+ * being lit unshadowed at a grazing angle.
+ */
+export function shadowMargin(elevation: number): number {
+  const t = Math.tan(Math.max(0.01, elevation));
+  return Math.min(SHADOW_MARGIN_MAX, Math.max(0, SHADOW_CASTER_HEIGHT / t - SHADOW_MARGIN_FREE));
+}
 
 export interface LightingStats {
   source: 'data' | 'gi' | 'default';
   /** What the map's environment settings supplied (unit 47). */
-  environment?: { sun: boolean; tone: boolean; lut: boolean; haze: boolean; lamps: 'data' | 'rule' };
+  environment?: {
+    sun: boolean;
+    tone: boolean;
+    lut: boolean;
+    haze: boolean;
+    lamps: 'data' | 'rule';
+    /** The visible sky / env map: the map's panorama or the analytic dome. */
+    sky: 'panorama' | 'analytic';
+  };
   loaded: boolean;
   loadMs?: number;
   timings?: Record<string, number>;
@@ -263,8 +341,17 @@ export interface LightingStats {
   giMB?: number;
   hookedMaterials: number;
   shader: { gi: number; lights: number };
-  sun: { azimuthDeg: number; elevationDeg: number; illuminance: number };
+  sun: {
+    azimuthDeg: number;
+    elevationDeg: number;
+    illuminance: number;
+    /** Static shadow map: margin around the core (m) and texel size across the sun (m). */
+    shadowMarginM?: number;
+    shadowTexelM?: number;
+  };
   adapt: number;
+  /** Exposure model in use: the game model with the map curve (unit 53) or the key model with ACES. */
+  exposureModel: 'game' | 'key';
   /** Adaptation driven by the post chain's exposure meter (else GI-probe estimate). */
   metered: boolean;
   /**
@@ -291,6 +378,14 @@ export class LightingRig {
   adapt = 1;
   private baseSunSky: SunSky = DEFAULT_SUNSKY;
   private sunSky: SunSky = DEFAULT_SUNSKY;
+  /** Margin of the current shadow fit around the core (m; stats). */
+  private shadowMarginM = 0;
+  /** Map look handed to the post chain; its `scale` follows the exposure model in use. */
+  private look: PostLook | null = null;
+  /** Key-anchored Hable scale (the model without the game exposure). */
+  private hableAnchor = 1;
+  /** The game exposure model drives the adaptation this frame. */
+  private gameExpo = false;
   private tune: LightingTune = { ...DEFAULT_TUNE };
   private sunDir = new THREE.Vector3(...SUN_DIR_REPLAY);
   private fogDensity = 0.0016;
@@ -309,6 +404,8 @@ export class LightingRig {
   private lampMode: 'data' | 'rule' = 'rule';
   /** Haze colour from the map (linear, unit luminance), scaled by the sky horizon's luminance. */
   private hazeHue: THREE.Color | null = null;
+  /** Radiance multiplier of the panorama on the dome (0 = analytic sky). */
+  private panoIntensity = 0;
   private loadError?: string;
   private cam: { inside: boolean; up?: number } | undefined;
   private unsubs: (() => void)[] = [];
@@ -321,6 +418,12 @@ export class LightingRig {
   private expo: { meter?: number; estimate?: number; gi?: number; lamps?: number } = {};
   private tmpM = new THREE.Matrix4();
   private tmpV = new THREE.Vector3();
+  /**
+   * e2e reference views (unit 53, `lighting.near`): near-plane override for the perspective camera, to see
+   * past a wall that the game's hub version of a map does not have. 0 = off (the camera's own near).
+   */
+  private nearOverride = 0;
+  private nearSaved: { cam: THREE.PerspectiveCamera; near: number } | null = null;
 
   constructor(
     private scene: THREE.Scene,
@@ -340,6 +443,11 @@ export class LightingRig {
         ground: { value: new THREE.Color() },
         sunDir: { value: new THREE.Vector3(0, 1, 0) },
         sunColor: { value: new THREE.Color() },
+        pano: { value: null },
+        panoRot: { value: 0 },
+        panoScale: { value: 1 },
+        panoClamp: { value: 1e9 },
+        panoV0: { value: 0 },
       },
       side: THREE.BackSide,
       depthWrite: false,
@@ -358,6 +466,28 @@ export class LightingRig {
     scene.add(this.group);
     this.applySunSky(DEFAULT_SUNSKY);
     this.fitShadow(this.lastBox);
+    this.unsubs.push(
+      registerTestHook('lighting.near', ((near: number) => {
+        this.nearOverride = Math.max(0, Number(near) || 0);
+        return this.nearOverride;
+      }) as unknown as () => unknown),
+    );
+  }
+
+  private applyNear(camera: THREE.Camera) {
+    const cam = (camera as THREE.PerspectiveCamera).isPerspectiveCamera
+      ? (camera as THREE.PerspectiveCamera)
+      : null;
+    const saved = this.nearSaved;
+    if (saved && (saved.cam !== cam || this.nearOverride <= 0)) {
+      saved.cam.near = saved.near;
+      saved.cam.updateProjectionMatrix();
+      this.nearSaved = null;
+    }
+    if (!cam || this.nearOverride <= 0 || cam.near === this.nearOverride) return;
+    if (!this.nearSaved) this.nearSaved = { cam, near: cam.near };
+    cam.near = this.nearOverride;
+    cam.updateProjectionMatrix();
   }
 
   /** Follow the engine's map (load / drop the map lighting). */
@@ -433,10 +563,10 @@ export class LightingRig {
     if (q) setLightingShaderConfig({ gi: g ? q.gi : 0, lights: q.lights });
     this.applyData(st);
     const env = st.environment;
-    setPostLook(this.renderer, {
-      hable: env?.tone?.type === HABLE_TONE_TYPE && validHable(env.tone.hable) ? env.tone.hable : null,
-      lut: st.lut ? lutTexture(st.lut) : null,
-    });
+    const hable = env?.tone?.type === HABLE_TONE_TYPE && validHable(env.tone.hable) ? env.tone.hable : null;
+    this.hableAnchor = hable ? hableScale(hable) : 1;
+    this.look = { hable, lut: st.lut ? lutTexture(st.lut) : null, scale: this.hableAnchor };
+    setPostLook(this.renderer, this.look);
     this.adaptInit = false;
   }
 
@@ -450,6 +580,7 @@ export class LightingRig {
     this.lampMode = lampData ? 'data' : 'rule';
     this.lampScale = lampData ? LAMP_GI_PER_LUX : lampScaleOf(st);
     this.pool.setLights(st.lights, lampData);
+    this.setPano(t.dataSky !== 0 ? (st.skyPano ?? null) : null);
     const hz = t.dataHaze !== 0 ? env?.haze?.color : undefined;
     if (hz) {
       // the stored colour is an 8-bit pick (sRGB): its linear hue at unit luminance
@@ -470,6 +601,8 @@ export class LightingRig {
     this.lampScale = 1;
     this.lampMode = 'rule';
     this.hazeHue = null;
+    this.setPano(null);
+    this.look = null;
     setPostLook(this.renderer, null);
     this.adaptInit = false;
   }
@@ -481,6 +614,24 @@ export class LightingRig {
     for (const [k, v] of Object.entries(p)) if (k in t && typeof v === 'number') t[k] = v;
     if (this.state) this.applyData(this.state);
     else this.applySunSky(this.baseSunSky);
+  }
+
+  /** Switch the dome between the map's panorama and the analytic sky (the env map follows). */
+  private setPano(sky: MapLightingState['skyPano'] | null) {
+    const u = this.skyMat.uniforms;
+    const tex = sky?.tex ?? null;
+    if (u.pano.value === tex) return;
+    u.pano.value = tex;
+    u.panoRot.value = sky ? (sky.pano.rotationDeg * Math.PI) / 180 : 0;
+    u.panoV0.value = sky ? 3 / sky.pano.data.height : 0;
+    this.panoIntensity = sky?.pano.intensity ?? 0;
+    const on = !!tex;
+    if ('USE_PANO' in this.skyMat.defines !== on) {
+      if (on) this.skyMat.defines.USE_PANO = '';
+      else delete this.skyMat.defines.USE_PANO;
+      this.skyMat.needsUpdate = true;
+    }
+    this.envDirty = true;
   }
 
   private applySunSky(base: SunSky) {
@@ -517,12 +668,18 @@ export class LightingRig {
     this.shadowPending = true;
   }
 
-  /** Fit the sun's orthographic shadow camera around replay-frame bounds (capped to ~260 m). */
+  /**
+   * Fit the sun's orthographic shadow camera around replay-frame bounds (capped to ~260 m), widened by the
+   * low-sun margin (`shadowMargin`, or the `shadowReach` tune).
+   */
   fitShadow(box: THREE.Box3): void {
     this.lastBox.copy(box);
+    const reach = this.tune.shadowReach;
+    const margin = Number.isFinite(reach) && reach >= 0 ? reach : shadowMargin(this.sunSky.elevation);
+    this.shadowMarginM = margin;
     const c = box.getCenter(new THREE.Vector3());
-    const size = box.getSize(new THREE.Vector3());
-    const cap = 260;
+    const size = box.getSize(new THREE.Vector3()).add(new THREE.Vector3(2 * margin, 2 * margin, 0));
+    const cap = 260 + 2 * margin;
     const half = new THREE.Vector3(
       Math.min(size.x, cap) / 2,
       Math.min(size.y, cap) / 2,
@@ -588,6 +745,7 @@ export class LightingRig {
       this.scanObjects();
     }
     this.sky.visible = !ortho;
+    if (this.nearOverride > 0 || this.nearSaved) this.applyNear(camera);
     camera.updateMatrixWorld();
     camera.getWorldPosition(this.sky.position);
     this.sky.updateMatrixWorld();
@@ -604,9 +762,16 @@ export class LightingRig {
     // adaptation
     const s = this.sunSky;
     const probe = this.state?.sample(camReplay) ?? null;
-    const fresh = meter && performance.now() - meter.at < 500 && meter.tag > 0 ? meter : null;
+    const fresh = meter && meter.tag > 0 ? meter : null; // the post chain drops stale readings
     const lampE =
       probe && !ortho && world ? this.pool.lampIlluminance(camReplay) * this.lampScale * this.tune.lamps : 0;
+    // game exposure model: the map's curve on the post chain (the low preset has none: ACES + key model)
+    this.gameExpo =
+      this.tune.dataTone !== 0 &&
+      !!this.look?.hable &&
+      (this.quality?.post.enabled ?? true) &&
+      s.source !== 'default';
+    if (this.look) this.look.scale = this.gameExpo ? 1 : this.hableAnchor;
     const target = this.adaptTarget(probe, ortho, fresh, lampE);
     this.metered = !!fresh && !ortho;
     const lt = Math.log(target);
@@ -692,6 +857,10 @@ export class LightingRig {
     u.ground.value.copy(s.skyDown).multiplyScalar((0.9 / Math.PI) * scale);
     const h = u.horizon.value as THREE.Color;
     u.sunColor.value.copy(s.sunColor).multiplyScalar(sunDisk ? lum([h.r, h.g, h.b]) * 6 : 0);
+    u.panoScale.value = this.panoIntensity * scale;
+    // env bake (no sun disk): clip the panorama's sun glow at 16× the mean sky radiance (lum(up) / π);
+    // the sun light already puts the sun into the specular
+    u.panoClamp.value = sunDisk ? 1e9 : Math.max(1e-9, (16 / Math.PI) * L * scale);
   }
 
   /** Prefiltered sky env map (reflections of the open sky; GI replaces it inside probe volumes). */
@@ -699,6 +868,9 @@ export class LightingRig {
     this.envDirty = false;
     const mat = this.skyMat.clone();
     mat.uniforms.sunDir.value.copy(this.skyMat.uniforms.sunDir.value);
+    mat.uniforms.pano.value = this.skyMat.uniforms.pano.value; // clone() copies textures: keep the one upload
+    mat.uniforms.panoRot.value = this.skyMat.uniforms.panoRot.value;
+    mat.uniforms.panoV0.value = this.skyMat.uniforms.panoV0.value;
     this.skyColors(mat.uniforms, this.tune.sky, false);
     const envScene = new THREE.Scene();
     envScene.add(new THREE.Mesh(this.sky.geometry, mat));
@@ -762,8 +934,13 @@ export class LightingRig {
       L = meter.luminance / meter.tag;
       this.expo.meter = L;
     }
-    // partial adaptation: interiors stay darker than the open map (as in the game)
     const t = this.tune;
+    if (this.gameExpo) {
+      // game exposure (unit 53): E = 2^A · L^−slope on the scene luminance, no exterior anchor
+      const e = 2 ** (t.expoA - t.expoSlope * Math.log2(Math.max(1e-9, L)));
+      return ortho ? e * t.orthoKey : e;
+    }
+    // partial adaptation: interiors stay darker than the open map (as in the game)
     const ev = Math.log2(ext) + t.adapt * (Math.log2(Math.max(1e-9, L)) - Math.log2(ext));
     const key = ortho ? t.key * t.orthoKey : t.key;
     return key / 2 ** ev;
@@ -782,6 +959,7 @@ export class LightingRig {
             lut: !!st?.lut,
             haze: !!this.hazeHue,
             lamps: this.lampMode,
+            sky: this.panoIntensity > 0 ? 'panorama' : 'analytic',
           }
         : undefined,
       loaded: !!st,
@@ -799,8 +977,16 @@ export class LightingRig {
         azimuthDeg: Math.round((s.azimuth * 180) / Math.PI),
         elevationDeg: Math.round((s.elevation * 180) / Math.PI),
         illuminance: Math.round(s.sunE * 1e5) / 1e5,
+        shadowMarginM: Math.round(this.shadowMarginM),
+        shadowTexelM:
+          Math.round(
+            ((this.sun.shadow.camera.right - this.sun.shadow.camera.left) /
+              Math.max(512, this.sun.shadow.mapSize.x)) *
+              1000,
+          ) / 1000,
       },
       adapt: Math.round(this.adapt * 1000) / 1000,
+      exposureModel: this.gameExpo ? 'game' : 'key',
       metered: this.metered,
       exposureL: Object.fromEntries(
         Object.entries(this.expo).map(([k, v]) => [k, Number((v as number).toPrecision(4))]),
@@ -830,9 +1016,11 @@ export class LightingRig {
 
 /**
  * Weight of the lamp illuminance around the camera in the unmetered (low preset) exposure estimate,
- * fitted against the post chain's meter on real maps (docs/units/38-lighting.md).
+ * refitted against the post chain's meter at the unit-47 lamp scale (unit 53: 56 player-camera frames of
+ * an Outback and a Villa round, log2 RMS 0.81 EV vs 0.95 at the unit-38 value 0.33; flat between 0 and
+ * 0.1). Near zero because the GI bakes already hold the mode-2 lamps' light (docs/units/53-lighting-reference.md).
  */
-const LAMP_EST_K = 0.33;
+const LAMP_EST_K = 0.02;
 
 /**
  * GI units per lux of the map lamps (unit 47, docs/research/lighting.md §lamp scale). The bakes hold the
