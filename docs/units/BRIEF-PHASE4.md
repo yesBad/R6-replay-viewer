@@ -68,6 +68,7 @@ Engine systems `features/destruction` (unit 35) and `features/decals` (unit 41) 
 | 43  | melee-complete     | Every melee swing: misses and hits on players, not only kills and destructible hits (base `phase4-melee`)                 |
 | 44  | fx-textures        | The game's own particle textures and effect parameters for unit 42's fx (base `phase4-fxtex`)                             |
 | 45  | animations         | The game's character animations (decode 0x47B2697D keyframes) on the operator rigs, melee per weapon (base `phase4-anim`) |
+| 46  | frame-cost         | Frame time on high back under budget after lighting (stress scene 60 fps, minimap cost), same look (base `phase4-frame`)  |
 
 Owned paths are in `ownership.json` (units 32–41). Several units share a file on purpose (for example
 `mapscene/builder.ts` for 34, 38 and 41; `engine/mapSystem.ts` for 32 and 35; `data/**` for 32 and 36):
