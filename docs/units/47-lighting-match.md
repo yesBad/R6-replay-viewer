@@ -25,7 +25,9 @@ colour metric:
 - shadow registration 0.53 against 0.46.
 
 The one regression is contrast: it overshoots the art by 0.26 stops, where unit 38 was within 0.01.
-Villa: see "Findings".
+
+On Villa (a 4° dusk sun) the art could not be registered, so only indicative numbers are given (see
+"Findings"). The data sun gives the dusk look of the art, but it over-saturates.
 
 ## What was built
 
@@ -100,8 +102,10 @@ Villa: see "Findings".
   - `data`: the shipped look.
   - `legacy`: everything at unit 38's estimates.
   - Extra variants come from `R6_47_VARIANTS`, as overrides of `data`.
+  - Each screenshot waits until the eye adaptation has settled (< 2 % change over 0.7 s).
 - With `R6_47_ART` + `R6_47_POSE`, it takes a top-down free-camera canvas shot (HUD hidden, fog off).
   Before the first variant it waits 20 s, so textures stream in and the meter settles.
+  `R6_47_ART_CROP` < 1 compares only the art's central part.
 - It registers the shot to the map art by brute force in the page: 8 rotations / mirrors × scale × shift,
   scored by NCC of log-luminance gradient magnitudes, coarse at 64 px then fine at 256 px.
 - Metrics (in `compare.json`):
@@ -127,7 +131,7 @@ Outback R02 at t = 30.04 s (fpv, at the rolling shutter by the garage) and the t
   8.26e-4, against the measured 1.0e-4.
 - **Result** (screenshots in "E2E evidence"):
   - the shutter is lit warm by the garage's own lamps;
-  - the t30 fpv frame goes from channel means 58/73/83 (blue over red) to 74/63/22;
+  - the t30 fpv frame goes from channel means 32/48/61 (blue over red) to 84/72/27;
   - the party room keeps its coloured party lights (data), now in proportion.
 
 ### Lamp scale: 1.0e-4 GI units per lux, measured in the bakes
@@ -239,30 +243,80 @@ The art is far more saturated than any render: its earth is near-pure orange. Th
 terrain outside the playable area is grey, with placeholder meshes (left third of `compare-*.png`),
 and that caps every colour metric. It is a geometry / material gap, not a lighting one.
 
-**Villa**: VILLA_TABLE
+**Villa** (`villa-final`, `villa-core`, art `ui/mapart/409325881472.png`) has a different light: the
+data sun stands 4° above the horizon in deep orange (0.306, 0.106, 0.016), where unit 38 estimated 18°
+and a weak sun (0.04). The art is a dusk image with long tree shadows and a dark ground (mean
+luminance 0.05).
+
+- **Registration failed.** Scores were 0.15–0.19 on the full art and 0.03–0.12 on its central 60 %
+  (`R6_47_ART_CROP=0.6`, eye 220 m), with orientations differing between variants. The art blanks the
+  villa's footprint with a flat blob, and the render's terrain outside the core is broken. With the 4°
+  sun, that terrain lies outside the core-fitted shadow map, so it is lit unshadowed at a grazing angle
+  in bright streaks (`villa-final\pose-data.png`; unit 38's 18° sun shows less of it).
+- **The registered metrics are not valid.** Whole-frame statistics of the core view are indicative only:
+
+| Villa core view (unregistered) | Art         | Shipped     | Map curve   | Unit 38 sun only | Unit 38     |
+| ------------------------------ | ----------- | ----------- | ----------- | ---------------- | ----------- |
+| Mean luminance                 | 0.074       | 0.165       | 0.164       | 0.217            | 0.224       |
+| Saturation                     | 0.585       | 0.815       | 0.579       | 0.545            | 0.608       |
+| Contrast (std log2 L)          | 1.63        | 1.96        | 0.94        | 2.30             | 2.35        |
+| Shape EMD (stops)              | —           | 0.30        | 0.58        | 0.58             | 0.59        |
+| Linear chromaticity r / g / b  | .59/.28/.13 | .68/.25/.07 | .59/.30/.11 | .58/.27/.16      | .62/.25/.13 |
+
+- **What the numbers say.**
+  - The data sun brings the contrast and histogram shape closest to the art, but over-saturates (0.82
+    against 0.59): the stored sun colour is very red.
+  - Every render is 1.2–1.6 stops brighter than the dusk art, because our adaptation lifts a low-sun
+    exterior. That is the exposure-model gap again.
+- **What the screenshots show.** The overhead view (`t60-overhead-data.png` against `-legacy.png`) has
+  the art's dusk character: long shadows across the courtyards and a dark ground, where unit 38 shows a
+  warm afternoon.
 
 ### Interiors
 
-- **The meter.** With the measured lamp constant, the metered interior scene luminance on Outback drops
-  1.2–1.6 stops (t30 follow3p: meter 1.6e-4 against 4.7e-4). Unit 38's partial adaptation (EV = EV_ext +
-  0.82 · (EV_scene − EV_ext)) passes 18 % of that to the screen, about 0.2–0.3 stops.
-- **Mean screenshot luminance** drops more, 0.3–1.9 stops: the over-bright lamp hot spots and the boosted
-  coloured lamps are gone.
+Shots are taken once the eye adaptation has settled (`settle` in the spec: < 2 % change over 0.7 s). An
+earlier run used a fixed 2.5 s wait, and its first variant after each seek was still adapting (Villa
+t90 follow3p: adapt 959 against 1,728 once settled). Its interior numbers are not used.
 
-| Outback 3D view (no HUD) | Shipped: lum / sat / RGB   | Unit 38: lum / sat / RGB   |
-| ------------------------ | -------------------------- | -------------------------- |
-| t30.04 fpv               | 0.063 / 0.73 / 74·63·22    | 0.095 / 0.50 / 58·73·83    |
-| t30.04 follow3p          | 0.055 / 0.83 / 72·53·13    | 0.068 / 0.60 / 44·53·53    |
-| t60 follow3p             | 0.041 / 0.59 / 54·37·41    | 0.120 / 0.55 / 61·68·81    |
-| t60 fpv                  | 0.059 / 0.64 / 77·42·43    | 0.111 / 0.66 / 63·60·72    |
-| t90 follow3p             | 0.034 / 0.79 / 57·28·10    | 0.129 / 0.60 / 95·68·42    |
-| t90 fpv                  | 0.083 / 0.89 / 94·44·15    | 0.122 / 0.81 / 106·57·31   |
-| t30.04 overhead          | 0.273 / 0.31 / 141·124·104 | 0.250 / 0.23 / 136·121·107 |
-| t60 overhead             | 0.255 / 0.37 / 137·116·95  | 0.237 / 0.27 / 135·116·101 |
-| t90 overhead             | 0.233 / 0.41 / 133·108·87  | 0.218 / 0.33 / 128·107·93  |
+- **The meter.** With the measured lamp constant, Outback's metered interior scene luminance drops
+  1.2–1.6 stops (t30 follow3p: meter 1.6e-4 against 4.7e-4). Unit 38's partial adaptation passes
+  18 % of that to the screen, 0.2–0.3 stops: EV = EV_ext + 0.82 · (EV_scene − EV_ext).
+- **The frame.** On screen the change runs from 1.1 stops darker to 0.7 stops brighter. The boosted
+  coloured lamps and the over-bright hot spots are gone, and the stronger data sun raises the exterior
+  level the adaptation leans towards.
 
-The adaptation constant 0.82 was tuned by eye together with lamps 8× too bright. Interiors are now
-dimmer than unit 38 showed them. No data says how far the game adapts (see "Known gaps").
+| Outback 3D view (no HUD) | Shipped: lum / sat / RGB   | Unit 38: lum / sat / RGB   | Δ stops |
+| ------------------------ | -------------------------- | -------------------------- | ------- |
+| t30.04 fpv               | 0.081 / 0.71 / 84·72·27    | 0.051 / 0.64 / 32·48·61    | +0.67   |
+| t30.04 follow3p          | 0.050 / 0.84 / 69·50·12    | 0.068 / 0.60 / 45·53·53    | −0.44   |
+| t60 follow3p             | 0.055 / 0.56 / 64·45·49    | 0.121 / 0.55 / 61·68·81    | −1.14   |
+| t60 fpv                  | 0.063 / 0.63 / 80·44·45    | 0.111 / 0.66 / 63·60·72    | −0.82   |
+| t90 follow3p             | 0.069 / 0.81 / 85·47·19    | 0.128 / 0.60 / 94·67·41    | −0.89   |
+| t90 fpv                  | 0.091 / 0.88 / 99·47·17    | 0.121 / 0.81 / 106·57·31   | −0.41   |
+| t30.04 overhead          | 0.273 / 0.31 / 141·123·104 | 0.252 / 0.23 / 137·121·108 | +0.12   |
+| t60 overhead             | 0.254 / 0.37 / 137·116·95  | 0.238 / 0.27 / 135·116·101 | +0.09   |
+| t90 overhead             | 0.233 / 0.42 / 133·108·87  | 0.220 / 0.33 / 129·108·93  | +0.08   |
+
+The blue cast shows in the unit 38 column: blue over red at t30.04 (32·48·61) and in the party room
+at t60 (61·68·81). The adaptation constant 0.82 was tuned by eye together with lamps 8× too bright,
+and no data says how far the game adapts (see "Known gaps").
+
+Villa's lamp scale barely changes (unit 38's rule gave 8.4e-5), and its lamps are warm whites. There the
+interiors are a uniform 0.2–0.25 stops darker and a little less red than unit 38's, from the stronger
+exterior level the adaptation leans towards. The overhead views keep their brightness and lose some
+saturation (`villa-settled`).
+
+| Villa 3D view (no HUD) | Shipped: lum / sat / RGB | Unit 38: lum / sat / RGB | Δ stops |
+| ---------------------- | ------------------------ | ------------------------ | ------- |
+| t30.04 follow3p        | 0.139 / 0.78 / 133·74·34 | 0.164 / 0.85 / 149·77·27 | −0.24   |
+| t30.04 fpv             | 0.123 / 0.80 / 128·62·31 | 0.148 / 0.87 / 145·64·24 | −0.27   |
+| t60 follow3p           | 0.104 / 0.81 / 123·62·27 | 0.126 / 0.89 / 141·65·20 | −0.28   |
+| t60 fpv                | 0.115 / 0.77 / 129·68·33 | 0.137 / 0.85 / 146·71·27 | −0.25   |
+| t90 follow3p           | 0.167 / 0.82 / 148·77·30 | 0.194 / 0.90 / 165·79·20 | −0.22   |
+| t90 fpv                | 0.166 / 0.84 / 146·75·25 | 0.197 / 0.92 / 165·79·16 | −0.25   |
+| t30.04 overhead        | 0.106 / 0.38 / 87·69·57  | 0.104 / 0.45 / 93·68·55  | +0.03   |
+| t60 overhead           | 0.128 / 0.38 / 96·76·64  | 0.127 / 0.45 / 104·75·62 | +0.01   |
+| t90 overhead           | 0.160 / 0.37 / 108·86·73 | 0.158 / 0.44 / 117·85·71 | +0.02   |
 
 ### Reflection probes: not found
 
@@ -276,15 +330,55 @@ dimmer than unit 38 showed them. No data says how far the game adapts (see "Know
 
 ### Frame cost
 
-FRAME_COST
+**What changes per frame.**
+
+- **GPU.** The composite shader gains two uniform branches, and, on a map with a LUT, 2 texture fetches
+  per pixel in the full-screen post pass. No map-material shader changes: no new samplers (the material
+  budget stays at 9 of 16).
+- **CPU.** A few uniform sets per frame (`applyLook`). Loading adds the environment parse (0.2–5.7 s per
+  map at extraction, cached) and one 16 KiB LUT upload.
+
+**The machine was loaded throughout.** The game itself (`RainbowSix.exe`, 3.3 GB, running since 19:32)
+shared the GPU, another unit's Electron e2e was running, and CPU load was 73–74 %. Every frame rate
+below is far under unit 46's idle-machine numbers. The comparisons are interleaved, and draw and
+triangle counts are the stable signal.
+
+**Real Outback** (R02, 1600×900, high): `engine.bench`, 3 interleaved reps × 120 frames per variant
+(`outback-settled\evidence.json`).
+
+| Variant          | Synced ms / frame (3 reps) | Mean | Draw calls | Triangles |
+| ---------------- | -------------------------- | ---- | ---------- | --------- |
+| shipped (data)   | 43.7 / 35.2 / 44.9         | 41.3 | 1,033      | 4,117,714 |
+| map curve        | 39.4 / 37.0 / 48.6         | 41.7 | 1,033      | 4,117,714 |
+| unit 38 (legacy) | 36.5 / 41.1 / 50.1         | 42.6 | 1,033      | 4,117,714 |
+
+**Stress scene** (`24-engine.spec.ts`, mock map, high): phase4-close build against this branch, run
+base, mine, base, mine (`%TEMP%\r6-e2e\47\ab\`).
+
+| Build      | Aerial fps / ms | Street fps / ms | Inside fps / ms | Draws (aerial / street / inside) |
+| ---------- | --------------- | --------------- | --------------- | -------------------------------- |
+| base run 1 | 16.9 / 53.3     | 18.9 / 39.0     | 21.1 / 41.7     | 1,217 / 1,271 / 881              |
+| mine run 1 | 15.5 / 35.1     | 23.7 / 32.7     | 23.6 / 28.1     | 1,217 / 1,271 / 879              |
+| base run 2 | 15.9 / 41.7     | 18.8 / 34.4     | 19.7 / 35.2     | 1,212 / 1,271 / 879              |
+| mine run 2 | 15.7 / 39.4     | 21.0 / 30.5     | 27.1 / 29.5     | 1,214 / 1,271 / 879              |
+
+**The gates.**
+
+- **`24-engine.spec.ts`.** The mock MapScene and context-loss tests pass. "Stress scene holds 60 fps"
+  **fails** its unchanged 58 fps threshold in all four runs, the phase4-close base included. That is
+  the loaded machine, not this change: mine is no slower than the base. It needs a rerun on an idle
+  machine; unit 46 measured 66–92 fps there.
+- **`46-frame-cost.spec.ts`** passes (13.6 / 22.3 / 21.3 fps under the same load).
 
 ## E2E evidence
 
 All outputs are under `%TEMP%\r6-e2e\47\` (screenshots show player names: never committed). The asset
 cache is a copy, `%TEMP%\r6-e2e\47\assets`.
 
-- **Outback final**, `shots\outback-final\`: round `Match-2026-11-26_20-04-49-3440-R02.rec`, art pose
-  eye (42, 15.5, 380) → (42, 15, 30).
+- **Outback**, `shots\outback-settled\` (the evidence set): round
+  `Match-2026-11-26_20-04-49-3440-R02.rec`, art pose eye (42, 15.5, 380) → (42, 15, 30).
+  `shots\outback-final\` is the same with fixed 2.5 s waits: its art comparison is identical, but its
+  interior shots were not settled.
   - `t{30.04,60,90}-{follow3p,fpv,overhead}-{data,hable,legacy}.png`: 27 screenshots. `data` is the
     shipped look and `legacy` is the "before".
   - `pose-*.png`, `compare-*.png` (art | registered render), `compare.json`, and `evidence.json` (lighting
@@ -294,8 +388,11 @@ cache is a copy, `%TEMP%\r6-e2e\47\assets`.
   acesNoHaze, data2 (a repeat) and legacy, taken before the shipped defaults changed. `data` there was
   the map curve with the sun at × 1.
 - **Outback first run**, `shots\outback-v1\`: the map curve on, sun × 1.
-- **Villa**, `shots\villa-final\`: round `Match-2026-11-26_21-21-48-3440-R01.rec`, art pose eye
-  (75, −12.5, 330) → (75, −13, 15). VILLA_EVIDENCE
+- **Villa**: round `Match-2026-11-26_21-21-48-3440-R01.rec`.
+  - `shots\villa-settled\` (the evidence set): 27 screenshots, plus the core art comparison (crop 0.6,
+    eye (75, −12.5, 220) → (75, −13, 15)).
+  - `shots\villa-final\`: the full-art pose (eye 330 m) and unsettled shots.
+  - `shots\villa-core\`: the core comparison with a `u38sun` variant (unit 38's sun, the rest data).
 - **The phase-4 "before" set** is in `%TEMP%\r6-e2e\phase4\final\`. The `legacy` variant re-renders the
   same unit-38 look in the same session as `data`, which makes the fairer before / after.
 - **Real-data forge test**: `R6_REAL=1 R6_FORGE_INDEX=<index> npx vitest run
@@ -315,8 +412,10 @@ npx playwright test 47-lighting-match.spec.ts --retries 0
 - Additive. `MapLighting.environment?`, plus the new types `MapEnvironment`, `MapSun`, `MapToneCurve`
   and `MapColorLut` in `packages/shared/src/contracts/lighting.ts`.
 - Doc-only: the convention notes on `MapLight.color` and `MapSkyEstimate`.
-- `LIGHTING_VERSION` 1 → 2 (extracted files changed). The renderer's `SUPPORTED_LIGHTING_VERSION` is 2.
-  An old (v1) cache re-extracts lighting on the next load; it does not render without it.
+- `LIGHTING_VERSION` 1 → 2 (extracted files changed). `FORGE_SOURCE_VERSION` folds it in, so every
+  cached map scene rebuilds on its first load after the merge (Villa's cold build here took about 2 min
+  of the 4.5 min run). The renderer's `SUPPORTED_LIGHTING_VERSION` is 2 and still reads v1 files (no
+  environment: unit 38's estimates).
 
 ## Integration needs
 
@@ -334,11 +433,18 @@ npx playwright test 47-lighting-match.spec.ts --retries 0
     an EV range. It cannot be turned into an exposure without the game's meter in absolute units.
   - The exposure is still unit 38's: partial adaptation 0.82, key 0.2, eye-tuned.
   - That is why the map tone curve is off: anchored our way it is too flat.
-- **Interiors are darker than unit 38's.** The measured lamp constant is in, but the adaptation it was
-  balanced against is still the eye-tuned one. On Outback that is 0.2–0.3 stops by the meter, and the
-  mean frame drops more because the over-bright lamps are gone. The viewmodel in dim rooms is darker as
-  a result. Raising the adaptation would be another eye tune: it needs a game reference frame (hub
-  video) to set.
+- **Interior brightness.** The measured lamp constant is in, but the adaptation it was balanced
+  against is still the eye-tuned one. Outback interiors move from 1.1 stops darker to 0.7 stops brighter
+  than unit 38's (mostly darker where unit 38's lamps were 8× too bright). The viewmodel in dim rooms
+  (lower priority in the brief) is not addressed. Raising the adaptation would be another eye tune: it
+  needs a game reference frame (hub video) to set.
+- **Villa: low-sun artefacts and no registration.**
+  - With the data sun at 4°, terrain outside the core-fitted shadow map is lit unshadowed at a grazing
+    angle, in bright streaks.
+  - The over-saturation (0.82 against the art's 0.59) comes from the stored deep-orange sun colour.
+  - The Villa art did not register, so its numbers are whole-frame only.
+- **Stress gate unproven on an idle machine.** `24-engine` "holds 60 fps" failed under load for the base
+  and this branch alike (see "Frame cost"). It needs a rerun when the game is not running.
 - **Sun strength convention.** π · lum(colour) is an inference: the SH is read the same way, and it
   measures closer to the art. The raw fields @24–32 and @60–68 of the sky settings are not decoded.
   Contrast against the art overshoots by 0.26 stops.
