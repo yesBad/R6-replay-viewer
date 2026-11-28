@@ -4,6 +4,8 @@
  *   real (R6_REAL=1): the real install is detected (Steam, version, DefaultFOV imported into the
  *   settings) and the library lists every real match of <game>/MatchReplay. Read-only on the game.
  */
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import type { InstallInfo, MatchSummary, Settings } from '@r6/shared';
 import { corpus, primaryRound } from '@r6/shared/node';
@@ -71,6 +73,17 @@ test.describe('real data', () => {
       if (info.defaultFov !== undefined) expect(s.camera.fovDeg).toBe(info.defaultFov);
       // e2e runs never auto-archive into the throwaway userData.
       expect(list.some((m) => m.archived)).toBe(false);
+      // Archiving is opt-in: off on a fresh install, in memory and in the stored settings.json.
+      expect(s.library.archiveEnabled).toBe(false);
+      const stored = path.join(app.userDataDir, 'settings.json');
+      const storedLibrary = () => {
+        try {
+          return existsSync(stored) ? JSON.parse(readFileSync(stored, 'utf8')).settings.library : null;
+        } catch {
+          return null; // mid atomic replace / locked: retry
+        }
+      };
+      await expect.poll(storedLibrary).toMatchObject({ archiveEnabled: false });
       console.log(
         `[18] real: ${list.length} matches, ${info.source} ${info.version} build ${info.buildId}, fov ${s.camera.fovDeg}`,
       );

@@ -20,7 +20,10 @@ export interface Settings {
     replayDirs: string[];
   };
   library: {
-    /** Copy new matches to the archive (the game keeps only 30). */
+    /**
+     * Copy new matches to the archive (the game keeps only 30). Opt-in: off by default, and only effective
+     * together with `archiveDir` (the settings store turns a stored `true` without a folder off on load).
+     */
     archiveEnabled: boolean;
     archiveDir?: string;
     watch: boolean;
@@ -79,7 +82,7 @@ export interface Settings {
 export function defaultSettings(): Settings {
   return {
     core: { replayDirs: [] },
-    library: { archiveEnabled: true, watch: true },
+    library: { archiveEnabled: false, watch: true },
     assets: { textureTier: 2, autoExtract: true },
     ui: { teamColors: ['#2499FF', '#F58223'], scale: 1, reducedMotion: false, showIntroVideo: true },
     hud: {

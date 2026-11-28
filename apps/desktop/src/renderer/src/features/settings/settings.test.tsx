@@ -187,7 +187,9 @@ describe('<SettingsScreen/>', () => {
     interceptBridge({ 'app:showOpenDialog': () => pick });
     render(<SettingsScreen />);
     const toggle = () => screen.getByTestId('setting-archive');
-    // archiveEnabled defaults to true, but without a folder nothing is copied: shown as off.
+    // Off by default (archiveEnabled false, no folder). The toggle still shows `archiveEnabled && archiveDir`
+    // (a stored true without a folder is normalised to false by the main-process store on load).
+    expect((await invoke('settings:get')).library.archiveEnabled).toBe(false);
     expect(toggle().getAttribute('aria-checked')).toBe('false');
     fireEvent.click(toggle()); // dialog cancelled → still off, nothing written
     await waitFor(async () => expect((await invoke('settings:get')).library.archiveDir).toBeUndefined());

@@ -7,6 +7,7 @@ import { CoalescingWriter, writeFileAtomic } from './atomicWrite';
 import {
   applySettingsPatch,
   migrateSettingsFile,
+  normalizeLoadedSettings,
   SETTINGS_SCHEMA_VERSION,
   SettingsStore,
   sanitizeSettings,
@@ -179,6 +180,74 @@ describe('SettingsStore', () => {
     expect(j.schemaVersion).toBe(1);
     expect(j.meta.migratedFrom).toBe(0);
     expect(j.settings.camera.fovDeg).toBe(81);
+  });
+
+  it('archiving is opt-in: off by default and on first run', async () => {
+    expect(defaultSettings().library.archiveEnabled).toBe(false);
+    const f = fresh();
+    const s = new SettingsStore({ file: f });
+    expect(s.get().library.archiveEnabled).toBe(false);
+    await s.flush();
+    expect(readJson(f).settings.library.archiveEnabled).toBe(false);
+  });
+
+  it('a stored archiveEnabled without an archive folder loads (and is rewritten) as off', async () => {
+    const f = fresh();
+    // What every file written while the default was `true` contains.
+    fs.writeFileSync(
+      f,
+      JSON.stringify({
+        schemaVersion: 1,
+        settings: { library: { archiveEnabled: true, watch: true } },
+        meta: {},
+      }),
+    );
+    const s = new SettingsStore({ file: f });
+    expect(s.get().library.archiveEnabled).toBe(false);
+    await s.flush();
+    expect(readJson(f).settings.library.archiveEnabled).toBe(false);
+    expect(readJson(f).schemaVersion).toBe(SETTINGS_SCHEMA_VERSION);
+  });
+
+  it('a stored archiveEnabled with an archive folder stays on (file untouched)', async () => {
+    const f = fresh();
+    const raw = JSON.stringify({
+      schemaVersion: 1,
+      settings: { library: { archiveEnabled: true, archiveDir: 'G:/Archive', watch: true } },
+      meta: {},
+    });
+    fs.writeFileSync(f, raw);
+    const s = new SettingsStore({ file: f });
+    expect(s.get().library).toMatchObject({ archiveEnabled: true, archiveDir: 'G:/Archive' });
+    await s.flush();
+    expect(fs.readFileSync(f, 'utf8')).toBe(raw); // nothing to normalise → not rewritten
+  });
+
+  it('patches may still enable archiving before the folder arrives (normalised on load only)', () => {
+    const s = applySettingsPatch(defaultSettings(), { library: { archiveEnabled: true } });
+    expect(s.library.archiveEnabled).toBe(true);
+    expect(normalizeLoadedSettings(s)).toBe(true);
+    expect(s.library.archiveEnabled).toBe(false);
+    expect(normalizeLoadedSettings(s)).toBe(false);
+  });
+
+  it('a stored archive folder without the flag keeps archiving (old default), an explicit false stays off', () => {
+    const load = (library: object) => {
+      const f = fresh();
+      fs.writeFileSync(f, JSON.stringify({ schemaVersion: 1, settings: { library }, meta: {} }));
+      return new SettingsStore({ file: f }).get().library;
+    };
+    expect(load({ archiveDir: 'G:/Archive' }).archiveEnabled).toBe(true);
+    expect(load({ archiveDir: 'G:/Archive', archiveEnabled: false }).archiveEnabled).toBe(false);
+  });
+
+  it('does not normalise a newer-schema file (downgraded app)', () => {
+    const f = fresh();
+    fs.writeFileSync(
+      f,
+      JSON.stringify({ schemaVersion: 99, settings: { library: { archiveEnabled: true } }, meta: {} }),
+    );
+    expect(new SettingsStore({ file: f }).get().library.archiveEnabled).toBe(true);
   });
 
   it('moves a corrupt file aside and starts from defaults', async () => {

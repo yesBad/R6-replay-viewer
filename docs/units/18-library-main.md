@@ -160,3 +160,10 @@ None. This uses the existing `chokidar` 6 (already bundled into main by the elec
 - With the scaffold decoders, parsed rounds have no kill events, so match stats are zeros until units 01–05 land. The build-id key invalidates the cached stats once they do.
 - The Ubisoft Connect path is covered by tests with a fake registry; this machine only has the Steam install.
 - Double-clicking a `.rec` or a second-instance argv (`open-file`) is not wired, because `main/index.ts` is coordinator-owned. `R6_OPEN_REPLAY` and `{ file }` refs (including folders) work.
+
+## Follow-up: archiving is opt-in by default
+
+- `defaultSettings().library.archiveEnabled` is now `false` (`packages/shared/src/contracts/settings.ts`), matching BRIEF/`ownership.json`. Fresh installs store `archiveEnabled: false`.
+- Files written while the default was `true` stored `archiveEnabled: true` without an `archiveDir`. On load, `SettingsStore` turns that off (`normalizeLoadedSettings`) and writes the file back, so the stored value matches the Settings toggle. No schema bump is needed. A stored `true` with an `archiveDir` is kept. A file that names an `archiveDir` but omits `archiveEnabled` (v0 or hand-edited) archived under the old default, so it loads as `true`. A file from a newer schema is left as it is.
+- The normalisation runs on load only, not in `sanitizeSettings`, so a patch can still set `archiveEnabled` before the folder arrives (the service tests and the toggle's own `{ archiveEnabled: true, archiveDir }` write rely on this).
+- The service gate (`!mock && archiveEnabled && (archiveDir || autoArchiveDefault)`, with `autoArchiveDefault: false`) remains a second guard. "Reset section" for Game restores `d.library`, which is now archive-off with the folder cleared.

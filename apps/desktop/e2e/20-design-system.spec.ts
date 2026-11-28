@@ -50,6 +50,7 @@ test('settings: team colours, FOV and HUD toggles persist; every section renders
     // Game section: add-folder button; archiving shows off until an archive folder is chosen.
     await expect(page.getByTestId('add-replay-dir')).toBeVisible();
     const lib = (await getSettings(page)).library;
+    expect(lib.archiveEnabled).toBe(false); // opt-in: off by default
     await expect(page.getByTestId('setting-archive')).toHaveAttribute(
       'aria-checked',
       String(lib.archiveEnabled && !!lib.archiveDir),
