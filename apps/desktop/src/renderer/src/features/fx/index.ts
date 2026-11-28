@@ -20,10 +20,11 @@ import {
   type Vec3,
 } from '@r6/shared';
 import * as THREE from 'three';
+import { invoke } from '../../bridge';
 import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext } from '../engine/context';
 import { registerSystem } from '../engine/registry';
-import type { FxKind } from './catalog';
+import type { FxKind, Surface } from './catalog';
 import {
   blindAt,
   cloudDensityAt,
@@ -36,6 +37,7 @@ import {
   flashExposure,
   type MuzzlePose,
 } from './emit';
+import { type LoadedFxLibrary, loadFxLibrary } from './library';
 import { CharacterMuzzles, muzzleAt, nearest } from './muzzle';
 import { MUZZLE, recipeOf } from './recipes';
 import {
@@ -46,7 +48,11 @@ import {
   ScreenOverlay,
   sampleSceneLight,
 } from './render';
+import { SpriteTable, setSprites, sprites } from './sprites';
 import { activeAt, buildFxTimeline, durationOf, type FxEvent, type FxTimeline, fromEvents } from './timeline';
+
+/** Library fetches per map load (1.5 s, 2.4 s apart); each miss is one console 404. */
+const FX_LIBRARY_ATTEMPTS = 3;
 
 export { fxForDevice, fxForName } from './catalog';
 export type { FxEvent, FxTimeline } from './timeline';
@@ -73,6 +79,11 @@ export interface FxStats {
   time: number;
   /** Particle data checksum of the last frame (same time + camera ⇒ same value). */
   checksum: string;
+  /**
+   * Unit 44: where the sprites come from — `game` (the install's particle textures, fx library in the
+   * asset cache), `procedural` (unit 42's fallback atlas) or `loading`.
+   */
+  sprites: { source: 'game' | 'procedural' | 'loading'; count: number; cells: number; keys: string[] };
 }
 
 export interface FxInjectSpec {
@@ -81,6 +92,8 @@ export interface FxInjectSpec {
   pos: Vec3;
   normal?: Vec3;
   span?: number;
+  /** Impact surface family (unit 44). */
+  surface?: Surface;
 }
 
 const QUALITY_DENSITY: Record<string, number> = { low: 0.5, medium: 0.75, high: 1, ultra: 1 };
@@ -120,7 +133,14 @@ class FxSystem {
   private readonly camPos: Vec3 = [0, 0, 0];
   private readonly flashSpots: Vec3[] = [];
   private offs: (() => void)[] = [];
-  private st: Omit<FxStats, 'events' | 'counts' | 'atlasDone' | 'atlasMs' | 'checksum'> = {
+  /** Unit 44: game sprite library (null: none yet → procedural sprites). */
+  private library: LoadedFxLibrary | null = null;
+  /** 'idle' until a map is loaded (mock: never leaves it), then 'loading' → 'loaded' | 'missing'. */
+  private libState: 'idle' | 'loading' | 'loaded' | 'missing' = 'idle';
+  /** Launch options say R6_MOCK (undefined until known). */
+  private mock: boolean | undefined = undefined;
+  private libraryAbort: AbortController | null = null;
+  private st: Omit<FxStats, 'events' | 'counts' | 'atlasDone' | 'atlasMs' | 'checksum' | 'sprites'> = {
     active: {},
     particles: 0,
     dropped: 0,
@@ -144,7 +164,10 @@ class FxSystem {
     };
     this.offs.push(
       ctx.on('round', (r) => this.setRound(r)),
-      ctx.on('map', () => this.clearSceneCaches()),
+      ctx.on('map', () => {
+        this.clearSceneCaches();
+        void this.loadLibrary();
+      }),
       ctx.on('frame', () => {
         try {
           this.frame();
@@ -159,7 +182,7 @@ class FxSystem {
       registerTestHook('fx.opticalDepth', ((a: Vec3, b: Vec3) =>
         this.opticalDepth(a, b)) as unknown as () => unknown),
       registerTestHook('fx.events', () =>
-        this.tl.events.map(({ id, kind, t, end, pos, span, source, player }) => ({
+        this.tl.events.map(({ id, kind, t, end, pos, span, source, player, surface }) => ({
           id,
           kind,
           t,
@@ -168,18 +191,66 @@ class FxSystem {
           span,
           source,
           player,
+          surface,
         })),
       ),
       registerTestHook('fx.viewpoint', ((id: number, dist?: number) =>
         this.viewpoint(id, dist)) as unknown as () => unknown),
     );
     this.setRound(ctx.round);
+    invoke('app:getLaunchOptions').then(
+      (o) => {
+        this.mock = !!o.mock;
+        void this.loadLibrary();
+      },
+      () => {
+        this.mock = true; // no launch options: stay procedural
+      },
+    );
     live = this;
+  }
+
+  // ── sprites (unit 44) ──
+
+  /**
+   * Fetch the game sprite library once a map is loaded (unit 41's decal pattern). The main process builds it
+   * (≈ 1 s) right after it ensures the map scene, so it normally exists by then; a missing file is a 404
+   * that Chromium logs as a console error, so the attempts are bounded and the next round looks again.
+   * R6_MOCK never writes a library (the procedural sprites are the mock): no fetch at all.
+   */
+  private async loadLibrary(attempts = FX_LIBRARY_ATTEMPTS): Promise<void> {
+    if (this.mock !== false || !this.ctx.map || this.libraryAbort || this.libState === 'loaded') return;
+    const abort = new AbortController();
+    this.libraryAbort = abort;
+    this.libState = 'loading';
+    try {
+      let delay = 1500;
+      for (let a = 0; a < attempts; a++) {
+        if (a) {
+          await new Promise((r) => setTimeout(r, delay));
+          delay *= 1.6;
+        }
+        if (abort.signal.aborted) return;
+        const l = await loadFxLibrary(undefined, abort.signal).catch(() => null);
+        if (abort.signal.aborted) return;
+        if (l) {
+          this.library = l;
+          this.libState = 'loaded';
+          this.batch.queueLibraryAtlas(l.atlas, l.lib.atlas.width, l.lib.atlas.grid);
+          return;
+        }
+      }
+      this.libState = 'missing';
+    } finally {
+      if (this.libraryAbort === abort) this.libraryAbort = null;
+    }
   }
 
   // ── data ──
 
   private setRound(round: RoundData | null): void {
+    // the library is built in the background after the first map scene: look again for each round
+    if (this.libState === 'missing' && round) void this.loadLibrary(1);
     this.base = buildFxTimeline(round);
     this.injected = [];
     this.exposure.clear();
@@ -209,6 +280,7 @@ class FxSystem {
         end: s.t + durationOf(s.kind, span),
         pos: [...s.pos],
         normal: s.normal,
+        surface: s.surface,
         span,
         source: 'test',
         priority: 0,
@@ -281,8 +353,10 @@ class FxSystem {
     const t0 = performance.now();
     const ctx = this.ctx;
     const t = ctx.time;
-    this.batch.buildAtlas();
-    if (!this.ready && this.batch.atlasDone) {
+    // the game atlas replaces the texture once the procedural tiles (its cells 0–15) are painted; the
+    // sprite table switches on the same frame so particle cells always match the texture
+    if (this.batch.buildAtlas() && this.library) setSprites(new SpriteTable(this.library.lib));
+    if (!this.ready && this.batch.atlasDone && this.libState !== 'loading' && !this.batch.libraryPending) {
       this.ready = true;
       markReady('fx');
     }
@@ -534,11 +608,30 @@ class FxSystem {
       atlasDone: this.batch.atlasDone,
       atlasMs: this.batch.atlasMs,
       checksum: this.batch.checksum(),
+      sprites: this.spriteStats(),
       ...this.st,
     };
   }
 
+  private spriteStats(): FxStats['sprites'] {
+    const t = sprites();
+    const lib = this.library?.lib;
+    if (t.library && lib)
+      return {
+        source: 'game',
+        count: lib.sprites.length,
+        cells: lib.stats.cells,
+        keys: lib.sprites.map((s) => s.key),
+      };
+    const loading = this.libState === 'loading' || this.batch.libraryPending;
+    return { source: loading ? 'loading' : 'procedural', count: 0, cells: 16, keys: [] };
+  }
+
   dispose(): void {
+    this.libraryAbort?.abort();
+    this.libraryAbort = null;
+    this.libState = 'idle';
+    setSprites(new SpriteTable(null));
     for (const o of this.offs) o();
     this.offs = [];
     this.ctx.world.remove(this.batch.mesh, this.pool.group);

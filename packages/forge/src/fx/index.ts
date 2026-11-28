@@ -4,10 +4,10 @@
  *
  *   const r = resolveGadgetFx(forge, '359470845379'); // → { fx: 'smoke', archetype: '238373638727', … }
  *
- * Particle textures: the gadget archetypes reference meshes, materials, GUI icons and shared 0x47B2697D
- * blobs (animation-sized) but no particle-system or flipbook texture within five reference hops (BFS from
- * the smoke / frag archetypes, 103 nodes). The game's FX are not reachable by uid from gameplay data, so the
- * renderer draws procedural sprites (marked as fallback there). See docs/units/42-fx.md.
+ * Particle textures (unit 44): particle effects (kind 94329D73) reference their sprite sheets through
+ * TextureMapSpecs whose uids are often < 2^32, which the generic reference scan skips — so unit 42's search
+ * found none. `effect.ts` reads them, `sprites.ts` names the sheets per particle role, `library.ts` builds
+ * the sprite atlas the renderer uses (`<cache>/fx/`). See docs/research/fx.md.
  */
 import type { Forge } from '../core/forge';
 import {
@@ -18,6 +18,19 @@ import {
   KIND_GADGET_ARCHETYPE,
 } from './archetypes';
 
+// unit 44: particle sprite library
+export { type EffectLut, type EffectTextureRef, effectLuts, effectTextureRefs, KIND_EFFECT } from './effect';
+export {
+  buildFxLibrary,
+  FX_LIBRARY_VERSION,
+  type FxBuildOptions,
+  type FxBuildSource,
+  forgeFxSource,
+  readEffectInfo,
+  readFxLibrary,
+  writeFxLibraryDir,
+} from './library';
+export { FX_GADGET_EFFECTS, FX_IMPACT_EFFECTS, FX_SPRITE_TABLE, type FxSpriteSpec } from './sprites';
 export { ARCHETYPE_FX, type ArchetypeFx, fxForGadgetName, type GadgetFx, KIND_GADGET_ARCHETYPE };
 
 export interface ResolvedGadgetFx extends ArchetypeFx {

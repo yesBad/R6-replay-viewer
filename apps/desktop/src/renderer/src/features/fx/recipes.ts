@@ -61,10 +61,19 @@ export interface Layer {
   spin: number;
   /** Keep above the ground. */
   floor: boolean;
+  /**
+   * Game sprite to use instead of the tile's role when the sprite library has it (unit 44, sprites.ts);
+   * `tiles` stays the procedural fallback.
+   */
+  key?: string;
+  /** Only emitted for impacts on these surfaces (e.g. sparks on metal). */
+  surfaces?: readonly Surface[];
 }
 
 export interface CloudSpec {
   tiles: Range;
+  /** Game sprite for the puffs (default `cloud`: the smoke grenade's own puff sheet). */
+  key?: string;
   color: RGB;
   count: number;
   /** Horizontal radius / height of the settled cloud (m). */
@@ -152,13 +161,44 @@ export const COLOR = {
   debris: [0.11, 0.1, 0.09] as RGB,
 } as const;
 
+/**
+ * Impact dust colour per surface. From the impact effects' colour-over-life tables where they give one
+ * (unit 44, `fx effect <uid>`): concrete, plaster and wood share the beige dust table (0.741, 0.694, 0.620)
+ * → (0.773, 0.725, 0.647) of 27330764500 / 108749797806 / 27330765170; water 0.892 grey (27330809903);
+ * foliage 0.749 grey (26357014368); snow white (33126764453); dirt a red-brown (0.757, 0.506, 0.506) →
+ * (0.331, 0.070, 0.104) (95547423630). Wood is warmed a little towards its splinters' colour and metal /
+ * glass (no dust table) are the mean colour of their chip sprites — those three are interpretation.
+ */
 export const SURFACE_DUST: Record<Surface, RGB> = {
-  dust: [0.62, 0.58, 0.52],
-  wood: [0.5, 0.37, 0.22],
-  metal: [0.42, 0.42, 0.43],
+  dust: [0.75, 0.7, 0.63],
+  wood: [0.7, 0.6, 0.47],
+  metal: [0.5, 0.5, 0.51],
   glass: [0.82, 0.86, 0.9],
-  dirt: [0.4, 0.33, 0.24],
+  dirt: [0.52, 0.36, 0.3],
+  plaster: [0.86, 0.85, 0.82],
+  foliage: [0.62, 0.64, 0.52],
+  water: [0.82, 0.86, 0.89],
+  snow: [0.95, 0.96, 0.98],
 };
+
+/**
+ * Impact debris tint per surface. The game's chips / shards are greyscale shaded sprites (tinted here)
+ * except wood splinters and leaves, which carry their own colour (the tint is then neutral).
+ */
+export const SURFACE_DEBRIS: Record<Surface, RGB> = {
+  dust: [0.5, 0.47, 0.43],
+  wood: [0.75, 0.75, 0.75],
+  metal: [0.36, 0.36, 0.38],
+  glass: [0.85, 0.9, 0.95],
+  dirt: [0.3, 0.24, 0.18],
+  plaster: [0.78, 0.77, 0.74],
+  foliage: [0.75, 0.75, 0.75],
+  water: [0.8, 0.84, 0.88],
+  snow: [0.92, 0.93, 0.95],
+};
+
+/** Spark colour over life of the metal impact (27330806409's table: (1, 0.494, 0.243) → black), HDR. */
+export const SPARK = { color0: [8, 3.95, 1.94] as RGB, color1: [1.5, 0.5, 0.05] as RGB };
 
 // ── blasts ──
 
@@ -792,6 +832,42 @@ const RECIPES: Partial<Record<FxKind, Recipe>> = {
         color1: COLOR.debris,
         spin: 15,
         floor: true,
+      }),
+      // unit 44: metal hits spark like the game's metal impact effect (spark streaks + a burst)
+      L({
+        tiles: TILE.glow,
+        key: 'spark',
+        surfaces: ['metal'],
+        count: 6,
+        add: 1,
+        lit: 0,
+        life: [0.1, 0.28],
+        speed: [3, 8],
+        dir: 'normal',
+        spread: 0.9,
+        drag: 1.5,
+        accel: -9.8,
+        size: [0.01, 0.018],
+        stretch: 0.035,
+        fadeIn: 0,
+        fadeOut: 0.6,
+        color0: SPARK.color0,
+        color1: SPARK.color1,
+      }),
+      L({
+        tiles: TILE.star,
+        key: 'sparkBurst',
+        surfaces: ['metal'],
+        count: 1,
+        add: 1,
+        lit: 0,
+        life: [0.05, 0.08],
+        dir: 'normal',
+        size: [0.14, 0.2],
+        fadeIn: 0,
+        fadeOut: 0.3,
+        color0: [6, 4, 2.2],
+        color1: [3, 1.6, 0.6],
       }),
     ],
   },

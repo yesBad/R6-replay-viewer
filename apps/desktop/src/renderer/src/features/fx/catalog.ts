@@ -212,11 +212,49 @@ export function fxForDevice(d: Pick<DeviceTrack, 'gadget' | 'kind'> & DeviceName
 }
 
 /**
- * Impact decal type (misc `impact` `data.type`, unit 04) → surface family for the puff colour. The type
- * hashes are not named yet (unit 41 decodes the decal materials); unknown types use `dust`.
+ * Impact decal type (misc `impact` `data.type`, unit 04: the low dword of the decal definition uid, unit
+ * 41) → surface family of the impact puff (sprites and colour). `dust` is concrete / stone / generic.
+ *
+ * From the game's own impact chain (unit 44, docs/research/fx.md): decal definition 65F6B5B2 ← decal set
+ * 4414BA06 ← surface response 2FDE1A62 → response table 37D814C2, slot 0 (bullet) → effect set → particle
+ * effect 94329D73. Each family is named after that effect's textures: chips + beige dust (27330764500 →
+ * dust), splinters (27330765170 / 27330808890 → wood), spark streaks and bursts (27330806409 → metal),
+ * glass cracks (303828992699 → glass), white plaster puffs (108749797806 / 27330806791 → plaster), leaves
+ * (26357014368 → foliage), spray and splash (27330809903 → water), snow puffs (33126764453 → snow), dirt
+ * clods (95547423630 → dirt). Several types have responses on more than one surface; the family is the
+ * majority over the 271 (type, response) pairs found, except 4D7F5F43 (a glass-shatter decal: glass although its decal
+ * set is shared with wood) and 4D7F5F69 (a dirt-brown decal: dirt although most maps use chips).
  */
-export type Surface = 'dust' | 'wood' | 'metal' | 'glass' | 'dirt';
-export const IMPACT_SURFACES: Record<string, Surface> = {};
+export type Surface = 'dust' | 'wood' | 'metal' | 'glass' | 'dirt' | 'plaster' | 'foliage' | 'water' | 'snow';
+
+export const IMPACT_SURFACES: Record<string, Surface> = {
+  '4D7F5F08': 'wood',
+  '4D7F5F09': 'wood',
+  '4D7F5F1B': 'snow',
+  '4D7F5F20': 'plaster',
+  '4D7F5F21': 'plaster',
+  '4D7F5F22': 'plaster',
+  '4D7F5F30': 'plaster',
+  '4D7F5F31': 'plaster',
+  '4D7F5F32': 'plaster',
+  '4D7F5F43': 'glass',
+  '4D7F5F44': 'wood',
+  '4D7F5F45': 'wood',
+  '4D7F5F46': 'wood',
+  '4D7F5F49': 'metal',
+  '4D7F5F4A': 'metal',
+  '4D7F5F4E': 'metal',
+  '4D7F5F5B': 'water',
+  '4D7F5F5C': 'water',
+  '4D7F5F5D': 'water',
+  '4D7F5F63': 'foliage',
+  '4D7F5F64': 'foliage',
+  '4D7F5F65': 'foliage',
+  '4D7F5F69': 'dirt',
+  // elongated holes (k = 88) on metal: same spark effect 27330806409
+  '9C07E3D9': 'metal',
+  // every other bullet type (4D7F5EFC–EFE, …0C–0E, 12–16, 26, 2A, 2E, 36, 3A, 3E, 40–42, 52, 56): chips + dust
+};
 
 export function surfaceOf(type: string | number | undefined): Surface {
   if (type === undefined) return 'dust';

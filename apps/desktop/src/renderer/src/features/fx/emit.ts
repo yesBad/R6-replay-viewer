@@ -16,9 +16,12 @@ import {
   MUZZLE,
   type RGB,
   recipeOf,
+  SURFACE_DEBRIS,
   SURFACE_DUST,
+  TILE,
 } from './recipes';
 import { Rng } from './rng';
+import { type SpritePick, sprites } from './sprites';
 import type { FxEvent } from './timeline';
 
 /** Receives particles. Returns false when full (the caller stops emitting). */
@@ -37,7 +40,10 @@ export interface Particle {
   g: number;
   b: number;
   a: number;
+  /** Atlas cell; for flipbooks also the next frame's cell and the blend towards it (unit 44). */
   tile: number;
+  tile2: number;
+  blend: number;
   add: number;
   lit: number;
   /** Streak vector (replay frame, m); zero = camera-facing sprite. */
@@ -176,6 +182,8 @@ const _p: Particle = {
   b: 0,
   a: 0,
   tile: 0,
+  tile2: 0,
+  blend: 0,
   add: 0,
   lit: 0,
   sx: 0,
@@ -183,6 +191,21 @@ const _p: Particle = {
   sz: 0,
   sun: 0,
 };
+const _pick: SpritePick = { tile: 0, tile2: 0, blend: 0, colored: false };
+
+/** Luminance of a tint: sprites that carry their own colour keep the tint's brightness, not its hue. */
+function lum(c: readonly number[]): number {
+  return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+}
+
+/** Set the particle's cells from the sprite table (unit 44) and neutralise the tint of coloured sprites. */
+function applySprite(p: Particle, tile: number, key: string | undefined, u: number, r: number): void {
+  sprites().pick(tile, key, u, r, _pick);
+  p.tile = _pick.tile;
+  p.tile2 = _pick.tile2;
+  p.blend = _pick.blend;
+  if (_pick.colored) p.r = p.g = p.b = lum([p.r, p.g, p.b]);
+}
 const _dir: Vec3 = [0, 0, 0];
 const _off: Vec3 = [0, 0, 0];
 const _pos: Vec3 = [0, 0, 0];
@@ -198,14 +221,25 @@ function emitLayer(
   env: EmitEnv,
   sink: Sink,
 ): number {
+  if (L.surfaces && !(ev.surface && L.surfaces.includes(ev.surface))) return 0;
   const count = Math.max(L.count > 1 ? 1 : 0, Math.round(L.count * env.density));
   let pushed = 0;
   const ground = L.floor ? env.ground(ev) : Number.NEGATIVE_INFINITY;
   const sun = L.lit > 0 ? env.sunVis(ev) : 0;
   const vs = Math.sqrt(scale);
-  const color0 =
-    ev.kind === 'impactPuff' && L.tiles[0] === 12 && ev.surface ? SURFACE_DUST[ev.surface] : L.color0;
-  const color1 = color0 === L.color0 ? L.color1 : color0;
+  let color0 = L.color0;
+  let color1 = L.color1;
+  let key = L.key;
+  // impacts: the surface's own dust / debris sprites and colours (unit 44)
+  if (ev.kind === 'impactPuff' && ev.surface) {
+    if (L.tiles[0] === TILE.dust[0]) {
+      color0 = color1 = SURFACE_DUST[ev.surface];
+      key = sprites().impactKey(ev.surface, 'dust') ?? key;
+    } else if (L.tiles[0] === TILE.debris[0]) {
+      color0 = color1 = SURFACE_DEBRIS[ev.surface];
+      key = sprites().impactKey(ev.surface, 'debris') ?? key;
+    }
+  }
   for (let i = 0; i < count; i++) {
     let rng: Rng;
     let tau: number;
@@ -264,7 +298,8 @@ function emitLayer(
     p.g = col[1];
     p.b = col[2];
     p.a = a;
-    p.tile = L.tiles[0] + Math.floor(rng.next() * (L.tiles[1] - L.tiles[0] + 1));
+    const r = rng.next();
+    applySprite(p, L.tiles[0] + Math.floor(r * (L.tiles[1] - L.tiles[0] + 1)), key, u, r);
     p.add = L.add;
     p.lit = L.lit;
     p.sun = sun;
@@ -319,7 +354,8 @@ function emitCloud(ev: FxEvent, c: CloudSpec, age: number, env: EmitEnv, sink: S
     const tint = rng.range(0.9, 1.04);
     const rot0 = rng.next() * TAU;
     const spin = rng.range(-0.12, 0.12);
-    const tile = c.tiles[0] + Math.floor(rng.next() * (c.tiles[1] - c.tiles[0] + 1));
+    const r = rng.next();
+    const tile = c.tiles[0] + Math.floor(r * (c.tiles[1] - c.tiles[0] + 1));
     if (a <= 0.002) continue;
     const d = len * reach * k;
     const size = s0 * (0.4 + 0.6 * k) * (1 + 0.05 * Math.sin(age * 0.6 + ph));
@@ -334,7 +370,8 @@ function emitCloud(ev: FxEvent, c: CloudSpec, age: number, env: EmitEnv, sink: S
     p.g = c.color[1] * tint;
     p.b = c.color[2] * tint;
     p.a = a;
-    p.tile = tile;
+    // settled puffs: one still frame per puff (no flipbook over the cloud's 10 s life)
+    applySprite(p, tile, c.key ?? 'cloud', -1, r);
     p.add = 0;
     p.lit = c.lit;
     p.sun = sun;
@@ -503,7 +540,7 @@ export function emitMuzzleFlash(m: MuzzlePose, age: number, seed: number, sink: 
   p.g = MUZZLE.core[1];
   p.b = MUZZLE.core[2];
   p.a = Math.min(1, 0.35 + k);
-  p.tile = 8;
+  applySprite(p, 8, undefined, -1, 0);
   p.add = 1;
   p.lit = 0;
   p.sun = 0;
@@ -526,7 +563,7 @@ export function emitMuzzleFlash(m: MuzzlePose, age: number, seed: number, sink: 
     p.g = MUZZLE.petal[1];
     p.b = MUZZLE.petal[2];
     p.a = k;
-    p.tile = 9;
+    applySprite(p, 9, undefined, -1, 0);
     p.rot = 0;
     if (!sink.push(p)) return -1;
     n++;
@@ -550,7 +587,7 @@ export function emitMuzzleWisp(m: MuzzlePose, age: number, seed: number, sun: nu
   p.g = MUZZLE.wispColor[1];
   p.b = MUZZLE.wispColor[2];
   p.a = 0.22 * (1 - u) * smoothstep(0.02, 0.08, age);
-  p.tile = 14;
+  applySprite(p, 14, undefined, -1, (((seed % 997) + 997) % 997) / 997);
   p.add = 0;
   p.lit = 1;
   p.sun = sun;

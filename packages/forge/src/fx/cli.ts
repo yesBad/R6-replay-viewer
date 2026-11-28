@@ -3,12 +3,20 @@
  *
  *   bun packages/forge/src/fx/cli.ts resolve <assetUid…>        archetype + effect per asset uid
  *   bun packages/forge/src/fx/cli.ts table <uids.json | uid…>   TS table `{ assetUid: fx }` for the renderer
+ *   bun packages/forge/src/fx/cli.ts library [--cache <dir>] [--tier N]
+ *        unit 44: build the particle sprite library into <dir>/fx/ (default %TEMP%/r6-e2e/fx-library) and a
+ *        top-down preview <dir>/fx/atlas.png with the sprite keys
+ *   bun packages/forge/src/fx/cli.ts effect <effectUid…>         texture refs + colour tables of effects
  *
  * `uids.json` is an array of uid strings or of objects with an `asset` field (e.g. a device survey).
  */
 import fs from 'node:fs';
-import { type CliContext, makeCliContext } from '../core/cliUtil';
+import path from 'node:path';
+import { drawText } from '../catalog/pixelFont';
+import { type CliContext, makeCliContext, takeOpt } from '../core/cliUtil';
+import { writePng } from '../core/png';
 import { archetypeParents, gadgetFxTable, resolveGadgetFx } from './index';
+import { FX_ATLAS_FILE, forgeFxSource, readEffectInfo, writeFxLibraryDir } from './library';
 
 function readUids(args: string[]): string[] {
   const out: string[] = [];
@@ -25,10 +33,74 @@ function readUids(args: string[]): string[] {
   return [...new Set(out)];
 }
 
+/** Unit 44: build the sprite library and a labelled, top-down preview of its atlas. */
+async function library(args: string[], ctx: CliContext): Promise<number> {
+  const cache = takeOpt(args, '--cache') ?? ctx.out('fx-library');
+  const tier = Number(takeOpt(args, '--tier') ?? 2);
+  const forge = await ctx.forge();
+  const lib = await writeFxLibraryDir(forgeFxSource(forge), cache, {
+    textureTier: tier,
+    progress: (phase, done, total) => {
+      if (done === total || done % 8 === 0) console.error(`${phase} ${done}/${total}`);
+    },
+  });
+  const dir = path.join(cache, 'fx');
+  const W = lib.atlas.width;
+  const src = fs.readFileSync(path.join(dir, FX_ATLAS_FILE));
+  const img = new Uint8Array(W * W * 4);
+  for (let y = 0; y < W; y++) {
+    // bottom-up → top-down, alpha over a dark checker
+    for (let x = 0; x < W; x++) {
+      const s = ((W - 1 - y) * W + x) * 4;
+      const o = (y * W + x) * 4;
+      const a = src[s + 3] / 255;
+      const bg = ((x >> 4) + (y >> 4)) & 1 ? 48 : 24;
+      for (let k = 0; k < 3; k++) img[o + k] = Math.round(src[s + k] * a + bg * (1 - a));
+      img[o + 3] = 255;
+    }
+  }
+  const C = lib.atlas.cell;
+  const G = lib.atlas.grid;
+  for (const sp of lib.sprites) {
+    const k = sp.cell;
+    const x = (k % G) * C;
+    const y = W - (Math.floor(k / G) + 1) * C;
+    drawText({ rgba: img, width: W, height: W }, x + 2, y + 2, `${sp.key} ${sp.count}`, [255, 255, 0]);
+  }
+  writePng(path.join(dir, 'atlas.png'), img, W, W);
+  console.log(JSON.stringify(lib.stats));
+  for (const sp of lib.sprites)
+    console.log(
+      `${sp.key.padEnd(22)} map ${sp.map.padEnd(13)} effect ${sp.effect.padEnd(13)} ${sp.verified ? 'ok ' : '?? '} ${sp.format} ${sp.width}x${sp.height} t${sp.tier} grid ${sp.grid.join('x')} (${sp.gridSource}) ${sp.mode} ${sp.count}/${sp.sheetFrames} cells ${sp.cell}.. ${sp.coverage} lum ${sp.lum}`,
+    );
+  console.log(`written ${dir}`);
+  return 0;
+}
+
+async function effect(args: string[], ctx: CliContext): Promise<number> {
+  const forge = await ctx.forge();
+  const src = forgeFxSource(forge);
+  for (const u of args) {
+    const e = readEffectInfo(src, BigInt(u));
+    if (!e) {
+      console.log(`${u}: not an effect (kind 94329D73)`);
+      continue;
+    }
+    console.log(`${u} ${e.size} B`);
+    for (const t of e.textures) console.log(`  @${t.at} map ${t.map} role ${t.role}`);
+    for (const l of e.luts) console.log(`  @${l.at} lut n${l.n} ${JSON.stringify(l.samples)}`);
+  }
+  return 0;
+}
+
 export async function run(args: string[], ctx: CliContext): Promise<number> {
   const [cmd, ...rest] = args;
+  if (cmd === 'library') return library(rest, ctx);
+  if (cmd === 'effect') return effect(rest, ctx);
   if (cmd !== 'resolve' && cmd !== 'table') {
-    console.error('usage: fx resolve <assetUid…> | fx table <uids.json | uid…>');
+    console.error(
+      'usage: fx resolve <assetUid…> | fx table <uids.json | uid…> | fx library [--cache <dir>] [--tier N] | fx effect <uid…>',
+    );
     return 2;
   }
   const uids = readUids(rest);

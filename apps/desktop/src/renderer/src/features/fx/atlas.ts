@@ -1,9 +1,14 @@
 /**
- * FALLBACK particle sprites (unit 42): the game's own particle textures are not reachable from gameplay
- * data in the forge (see packages/forge/src/fx/index.ts), so every sprite here is procedural: value-noise
- * smoke / dust puffs, flame tongues, a fireball, glow and star flashes, a muzzle petal, debris chips, a
- * shock ring, a wisp and an electric arc. 4 × 4 tiles of 128 px in one RGBA atlas (straight alpha, RGB =
- * detail / brightness). Pure data generation (no canvas), deterministic, ~20 ms.
+ * FALLBACK particle sprites (unit 42): value-noise smoke / dust puffs, flame tongues, a fireball, glow and
+ * star flashes, a muzzle petal, debris chips, a shock ring, a wisp and an electric arc. 4 × 4 tiles of
+ * 128 px in one RGBA atlas (straight alpha, RGB = detail / brightness). Pure data generation (no canvas),
+ * deterministic, ~20 ms.
+ *
+ * Unit 44 found the game's own particle textures (particle-system resources, forge kind 94329D73) and
+ * packs them into a 16 × 16 library atlas (fx/library.json + atlas.bin in the asset cache, library.ts).
+ * These procedural tiles stay as the fallback when that library is missing (mock mode, no install, not
+ * built yet) and are copied into the library atlas's reserved cells 0–15 (`mergeProcedural`), so a
+ * logical tile index means the same sprite in both layouts.
  */
 import { hash32 } from './rng';
 
@@ -236,6 +241,26 @@ export function buildAtlas(): Uint8Array {
   const data = new Uint8Array(ATLAS_PX * ATLAS_PX * 4);
   for (const [k, p] of tilePainters().entries()) paintTile(data, k, p);
   return data;
+}
+
+/**
+ * Copy the 16 procedural tiles of a finished 4 × 4 atlas into cells 0–15 of a larger atlas of `grid` ×
+ * `grid` cells of TILE_PX (rows bottom-up in both): cell k of the large atlas sits at column k % grid, row
+ * ⌊k / grid⌋, so tile k keeps its index.
+ */
+export function mergeProcedural(src: Uint8Array, dst: Uint8Array, grid: number): void {
+  const W = grid * TILE_PX;
+  const n = ATLAS_GRID * ATLAS_GRID;
+  for (let k = 0; k < n; k++) {
+    const sx = (k % ATLAS_GRID) * TILE_PX;
+    const sy = Math.floor(k / ATLAS_GRID) * TILE_PX;
+    const dx = (k % grid) * TILE_PX;
+    const dy = Math.floor(k / grid) * TILE_PX;
+    for (let y = 0; y < TILE_PX; y++) {
+      const s = ((sy + y) * ATLAS_PX + sx) * 4;
+      dst.set(src.subarray(s, s + TILE_PX * 4), ((dy + y) * W + dx) * 4);
+    }
+  }
 }
 
 /** Builds the atlas a few tiles per frame (≈ 6 ms per tile) so loading a round never stalls a frame. */
