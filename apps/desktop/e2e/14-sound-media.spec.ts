@@ -18,6 +18,7 @@ async function probe(page: import('@playwright/test').Page, url: string, range?:
         status: res.status,
         type: res.headers.get('content-type'),
         range: res.headers.get('content-range'),
+        truncated: res.headers.get('x-r6-truncated'),
         length: body.length,
         head: Array.from(body.subarray(0, 4)),
       };
@@ -115,6 +116,15 @@ test('real PCM WEM and gunfire PLUG decode in Chromium (R6_REAL)', async () => {
       window.r6!.invoke('sound:catalog', { kind: 'banks', offset: 0, limit: 10 }),
     );
     expect(banks.total).toBe(654);
+    // prefetch source (the en-us bank holds only a head): served as the full soundmedia stream RIFF,
+    // 381952 frames @ 48 kHz in the media index (verified against the installed build)
+    const pre = 36881820;
+    const head = await probe(page, `r6snd://media/${pre}.ogg`);
+    expect(head).toMatchObject({ status: 200, type: 'audio/ogg', truncated: null });
+    const dec = await decodeAudioInRenderer(page, await fetchInRenderer(page, `r6snd://media/${pre}.ogg`));
+    expect(dec.duration).toBeCloseTo(381952 / 48000, 1);
+    expect(dec.rms).toBeGreaterThan(0);
+    expect(dec.nan).toBe(false);
     expect((await probe(page, 'r6snd://media/1.wav')).status).toBe(404);
   } finally {
     await app.close();

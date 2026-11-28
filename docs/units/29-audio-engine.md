@@ -171,3 +171,10 @@ None.
 - The HRTF or equal-power choice is made when a voice starts; only turning HRTF off changes live voices.
 - Speed or policy changes recreate loops (50 ms crossfade). Reverse playback and speeds above 4× are silent by design.
 - Real-data e2e (thousands of cues, Vorbis media, BVH map) is still to be run by the coordinator after merge.
+
+## Follow-up: sound backend truncation and shared media lookup (unit 5b)
+
+- **Shared lookup.** `apps/desktop/src/main/sound/backend.ts` no longer builds its own `byId`/`byHash` maps; it uses `mediaLookup()` from `@r6/forge`, with the same resolution: a repeated id prefers its non-inmemory (complete) copy, otherwise the first `hash32` match. `resolveMedia()` is the id-then-hash32 step, shared by `media()` and `plug()`.
+- **Prefetch sources play in full.** A `source === 'prefetch'` entry points at the soundmedia stream RIFF, not the bank's in-memory head. The real test checks five of them (Vorbis and PCM, up to 20 s): each decodes to the RIFF's declared sample count, with no truncation. The 14-sound-media e2e decodes the en-us voice line `36881820` (381952 frames at 48 kHz) in Chromium at its full 7.96 s.
+- **Truncation is visible.** `SoundMediaResult.truncated` carries unit 15's `PlayableAudio.truncated`. The PCM WEM fallback sets it when it recovers fewer frames than the index declares. The r6snd:// handler keeps the flag in its LRU and sends `X-R6-Truncated: 1` on full and Range responses. It adds the header to `Access-Control-Expose-Headers` on every backend media response so renderer fetches can read it, and it logs each truncated id once in the main log (`sound`).
+- **Engine.** No change. Truncated media still play (they are the part that could be recovered). The engine can read the header later if it wants to skip them or flag them.
