@@ -23,6 +23,7 @@ import type {
   MapTexture,
 } from '@r6/shared';
 import type { MaterialDef, PlacementInstance } from '../contracts';
+import { writeSceneLighting } from '../lighting/hook';
 import {
   computeStamp,
   forgeSetHash,
@@ -631,6 +632,11 @@ export async function buildSceneData(
   for (const b of bs.buffers) writer.write(b.uri, b.chunks);
   endPhase('write');
 
+  // ── 8b. lighting (unit 38 hook: lighting.json + GI atlases when the source provides them) ──
+  const lighting = await writeSceneLighting(source, worldId, writer, hooks);
+  for (const f of lighting?.forges ?? []) forges.add(f);
+  if (lighting) endPhase('lighting');
+
   // ── 9. manifest + cache stamp ──
   report.forges = [...forges].sort();
   const forgeSet = forgeSetHash(source.forgeNames?.());
@@ -678,6 +684,7 @@ export async function buildSceneData(
   const name = info?.name ?? placements.packageName;
   if (name) manifest.name = name;
   if (floors?.length) manifest.floors = floors.map((f) => ({ ...f }));
+  if (lighting) manifest.lighting = lighting.ref;
   const cacheInfo: MapSceneCacheInfo | undefined =
     cacheable && stamps
       ? {
