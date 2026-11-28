@@ -152,6 +152,18 @@ No long frame followed the overlay.
 - **Real cold:** `%TEMP%\r6-e2e\32\real-cold\…` (same files).
 - **States and profile:** every real run's `states.json` holds `longFrames` (frames over 150 ms, relative to the session start). `%TEMP%\r6-e2e\32\real-profile\switch.cpuprofile` is the renderer CPU profile of a same-map switch (`R6_LOAD_PROFILE=1`).
 
+- **Full mock e2e suite** (head before the commit): 35 passed, 14 skipped, 1 failed.
+  - The failure is `24-engine` "stress scene … holds 60 fps" (fpsAvg 47.9 < 58). It fails on the phase4 base too, so it is not caused by this unit.
+  - Its screenshots show the loading screen gone. An earlier failure, where the overlay re-raised during `engine.loadStress`, is what the completed-session latch fixes.
+  - A/B on this machine while other units' e2e runs were active: alternating runs of the phase4 base and this branch, built once each. Logs and evidence are in `%TEMP%\r6-e2e\32\stress-{mine,phase4}-{1,2}.{log,json}`. Every run failed the 58 fps threshold. Draw calls were the same for both builds (1201–1205 / 1260 / 868).
+
+    | run | build   | CPU % | aerial orbit fpsAvg | street fpsAvg | inside fpsAvg |
+    | --- | ------- | ----- | ------------------- | ------------- | ------------- |
+    | 1   | unit 32 | 24    | 40.2                | 51.6          | 79.4          |
+    | 1   | phase4  | 37    | 40.5                | 35.9          | 62.3          |
+    | 2   | unit 32 | 52    | 32.5                | 31.8          | 64.6          |
+    | 2   | phase4  | 32    | 29.0                | 40.3          | 62.2          |
+
 How to run (the real runs use their own cache copies):
 
 ```
