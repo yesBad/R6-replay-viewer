@@ -17,7 +17,8 @@ import type { EngineContext } from '../engine/context';
 import { getLightingRig } from '../engine/lighting';
 import type { MapBreakables } from '../engine/mapLoader';
 import { registerSystem } from '../engine/registry';
-import { BarricadeLayer, type RayFn } from './barricades';
+import { BarricadeLayer, type RayFn, setBarricadeModelProvider } from './barricades';
+import { realBarricadeProvider } from './realBarricades';
 import { DestructionRuntime, type SubjectSummary } from './runtime';
 import { ELEM_MODE } from './shader';
 
@@ -52,6 +53,8 @@ export function register(): void {
         const h = runtime?.map.raycaster.raycast(o, d, far);
         return h ? { distance: h.distance, point: h.point } : null;
       };
+      // intact barricades are unit 36's real models (devices layer); this layer adds the break debris
+      const offProvider = setBarricadeModelProvider(realBarricadeProvider(ctx.world));
       layer = new BarricadeLayer(ray);
       ctx.world.add(layer.group);
       ctx.addRaycastTarget(layer.group);
@@ -79,6 +82,7 @@ export function register(): void {
       return () => {
         offSeek();
         offRound();
+        offProvider();
         hook();
         stressHook();
         if (layer) {

@@ -55,9 +55,9 @@ import { type CellRt, type ChunkRt, type InstancedGroupRt, type LodRt, MapCuller
 import {
   buildMapMaterial,
   fallbackMaterial,
-  materialExtras,
   materialInfo,
   materialKey,
+  materialTextureIds,
 } from './map/materials';
 import { MapRaycaster, type RayItem } from './map/raycast';
 import {
@@ -290,8 +290,8 @@ export async function loadMapSceneGroup(
   const usedTex = new Set<number>();
   for (const id of new Set(canon.values())) {
     const m = matById.get(id) as MapMaterial;
-    const x = materialExtras(m);
-    for (const t of [m.albedo, m.normal, m.spec, x.emissive, x.detail]) if (t !== undefined) usedTex.add(t);
+    // every texture the material reads (unit 37: layer 2, height, tint / emissive masks, detail normal)
+    for (const t of materialTextureIds(m)) usedTex.add(t);
   }
 
   // ── parallel fetch: buffers + textures ──
@@ -421,9 +421,6 @@ export async function loadMapSceneGroup(
       const p = placementsSrc[pi];
       const pm = prepared.get(p.mesh);
       if (!pm || !(p.count > 0)) continue;
-      // pre-fractured pieces (MapScene v5) fill the same space as their intact object: hidden until the
-      // destruction system shows them (coordinator guard until unit 35's per-object breakables land)
-      if (p.fragment) continue;
       let matrices: Float32Array;
       try {
         const buf = viewBuffer(buffers, p.instances, p.count * 64, `placement ${pi} instances`);
@@ -564,7 +561,16 @@ export async function loadMapSceneGroup(
       } catch {
         uv = null;
       }
-      d = { pos, nrm: nrm ?? computeNormals(pos, pm.index), uv, index: pm.index };
+      let col: Uint8Array | null = null;
+      try {
+        if (m.attributes.color) {
+          const a = gpuAttribute(buffers, m.attributes.color, m.vertexCount, `mesh ${m.id} color`);
+          col = a.array instanceof Uint8Array ? a.array.slice() : null;
+        }
+      } catch {
+        col = null;
+      }
+      d = { pos, nrm: nrm ?? computeNormals(pos, pm.index), uv, col, index: pm.index };
       decodedCache.set(shape.id, d);
       return d;
     };
@@ -590,6 +596,13 @@ export async function loadMapSceneGroup(
           attrs.uv = gpuAttribute(buffers, m.attributes.uv0, m.vertexCount, `mesh ${m.id} uv`);
       } catch {
         /* untextured */
+      }
+      try {
+        // vertex paint (unit 37): layered materials blend layer 2 by it; absent = the shader default
+        if (m.attributes.color)
+          attrs.color = gpuAttribute(buffers, m.attributes.color, m.vertexCount, `mesh ${m.id} color`);
+      } catch {
+        /* no paint */
       }
       const index = new THREE.BufferAttribute(pm.index, 1);
       // GPU-only after upload (the raycaster decodes its own copy from the fetched buffers)
@@ -730,6 +743,7 @@ export async function loadMapSceneGroup(
         geom.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
         geom.setAttribute('normal', new THREE.BufferAttribute(data.normals, 4, true));
         geom.setAttribute('uv', new THREE.BufferAttribute(data.uvs, 2));
+        if (data.colors) geom.setAttribute('color', new THREE.BufferAttribute(data.colors, 4, true));
         if (data.elems) geom.setAttribute('r6Elem', new THREE.BufferAttribute(data.elems, 1));
         geom.setIndex(new THREE.BufferAttribute(data.index, 1));
         for (const a of Object.values(geom.attributes) as THREE.BufferAttribute[]) a.onUpload(releaseArray);
@@ -818,6 +832,7 @@ export async function loadMapSceneGroup(
         geom.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
         geom.setAttribute('normal', new THREE.BufferAttribute(data.normals, 4, true));
         geom.setAttribute('uv', new THREE.BufferAttribute(data.uvs, 2));
+        if (data.colors) geom.setAttribute('color', new THREE.BufferAttribute(data.colors, 4, true));
         geom.setAttribute('r6Elem', new THREE.BufferAttribute(data.elems, 1));
         geom.setIndex(new THREE.BufferAttribute(data.index, 1));
         for (const a of Object.values(geom.attributes) as THREE.BufferAttribute[]) a.onUpload(releaseArray);

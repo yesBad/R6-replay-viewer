@@ -284,6 +284,8 @@ export interface DecodedMesh {
   pos: Float32Array; // 3 / vertex
   nrm: Float32Array; // 3 / vertex
   uv: Float32Array | null; // 2 / vertex
+  /** Vertex paint (unit 37: layer-2 blend weights), unorm 4 / vertex. */
+  col?: Uint8Array | null;
   index: Uint16Array | Uint32Array;
 }
 
@@ -295,6 +297,8 @@ export interface MergedChunkData {
   positions: Float32Array;
   normals: Int8Array; // 4 / vertex (snorm)
   uvs: Float32Array;
+  /** Vertex paint (unorm 4 / vertex) when any merged mesh has it; 255 elsewhere. */
+  colors?: Uint8Array;
   index: Uint16Array | Uint32Array;
   min: [number, number, number];
   max: [number, number, number];
@@ -344,6 +348,7 @@ export function mergeItems(
   const positions = new Float32Array(nv * 3);
   const normals = new Int8Array(nv * 4);
   const uvs = new Float32Array(nv * 2);
+  const colors = items.some((it) => decode(it.p.mesh).col) ? new Uint8Array(nv * 4).fill(255) : undefined;
   const index = nv > 65535 ? new Uint32Array(ni) : new Uint16Array(ni);
   const min: [number, number, number] = [Infinity, Infinity, Infinity];
   const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
@@ -419,6 +424,7 @@ export function mergeItems(
         uvs[o * 2] = d.uv[v * 2];
         uvs[o * 2 + 1] = d.uv[v * 2 + 1];
       }
+      if (colors && d.col) for (let c = 0; c < 4; c++) colors[o * 4 + c] = d.col[v * 4 + c];
     }
     if (elems && elemIds) {
       const e = it.p.elems?.[it.inst] ?? -1;
@@ -447,6 +453,7 @@ export function mergeItems(
     positions,
     normals,
     uvs,
+    colors,
     index,
     min,
     max,

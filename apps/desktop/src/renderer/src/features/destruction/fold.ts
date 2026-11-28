@@ -202,6 +202,9 @@ export class DestructionFold {
       case 'break': {
         if (s.broken) return false;
         const list = (e.pieces ?? []).filter((p) => Number.isInteger(p) && p >= 0 && p < sub.pieces);
+        // unit 33: piece indices past the map's piece count are ignored; a break naming only such pieces
+        // changes nothing we can show (the whole object breaks once every known piece has)
+        if (e.pieces?.length && !list.length) return false;
         if (list.length && list.length < sub.pieces) {
           if (!s.pieceT) s.pieceT = new Float64Array(sub.pieces).fill(Number.NaN);
           let any = false;

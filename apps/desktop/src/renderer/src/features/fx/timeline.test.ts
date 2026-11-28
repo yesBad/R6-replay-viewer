@@ -18,6 +18,8 @@ function device(p: Partial<DeviceTrack> & { assetUid?: string }, path: [number, 
 
 function roundWith(patch: (r: RoundData) => void): RoundData {
   const r = createMockRound(1);
+  // the mock round's own destruction / melee events (unit 35) would mix with the synthetic ones
+  r.events = r.events.filter((e) => e.kind !== 'destruction' && e.kind !== 'melee');
   patch(r);
   r.events.sort((a, b) => a.t - b.t);
   return r;

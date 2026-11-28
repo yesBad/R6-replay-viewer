@@ -182,26 +182,45 @@ export class DestructionRuntime {
         this.stats.unresolved++;
         continue;
       }
+      // travel direction; the surface normal faces the shooter, so the hit travels against it
+      const dir: Vec3 | undefined =
+        d.dir ?? (d.normal ? [-d.normal[0], -d.normal[1], -d.normal[2]] : undefined);
       events.push({
         t: d.t,
         subject: s,
         action: d.action,
         pos: d.pos,
-        dir: d.dir,
+        dir,
         radius: d.radius,
         pieces: d.pieces,
         cause: d.cause,
         player: d.player,
       });
+      // unit 33: further impact points of the same hit (shotgun pellets, the faces one shot crossed) are
+      // holes of the same radius
+      if (d.action === 'hole' && d.points?.length)
+        for (const p of d.points)
+          events.push({
+            t: d.t,
+            subject: s,
+            action: 'hole',
+            pos: p,
+            dir,
+            radius: d.radius,
+            cause: d.cause,
+            player: d.player,
+          });
     }
-    // barricade despawn = broken (unit 04), unless a decoded event already breaks it around then
+    // barricade despawn = broken (unit 04), unless a decoded event broke it already
     for (const m of misc) {
       if (m.kind !== 'barricade' || !m.entityId) continue;
       const t = Number(m.data?.despawn);
       if (!Number.isFinite(t)) continue;
       const s = this.entitySubject.get(String(m.entityId));
       if (s === undefined) continue;
-      if (events.some((e) => e.subject === s && e.action === 'break' && Math.abs(e.t - t) <= 1)) continue;
+      // unit 33: a despawn is not itself a break signal; a decoded break before it (often seconds before)
+      // already broke it, so only an unexplained despawn becomes one
+      if (events.some((e) => e.subject === s && e.action === 'break' && e.t <= t + 1)) continue;
       events.push({ t, subject: s, action: 'break', cause: 'unknown', synthetic: true });
       this.stats.synthetic++;
     }
