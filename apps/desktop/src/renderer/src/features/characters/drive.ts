@@ -1,0 +1,245 @@
+/**
+ * Replay state → rig input, per player per frame. Everything that can be derived from replay time is
+ * sampled directly from the round's tracks (velocity, ADS ramp, sway rates), so a paused frame renders the
+ * same pose every time; only the gait phase and stance/lean smoothing integrate over replay dt (snapped on
+ * seeks). Conventions (unit 03, real data):
+ *   - foot IK targets are relative to the pawn root in the BODY frame (rotate by bodyQ, add the feet)
+ *   - lean is the 0/1/2 enum (1 left, 2 right); the view quaternion carries no roll, so the rig rolls the
+ *     spine and head itself
+ *   - eye heights stand 1.64 / crouch 1.23 / prone 0.66 m (camera unit); gait cadence from median speeds
+ */
+import {
+  angleDelta,
+  type PlayerSnapshot,
+  type RoundData,
+  sampleQuat,
+  sampleTrack,
+  sampleVec3,
+  type Vec3,
+  type WeaponTrack,
+  yawPitchFromQuat,
+} from '@r6/shared';
+import { clamp, smoothstep, unrotateYaw } from './math3';
+import { approach, gaitCycleLength, leanSide, stanceIndex } from './pose';
+import type { RigInput, ViewmodelMotion, WeaponKind, WeaponState } from './rig';
+import {
+  dbnoSince,
+  heldEntityAt,
+  type RoundTimeline,
+  recoilAt,
+  reloadAt,
+  reviveSince,
+  switchLower,
+} from './timeline';
+
+export interface DriveState {
+  crouch: number;
+  prone: number;
+  lean: number;
+  gait: number;
+  init: boolean;
+}
+
+export const newDriveState = (): DriveState => ({
+  crouch: 0,
+  prone: 0,
+  lean: 0,
+  gait: 0,
+  init: false,
+});
+
+export interface DriveResult {
+  input: RigInput;
+  /** Root yaw (body facing) and feet position (replay frame). */
+  yaw: number;
+  pos: Vec3;
+  /** Held weapon (for model selection). */
+  weapon: { kind: WeaponKind; slot?: number; itemUid?: string; entityId?: string };
+  /** View-frame motion for the first-person viewmodel. */
+  motion: ViewmodelMotion;
+}
+
+const ZOOM_ADS = 0.98;
+
+export function weaponIndex(round: RoundData): Map<string, WeaponTrack> {
+  const m = new Map<string, WeaponTrack>();
+  for (const w of round.weapons) m.set(w.entityId, w);
+  return m;
+}
+
+export function weaponKindOf(w: WeaponTrack | undefined, hasAnyWeapon: boolean): WeaponKind {
+  if (!w) return hasAnyWeapon ? 'none' : 'rifle';
+  if (w.slot === 3) return 'pistol';
+  return 'rifle';
+}
+
+/** ADS ramp (0..1): fraction of the last 150 ms spent zoomed (deterministic, ~150 ms blend). */
+export function adsAt(round: RoundData, player: number, t: number, fallbackZoom: number): number {
+  const v = round.tracks[player]?.view;
+  if (!v?.t.length) return fallbackZoom < ZOOM_ADS ? 1 : 0;
+  const out = [1];
+  let n = 0;
+  for (let k = 0; k < 4; k++) {
+    sampleTrack(v.t, v.zoom, 1, t - k * 0.05, out);
+    if (out[0] < ZOOM_ADS) n++;
+  }
+  return n / 4;
+}
+
+/** Planar velocity (replay frame) from the position track over the last 120 ms. */
+export function velocityAt(round: RoundData, player: number, t: number): [number, number] | null {
+  const tr = round.tracks[player];
+  if (!tr?.t.length) return null;
+  const a: Vec3 = [0, 0, 0];
+  const b: Vec3 = [0, 0, 0];
+  const dt = 0.12;
+  sampleVec3(tr.t, tr.pos, t - dt, a, { maxGap: 1 });
+  sampleVec3(tr.t, tr.pos, t, b, { maxGap: 1 });
+  const vx = (b[0] - a[0]) / dt;
+  const vy = (b[1] - a[1]) / dt;
+  return Number.isFinite(vx) && Number.isFinite(vy) && Math.hypot(vx, vy) < 15 ? [vx, vy] : [0, 0];
+}
+
+/** View yaw/pitch rates (rad/s) over the last 80 ms. */
+export function viewRates(round: RoundData, player: number, t: number): { yaw: number; pitch: number } {
+  const v = round.tracks[player]?.view;
+  if (!v?.t.length) return { yaw: 0, pitch: 0 };
+  const dt = 0.08;
+  const q0 = sampleQuat(v.t, v.q, t - dt) ?? [0, 0, 0, 1];
+  const q1 = sampleQuat(v.t, v.q, t) ?? [0, 0, 0, 1];
+  const a = yawPitchFromQuat(q0);
+  const b = yawPitchFromQuat(q1);
+  return { yaw: angleDelta(a.yaw, b.yaw) / dt, pitch: (b.pitch - a.pitch) / dt };
+}
+
+/** Foot targets: the snapshot's (unit 22) or sampled from the round's IK track (unit 03). */
+export function feetAt(round: RoundData, p: PlayerSnapshot, t: number): { l: Vec3; r: Vec3 } | null {
+  if (p.ik) return { l: [...p.ik.lFoot], r: [...p.ik.rFoot] };
+  const ik = round.tracks[p.index]?.ik;
+  if (!ik?.t.length || ik.lFoot.length < 3) return null;
+  const l: Vec3 = [0, 0, 0];
+  const r: Vec3 = [0, 0, 0];
+  sampleVec3(ik.t, ik.lFoot, t, l, { maxGap: 0.5 });
+  sampleVec3(ik.t, ik.rFoot, t, r, { maxGap: 0.5 });
+  return { l, r };
+}
+
+/** Body-frame direction the victim falls toward: away from the killer (0 = backward). */
+export function fallDirection(round: RoundData, tl: RoundTimeline, victim: number, bodyYaw: number): number {
+  const k = tl.deathBy.get(victim);
+  const side = victim % 2 === 0 ? 1 : -1;
+  if (!k || k.killer === undefined || k.killer === victim) return 0.35 * side;
+  const kt = round.tracks[k.killer];
+  const vt = round.tracks[victim];
+  if (!kt?.t.length || !vt?.t.length) return 0.35 * side;
+  const kp: Vec3 = [0, 0, 0];
+  const vp: Vec3 = [0, 0, 0];
+  sampleVec3(kt.t, kt.pos, k.t, kp);
+  sampleVec3(vt.t, vt.pos, k.t, vp);
+  const local = unrotateYaw([kp[0] - vp[0], kp[1] - vp[1], 0], bodyYaw);
+  if (Math.hypot(local[0], local[1]) < 1e-3) return 0;
+  // fall toward −(killer direction); toward = (sin φ, −cos φ)
+  return Math.atan2(-local[0], local[1]);
+}
+
+export interface DriveOptions {
+  /** Replay dt since the previous frame (s). */
+  dt: number;
+  /** Jump smoothed state to its targets (seek / first frame / paused). */
+  snap: boolean;
+  weapons: Map<string, WeaponTrack>;
+}
+
+export function drivePlayer(
+  round: RoundData,
+  tl: RoundTimeline,
+  p: PlayerSnapshot,
+  t: number,
+  st: DriveState,
+  o: DriveOptions,
+): DriveResult {
+  const i = p.index;
+  const pt = tl.players[i];
+  const snap = o.snap || !st.init;
+  const dt = snap ? 0 : clamp(o.dt, 0, 0.25);
+  st.init = true;
+  const bodyYaw = yawPitchFromQuat(p.bodyQ).yaw;
+  const view = yawPitchFromQuat(p.viewQ);
+  const stance = stanceIndex(p.stance);
+
+  // locomotion
+  const v = velocityAt(round, i, t);
+  const speed = v ? Math.hypot(v[0], v[1]) : Math.max(0, p.speed || 0);
+  const local = v ? unrotateYaw([v[0], v[1], 0], bodyYaw) : ([0, 1, 0] as Vec3);
+  const ll = Math.hypot(local[0], local[1]);
+  const moveDir: [number, number] = ll > 0.05 ? [local[0] / ll, local[1] / ll] : [0, 1];
+  if (p.alive) st.gait += (2 * Math.PI * speed * dt) / gaitCycleLength(stance, speed);
+  if (st.gait > 1e4) st.gait %= 2 * Math.PI;
+
+  // stance / lean smoothing (~0.25 s)
+  st.crouch = approach(st.crouch, stance >= 1 ? 1 : 0, dt, 9, snap);
+  st.prone = approach(st.prone, stance === 2 ? 1 : 0, dt, 7, snap);
+  st.lean = approach(st.lean, leanSide(p.lean), dt, 10, snap);
+
+  // DBNO in / revive out blends from event times
+  let dbno = 0;
+  if (p.alive && p.dbno) dbno = smoothstep(0, 0.45, pt ? (dbnoSince(pt, t) ?? 1) : 1);
+  else if (p.alive && pt) {
+    const rs = reviveSince(pt, t);
+    if (rs !== undefined && rs < 0.6) dbno = 1 - smoothstep(0, 0.6, rs);
+  } else if (!p.alive && pt) {
+    // finished off while down: the corpse goes limp where it lay instead of standing up to fall
+    const deathT = tl.deathBy.get(i)?.t ?? t - (p.deadFor ?? 10);
+    if (dbnoSince(pt, deathT + 1e-3) !== undefined) dbno = 1;
+  }
+
+  // weapon in hand
+  const held = heldEntityAt(round, tl, i, t) ?? p.weapon?.entityId;
+  const own = round.weapons.some((w) => w.ownerPlayerIndex === i);
+  const wt = held ? o.weapons.get(held) : undefined;
+  const kind: WeaponKind = !held && !own ? 'rifle' : weaponKindOf(wt, own && held !== undefined);
+  const rl = pt ? reloadAt(pt.reloads, t) : null;
+  const weapon: WeaponState = {
+    kind: dbno > 0.5 ? 'none' : kind,
+    ads: adsAt(round, i, t, p.zoom),
+    recoil: pt ? recoilAt(pt.shots, t) : 0,
+    reload: rl ? rl.u : -1,
+    lower: Math.max(pt ? switchLower(pt.switches, t) : 0, p.viewing ? 1 : 0),
+  };
+
+  const input: RigInput = {
+    crouch: st.crouch,
+    prone: st.prone,
+    dbno,
+    deadFor: p.alive ? undefined : (p.deadFor ?? 10),
+    fallDir: p.alive ? 0 : fallDirection(round, tl, i, bodyYaw),
+    side: i % 2 === 0 ? 1 : -1,
+    aimYaw: angleDelta(bodyYaw, view.yaw),
+    aimPitch: view.pitch,
+    lean: st.lean,
+    speed,
+    moveDir,
+    gait: st.gait,
+    feet: feetAt(round, p, t),
+    weapon,
+  };
+
+  // viewmodel: bob from the gait, sway lagging behind view turns, lean cant
+  const moving = smoothstep(0.25, 0.9, speed);
+  const rates = viewRates(round, i, t);
+  const motion: ViewmodelMotion = {
+    bobX: 0.011 * Math.sin(st.gait) * moving,
+    bobZ: -0.008 * Math.abs(Math.sin(st.gait)) * moving,
+    swayYaw: clamp(-0.025 * rates.yaw, -0.1, 0.1),
+    swayPitch: clamp(-0.02 * rates.pitch, -0.08, 0.08),
+    roll: 0.1 * st.lean,
+  };
+
+  return {
+    input,
+    yaw: bodyYaw,
+    pos: [p.pos[0], p.pos[1], p.pos[2]],
+    weapon: { kind: weapon.kind, slot: wt?.slot, itemUid: wt?.itemUid, entityId: held },
+    motion,
+  };
+}
