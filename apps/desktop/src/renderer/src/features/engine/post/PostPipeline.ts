@@ -3,12 +3,14 @@
  *   SSAO (optional, half or full res) → depth-aware blur
  *   bloom (optional): soft-knee prefilter at ½ res → 5-level down / up chain
  *   meter: centre-weighted log-average luminance (64×32 mip chain → 1×1, async read-back, ~2 frames late)
- *   composite: AO, exposure, bloom, ACES filmic curve, grade, vignette, sRGB, dither → canvas.
+ *   composite: AO, exposure, bloom, tone curve (the map's Hable curve, else ACES + grade), vignette, sRGB,
+ *   the map's grading LUT, dither → canvas (map look: post/look.ts).
  * Materials render untone-mapped into the target (three only tone-maps the default framebuffer), so
  * exposure and the curve live here. Disabled presets render straight to the canvas instead.
  */
 import * as THREE from 'three';
 import type { PostPreset } from '../quality';
+import { getPostLook, type HableParams, hable, hableScale } from './look';
 import {
   BLOOM_PRE_FRAG,
   BLUR_FRAG,
@@ -38,6 +40,11 @@ export interface PostStats {
   exposure: number;
   /** Last metered log2 average luminance of the HDR frame (before post exposure). */
   meterLog2?: number;
+  /** Map look in use: tone curve ('hable' from the map, else 'aces') and grading LUT. */
+  tone: 'hable' | 'aces';
+  lut: boolean;
+  /** Hable exposure scale (anchor of the metered key). */
+  toneScale?: number;
 }
 
 /** Metered frame luminance and the caller's tag for that frame (e.g. the light scale in use). */
@@ -83,6 +90,11 @@ export class PostPipeline {
   bloomThreshold = 1.0;
   aoStrength = 0.55;
   aoRadius = 0.6;
+  /** Look-dev switches (engine.tune): use the map's tone curve / LUT when it has them. */
+  dataTone = true;
+  dataLut = true;
+  private hableKey: HableParams | null = null;
+  private hableS = 1;
   readonly grade: Grade = {
     saturation: 1.04,
     contrast: 1.06,
@@ -173,6 +185,11 @@ export class PostPipeline {
       gain: { value: new THREE.Color(1, 1, 1) },
       vignette: { value: 0 },
       resolution: { value: new THREE.Vector2(1, 1) },
+      useHable: { value: 0 },
+      hableA: { value: new THREE.Vector4() },
+      hableB: { value: new THREE.Vector4() },
+      useLut: { value: 0 },
+      tLut: { value: this.black },
     });
   }
 
@@ -400,11 +417,33 @@ export class PostPipeline {
     c.gain.value.copy(this.grade.gain);
     c.vignette.value = this.grade.vignette;
     c.resolution.value.set(this.w, this.h);
+    this.applyLook(c);
     this.draw(this.compMat, null);
     r.autoClear = prevAutoClear;
   }
 
-  /** Look-dev overrides: bloom, bloomThreshold, ao, aoRadius, saturation, contrast, vignette. */
+  /** Map tone curve / LUT uniforms (post/look.ts); the ACES path and the unit-38 grade without them. */
+  private applyLook(c: Record<string, THREE.IUniform>) {
+    const look = getPostLook(this.renderer);
+    const h = this.dataTone ? (look?.hable ?? null) : null;
+    if (h !== this.hableKey) {
+      this.hableKey = h;
+      this.hableS = h ? hableScale(h) : 1;
+    }
+    c.useHable.value = h ? 1 : 0;
+    if (h) {
+      c.hableA.value.set(h.a, h.b, h.c, h.d);
+      c.hableB.value.set(h.e, h.f, 1 / hable(h, h.w), this.hableS);
+    }
+    const lut = this.dataLut ? (look?.lut ?? null) : null;
+    c.useLut.value = lut ? 1 : 0;
+    c.tLut.value = lut ?? this.black;
+  }
+
+  /**
+   * Look-dev overrides: bloom, bloomThreshold, ao, aoRadius, saturation, contrast, vignette (unit-38 grade),
+   * dataTone / dataLut (0 = ignore the map's tone curve / grading LUT).
+   */
   setTune(p: Record<string, number>): void {
     if ('reset' in p) {
       Object.assign(this, { bloomStrength: 0.06, bloomThreshold: 1, aoStrength: 0.55, aoRadius: 0.6 });
@@ -418,6 +457,9 @@ export class PostPipeline {
     this.grade.saturation = n('saturation') ?? this.grade.saturation;
     this.grade.contrast = n('contrast') ?? this.grade.contrast;
     this.grade.vignette = n('vignette') ?? this.grade.vignette;
+    if (n('dataTone') !== undefined) this.dataTone = n('dataTone') !== 0;
+    if (n('dataLut') !== undefined) this.dataLut = n('dataLut') !== 0;
+    if ('reset' in p) this.dataTone = this.dataLut = true;
   }
 
   stats(): PostStats {
@@ -429,6 +471,9 @@ export class PostPipeline {
       size: [this.w, this.h],
       exposure: Math.round(this.exposure * 1e4) / 1e4,
       meterLog2: this.reading ? Math.round(Math.log2(this.reading.luminance) * 100) / 100 : undefined,
+      tone: this.compMat.uniforms.useHable.value ? 'hable' : 'aces',
+      lut: this.compMat.uniforms.useLut.value === 1,
+      toneScale: this.hableKey ? Math.round(this.hableS * 1e3) / 1e3 : undefined,
     };
   }
 

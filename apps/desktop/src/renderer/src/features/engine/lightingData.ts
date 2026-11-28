@@ -8,13 +8,13 @@
  * when EXT_texture_compression_bptc is available (GI is skipped otherwise). The distance atlas (RG16F)
  * is uploaded at 16×16 per tile or resampled to 8×8 (quality), the probe data (RGBA16F) at 1 texel.
  */
-import type { MapGiVolume, MapLight, MapLighting, MapSkyEstimate, Vec3 } from '@r6/shared';
+import type { MapEnvironment, MapGiVolume, MapLight, MapLighting, MapSkyEstimate, Vec3 } from '@r6/shared';
 import * as THREE from 'three';
 import type { LoadedMap } from './context';
 import { MAX_GI_VOLUMES } from './lightingShader';
 
 export const LIGHTING_FORMAT = 'r6-lighting';
-export const SUPPORTED_LIGHTING_VERSION = 1;
+export const SUPPORTED_LIGHTING_VERSION = 2;
 
 export interface GiGpu {
   irr: THREE.CompressedTexture;
@@ -47,6 +47,10 @@ export interface MapLightingState {
   data: MapLighting;
   lights: MapLight[];
   sky?: MapSkyEstimate;
+  /** The map's sun / sky / tone / grading settings (lighting v2, unit 47). */
+  environment?: MapEnvironment;
+  /** Grading LUT strip, RGBA8 256×16 (copied out of the binary). */
+  lut?: Uint8Array;
   gpu: GiGpu | null;
   /** Why GI is not on the GPU (stats). */
   giSkipped?: string;
@@ -427,7 +431,7 @@ async function fetchLightingFiles(
   if (data.format !== LIGHTING_FORMAT || data.version > SUPPORTED_LIGHTING_VERSION)
     throw new Error(`unsupported lighting ${data.format} v${data.version}`);
   let bin = new Uint8Array(0);
-  if (data.buffers[0] && data.gi.length)
+  if (data.buffers[0] && (data.gi.length || data.environment?.lut))
     bin = new Uint8Array(await (await get(data.buffers[0].uri)).arrayBuffer());
   return { data, bin };
 }
@@ -483,6 +487,11 @@ export async function loadMapLighting(
   mark('files');
   const vols = data.gi.filter((v) => v.irradiance.byteOffset + v.irradiance.byteLength <= bin.length);
   const cpu = cpuVolumes(vols, bin);
+  const lutView = data.environment?.lut?.data;
+  const lut =
+    lutView && lutView.byteLength === 256 * 16 * 4 && lutView.byteOffset + lutView.byteLength <= bin.length
+      ? bin.slice(lutView.byteOffset, lutView.byteOffset + lutView.byteLength)
+      : undefined;
   mark('cpu');
   let gpu: GiGpu | null = null;
   let giSkipped: string | undefined;
@@ -508,6 +517,8 @@ export async function loadMapLighting(
     data,
     lights: data.lights.filter((l) => !l.bakeOnly),
     sky: data.sky,
+    environment: data.environment,
+    lut,
     gpu,
     giSkipped,
     sample: (p) => sampleSummary(cpu, p),

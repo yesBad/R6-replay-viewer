@@ -7,6 +7,7 @@ import type { MapGiVolume, MapLight, MapLighting } from '@r6/shared';
 import type { Forge } from '../core/forge';
 import { collectEntities } from '../world/placements';
 import { forgeWorldSource, readExact, type WorldSource } from '../world/source';
+import { extractEnvironment } from './environment';
 import {
   GI_BLOB_KIND,
   type GiLink,
@@ -34,20 +35,30 @@ export interface LightingResourceReader {
   read(uid: bigint): { kind: number; payload: Uint8Array; forge: string } | undefined;
 }
 
-/** Lighting of a world from entity payloads + a resource reader (testable without an install). */
+/**
+ * Lighting of a world from entity payloads + a resource reader (testable without an install).
+ * `worldForge` (the World resource's forge) lets the environment prefer the map's own settings.
+ */
 export function extractLighting(
   worldId: string,
   entities: Iterable<[bigint, Uint8Array]>,
   reader: LightingResourceReader,
+  opts: { worldForge?: string } = {},
 ): LightingBuild {
   const notes: string[] = [];
   const forges = new Set<string>();
   const lights: MapLight[] = [];
   const links: GiLink[] = [];
+  const envCandidates: [bigint, Uint8Array, number][] = [];
   for (const [uid, payload] of entities) {
     const l = parseLightEntity(uid, payload);
-    if (l) lights.push(l);
-    else links.push(...parseGiLinks(payload));
+    if (l) {
+      lights.push(l);
+      continue;
+    }
+    const own = parseGiLinks(payload);
+    links.push(...own);
+    envCandidates.push([uid, payload, own.length]);
   }
   const chunks: Uint8Array[] = [];
   let offset = 0;
@@ -122,7 +133,11 @@ export function extractLighting(
   }
   if (skippedTiny) notes.push(`${skippedTiny} single-probe GI volume(s) skipped`);
   if (!links.length) notes.push('no GI manager entity in this world');
-  notes.push('no sun / sky / fog / exposure data found in the map forges: renderer estimates them');
+  const env = extractEnvironment(envCandidates, reader, forges, opts.worldForge);
+  if (env) notes.push(...env.notes);
+  else
+    notes.push('no environment settings (sun / sky / tone / grading) in this world: renderer estimates them');
+  const lutView = env?.lutBytes ? put(env.lutBytes) : undefined;
   // finest volumes first: the renderer uses the first volume that covers a point
   gi.sort((a, b) => Math.min(...a.spacing) - Math.min(...b.spacing) || a.uid.localeCompare(b.uid));
   lights.sort((a, b) => a.uid.localeCompare(b.uid));
@@ -147,6 +162,12 @@ export function extractLighting(
     notes,
   };
   if (sky) lighting.sky = sky;
+  if (env) {
+    const { lut, ...rest } = env.environment;
+    lighting.environment = rest;
+    if (lut && lutView)
+      lighting.environment.lut = { ...lut, data: { ...lutView, format: 'rgba8', width: 256, height: 16 } };
+  }
   return {
     lighting,
     files: offset ? [{ uri: LIGHTING_BIN, chunks: [bin] }] : [],
@@ -168,8 +189,8 @@ export async function readMapLighting(forge: Forge, worldId: string): Promise<Li
   const src = forgeWorldSource(forge);
   const worldUid = BigInt(worldId);
   const entities = worldEntities(src, worldUid);
-  const build = extractLighting(worldId, entities, { read: (uid) => readExact(forge, uid) });
   const worldForge = src.forgeOf(worldUid);
+  const build = extractLighting(worldId, entities, { read: (uid) => readExact(forge, uid) }, { worldForge });
   if (worldForge) build.forges = [...new Set([...build.forges, worldForge])].sort();
   return build;
 }

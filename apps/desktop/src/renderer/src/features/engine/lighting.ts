@@ -1,12 +1,15 @@
 /**
- * Map lighting rig (unit 38). Sources, in the replay frame:
+ * Map lighting rig (units 38, 47). Sources, in the replay frame:
  *  - baked DDGI irradiance from the map (lighting.json, see lightingData.ts / lightingShader.ts), which
  *    lights every hooked map material and replaces three's ambient inside the probe volumes;
- *  - a sun (directional, static shadow map fitted to the map core) whose azimuth and strength come from
- *    the probes' view of the sky (MapLighting.sky; the forges hold no sun entity — elevation is a guess);
- *  - the map's local lights, nearest N per frame (lightingPool.ts), clipped to the artists' boxes;
+ *  - a sun (directional, static shadow map fitted to the map core): direction, colour and strength from
+ *    the map's sky settings (MapLighting.environment.sun, unit 47); maps without them keep the unit-38
+ *    estimate from the probes' view of the sky (MapLighting.sky);
+ *  - the map's local lights, nearest N per frame (lightingPool.ts), clipped to the artists' boxes, at
+ *    `LAMP_GI_PER_LUX` (measured in the GI bakes, unit 47) with the stored colours as is;
  *  - a hemisphere light fed by the GI at the camera, for objects that do not run the GI shader;
- *  - an analytic sky dome and exponential haze tinted by the GI sky.
+ *  - an analytic sky dome and exponential haze tinted by the GI sky (haze hue from the map when known).
+ * The map's tone curve and grading LUT go to the post chain (post/look.ts).
  *
  * Eye adaptation: the GI is physically scaled (interiors ≈ 5–9 stops darker than the open sky), so the
  * rig estimates the luminance around the camera from the probes and scales every light source by
@@ -17,7 +20,7 @@
  * The shadow map is static (`shadowMap.autoUpdate = false`): the map system re-renders it with every
  * instance visible after a load / quality change (`shadowPending`).
  */
-import type { MapSkyEstimate, Vec3 } from '@r6/shared';
+import type { MapEnvironment, MapSkyEstimate, Vec3 } from '@r6/shared';
 import { worldToThree } from '@r6/shared';
 import * as THREE from 'three';
 import { markReady } from '../../test/r6test';
@@ -32,6 +35,7 @@ import {
   lightingUniforms,
   setLightingShaderConfig,
 } from './lightingShader';
+import { HABLE_TONE_TYPE, lutTexture, setPostLook, validHable } from './post/look';
 import type { MeterReading } from './post/PostPipeline';
 import type { QualityPreset } from './quality';
 
@@ -69,8 +73,59 @@ export interface SunSky {
   /** Irradiance of the open sky looking up / down (rgb). */
   skyUp: THREE.Color;
   skyDown: THREE.Color;
-  /** How the values were obtained. */
-  source: 'gi' | 'default';
+  /** How the values were obtained: the map's sky settings, the GI estimate, or the fallback. */
+  source: 'data' | 'gi' | 'default';
+}
+
+/**
+ * Irradiance (rgb, GI units) of a Unity-packed 3-band SH (MapEnvironment.skySH) towards unit normal `n`
+ * in the replay frame: the SH evaluates to irradiance / π.
+ */
+export function shIrradiance(sh: readonly number[], n: Readonly<Vec3>): Vec3 {
+  const [x, y, z] = n;
+  const b = [x * y, y * z, z * z, z * x];
+  const out: Vec3 = [0, 0, 0];
+  for (let c = 0; c < 3; c++) {
+    const A = sh.slice(c * 4, c * 4 + 4);
+    const B = sh.slice(12 + c * 4, 16 + c * 4);
+    const v =
+      A[0] * x +
+      A[1] * y +
+      A[2] * z +
+      A[3] +
+      B[0] * b[0] +
+      B[1] * b[1] +
+      B[2] * b[2] +
+      B[3] * b[3] +
+      sh[24 + c] * (x * x - y * y);
+    out[c] = Math.max(0, v * Math.PI);
+  }
+  return out;
+}
+
+/**
+ * Sun from the map's sky settings (unit 47): direction as stored, colour = the stored ground colour,
+ * strength = its luminance read as irradiance at normal incidence in GI units (the settings' sky SH is
+ * in GI units: Outback's SH sky-up is 0.65× the probes'). Sky up / down stay the probes' (else the SH).
+ */
+export function sunFromEnvironment(env: MapEnvironment, sky?: MapSkyEstimate): SunSky | undefined {
+  const s = env.sun;
+  if (!s) return undefined;
+  const [dx, dy, dz] = s.direction;
+  const L = lum(s.color);
+  if (!(L > 0) || ![dx, dy, dz].every(Number.isFinite)) return undefined;
+  const up = sky?.up ?? (env.skySH ? shIrradiance(env.skySH, [0, 0, 1]) : undefined);
+  const down = sky?.down ?? (env.skySH ? shIrradiance(env.skySH, [0, 0, -1]) : undefined);
+  const base = DEFAULT_SUNSKY;
+  return {
+    azimuth: Math.atan2(dy, dx),
+    elevation: Math.asin(Math.max(-1, Math.min(1, dz))),
+    sunE: L,
+    sunColor: new THREE.Color(s.color[0] / L, s.color[1] / L, s.color[2] / L),
+    skyUp: up ? new THREE.Color(up[0], up[1], up[2]) : base.skyUp.clone(),
+    skyDown: down ? new THREE.Color(down[0], down[1], down[2]) : base.skyDown.clone(),
+    source: 'data',
+  };
 }
 
 /**
@@ -159,6 +214,14 @@ export interface LightingTune {
   /** Sun overrides in degrees (NaN = estimate). */
   elev: number;
   az: number;
+  /**
+   * Map data switches (unit 47, 1 = on): the sky settings' sun (0 = the GI estimate), lamps at the
+   * measured GI constant with stored colours (0 = the unit-38 per-map rule, unit-luminance colours),
+   * the map's haze hue (0 = the sky horizon colour).
+   */
+  dataSun: number;
+  lampData: number;
+  dataHaze: number;
 }
 
 export const DEFAULT_TUNE: LightingTune = {
@@ -176,10 +239,15 @@ export const DEFAULT_TUNE: LightingTune = {
   orthoKey: 2,
   elev: Number.NaN,
   az: Number.NaN,
+  dataSun: 1,
+  lampData: 1,
+  dataHaze: 1,
 };
 
 export interface LightingStats {
-  source: 'gi' | 'default';
+  source: 'data' | 'gi' | 'default';
+  /** What the map's environment settings supplied (unit 47). */
+  environment?: { sun: boolean; tone: boolean; lut: boolean; haze: boolean; lamps: 'data' | 'rule' };
   loaded: boolean;
   loadMs?: number;
   timings?: Record<string, number>;
@@ -234,6 +302,9 @@ export class LightingRig {
   private adaptInit = false;
   private exteriorL = 1;
   private lampScale = 1;
+  private lampMode: 'data' | 'rule' = 'rule';
+  /** Haze colour from the map (linear, unit luminance), scaled by the sky horizon's luminance. */
+  private hazeHue: THREE.Color | null = null;
   private loadError?: string;
   private cam: { inside: boolean; up?: number } | undefined;
   private unsubs: (() => void)[] = [];
@@ -356,10 +427,32 @@ export class LightingRig {
     }
     const q = this.quality;
     if (q) setLightingShaderConfig({ gi: g ? q.gi : 0, lights: q.lights });
-    this.applySunSky(st.sky ? sunFromSky(st.sky) : DEFAULT_SUNSKY);
-    this.lampScale = lampScaleOf(st);
-    this.pool.setLights(st.lights);
+    this.applyData(st);
+    const env = st.environment;
+    setPostLook(this.renderer, {
+      hable: env?.tone?.type === HABLE_TONE_TYPE && validHable(env.tone.hable) ? env.tone.hable : null,
+      lut: st.lut ? lutTexture(st.lut) : null,
+    });
     this.adaptInit = false;
+  }
+
+  /** Sun, lamps and haze from the map data (or the unit-38 estimates, per the tune switches). */
+  private applyData(st: MapLightingState) {
+    const t = this.tune;
+    const env = st.environment;
+    const dataSun = t.dataSun !== 0 && env ? sunFromEnvironment(env, st.sky) : undefined;
+    this.applySunSky(dataSun ?? (st.sky ? sunFromSky(st.sky) : DEFAULT_SUNSKY));
+    const lampData = t.lampData !== 0 && st.data.gi.length > 0;
+    this.lampMode = lampData ? 'data' : 'rule';
+    this.lampScale = lampData ? LAMP_GI_PER_LUX : lampScaleOf(st);
+    this.pool.setLights(st.lights, lampData);
+    const hz = t.dataHaze !== 0 ? env?.haze?.color : undefined;
+    if (hz) {
+      // the stored colour is an 8-bit pick (sRGB): its linear hue at unit luminance
+      const c = new THREE.Color().setRGB(hz[0], hz[1], hz[2], THREE.SRGBColorSpace);
+      const L = lum([c.r, c.g, c.b]);
+      this.hazeHue = L > 1e-4 ? c.multiplyScalar(1 / L) : null;
+    } else this.hazeHue = null;
   }
 
   private dropState() {
@@ -371,6 +464,9 @@ export class LightingRig {
     this.state?.dispose();
     this.state = null;
     this.lampScale = 1;
+    this.lampMode = 'rule';
+    this.hazeHue = null;
+    setPostLook(this.renderer, null);
     this.adaptInit = false;
   }
 
@@ -379,7 +475,8 @@ export class LightingRig {
     if ('reset' in p || (p as Record<string, number>).reset) this.tune = { ...DEFAULT_TUNE };
     const t = this.tune as unknown as Record<string, number>;
     for (const [k, v] of Object.entries(p)) if (k in t && typeof v === 'number') t[k] = v;
-    this.applySunSky(this.baseSunSky);
+    if (this.state) this.applyData(this.state);
+    else this.applySunSky(this.baseSunSky);
   }
 
   private applySunSky(base: SunSky) {
@@ -550,7 +647,9 @@ export class LightingRig {
     const su = this.skyMat.uniforms;
     su.sunDir.value.set(st[0], st[1], st[2]).normalize();
     this.skyColors(su, a * tn.sky, true);
-    this.fog.color.copy(su.horizon.value);
+    const hor = su.horizon.value as THREE.Color;
+    if (this.hazeHue) this.fog.color.copy(this.hazeHue).multiplyScalar(lum([hor.r, hor.g, hor.b]));
+    else this.fog.color.copy(hor);
     if (this.envDirty) this.buildEnv();
     this.fog.density = ortho ? 0 : this.fogDensity * tn.fog;
     // local lights
@@ -669,8 +768,18 @@ export class LightingRig {
   stats(): LightingStats {
     const st = this.state;
     const s = this.sunSky;
+    const env = st?.environment;
     return {
       source: s.source,
+      environment: env
+        ? {
+            sun: s.source === 'data',
+            tone: env.tone?.type === HABLE_TONE_TYPE && validHable(env.tone.hable),
+            lut: !!st?.lut,
+            haze: !!this.hazeHue,
+            lamps: this.lampMode,
+          }
+        : undefined,
       loaded: !!st,
       loadMs: st?.loadMs,
       timings: st?.timings,
@@ -722,9 +831,17 @@ export class LightingRig {
 const LAMP_EST_K = 0.33;
 
 /**
- * Lamp scale (GI units per lux): the forge gives lumens, the GI is in its own units and lamps are not
- * in the bake (docs/research/lighting.md), so an 800 lm lamp at 2 m (16 lx) is set equal to the median
- * interior probe irradiance. Tuned by eye against the game; 1 without GI.
+ * GI units per lux of the map lamps (unit 47, docs/research/lighting.md §lamp scale). The bakes hold the
+ * light of the mode-2 lamps: around them, probe irradiance towards the lamp minus away from it, over
+ * the lamp's Φ·lum(colour)/(4π d²) at 0.75–3 m with the probe's own distance texels as visibility test,
+ * has the median 1.02e-4 (Outback), 0.95e-4 (Clubhouse), 1.01e-4 (Villa), 1.47e-4 (Bank) and 0.56e-4
+ * (Nighthaven); lamps moved 3–4 m give −0.2…0.3e-4. One constant for every map (±40 %).
+ */
+export const LAMP_GI_PER_LUX = 1.0e-4;
+
+/**
+ * Unit-38 lamp scale (GI units per lux, unit-luminance colours), kept for `lampData: 0`: an 800 lm lamp
+ * at 2 m (16 lx) equals the median interior probe irradiance. 1 without GI.
  */
 function lampScaleOf(st: MapLightingState): number {
   const inner = st.data.gi.filter((v) => Math.min(...v.spacing) <= 1.5);

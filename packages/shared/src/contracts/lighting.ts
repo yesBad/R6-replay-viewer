@@ -37,7 +37,11 @@ export interface MapLight {
   pos: Vec3;
   /** Unit direction a spot points to (the entity's local +Y). */
   dir?: Vec3;
-  /** Linear RGB, max component normally 1. */
+  /**
+   * Linear RGB as stored, max component normally 1. The engine scales it by the power as is (unit 47:
+   * dim colours such as (0.12, 0.02, 0.03) at 1,000 lm exist, and the GI bake matches unnormalised
+   * colours), so a saturated colour emits less luminous flux than `lumens`.
+   */
   color: Vec3;
   /** Luminous power in lumens (the forge value). */
   lumens: number;
@@ -114,8 +118,9 @@ export interface MapGiVolume {
 }
 
 /**
- * Sky / sun estimate derived from the baked GI (the map forges hold no sun or sky entity): the top probe
- * layer of the coarsest exterior volume, looking up / down and around the horizon.
+ * Sky / sun estimate derived from the baked GI: the top probe layer of the coarsest exterior volume,
+ * looking up / down and around the horizon. Since version 2 `MapLighting.environment.sun` holds the
+ * map's own sun; the estimate remains for the sky irradiance and as a fallback.
  */
 export interface MapSkyEstimate {
   /** Sun azimuth in radians in the replay frame (0 = +X, π/2 = +Y): brightest side of the sky. */
@@ -127,6 +132,71 @@ export interface MapSkyEstimate {
   down: Vec3;
   /** Volume the estimate comes from. */
   volume: U64;
+}
+
+/** The world's sun (unit 47), from its sky-settings resource. */
+export interface MapSun {
+  /** Compass azimuth as stored (degrees); the replay-frame azimuth is 90° − this. */
+  azimuthDeg: number;
+  elevationDeg: number;
+  /** Unit vector towards the sun (replay frame). */
+  direction: Vec3;
+  /**
+   * Sun colour at the ground, linear RGB (reddened with low elevation). Same units as the sky SH
+   * (≈ GI units): read as the sun's irradiance at normal incidence.
+   */
+  color: Vec3;
+  /** Sun colour above the atmosphere (same red as `color`). */
+  baseColor?: Vec3;
+  /** Unknown fields kept for research: f32 at payload offsets 24, 28, 32, 60, 64, 68. */
+  raw?: number[];
+}
+
+/** Tone curve of the world's post settings (unit 47). */
+export interface MapToneCurve {
+  /** Operator code (6 on every PvP map). */
+  type: number;
+  /**
+   * Hable / Uncharted 2 filmic parameters: f(x) = (x(ax + cb) + de) / (x(ax + b) + df) − e/f, output
+   * f(x) / f(w). Clubhouse and Chalet use Hable's published set; most maps share a much flatter one.
+   */
+  hable: { a: number; b: number; c: number; d: number; e: number; f: number; w: number };
+  /** The component's other floats (exposure / adaptation; meaning unknown): f32 #0, #1, #9..#17. */
+  raw: number[];
+}
+
+/** Colour-grading LUT (unit 47). */
+export interface MapColorLut {
+  /** TextureMap uid. */
+  uid: U64;
+  /** Cube size: 16. */
+  size: 16;
+  /**
+   * RGBA8 strip 256×16 in `MapLighting.buffers`: texel (r + 16·g, b) holds the graded colour of input
+   * (r, g, b)/15. Applied to display-referred (sRGB-encoded) colour after the tone curve.
+   */
+  data: MapLightingView & { format: 'rgba8'; width: 256; height: 16 };
+}
+
+/**
+ * Environment settings of the world (unit 47): the sky-settings and post-settings resources its GI
+ * manager entity names. Every field is optional; readers keep their estimates for missing ones.
+ */
+export interface MapEnvironment {
+  /** Entity naming the settings, and the two resources. */
+  entity: U64;
+  skySettings: U64;
+  postSettings: U64;
+  sun?: MapSun;
+  /**
+   * Sky ambient, 3-band SH in Unity packing: SHAr, SHAg, SHAb (L1 xyz + L0), SHBr, SHBg, SHBb, SHC.rgb
+   * (27 floats). Evaluating at a normal n (replay frame) gives irradiance / π.
+   */
+  skySH?: number[];
+  /** Haze colour (artists' 8-bit picks / 255, i.e. sRGB-encoded) and the component's other floats. */
+  haze?: { color: Vec3; raw: number[] };
+  tone?: MapToneCurve;
+  lut?: MapColorLut;
 }
 
 export interface MapLighting {
@@ -141,6 +211,8 @@ export interface MapLighting {
   gi: MapGiVolume[];
   /** Sun / sky estimate from the GI (absent without an exterior volume). */
   sky?: MapSkyEstimate;
+  /** Sun, sky ambient, haze, tone curve and grading from the world's settings (version ≥ 2). */
+  environment?: MapEnvironment;
   /** What was looked for and not found (e.g. no sun entity in the map forges). */
   notes?: string[];
 }

@@ -193,9 +193,11 @@ describe('light pool', () => {
       light('next room', [5, 0, 2], { clip: { min: [4, -3, -1], max: [10, 3, 3] } }),
       light('out of range', [0, 0, 20], { range: 4 }),
     ]);
-    // only 'room': I = 800/4π at ≥ 2 m (d = 2 here), range window (1 − (2/6)⁴)²
+    // only 'room': I = 800 · lum(colour) / 4π (stored colour, unit 47) at ≥ 2 m (d = 2 here), range
+    // window (1 − (2/6)⁴)²
     const w = 1 - (2 / 6) ** 4;
-    expect(pool.lampIlluminance([0, 0, 0])).toBeCloseTo(((800 / (4 * Math.PI)) * w * w) / 4, 5);
+    const L = 0.2126 + 0.7152 * 0.5 + 0.0722 * 0.25;
+    expect(pool.lampIlluminance([0, 0, 0])).toBeCloseTo((((800 * L) / (4 * Math.PI)) * w * w) / 4, 5);
     expect(pool.lampIlluminance([0, 0, -20])).toBe(0);
   });
 });
