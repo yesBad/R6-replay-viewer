@@ -329,6 +329,19 @@
         "docs/research/fx.md"
       ]
     },
+    "53": {
+      "slug": "lighting-reference",
+      "paths": [
+        "packages/forge/src/lighting/**",
+        "packages/forge/src/mapscene/**",
+        "apps/desktop/src/renderer/src/features/engine/lighting*.ts",
+        "apps/desktop/src/renderer/src/features/engine/post/**",
+        "apps/desktop/src/renderer/src/features/engine/map/**",
+        "packages/shared/src/contracts/lighting.ts",
+        "apps/desktop/e2e/{47,53}-*.ts",
+        "docs/research/lighting.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
