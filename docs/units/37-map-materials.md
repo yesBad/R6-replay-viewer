@@ -3,7 +3,7 @@
 Goal: map materials look as in Siege X: colour, normal, roughness / metal / reflectance, AO, layers, tints, alpha, emissive and detail. Lighting belongs to unit 38.
 
 - Branch: `t3/siege-map-materials`, from `phase4`.
-- Research: `docs/research/map3d.md` §8 (layouts, flags, slot meaning, spec pack, tints, blend, emissive, numbers).
+- Research: `docs/research/map3d.md` §9 (layouts, flags, slot meaning, spec pack, tints, blend, emissive, numbers).
 
 ## What was built
 
@@ -49,7 +49,7 @@ Goal: map materials look as in Siege X: colour, normal, roughness / metal / refl
 
 ## Findings (numbers)
 
-All on Y11S3 data; details in map3d.md §8.
+All on Y11S3 data; details in map3d.md §9.
 
 ### Layout and slot meaning
 

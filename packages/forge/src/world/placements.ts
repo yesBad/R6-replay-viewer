@@ -11,6 +11,7 @@
  * Z up). Breakable pieces and visual-list wrappers use the owning entity's matrix.
  */
 import type { MapPlacements, PlacementInstance } from '../contracts';
+import { parseMaterialTints, type TintSet } from '../material/tints';
 import { type BreakableGroupEvidence, type BreakableSurfaceInfo, parseBreakableGroup } from './breakables';
 import { COMPONENT, ENTITY_COMPONENTS_AT, KIND } from './kinds';
 import {
@@ -245,6 +246,8 @@ export function buildPlacements(
   let piecelessGroups = 0;
   let materialSwapped = 0;
   let swaps = new Map<bigint, bigint>();
+  // per-entity material tint records (unit 37): instance tint sets by material uid
+  let tints = new Map<bigint, TintSet>();
 
   const add = (
     entityUid: bigint,
@@ -268,6 +271,14 @@ export function buildPlacements(
       inst.wrapperMaterialUids = [...w.materials];
       materialSwapped++;
     }
+    if (tints.size) {
+      const t = new Map<bigint, TintSet>();
+      for (const mu of [...inst.materialUids, ...(inst.wrapperMaterialUids ?? [])]) {
+        const ts = tints.get(mu);
+        if (ts) t.set(mu, ts);
+      }
+      if (t.size) inst.tints = t;
+    }
     if (w.localBounds) inst.localBounds = { min: [...w.localBounds.min], max: [...w.localBounds.max] };
     if (linearDet(matrix) < 0) inst.mirrored = true;
     instances.push(inst);
@@ -286,6 +297,7 @@ export function buildPlacements(
     }
     // per-instance material swaps apply to every visual of this entity (wrappers, lists, pieces, scatter)
     swaps = parseMaterialSwaps(src, r.payload, ENTITY_COMPONENTS_AT);
+    tints = parseMaterialTints(r.payload, ENTITY_COMPONENTS_AT);
     const refs = scanUids(src, r.payload, { from: ENTITY_COMPONENTS_AT, exclude: eu });
     const pd = new DataView(r.payload.buffer, r.payload.byteOffset, r.payload.byteLength);
     const wrappers: bigint[] = [];

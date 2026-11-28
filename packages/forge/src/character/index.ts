@@ -80,7 +80,7 @@ export { collectModel, findOperatorRecords, operatorIndex, parseHeroName, resolv
 export { buildRig, manifestBones } from './rig';
 
 /** Bumped when the output format/logic changes (invalidates caches). */
-export const CHARACTER_BUILD_VERSION = 5; // 5: real layered materials (remap tables, default weapon skins), PBR bake
+export const CHARACTER_BUILD_VERSION = 6; // 6: positional material reader (unit 37); 5: real layered materials, PBR bake
 
 /** Layer blocks of a layered material (undefined for other materials). */
 export function readMaterialLayers(forge: Forge, uid: bigint): MaterialLayers | undefined {

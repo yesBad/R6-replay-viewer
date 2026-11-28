@@ -31,7 +31,7 @@ import {
   type MapSceneCacheInfo,
   stampForges,
 } from './cache';
-import { isHelperMaterial, materialTextures, toMapMaterial } from './materials';
+import { isHelperMaterial, materialTextures, tintedVariant, tintKey, toMapMaterial } from './materials';
 import {
   boxCenter,
   boxDistance,
@@ -460,11 +460,32 @@ export async function buildSceneData(
     }
     return fallbackId;
   };
+  const variantIds = new Map<string, number>();
   for (const it of insts) {
     it.materials = [];
     for (let s = 0; s < it.mesh.slotCount; s++) {
       const u = it.src.materialUids?.[s];
-      const id = u !== undefined ? matId.get(u) : undefined;
+      let id = u !== undefined ? matId.get(u) : undefined;
+      // per-instance tint records (unit 37) → a tinted material variant, deduped by base id + tint set
+      const w = it.src.wrapperMaterialUids?.[s];
+      const set =
+        u !== undefined
+          ? (it.src.tints?.get(u) ?? (w !== undefined ? it.src.tints?.get(w) : undefined))
+          : undefined;
+      const def = u !== undefined ? defs.get(u) : undefined;
+      if (set && id !== undefined && def) {
+        const k = `${id}|${tintKey(set)}`;
+        let v = variantIds.get(k);
+        if (v === undefined) {
+          const t = tintedVariant(materials[id], def, set, (x) => texId.get(x));
+          if (t) {
+            v = materials.length;
+            materials.push({ ...t, id: v });
+          } else v = id;
+          variantIds.set(k, v);
+        }
+        id = v;
+      }
       it.materials.push(id ?? fallback());
     }
   }

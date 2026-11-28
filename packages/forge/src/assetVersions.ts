@@ -8,6 +8,7 @@ import { CHARACTER_BUILD_VERSION } from './character';
 import { OPERATOR_CACHE_VERSION } from './extract';
 import { GADGET_BUILD_VERSION } from './gadget/build';
 import { MAPSCENE_BUILD_VERSION } from './mapscene/cache';
+import { MAP_MATERIAL_VERSION } from './mapscene/materials';
 import { FORGE_SOURCE_VERSION } from './mapscene/source';
 import { MEDIA_INDEX_REVISION } from './sound/media';
 import { SOUNDMAP_BUILD_VERSION } from './sound/soundmap';
@@ -24,7 +25,7 @@ export function assetCodeVersion(kind: JobKind): string | undefined {
     case 'ui':
       return `ui${UI_BUILD_VERSION}.op${OPERATOR_CACHE_VERSION}`;
     case 'mapScene':
-      return `ms${MAPSCENE_BUILD_VERSION}.${FORGE_SOURCE_VERSION}`;
+      return `ms${MAPSCENE_BUILD_VERSION}.mm${MAP_MATERIAL_VERSION}.${FORGE_SOURCE_VERSION}`;
     case 'characters':
       return `ch${CHARACTER_BUILD_VERSION}`;
     case 'gadgets':
