@@ -42,6 +42,13 @@ export interface BarricadeSubject {
 
 /** Coverage at which a cut surface counts as gone. */
 export const COVERED = 0.985;
+/**
+ * Smallest hit radius that opens a whole wall (unit 33's radii: bullets / pellets ≤ 0.025 m; the shotgun breach
+ * blast 0.4, melee 0.433, charges 0.5, grenades 0.6+).
+ */
+export const BLAST_MIN = 0.1;
+/** A wall layer hit within this time of a blast on the wall's core was crossed by the same shot. */
+const SAME_SHOT_S = 0.1;
 
 export interface SubjectSummary {
   subject: number;
@@ -88,7 +95,7 @@ export class DestructionRuntime {
   private elemChunks: Int32Array[];
   private meleeTimes: Float64Array = new Float64Array(0);
   private meleeHits = 0;
-  stats = { events: 0, unresolved: 0, byPosition: 0, synthetic: 0, melee: 0 };
+  stats = { events: 0, unresolved: 0, byPosition: 0, synthetic: 0, melee: 0, blastPieces: 0, blastHoles: 0 };
   /** Breakable chunks per material mode for the bound round. */
   chunkModes = { plain: 0, solid: 0, holes: 0 };
   /** Set when something visible changed since the last `takeVisibilityChange()`. */
@@ -165,7 +172,15 @@ export class DestructionRuntime {
     }
     const events: ResolvedEvent[] = [];
     const melee: number[] = [];
-    this.stats = { events: 0, unresolved: 0, byPosition: 0, synthetic: 0, melee: 0 };
+    this.stats = {
+      events: 0,
+      unresolved: 0,
+      byPosition: 0,
+      synthetic: 0,
+      melee: 0,
+      blastPieces: 0,
+      blastHoles: 0,
+    };
     this.meleeHits = 0;
     for (const ev of [...(round?.events ?? []), ...extra]) {
       if (ev.kind === 'melee') {
@@ -211,6 +226,7 @@ export class DestructionRuntime {
             player: d.player,
           });
     }
+    this.expandBlasts(events);
     // barricade despawn = broken (unit 04), unless a decoded event broke it already
     for (const m of misc) {
       if (m.kind !== 'barricade' || !m.entityId) continue;
@@ -248,6 +264,54 @@ export class DestructionRuntime {
     this.gateChunks(new Set(Array.from({ length: this.map.index.elemCount }, (_, e) => e)));
     this.map.gpu.flush();
     this.visChanged = true;
+  }
+
+  /**
+   * Unit 33: a `hole` with no piece on a pre-fractured object is a blast that touched it (`pos` / `radius` = the
+   * sphere); the replay does not say how the game applies it per surface. In the game such hits (the shotgun
+   * breach blast, melee, charges) open the wall: here the object's pieces inside the sphere break out, and the
+   * procedural layers that the same shot crossed (a hit on them within `SAME_SHOT_S` and near the blast) get a
+   * hole of the blast radius. Pellet-size hits (< `BLAST_MIN`) stay as they are.
+   */
+  private expandBlasts(events: ResolvedEvent[]): void {
+    const objs = this.objects;
+    const n = objs.length;
+    const box = this.map.elemBox;
+    const layerHits = events.filter(
+      (e) => e.action === 'hole' && e.subject < n && objs[e.subject].procedural && e.pos,
+    );
+    const extra: ResolvedEvent[] = [];
+    for (const e of events) {
+      const r = e.radius ?? 0;
+      if (e.action !== 'hole' || e.subject >= n || e.pieces?.length || !e.pos || r < BLAST_MIN) continue;
+      const obj = objs[e.subject];
+      if (obj.procedural || !obj.pieces.length) continue;
+      const c = e.pos;
+      const pieces: number[] = [];
+      obj.pieces.forEach((el, i) => {
+        if (el < 0) return;
+        let d2 = 0;
+        for (let k = 0; k < 3; k++) {
+          const q = Math.max(Math.abs(c[k] - box[el * 6 + k]) - box[el * 6 + 3 + k], 0);
+          d2 += q * q;
+        }
+        if (d2 <= r * r) pieces.push(i);
+      });
+      if (pieces.length) {
+        extra.push({ ...e, action: 'break', pieces });
+        this.stats.blastPieces += pieces.length;
+      }
+      const layers = new Set<number>();
+      for (const h of layerHits) {
+        if (layers.has(h.subject) || Math.abs(h.t - e.t) > SAME_SHOT_S) continue;
+        const p = h.pos as Vec3;
+        if (Math.hypot(p[0] - c[0], p[1] - c[1], p[2] - c[2]) > r + SAME_SHOT_S) continue;
+        layers.add(h.subject);
+        extra.push({ ...e, t: Math.max(e.t, h.t), subject: h.subject });
+        this.stats.blastHoles++;
+      }
+    }
+    events.push(...extra);
   }
 
   /**

@@ -195,6 +195,54 @@ describe('DestructionRuntime (mock scene + mock round)', () => {
     rt.bindRound(round);
   });
 
+  it('a blast on a pre-fractured object breaks the pieces it touches and opens the layers the shot crossed', () => {
+    const cabUid = MOCK_BREAKABLES.cabinet.uid;
+    const cab = byUid(cabUid);
+    const wall = byUid(MOCK_BREAKABLES.softWall.uid);
+    const [cx, cy, cz] = MOCK_BREAKABLES.cabinet.center;
+    const [wx, wy, wz] = MOCK_BREAKABLES.softWall.center;
+    const r = createMockRound(1);
+    r.events = r.events.filter((e) => e.kind !== 'destruction' && e.kind !== 'melee');
+    r.events.push(
+      // a 0.4 m blast (no piece) at one corner of the cabinet: only the pieces inside the sphere break
+      { kind: 'destruction', t: 10, action: 'hole', target: cabUid, pos: [cx, cy, cz + 0.5], radius: 0.4 },
+      // pellet-size hit (no piece): nothing
+      { kind: 'destruction', t: 11, action: 'hole', target: cabUid, pos: [cx, cy, cz], radius: 0.01 },
+      // a pellet on the wall layer, and a blast on the (fractured) cabinet at the same point and time:
+      // the layer gets the blast's radius
+      {
+        kind: 'destruction',
+        t: 20,
+        action: 'hole',
+        target: MOCK_BREAKABLES.softWall.uid,
+        pos: [wx, wy, wz],
+        radius: 0.01,
+      },
+      { kind: 'destruction', t: 20.05, action: 'hole', target: cabUid, pos: [wx, wy, wz], radius: 0.4 },
+      // a later pellet far from any blast stays small
+      {
+        kind: 'destruction',
+        t: 30,
+        action: 'hole',
+        target: MOCK_BREAKABLES.softWall.uid,
+        pos: [wx, wy + 1, wz],
+        radius: 0.01,
+      },
+    );
+    rt.bindRound(r);
+    rt.update(15);
+    const s = rt.subjectSummary(cab, 15);
+    expect(s.state).not.toBe('intact');
+    expect(s.piecesShown).toBe(h.destruction.index.objects[cab].pieces.length);
+    expect(s.piecesFlying).toBeGreaterThan(0);
+    expect(s.piecesFlying).toBeLessThan(h.destruction.index.objects[cab].pieces.length);
+    expect(rt.stats.blastPieces).toBe(s.piecesFlying);
+    expect(rt.stats.blastHoles).toBe(1);
+    rt.update(40);
+    expect(rt.subjectSummary(wall, 40).holes).toBe(3); // pellet, blast-size copy, far pellet
+    rt.bindRound(round);
+  });
+
   it('an event naming a uid the map does not list falls back to the breakable at its position', () => {
     const wall = byUid(MOCK_BREAKABLES.softWall.uid);
     const [x, y, z] = MOCK_BREAKABLES.softWall.center;
