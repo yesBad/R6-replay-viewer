@@ -109,3 +109,114 @@ Group refs to **`0x2FDE1A62`** are per-material impact profiles: sound `0x1AF9DE
 - **Barricades** are not map data. They are runtime gadgets whose replay misc objects carry their own asset uids.
 - **Replay join**: misc `impact` / `decal` / `blood` `entityId` = the hit map entity, and it equals the breakable's entity uid. Numbers are in `docs/units/34-destruction-map.md`.
 - **Pieces in a MapScene**: emitting them as hidden `fragment: true` groups costs (Clubhouse) +4,957 placements, +2,294 meshes, +2.7 M triangles and +14 MiB of geometry.
+
+## 9. Map materials (unit 37)
+
+Measured on Y11S3 data (Outback 647 and Clubhouse 673 map materials; 85,423 materials across all forges for the layout). Code: `packages/forge/src/material/{layout,material,tints}.ts`; real-data checks in `map-materials.real.test.ts` (`R6_REAL=1`).
+
+### 9.1 Material payload (`0x505A2021`): anchored layout
+
+Every material payload is one fixed serialisation (1151 B on most map materials; 1164 to 1771 B variants) whose blocks shift as a whole. The 28-byte selector records (`u64 sel, u32 0x3B9A54D9, u32 layer, u32 slot, u64 spec`) are read **by position**. The `layer` / `slot` fields don't settle the meaning: one custom-shader material keeps its layer-0 albedo in the B albedo position, and many keep detail normals in header refs. Anchors are class ids:
+
+| Block     | Where                    | Content                                                                                                                                 |
+| --------- | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| A0 A1 A2  | A0 = uvA − 148, +28, +56 | layer A albedo / normal / spec records                                                                                                  |
+| S6 S7     | A0 + 84, + 112           | tint mask, or the glow mask on emissive shaders / spare (role 7 once)                                                                   |
+| uvA       | marker `0x9848465B`      | f32 scale U,V @+4; offset U,V @+12; scroll U,V @+20; rotation @+28; rotation speed @+32; two f32 @+36/+40 (0 in the data); u8 mode @+44 |
+| B0 B1 B2  | uvA + 75 / 103 / 131     | layer B albedo / normal / spec                                                                                                          |
+| uvB       | uvA + 167                | layer B UV transform                                                                                                                    |
+| det1 det2 | marker `0xC625F4F6` (×2) | detail map: u64 TextureMapSpec @+4, f32 tiling @+12                                                                                     |
+| blend     | det2 + 25 / 29 / 33      | f32 sharpness, bias, scale (vary only on layered shaders)                                                                               |
+| M0 M1     | det2 + 68 / + 96         | role-5 BC4 height maps of layer A / B                                                                                                   |
+| tail      | marker `0x092D606E`      | default tints 0 / 1 (sRGB RGBA) @+32 / +48; custom shaders append `UM_CustomParam` data after it                                        |
+| emissive  | A0 − 65 … − 57, A0 − 49  | emissive colour (sRGB RGB, default 0.5 grey), emissive strength                                                                         |
+
+All 85,423 / 85,423 materials parse. Payloads without the anchors fall back to the record scan (legacy reader).
+
+### 9.2 Shader flags (`0xD01611C7`)
+
+p4 u32 class (0 standard, 5 decal, 16 custom, 18 glass, 19 light, 21 …); u8 flags p12 **layered** (vertex-painted second layer), p15 **emissive**, p52 **tintable**. Custom shaders embed HLSL with `#define NAME UM_CustomParamVectorN.c` / `UM_CustomParamTextureN` lines (parsed into `ShaderInfo.params`). Where the vector values live in the material is not known.
+
+### 9.3 Slot meaning (Outback / Clubhouse)
+
+| Slot                | Roles seen                                             | Meaning                                                               |
+| ------------------- | ------------------------------------------------------ | --------------------------------------------------------------------- |
+| A.albedo            | albedo 608 / 622, role 3 7 / 11                        | albedo; role 3 on an emissive shader is the emissive map              |
+| A.normal            | normal 556 / 560 (100 % BC5)                           | tangent-space normal (XY)                                             |
+| A.spec              | spec 596 / 593 (BC1, linear; 16 + 2 format code 7)     | spec pack, §9.4                                                       |
+| slot6               | role 6 (BC4) 114 / 69, role 0 (BC1, greyscale) 74 / 51 | tintable shaders: tint mask; emissive non-tintable: glow mask         |
+| B.*                 | albedo / normal / spec 96 / 85                         | second layer (layered shaders only; empty elsewhere on map materials) |
+| A.height / B.height | role 5 BC4 49 / 26                                     | layer heights for the blend                                           |
+| detail              | BC5 role 1 / 3                                         | detail normal (tiling from the marker); role 0 = colour detail        |
+| tail refs           | role 3                                                 | emissive map (legacy header slot)                                     |
+
+Fully interpreted materials (every texture has a use): Outback 95.8 %, Clubhouse 95.1 %. Still uninterpreted: role-5 maps in the A.height slot of **non-layered** shaders (19 / 23; no B layer to blend with), role-6 masks on non-tintable non-emissive shaders (3 / 7), one role-7 A.albedo.
+
+### 9.4 Spec pack (A.spec, linear BC1)
+
+**R = metalness, G = gloss** (roughness = 1 − G), **B = specular reflectance** (F0 = 0.08·B; 0.5 = the usual 4 %). B was first read as cavity, but the crops reject that: B is ≈ 0.45 on terrain, ≈ 0 on foliage and rock and 1 on metals and plastics, and it does not follow the normal map's creases. Without an environment map three.js gives metals no indirect specular, so they rendered black. The renderer reflects the ambient light instead, §9.9.
+
+### 9.5 Tints
+
+- **Per-instance records** sit in the entity components (`0x3ADFCF6C`), 76 B each: `u16 seq, u16 0xFBF8, u32 0, u32 0xAABDCF7C, u64 material uid, 4 × RGBA f32` (sRGB; 0.73 = neutral).
+  - Outback: 8,450 records, 5,041 not neutral, 1,664 distinct (material, tint set) pairs.
+  - 100 % of them target tintable-shader materials.
+  - Material defaults (tail +32 / +48) are neutral on 4,134 / 4,136 tintable materials, so the colour comes from the entities.
+- **Masks are single-channel.** All 94 Outback tint masks (BC4 role 6 and BC1 role 0) are greyscale with levels 0, ½ and 1.
+- **Record statistics** (Outback, records with tint _k_ not neutral):
+
+  | Mask content   | tint 0 | tint 1 | tint 2 | tint 3 | Materials | Records |
+  | -------------- | ------ | ------ | ------ | ------ | --------- | ------- |
+  | only level 1   | 3,281  | 127    | 790    | 48     | 106       | 5,200   |
+  | only level 0   | 31     | 139    | 5      | 68     | 4         | 153     |
+  | levels 0 and ½ | 6      | 24     | 0      | 14     | 4         | 27      |
+  | levels ½ and 1 | 171    | 12     | 0      | 0      | 24        | 420     |
+
+  Tint 2 / 3 vary only on layered materials: 1,013 records on layered materials, 4 on the rest.
+- **Model:**
+  - Layer A albedo × mix(tint 1, tint 0, mask R).
+  - Without a mask, tint 0 applies everywhere.
+  - Layer B × tint 2.
+  - Factor = 2·srgbToLinear(c), so neutral = 0.98.
+- **Open:** tint 3 (rare; perhaps layer B's mask-0 colour) is not used.
+- **Black is real.** Many records are pure black (e.g. `0x0EB8527793`: flat grey albedo, all-1 mask, tints black / yellow / white across instances), so black-tinted props render black.
+
+### 9.6 Layer blend (layered shaders; estimate)
+
+Paint p = 1 − vertex colour alpha.
+
+- t = p + ((h_B − h_A)·scale + bias)·4p(1 − p)
+- w = saturate((t − ½)·max(sharpness, 1) + ½)
+
+Heights come from M0 / M1, or from the albedo alpha when a layer has no height map (BC3 / BC7 albedo). With no paint the surface stays layer A; with full paint it is layer B; the heights shape the transition. The formula is fitted by eye and is not decoded from the shader.
+
+### 9.7 Emissive
+
+Emissive shaders: the albedo (or the role-3 map) glows, masked by slot 6.
+
+- Colour is the header RGB (sRGB → linear).
+- Intensity = strength / (24/1024), capped at 16. 24/1024 is the common value; this scale is a guess.
+
+### 9.8 Not known
+
+- UV rotation / scroll and the uv mode byte. They are parsed but not applied. Outback and Clubhouse: rotation 0 on all 1,320 materials; scroll on 2 + 2 layers; mode 0 on 2,633 of 2,640 layers.
+- The custom-shader parameter values.
+- The meaning of S7.
+- Glass / water parameters beyond class 18 (`alphaMode 'blend'`, colour alpha 0.35 as before).
+
+### 9.9 Renderer mapping (`engine/map/{materials,shaderChunks}.ts`)
+
+- **Base material:** `MeshStandardMaterial` patched in `onBeforeCompile`. The patch text depends only on the defines, so it is bounded to `R6_DEFINES` (8 flags; a few dozen programs in practice).
+- **UV transform:** `r6UvA` is always applied to the main-layer maps.
+- **Defines:**
+
+  | Define                     | Effect                                                                                                                                |
+  | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+  | `R6_SPEC_PACK`             | §9.4: roughness = 1 − G, metalness = R, F0 = 0.08·B through `specularColor` / `specularColorBlended` after `lights_physical_fragment` |
+  | `R6_TINT` / `R6_TINT_MASK` | §9.5                                                                                                                                  |
+  | `R6_LAYER2`                | §9.6; reads the `color` attribute directly; meshes without colours get white through `material.defaultAttributeValues`                |
+  | `R6_DETAIL_NORMAL`         | UDN blend                                                                                                                             |
+  | `R6_EMISSIVE_MASK`         | emissive mask                                                                                                                         |
+
+- **Ambient reflection:** spec-pack materials without a scene environment add irradiance/π to the indirect-specular radiance. This stands in for a uniform environment and turns off once `USE_ENVMAP` is defined.
+- **Tactical / overhead views:** these use the same programs and keep their behaviour (no new passes).

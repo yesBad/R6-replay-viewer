@@ -154,11 +154,219 @@ export function headerRefCandidates(p: Uint8Array, records: SelectorRecord[]): {
 export interface ShaderInfo {
   shaderClass: number;
   emissive: boolean;
+  /**
+   * p52: per-instance tint (colour variation) enabled. Set on exactly the shaders whose materials the
+   * map entities' tint records (0xAABDCF7C) target (12/12 on Outback; 0 records on shaders without it).
+   */
+  tintable?: boolean;
+  /** p12: second texture set (layer B) blended in (the "DiffuseColor1/Blend_Bias/Blend_Scale" shaders). */
+  layered?: boolean;
+  /** Raw feature bytes p4..p58 (debugging / statistics). */
+  flags?: Uint8Array;
+  /**
+   * Custom parameters from the embedded HLSL (`#define Name UM_CustomParamVectorN.c` /
+   * `UM_CustomParamTextureN`), when the shader carries source text.
+   */
+  params?: ShaderParam[];
 }
+
+export interface ShaderParam {
+  name: string;
+  kind: 'vector' | 'texture';
+  /** UM_CustomParamVector / Texture index. */
+  index: number;
+  /** Swizzle ('x'…'w', or '' for the whole vector / texture). */
+  component: string;
+}
+
+const PARAM_RE = /#define\s+(\w+)\s+_?(?:UM)?_CustomParam(Vector|Texture)(\d+)(?:\.([xyzw]+))?/g;
+
+/** `#define` lines of the HLSL text embedded in custom ShaderDefines (class 16 / blend shaders). */
+export function parseShaderParams(p: Uint8Array): ShaderParam[] {
+  const text = new TextDecoder('latin1').decode(p);
+  const out: ShaderParam[] = [];
+  for (const m of text.matchAll(PARAM_RE))
+    out.push({
+      name: m[1],
+      kind: m[2] === 'Vector' ? 'vector' : 'texture',
+      index: Number(m[3]),
+      component: m[4] ?? '',
+    });
+  return out;
+}
+
+export const SHADER_FLAG = { layered: 12, emissive: 15, tintable: 52 } as const;
 
 export function parseShaderDefines(p: Uint8Array): ShaderInfo | undefined {
   if (p.length < 16 || dv(p).getUint32(0, true) !== KIND_SHADER_DEFINES) return undefined;
-  return { shaderClass: dv(p).getUint32(4, true), emissive: p[15] === 1 };
+  const info: ShaderInfo = { shaderClass: dv(p).getUint32(4, true), emissive: p[SHADER_FLAG.emissive] === 1 };
+  if (p.length > SHADER_FLAG.tintable) {
+    info.tintable = p[SHADER_FLAG.tintable] === 1;
+    info.layered = p[SHADER_FLAG.layered] === 1;
+    info.flags = p.slice(4, 59);
+  }
+  if (p.length > 91) {
+    const params = parseShaderParams(p);
+    if (params.length) info.params = params;
+  }
+  return info;
+}
+
+// ─────────────── structured material layout (Y11S3, 85,423 materials measured) ───────────────
+//
+// Every material payload (1151 B for map materials; 1164…1771 B variants) is one fixed serialisation
+// whose blocks shift as a whole: a header (colour, flags), a variable block before the first texture
+// record, then always the same sequence, found through class-id anchors:
+//
+//   A0 A1 A2   layer A albedo / normal / spec records (28 B each)            A0 = uvA − 148
+//   S6 S7      tint mask (greyscale, levels 0 / ½ / 1: mix(tint 1, tint 0, R)), uvA − 64, uvA − 36
+//              or the glow mask on emissive shaders; S7 spare (role 7 once)
+//   uvA        0x9848465B  layer A UV transform: f32 scaleU, scaleV, offsetU, offsetV, scrollU, scrollV,
+//                          rotation (rad), rotationSpeed, pivotU, pivotV; u8 @+44 uv mode
+//   B0 B1 B2   layer B albedo / normal / spec records                          uvA + 75 / +103 / +131
+//   uvB        0x9848465B  layer B UV transform                                uvA + 167
+//   det1 det2  0xC625F4F6  detail normal map: u64 TextureMapSpec @+4, f32 tiling @+12
+//   blend      det2 + 25:  f32 sharpness, bias, scale (generic; vary on layered shaders only)
+//   M0 M1      role-5 height masks for layer A / B                             det2 + 68 / + 96
+//   tail       0x092D606E  default tints 0/1 (RGBA, 0.73 = neutral) @+32 / +48; custom shaders append
+//                          their UM_CustomParam data after it
+// Header fields relative to A0 (stable across layouts): emissive colour RGB @A0−65 (default 0.5 grey),
+// emissive intensity @A0−49.
+
+export const MARK_UV_TRANSFORM = 0x9848465b;
+export const MARK_DETAIL_MAP = 0xc625f4f6;
+export const MARK_PARAMS_TAIL = 0x092d606e;
+
+export interface UvTransform {
+  scale: [number, number];
+  offset: [number, number];
+  /** Scroll speed (UV units per second). */
+  scroll: [number, number];
+  /** Rotation (radians) around `pivot`. */
+  rotation: number;
+  pivot: [number, number];
+  /** u8 after the transform: 0 for 98.8 % of materials (uv0); meaning of 1–3 unknown. */
+  mode: number;
+}
+
+export interface MaterialLayer {
+  albedo?: SelectorRecord;
+  normal?: SelectorRecord;
+  spec?: SelectorRecord;
+  /** Role-5 (BC4) height mask of this layer. */
+  height?: SelectorRecord;
+  uv: UvTransform;
+}
+
+export interface MaterialLayout {
+  /** Payload offsets of the anchors (debugging). */
+  anchors: { a0: number; uvA: number; uvB: number; detail: [number, number]; tail: number };
+  layerA: MaterialLayer;
+  layerB: MaterialLayer;
+  /** Slot-6 record (role-6 tint mask, sometimes a role-0 texture) and the spare slot-7 record. */
+  slot6?: SelectorRecord;
+  slot7?: SelectorRecord;
+  /** Detail normal maps (TextureMapSpec uid + tiling), absent when the spec ref is 0. */
+  detailNormals: { spec: bigint; tiling: number }[];
+  /** Height-blend parameters (layered shaders): edge sharpness, height bias and scale. */
+  blend: { sharpness: number; bias: number; scale: number };
+  /** Material default tints 0 and 1 (sRGB RGBA; 0.73 = neutral). */
+  tints: [number, number, number, number][];
+  /** Emissive colour (sRGB RGB) and intensity (only meaningful on emissive shaders). */
+  emissive: { color: [number, number, number]; intensity: number };
+}
+
+const finite = (v: number, def: number) => (Number.isFinite(v) && Math.abs(v) < 1e6 ? v : def);
+
+function recordAt(p: Uint8Array, at: number): SelectorRecord | undefined {
+  if (at < 0 || at + RECORD_SIZE > p.length) return undefined;
+  const d = dv(p);
+  if (d.getUint32(at + 8, true) !== KIND_TEXTURE_SELECTOR) return undefined;
+  return {
+    at,
+    selector: d.getBigUint64(at, true),
+    layer: d.getUint32(at + 12, true),
+    slot: d.getUint32(at + 16, true),
+    spec: d.getBigUint64(at + 20, true),
+  };
+}
+
+function uvTransformAt(p: Uint8Array, mark: number): UvTransform {
+  const d = dv(p);
+  const f = (o: number, def: number) =>
+    mark + o + 4 <= p.length ? finite(d.getFloat32(mark + o, true), def) : def;
+  const su = f(4, 1);
+  const sv = f(8, 1);
+  return {
+    scale: [su === 0 ? 1 : su, sv === 0 ? 1 : sv],
+    offset: [f(12, 0), f(16, 0)],
+    scroll: [f(20, 0), f(24, 0)],
+    rotation: f(28, 0),
+    pivot: [f(36, 0.5), f(40, 0.5)],
+    mode: mark + 44 < p.length ? p[mark + 44] : 0,
+  };
+}
+
+function findMark(p: Uint8Array, mark: number, from: number, to = p.length - 4): number {
+  const d = dv(p);
+  const b0 = mark & 0xff;
+  for (let o = Math.max(0, from); o <= to; o++) if (p[o] === b0 && d.getUint32(o, true) === mark) return o;
+  return -1;
+}
+
+/**
+ * Parse the anchored layout. Undefined when the anchors are missing (synthetic or foreign payloads):
+ * callers then fall back to the record scan (`findSelectorRecords`).
+ */
+export function parseMaterialLayout(p: Uint8Array): MaterialLayout | undefined {
+  if (p.length < MATERIAL_MIN_PAYLOAD || dv(p).getUint32(0, true) !== KIND_MATERIAL) return undefined;
+  const uvA = findMark(p, MARK_UV_TRANSFORM, 120);
+  if (uvA < 0) return undefined;
+  const a0 = uvA - 148;
+  const A0 = recordAt(p, a0);
+  if (!A0) return undefined;
+  const uvB = findMark(p, MARK_UV_TRANSFORM, uvA + 4);
+  const det1 = findMark(p, MARK_DETAIL_MAP, uvA + 4);
+  const det2 = det1 >= 0 ? findMark(p, MARK_DETAIL_MAP, det1 + 4) : -1;
+  if (uvB !== uvA + 167 || det1 < 0 || det2 < 0) return undefined;
+  const tail = findMark(p, MARK_PARAMS_TAIL, det2 + 4);
+  const d = dv(p);
+  const f = (o: number, def: number) =>
+    o >= 0 && o + 4 <= p.length ? finite(d.getFloat32(o, true), def) : def;
+  const rgba = (o: number): [number, number, number, number] => [
+    f(o, 1),
+    f(o + 4, 1),
+    f(o + 8, 1),
+    f(o + 12, 1),
+  ];
+  const detailNormals: MaterialLayout['detailNormals'] = [];
+  for (const m of [det1, det2]) {
+    const spec = m + 12 <= p.length ? d.getBigUint64(m + 4, true) : 0n;
+    if (spec) detailNormals.push({ spec, tiling: f(m + 12, 1) || 1 });
+  }
+  return {
+    anchors: { a0, uvA, uvB, detail: [det1, det2], tail },
+    layerA: {
+      albedo: A0,
+      normal: recordAt(p, a0 + 28),
+      spec: recordAt(p, a0 + 56),
+      height: recordAt(p, det2 + 68),
+      uv: uvTransformAt(p, uvA),
+    },
+    layerB: {
+      albedo: recordAt(p, uvA + 75),
+      normal: recordAt(p, uvA + 103),
+      spec: recordAt(p, uvA + 131),
+      height: recordAt(p, det2 + 96),
+      uv: uvTransformAt(p, uvB),
+    },
+    slot6: recordAt(p, a0 + 84),
+    slot7: recordAt(p, a0 + 112),
+    detailNormals,
+    blend: { sharpness: f(det2 + 25, 1), bias: f(det2 + 29, 0), scale: f(det2 + 33, 1) },
+    tints: tail >= 0 ? [rgba(tail + 32), rgba(tail + 48)] : [],
+    emissive: { color: [f(a0 - 65, 0.5), f(a0 - 61, 0.5), f(a0 - 57, 0.5)], intensity: f(a0 - 49, 1) },
+  };
 }
 
 export interface TextureSpec {

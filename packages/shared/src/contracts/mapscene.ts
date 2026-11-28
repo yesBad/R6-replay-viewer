@@ -105,6 +105,10 @@ export interface MapMaterial {
   albedo?: number; // texture id
   normal?: number; // texture id (BC5: XY only, reconstruct Z)
   spec?: number;
+  /**
+   * Tint mask (unit 37; single channel R, levels 0 / ½ / 1): the main-layer tint is
+   * mix(`tints[1]`, `tints[0]`, R).
+   */
   mask?: number;
   /**
    * Base colour multiplier / fallback colour when there's no albedo (linear RGBA 0..1). Alpha is the
@@ -126,6 +130,64 @@ export interface MapMaterial {
   depthWrite?: boolean;
   /** Polygon offset [factor, units] (three.js polygonOffsetFactor/Units); decals pull towards the camera. */
   polygonOffset?: [number, number];
+
+  // ── unit 37 (map materials). All optional; absent = the behaviour above. ──
+  /**
+   * Meaning of `spec` channels. 'r6': R metalness, G gloss (roughness = 1 − G), B specular reflectance
+   * (F0 = 0.08 · B; 0.5 = the usual 4 %). Absent: G read as gloss only.
+   */
+  specPacking?: 'r6';
+  /** UV transform of the main layer (albedo, normal, spec, mask, emissive, height); absent = identity. */
+  uv?: MapUvTransform;
+  /** Main-layer height map (texture id, BC4 R) used by the layer blend. */
+  height?: number;
+  /** Main-layer height is the albedo alpha (no height map; BC3 / BC7 albedo). */
+  heightInAlpha?: boolean;
+  /** Second texture layer, painted over the main one by vertex colour alpha (weight 1 − a). */
+  layer2?: MapMaterialLayer;
+  /** Height-blend parameters for `layer2`. */
+  blend?: MapLayerBlend;
+  /**
+   * Linear RGB albedo multipliers: `tints[0]` where `mask` = 1, `tints[1]` where it is 0 (blended between;
+   * without a `mask`, `tints[0]` everywhere); `tints[2]` multiplies the `layer2` albedo. Per-instance colour variation is baked into
+   * material variants (one MapMaterial per distinct tint set).
+   */
+  tints?: [number, number, number][];
+  /** Emissive mask (texture id, R channel): where the emissive map glows. */
+  emissiveMask?: number;
+  /** Multiplier of `emissive` × `emissiveColor` (default 1). */
+  emissiveIntensity?: number;
+  /** Detail normal map (texture id, BC5) tiled `detailNormalScale` times over the main-layer UV. */
+  detailNormal?: number;
+  detailNormalScale?: number;
+}
+
+/** uv' = uv · scale + offset (applied to mesh UV0). */
+export interface MapUvTransform {
+  scale: [number, number];
+  offset: [number, number];
+}
+
+/** Second texture layer of a layered (vertex-painted) material. Texture ids. */
+export interface MapMaterialLayer {
+  albedo?: number;
+  normal?: number;
+  spec?: number;
+  /** Height map (BC4 R). */
+  height?: number;
+  /** Height is the albedo alpha. */
+  heightInAlpha?: boolean;
+  uv?: MapUvTransform;
+}
+
+/**
+ * Layer weight (unit 37 estimate): p = 1 − a (a = vertex colour alpha), t = p + ((hB − hA) · scale + bias) ·
+ * 4p(1 − p), w = saturate((t − 0.5) · max(sharpness, 1) + 0.5); h = layer heights (0.5 without one).
+ */
+export interface MapLayerBlend {
+  sharpness: number;
+  bias: number;
+  scale: number;
 }
 
 export interface MapPlacementGroup {
