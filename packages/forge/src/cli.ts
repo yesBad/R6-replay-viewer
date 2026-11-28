@@ -10,6 +10,7 @@
  */
 import path from 'node:path';
 import { testEnv } from '@r6/shared/node';
+import { run as animCli } from './animation/cli';
 import { run as catalogCli } from './catalog/cli';
 import { run as characterCli } from './character/cli';
 import { hex, hexdump, toUid } from './core/bytes';
@@ -39,6 +40,7 @@ const UNIT_CMDS: Record<string, Cmd> = {
   material: materialCli,
   mapscene: mapsceneCli,
   character: characterCli,
+  anim: animCli,
   gadget: gadgetCli,
   'sound-index': soundIndexCli,
   wem: wemCli,

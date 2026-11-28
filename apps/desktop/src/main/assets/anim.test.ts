@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ANIM_LIBRARY_VERSION } from '@r6/forge';
+import { decodeAnimClip } from '@r6/shared';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ANIM_LIBRARY_VERSION } from '../../../../../packages/forge/src/animation/library';
-import { decodeAnimClip } from '../../../../../packages/shared/src/contracts/animation';
 import { type AnimLibraryDeps, AnimLibraryService, animLibraryState, readAnimLibraryHeader } from './anim';
 import { writeMockAnimLibrary } from './animMock';
 

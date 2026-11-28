@@ -13,9 +13,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-// TODO(integration): '@r6/forge' / '@r6/shared' once the indexes export the animation module / contract.
-import { ANIM_LIBRARY_FILE, ANIM_LIBRARY_VERSION } from '../../../../../packages/forge/src/animation/library';
-import { ANIM_LIBRARY_DIR, type AnimLibrary } from '../../../../../packages/shared/src/contracts/animation';
+import { ANIM_LIBRARY_FILE, ANIM_LIBRARY_VERSION } from '@r6/forge';
+import { ANIM_LIBRARY_DIR, type AnimLibrary } from '@r6/shared';
 import { writeMockAnimLibrary } from './animMock';
 import type { JobEnv } from './executors';
 import type { AssetService } from './service';

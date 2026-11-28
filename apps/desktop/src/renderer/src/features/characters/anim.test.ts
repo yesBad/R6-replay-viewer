@@ -4,21 +4,19 @@
  * seek-exact swing lookup.
  */
 import {
+  ANIM_CLIP_MAGIC,
+  type AnimClipData,
+  type AnimLibrary,
   type BoneInfo,
   crc32,
   createMockRound,
+  decodeAnimClip,
   type GameEvent,
   mockBones,
   type Quat,
   type Vec3,
 } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
-import {
-  ANIM_CLIP_MAGIC,
-  type AnimClipData,
-  type AnimLibrary,
-  decodeAnimClip,
-} from '../../../../../../../packages/shared/src/contracts/animation';
 import {
   AnimLibraryStore,
   CURVE_FADE,

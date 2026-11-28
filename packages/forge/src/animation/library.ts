@@ -15,7 +15,6 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { crc32 } from '@r6/shared';
 import type {
   AnimClipInfo,
   AnimLibrary,
@@ -23,8 +22,8 @@ import type {
   AnimMeleeKind,
   AnimMeleeOutcome,
   AnimPosture,
-} from '../../../shared/src/contracts/animation';
-import { ANIM_CLIP_MAGIC } from '../../../shared/src/contracts/animation';
+} from '@r6/shared';
+import { ANIM_CLIP_MAGIC, crc32 } from '@r6/shared';
 import { forEachSubOfForge, kindOf, readSub } from '../character/forgeRead';
 import type { Forge } from '../core/forge';
 import { type AnimClip, CLIP_TICK_RATE, type ClipTrack, clipPhases, KIND_ANIM_CLIP, parseClip } from './clip';

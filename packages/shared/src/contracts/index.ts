@@ -1,3 +1,4 @@
+export * from './animation';
 export * from './assets';
 export * from './camera';
 export * from './character';

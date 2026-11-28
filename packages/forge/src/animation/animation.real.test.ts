@@ -5,10 +5,9 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { crc32 } from '@r6/shared';
+import { crc32, decodeAnimClip } from '@r6/shared';
 import { scratchDir, testEnv } from '@r6/shared/node';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { decodeAnimClip } from '../../../shared/src/contracts/animation';
 import { readSub } from '../character/forgeRead';
 import { translationOf } from '../character/math';
 import { collectModel, resolveOperator } from '../character/resolve';

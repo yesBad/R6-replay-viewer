@@ -15,7 +15,6 @@
  * stays rigidly attached to the right hand through the swing.
  */
 import type { Quat, Vec3 } from '@r6/shared';
-// TODO(integration): '@r6/shared' once contracts/index.ts exports contracts/animation.
 import {
   type AnimClipData,
   type AnimClipInfo,
@@ -26,7 +25,7 @@ import {
   type AnimTrackData,
   animLibraryUrl,
   decodeAnimClip,
-} from '../../../../../../../packages/shared/src/contracts/animation';
+} from '@r6/shared';
 import { clamp, type Delta, deltaApply, deltaBlend, deltaChild, smoothstep } from './math3';
 import type { RigPose } from './rig';
 import { B, CANON, CANON_PARENT, type RigSkeleton } from './skeleton';

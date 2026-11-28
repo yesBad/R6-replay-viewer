@@ -6,9 +6,14 @@
  * through r6asset:// exactly like real assets, the mock soundmap is served from memory, and jobs run on a
  * mock executor that reports progress.
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import { assetCodeVersion } from '@r6/forge';
+import { ANIM_LIBRARY_DIR } from '@r6/shared';
 import type { MainContext } from '../context';
 import { WorkerClient } from '../workers/client';
+import { AnimLibraryService } from './anim';
+import createAnimWorker from './anim.worker?nodeWorker';
 import { DecalLibraryService, installFingerprint } from './decals';
 import createDecalWorker from './decals.worker?nodeWorker';
 import { mockExecutor, workerExecutor } from './executors';
@@ -63,6 +68,21 @@ export function registerAssets(ctx: MainContext): void {
     build: (env) => decalWorker.call('build', [env]),
     log: (msg) => ctx.log('assets', msg),
   });
+  // unit 45: animation library (own cache dir `anims/`, built in its own worker once characters are ensured)
+  const animWorker = new WorkerClient('anims', (options) => {
+    const w = createAnimWorker(options);
+    w.unref();
+    return w;
+  });
+  const anims = new AnimLibraryService({
+    mock: ctx.mock,
+    cacheDir: () => ctx.paths.cacheDir(),
+    canExtract: () => service.canExtract(),
+    indexFresh: async () => (await service.indexInfo()).state === 'fresh',
+    fingerprint: installFingerprint,
+    build: (env) => animWorker.call('build', [env]),
+    log: (msg) => ctx.log('assets', msg),
+  });
   const ensureMapScene = async (worldId: string) => {
     const ref = await service.ensureMapScene(worldId);
     void decals.ensure();
@@ -79,11 +99,22 @@ export function registerAssets(ctx: MainContext): void {
     'assets:startJob': (req) => service.startJob(req),
     'assets:cancelJob': (jobId) => service.cancelJob(jobId),
     'assets:ensureMapScene': ensureMapScene,
-    'assets:ensureCharacters': (heroNames) => service.ensureCharacters(heroNames),
+    'assets:ensureCharacters': async (heroNames) => {
+      const refs = await service.ensureCharacters(heroNames);
+      void anims.ensure();
+      return refs;
+    },
     'assets:ensureGadgets': (assetUids) => service.ensureGadgets(assetUids),
     'assets:getSoundMap': () => service.getSoundMap(),
-    'assets:clearCache': (what) => service.clearCache(what),
+    'assets:clearCache': async (what) => {
+      await service.clearCache(what);
+      // the animation library is character data: clearing characters rebuilds it too
+      if (what === 'all' || what === 'characters')
+        fs.rmSync(path.join(ctx.paths.cacheDir(), ANIM_LIBRARY_DIR), { recursive: true, force: true });
+    },
   });
   service.start();
+  void anims.ensure(); // under R6_MOCK this writes the mock library at once
   if (!ctx.e2e) setTimeout(() => void decals.ensure(), 5000).unref();
+  if (!ctx.e2e) setTimeout(() => void anims.ensure(), 6000).unref();
 }

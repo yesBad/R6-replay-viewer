@@ -6,16 +6,14 @@
  * turns the left shoulder into the stab. Not game data.
  */
 import path from 'node:path';
-import { crc32 } from '@r6/shared';
-// TODO(integration): '@r6/forge' / '@r6/shared' once the indexes export the animation module / contract.
 import {
   ANIM_LIBRARY_BIN,
   ANIM_LIBRARY_VERSION,
   type PackableClip,
   packClip,
   publishAnimLibrary,
-} from '../../../../../packages/forge/src/animation/library';
-import { ANIM_LIBRARY_DIR, type AnimLibrary } from '../../../../../packages/shared/src/contracts/animation';
+} from '@r6/forge';
+import { ANIM_LIBRARY_DIR, type AnimLibrary, crc32 } from '@r6/shared';
 
 type Q = [number, number, number, number];
 const qx = (a: number): Q => [Math.sin(a / 2), 0, 0, Math.cos(a / 2)];

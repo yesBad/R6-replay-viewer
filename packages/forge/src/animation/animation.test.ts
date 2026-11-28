@@ -2,9 +2,8 @@
  * Synthetic checks of the clip decoder (game layout built byte by byte), the state-name scan, the melee
  * selection and the library packing (round trip through the contract decoder).
  */
-import { crc32 } from '@r6/shared';
+import { ANIM_CLIP_MAGIC, crc32, decodeAnimClip } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
-import { ANIM_CLIP_MAGIC, decodeAnimClip } from '../../../shared/src/contracts/animation';
 import {
   CLIP_TRACK_ENTRY,
   CLIP_TRACK_LIST,
