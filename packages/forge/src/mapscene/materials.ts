@@ -14,6 +14,8 @@ import type { MaterialDef } from '../contracts';
 
 /** Optional MaterialDef fields from unit 11 (absent from the current contract). */
 interface MaterialDefExtra {
+  /** ShaderDefines class (unit 11). */
+  shaderClass?: unknown;
   /** TextureMap uid (or, defensively, a linear RGB colour). */
   emissive?: unknown;
   emissiveColor?: unknown;
@@ -42,6 +44,29 @@ export function materialTextures(def: MaterialDef): [TextureKey & MapTexture['ro
     if (u !== undefined) out.push([k, u]);
   }
   return out;
+}
+
+/**
+ * Shader classes used only by engine helper volumes: always untextured, on closed double-faced meshes
+ * (room / zone volumes about 10 cm above walkable floors, tall zone boxes). Found on every corpus map
+ * by the first-person accuracy harness (scripts/accuracy): drawn, they show as white boxes over the
+ * floors and block lines of sight that players actually shot through.
+ */
+export const HELPER_SHADER_CLASSES: ReadonlySet<number> = new Set([7, 21]);
+
+/**
+ * True for materials of geometry the game never draws: an untextured helper-class shader, or an
+ * untextured standard (class 0) material in pure debug red (closed blocker volumes in doorways and
+ * windows). Emissive, glass, decal and light materials are never helpers.
+ */
+export function isHelperMaterial(def: MaterialDef): boolean {
+  if (materialTextures(def).length) return false;
+  const x = def as MaterialDef & MaterialDefExtra;
+  if (def.hint || x.emissiveColor !== undefined || x.emissive !== undefined) return false;
+  const cls = typeof x.shaderClass === 'number' ? x.shaderClass : undefined;
+  if (cls !== undefined && HELPER_SHADER_CLASSES.has(cls)) return true;
+  const c = cleanColor(def.color);
+  return cls === 0 && c[0] === 1 && c[1] === 0 && c[2] === 0;
 }
 
 export function cleanColor(c: unknown): [number, number, number, number] {

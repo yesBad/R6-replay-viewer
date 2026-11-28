@@ -40,7 +40,7 @@ function printReport(r: MapSceneBuildReport): void {
     `  entities ${r.entities} placed ${r.placed} | unresolved meshes ${r.unresolvedMeshes} (${r.unresolvedInstances} inst) empty ${r.emptyMeshes} bad matrices ${r.invalidMatrices} | deduped ${r.dedupedMeshes} variants ${r.meshVariants} mirrored ${r.mirroredInstances}`,
   );
   console.log(
-    `  instanced groups ${r.instancedGroups} | merged ${r.mergedParts} parts → ${r.mergedChunks} chunks | backdrop culled ${r.culledBackdrop} reclassified ${r.reclassifiedBackdrop} lod-reduced ${r.backdropLodReduced}`,
+    `  instanced groups ${r.instancedGroups} | merged ${r.mergedParts} parts → ${r.mergedChunks} chunks | backdrop culled ${r.culledBackdrop} reclassified ${r.reclassifiedBackdrop} lod-reduced ${r.backdropLodReduced} helper volumes dropped ${r.helperInstances}`,
   );
   console.log(
     `  materials ${r.materials} (unresolved ${r.unresolvedMaterials}) textures ${r.textures} (unresolved ${r.unresolvedTextures}, dropped ${r.droppedTextures}, trimmed ${r.trimmedTextures}, truncated ${r.truncatedMipChains}) | tris dropped: degenerate ${r.degenerateTriangles} out-of-range ${r.outOfRangeTriangles} | forges ${r.forges.length}`,

@@ -38,6 +38,7 @@ import {
 } from './fixture';
 import { exportMapSceneGlb } from './glb';
 import { buildMapSceneDetailed } from './index';
+import { isHelperMaterial } from './materials';
 import { boxContains, boxDistance, det3, normalMatrix } from './math';
 import { mergeParts } from './merge';
 import { BufferSet, emitMeshVariant, packDecodedMesh } from './pack';
@@ -531,6 +532,23 @@ describe('mesh packing / merging units', () => {
     expect(ok.ok && ok.tex.mips[0].byteOffset).toBe(0);
     expect(sanitizeTexture(mk(10, 2), 4).ok).toBe(false);
     expect(sanitizeTexture({ ...mk(64, 1), mips: [] }, 4).ok).toBe(false);
+  });
+});
+
+describe('helper volume materials', () => {
+  const base = {
+    uid: 1n,
+    color: [1, 1, 1, 1] as [number, number, number, number],
+    alphaMode: 'opaque' as const,
+  };
+  it('flags untextured helper shader classes and debug red, nothing textured or hinted', () => {
+    expect(isHelperMaterial({ ...base, shaderClass: 21 })).toBe(true);
+    expect(isHelperMaterial({ ...base, shaderClass: 7 })).toBe(true);
+    expect(isHelperMaterial({ ...base, shaderClass: 0, color: [1, 0, 0, 1] })).toBe(true);
+    expect(isHelperMaterial({ ...base, shaderClass: 0 })).toBe(false);
+    expect(isHelperMaterial({ ...base, shaderClass: 21, albedo: 5n })).toBe(false);
+    expect(isHelperMaterial({ ...base, shaderClass: 0, color: [1, 0, 0, 1], hint: 'emissive' })).toBe(false);
+    expect(isHelperMaterial({ ...base, color: [1, 0, 0, 1] })).toBe(false);
   });
 });
 

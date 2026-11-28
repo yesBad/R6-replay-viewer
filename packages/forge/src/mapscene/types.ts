@@ -132,6 +132,8 @@ export interface MapSceneBuildReport {
   culledBackdrop: number;
   reclassifiedBackdrop: number;
   backdropLodReduced: number;
+  /** Instances dropped because all their materials are engine helper volumes (never drawn). */
+  helperInstances: number;
   instancedGroups: number;
   mergedParts: number;
   mergedChunks: number;

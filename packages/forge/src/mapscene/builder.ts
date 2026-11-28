@@ -30,7 +30,7 @@ import {
   type MapSceneCacheInfo,
   stampForges,
 } from './cache';
-import { materialTextures, toMapMaterial } from './materials';
+import { isHelperMaterial, materialTextures, toMapMaterial } from './materials';
 import {
   boxCenter,
   boxDistance,
@@ -190,6 +190,7 @@ function newReport(worldId: string): MapSceneBuildReport {
     culledBackdrop: 0,
     reclassifiedBackdrop: 0,
     backdropLodReduced: 0,
+    helperInstances: 0,
     instancedGroups: 0,
     mergedParts: 0,
     mergedChunks: 0,
@@ -359,6 +360,30 @@ export async function buildSceneData(
     else report.unresolvedMaterials++;
   }
   hooks.progress('materials', matUids.length, matUids.length);
+  // engine helper volumes (never drawn in game): drop instances whose every material is a helper
+  {
+    const helper = new Set([...defs].filter(([, d]) => isHelperMaterial(d)).map(([u]) => u));
+    if (helper.size) {
+      const used = new Set<bigint>();
+      let w = 0;
+      for (const it of insts) {
+        const uids: bigint[] = [];
+        for (let s = 0; s < it.mesh.slotCount; s++) {
+          const u = it.src.materialUids?.[s];
+          if (u !== undefined && u !== 0n) uids.push(u);
+        }
+        if (uids.length && uids.every((u) => helper.has(u))) {
+          report.helperInstances++;
+          continue;
+        }
+        for (const u of uids) used.add(u);
+        insts[w++] = it;
+      }
+      insts.length = w;
+      report.placed = insts.length;
+      for (const u of helper) if (!used.has(u)) defs.delete(u);
+    }
+  }
   endPhase('materials');
 
   const roleOf = new Map<bigint, MapTexture['role']>();
