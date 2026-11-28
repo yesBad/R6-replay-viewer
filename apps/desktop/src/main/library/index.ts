@@ -5,6 +5,9 @@
  * R6_OPEN_REPLAY / R6_ROUND=<file>: the launch round is prefetched (parsed in the worker) at startup so
  * the player's `library:getRound({ file })` joins the in-flight parse; a folder path opens its first
  * round, and a round outside the library still gets `library:getMatch` (its folder is summarised).
+ *
+ * Every `library:getRound` reports `library:roundProgress` (unit 32; see service.ts). R6_MOCK_PARSE_MS
+ * (mock mode only) makes mock round loads take that long, with progress, for loading-screen e2e.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -62,9 +65,16 @@ export function registerLibrary(ctx: MainContext): void {
     onSettingsChange: store ? (cb) => store.onChange(cb) : undefined,
     detectInstall: () => ctx.use('install').detect(),
     summarize: (folder, source) => ctx.workers.parse.call<MatchSummary>('summarizeMatch', [folder, source]),
-    parse: (file) => ctx.workers.parse.call<RoundData>('parseRound', [file]),
+    parse: (file, onProgress) =>
+      ctx.workers.parse.call<RoundData>(
+        'parseRound',
+        [file],
+        onProgress as ((p: unknown) => void) | undefined,
+      ),
     emit: (e, p) => ctx.emit(e, p),
     log: (m) => ctx.log('library', m),
+    // e2e of the loading screen (unit 32): a mock round load that takes this long, with progress
+    mockParseMs: ctx.mock ? Number(process.env.R6_MOCK_PARSE_MS) || 0 : 0,
   });
 
   ctx.provide('library', { getRound: (ref) => service.getRound(ref) });

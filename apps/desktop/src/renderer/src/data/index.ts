@@ -1,6 +1,10 @@
 /**
  * Renderer data hooks (FROZEN names/return shapes). Each returns `{ data, error, loading }` (AsyncState)
  * unless noted. Caches are module-level so screens share results.
+ *
+ * Main → renderer events go through `subscribe` (./events.ts: one bridge listener per event, shared by
+ * every hook). Round and map scene loads also feed the load signals (./loading.ts) the loading screen
+ * reads (unit 32).
  */
 import {
   type AssetManifest,
@@ -20,7 +24,24 @@ import {
 } from '@r6/shared';
 import { useEffect, useState } from 'react';
 import { create } from 'zustand';
-import { invoke, on } from '../bridge';
+import { invoke } from '../bridge';
+import { subscribe } from './events';
+import { finishRound, initLoadSignals, trackMapScene } from './loading';
+
+export { subscribe, subscriptionStats } from './events';
+export {
+  initLoadSignals,
+  ipcErrorMessage,
+  type JobSignal,
+  jobKey,
+  type LoadSignals,
+  type MapLoadSignal,
+  type MapSceneSignal,
+  mapLoadProgress,
+  type RoundSignal,
+  refKey,
+  useLoadSignals,
+} from './loading';
 
 export interface AsyncState<T> {
   data: T | undefined;
@@ -84,7 +105,7 @@ export function useLibrary(): AsyncState<MatchSummary[]> & { rescan(): Promise<v
   const [ver, setVer] = useState(0);
   useEffect(
     () =>
-      on('library:changed', () => {
+      subscribe('library:changed', () => {
         invalidate('library:list');
         setVer((v) => v + 1);
       }),
@@ -116,7 +137,22 @@ export function roundKey(ref: RoundRef | { mock: number }): string {
 }
 
 export function useRound(ref: RoundRef | { mock: number } | undefined): AsyncState<RoundData> {
-  return useAsync(ref ? `round:${roundKey(ref)}` : null, () => invoke('library:getRound', ref as RoundRef));
+  initLoadSignals();
+  return useAsync(ref ? `round:${roundKey(ref)}` : null, () => loadRound(ref as RoundRef));
+}
+
+/** `library:getRound` with its load signal closed when the reply arrives (progress: `library:roundProgress`). */
+async function loadRound(ref: RoundRef | { mock: number }): Promise<RoundData> {
+  initLoadSignals();
+  const key = roundKey(ref);
+  try {
+    const round = await invoke('library:getRound', ref as RoundRef);
+    finishRound(key);
+    return round;
+  } catch (e) {
+    finishRound(key, e instanceof Error ? e.message : String(e));
+    throw e;
+  }
 }
 
 // ── settings (live store) ──
@@ -130,7 +166,7 @@ function initSettings() {
   if (settingsInit) return;
   settingsInit = true;
   invoke('settings:get').then((s) => useSettingsStore.setState({ settings: s, loaded: true }));
-  on('settings:changed', (s) => useSettingsStore.setState({ settings: s, loaded: true }));
+  subscribe('settings:changed', (s) => useSettingsStore.setState({ settings: s, loaded: true }));
 }
 
 export function useSettings(): {
@@ -162,35 +198,44 @@ export function useTeamColors(): [string, string] {
 // ── assets ──
 export function useAssetStatus(): AsyncState<AssetStatus> {
   const [ver, setVer] = useState(0);
-  useEffect(() => on('assets:status', () => setVer((v) => v + 1)), []);
+  useEffect(() => subscribe('assets:status', () => setVer((v) => v + 1)), []);
   return useAsync(`assets:status:${ver}`, () => invoke('assets:getStatus'), { cache: false });
 }
 
 /**
  * Re-key a cached asset hook whenever a job of `kind` finishes, so assets extracted after start-up
- * (first-run ui/sound jobs) show up without a restart.
+ * (first-run ui/sound jobs) show up without a restart. One module-level `assets:progress` listener feeds
+ * every hook (see ./events.ts for why).
  */
-const jobDone = new Map<JobKind, { ver: number; jobId: string }>();
-function useJobVersion(kind: JobKind, prefix: string): number {
-  const [ver, setVer] = useState(() => jobDone.get(kind)?.ver ?? 0);
-  useEffect(
-    () =>
-      on('assets:progress', (p) => {
-        if (p.kind !== kind || p.state !== 'done') return;
-        const cur = jobDone.get(kind);
-        if (cur?.jobId !== p.jobId) {
-          jobDone.set(kind, { ver: (cur?.ver ?? 0) + 1, jobId: p.jobId });
-          invalidate(prefix);
-        }
-        setVer(jobDone.get(kind)?.ver ?? 0);
-      }),
-    [kind, prefix],
-  );
-  return ver;
+const JOB_CACHE_PREFIX: Partial<Record<JobKind, string>> = {
+  ui: 'assets:manifest',
+  sound: 'assets:soundmap',
+};
+const useJobVersions = create<{ ver: Partial<Record<JobKind, { ver: number; jobId: string }>> }>(() => ({
+  ver: {},
+}));
+let jobVersionsInit = false;
+function initJobVersions(): void {
+  if (jobVersionsInit) return;
+  jobVersionsInit = true;
+  subscribe('assets:progress', (p) => {
+    const prefix = JOB_CACHE_PREFIX[p.kind];
+    if (!prefix || p.state !== 'done') return;
+    const cur = useJobVersions.getState().ver[p.kind];
+    if (cur?.jobId === p.jobId) return;
+    invalidate(prefix);
+    useJobVersions.setState((s) => ({
+      ver: { ...s.ver, [p.kind]: { ver: (cur?.ver ?? 0) + 1, jobId: p.jobId } },
+    }));
+  });
+}
+function useJobVersion(kind: JobKind): number {
+  initJobVersions();
+  return useJobVersions((s) => s.ver[kind]?.ver ?? 0);
 }
 
 export function useAssetManifest(): AsyncState<AssetManifest | null> {
-  const ver = useJobVersion('ui', 'assets:manifest');
+  const ver = useJobVersion('ui');
   return useAsync(`assets:manifest:${ver}`, () => invoke('assets:getManifest'));
 }
 
@@ -201,13 +246,25 @@ export interface LoadedMapScene {
   manifest: MapSceneManifest;
 }
 
+/** Ensure (build if needed) and fetch a map scene manifest; null when no scene is available. */
 export async function loadMapScene(worldId: string): Promise<LoadedMapScene | null> {
-  const ref = await invoke('assets:ensureMapScene', worldId);
-  if (!ref) return null;
-  const res = await fetch(ref.manifestUrl);
-  if (!res.ok) throw new Error(`mapscene manifest ${res.status}`);
-  const manifest = (await res.json()) as MapSceneManifest;
-  return { manifestUrl: ref.manifestUrl, baseUrl: ref.manifestUrl.replace(/[^/]+$/, ''), manifest };
+  trackMapScene(worldId, 'ensuring');
+  try {
+    const ref = await invoke('assets:ensureMapScene', worldId);
+    if (!ref) {
+      trackMapScene(worldId, 'unavailable');
+      return null;
+    }
+    trackMapScene(worldId, 'manifest');
+    const res = await fetch(ref.manifestUrl);
+    if (!res.ok) throw new Error(`mapscene manifest ${res.status}`);
+    const manifest = (await res.json()) as MapSceneManifest;
+    trackMapScene(worldId, 'ready');
+    return { manifestUrl: ref.manifestUrl, baseUrl: ref.manifestUrl.replace(/[^/]+$/, ''), manifest };
+  } catch (e) {
+    trackMapScene(worldId, 'error', e instanceof Error ? e.message : String(e));
+    throw e;
+  }
 }
 
 export function useMapScene(worldId: string | undefined): AsyncState<LoadedMapScene | null> {
@@ -233,6 +290,6 @@ export function useCharacters(round: RoundData | undefined): AsyncState<Record<s
 }
 
 export function useSoundMap(): AsyncState<SoundMap | null> {
-  const ver = useJobVersion('sound', 'assets:soundmap');
+  const ver = useJobVersion('sound');
   return useAsync(`assets:soundmap:${ver}`, () => invoke('assets:getSoundMap'));
 }

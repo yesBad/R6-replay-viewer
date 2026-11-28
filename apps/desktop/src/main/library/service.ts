@@ -10,6 +10,11 @@
  * round's RoundStats is cached so `getMatch` can return match stats without re-parsing. A chokidar
  * watcher (DissectTmp ignored, debounced) rescans and emits `library:changed`. Archiving copies
  * folders (never moves/deletes game files); auto-archive runs after scans when enabled.
+ *
+ * Round loads report `library:roundProgress` (unit 32): every `getRound` emits its cache lookup / parse
+ * steps (0..0.9) and `transfer` (0.9) before the round is handed to IPC, or `error`. Mock rounds report
+ * the same phases, as a simulated parse when `mockParseMs` is set (e2e of the loading screen); in mock
+ * mode a file ref `mock://error/…` fails like an unreadable replay.
  */
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -26,6 +31,7 @@ import {
   type MatchDetail,
   type MatchSummary,
   type RoundData,
+  type RoundLoadProgress,
   type RoundRef,
   type RoundStats,
   type Settings,
@@ -40,7 +46,7 @@ import {
   normPath,
   readMatchFolder,
 } from './folders';
-import { RoundCache } from './roundCache';
+import { type ParseProgressStep, RoundCache, type RoundCacheProgress } from './roundCache';
 import { SummaryCache } from './summaryCache';
 import { LibraryWatcher } from './watcher';
 
@@ -64,7 +70,7 @@ export interface LibraryDeps {
   onSettingsChange?(cb: (next: Settings, prev: Settings) => void): () => void;
   detectInstall(): Promise<InstallInfo>;
   summarize(folder: string, source: MatchSource): Promise<MatchSummary>;
-  parse(file: string): Promise<RoundData>;
+  parse(file: string, onProgress?: (p: ParseProgressStep) => void): Promise<RoundData>;
   emit<E extends IpcEvent>(event: E, payload: IpcEventMap[E]): void;
   log(msg: string): void;
   /** Allow file watching (default true; settings.library.watch still applies). */
@@ -78,7 +84,24 @@ export interface LibraryDeps {
   archiveRetryMs?: number;
   /** Manual archiving skips files modified this recently (the game may still be writing; default 5 s). */
   manualArchiveMinAgeMs?: number;
+  /** Mock mode: simulate a parse of this many ms with progress for every getRound (default 0 = instant). */
+  mockParseMs?: number;
 }
+
+/** Steps of the simulated mock parse (mirrors the parse worker's phases). */
+const MOCK_PARSE_STEPS: { phase: RoundLoadProgress['phase']; step?: string }[] = [
+  { phase: 'read' },
+  { phase: 'container' },
+  ...['possession', 'pawns', 'matchEvents', 'weapons', 'devices', 'health', 'loadouts', 'misc'].map(
+    (step) => ({ phase: 'decode' as const, step }),
+  ),
+  { phase: 'assemble' },
+];
+
+/** Share of a getRound's progress before the hand-off to the renderer. */
+export const ROUND_LOAD_SHARE = 0.9;
+
+type ReportRound = (p: Omit<RoundLoadProgress, 'ref'>) => void;
 
 interface Scanned {
   mf: MatchFolder;
@@ -130,7 +153,7 @@ export class LibraryService {
       d.log,
     );
     this.rounds = new RoundCache({
-      parse: (f) => d.parse(f),
+      parse: (f, cb) => d.parse(f, cb),
       dir: cacheDir ? path.join(cacheDir, 'rounds') : undefined,
       buildId: d.buildId,
       log: d.log,
@@ -377,26 +400,85 @@ export class LibraryService {
     return detail;
   }
 
+  /** Load a round for the player, reporting `library:roundProgress` for `ref` (see the header). */
   async getRound(ref: RoundRef | { mock: number }): Promise<RoundData> {
-    if ('mock' in ref) return createMockRound(ref.mock);
+    let last = 0;
+    const report: ReportRound = (p) => {
+      last = Math.max(last, p.progress);
+      try {
+        this.d.emit('library:roundProgress', { ref, ...p, progress: last });
+      } catch {
+        /* progress is best-effort */
+      }
+    };
+    report({ phase: 'queued', progress: 0 });
+    try {
+      const round = await this.fetchRound(ref, report);
+      report({ phase: 'transfer', progress: ROUND_LOAD_SHARE });
+      return round;
+    } catch (e) {
+      const message = e instanceof Error ? e.message.split('\n')[0] : String(e);
+      report({ phase: 'error', progress: last, message });
+      throw e;
+    }
+  }
+
+  private async fetchRound(ref: RoundRef | { mock: number }, report: ReportRound): Promise<RoundData> {
+    const onCache = (p: RoundCacheProgress) =>
+      report({
+        phase: p.phase,
+        step: p.step,
+        progress: p.progress * ROUND_LOAD_SHARE,
+        source: p.source,
+        bytes: p.bytes,
+      });
+    if ('mock' in ref) return this.mockRound(() => createMockRound(ref.mock), report);
     if ('file' in ref) {
       if (ref.file.startsWith('mock://') || this.d.mock) {
-        const m = /mock:\/\/(.+?)\/R(\d+)\.rec$/.exec(ref.file);
-        return createMockRound({ matchId: m?.[1], roundIndex: m ? Number(m[2]) - 1 : 0 });
+        const file = ref.file;
+        return this.mockRound(() => {
+          if (/^mock:\/\/error\//i.test(file))
+            throw new Error(`Replay could not be read: ${file} (mock parse failure)`);
+          const m = /mock:\/\/(.+?)\/R(\d+)\.rec$/.exec(file);
+          return createMockRound({ matchId: m?.[1], roundIndex: m ? Number(m[2]) - 1 : 0 });
+        }, report);
       }
       const file = await resolveRecFile(ref.file);
       const known = this.fileIndex.get(normPath(file));
-      const round = await this.loadRound(file, { matchId: known?.matchId, roundIndex: known?.roundIndex });
+      const ids = { matchId: known?.matchId, roundIndex: known?.roundIndex };
+      const round = await this.loadRound(file, ids, false, onCache);
       if (!known && !this.findSummary(round.matchId)) this.opened.set(round.matchId, path.dirname(file));
       return { ...round, ref: { file } };
     }
-    if (this.d.mock) return createMockRound({ matchId: ref.matchId, roundIndex: ref.roundIndex });
+    if (this.d.mock)
+      return this.mockRound(
+        () => createMockRound({ matchId: ref.matchId, roundIndex: ref.roundIndex }),
+        report,
+      );
     const m = await this.summaryFor(ref.matchId);
     if (!m) throw new Error(`Match not found: ${ref.matchId}`);
     const r = m.rounds[ref.roundIndex];
     if (!r) throw new Error(`Round not found: ${ref.matchId} #${ref.roundIndex + 1}`);
-    const round = await this.loadRound(r.file, { matchId: m.matchId, roundIndex: r.roundIndex });
+    const round = await this.loadRound(
+      r.file,
+      { matchId: m.matchId, roundIndex: r.roundIndex },
+      false,
+      onCache,
+    );
     return { ...round, ref: { matchId: m.matchId, roundIndex: r.roundIndex } };
+  }
+
+  /** A mock round, after a simulated parse with progress when `mockParseMs` is set. */
+  private async mockRound(make: () => RoundData, report: ReportRound): Promise<RoundData> {
+    const ms = this.d.mockParseMs ?? 0;
+    const n = MOCK_PARSE_STEPS.length;
+    for (let i = 0; i < n && ms > 0; i++) {
+      report({ ...MOCK_PARSE_STEPS[i], progress: (i / n) * ROUND_LOAD_SHARE, source: 'mock' });
+      await new Promise((r) => setTimeout(r, ms / n));
+    }
+    const round = make();
+    report({ phase: 'assemble', progress: ROUND_LOAD_SHARE * 0.99, source: 'mock' });
+    return round;
   }
 
   /** Parse (cached) + record the round's stats. */
@@ -404,10 +486,11 @@ export class LibraryService {
     file: string,
     ids: { matchId?: string; roundIndex?: number },
     background = false,
+    onProgress?: (p: RoundCacheProgress) => void,
   ): Promise<RoundData> {
     if (!background) this.interactive++;
     try {
-      const lr = await this.rounds.get(file, { keep: !background });
+      const lr = await this.rounds.get(file, { keep: !background, onProgress });
       const round: RoundData = {
         ...lr.round,
         matchId: ids.matchId ?? lr.round.matchId,

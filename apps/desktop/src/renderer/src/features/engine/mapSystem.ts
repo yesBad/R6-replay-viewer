@@ -2,6 +2,7 @@
  * Map system (unit 24): loads `round.header.worldId`'s MapScene via assets:ensureMapScene and adds it
  * under ctx.world; per frame (after the camera) runs culling / LOD and idle BVH building. Falls back to
  * the ghost map (grid + pawn cloud) when no scene is available, the scene is empty, or loading fails.
+ * Load progress goes to `mapLoadProgress` (data/loading.ts) for the loading screen (unit 32).
  *
  * Also handles: breakables toggle, quality changes, static shadow refresh, context-restore reload.
  * Test hooks: `engine.map` (load stats), `engine.loadStress(opts)`, `engine.ghost()`, `engine.reloadMap()`,
@@ -9,7 +10,7 @@
  */
 import type { MapSceneManifest } from '@r6/shared';
 import * as THREE from 'three';
-import { loadMapScene } from '../../data';
+import { loadMapScene, mapLoadProgress } from '../../data';
 import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext } from './context';
 import { buildGhost } from './ghost';
@@ -133,6 +134,7 @@ export function register(): void {
       maxTextureSize: q.maxTextureSize,
       aoStrength: q.ao,
       msaa: true,
+      onProgress: mapLoadProgress.progress,
     });
     if (ac.signal.aborted) {
       res.dispose();
@@ -145,6 +147,7 @@ export function register(): void {
       return;
     }
     // compile programs off the critical path before the map becomes visible
+    mapLoadProgress.progress({ phase: 'compile', done: 0, total: 1 });
     try {
       const cam = ctx.activeCamera ?? ctx.camera;
       res.root.updateMatrixWorld(true);
@@ -177,6 +180,7 @@ export function register(): void {
     unload(ctx);
     loadedWorld = worldId;
     markReady('map', false);
+    mapLoadProgress.begin(worldId);
     const ac = new AbortController();
     abort = ac;
     const run = (async () => {
@@ -191,11 +195,15 @@ export function register(): void {
         }
       } catch (e) {
         if (!ac.signal.aborted) {
+          mapLoadProgress.fail(e);
           console.warn('[map] load failed; showing the ghost map', e);
           showGhost(ctx);
         }
       }
-      if (!ac.signal.aborted) markReady('map');
+      if (!ac.signal.aborted) {
+        markReady('map');
+        mapLoadProgress.end(!current);
+      }
     })();
     loading = run;
     await run;

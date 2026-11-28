@@ -16,7 +16,7 @@ import type {
 } from './assets';
 import type { CameraMode } from './camera';
 import type { DeepPartial, MatchId, RoundRef, U64 } from './common';
-import type { MatchDetail, MatchSummary } from './library';
+import type { MatchDetail, MatchSummary, RoundLoadProgress } from './library';
 import type { RoundData } from './replay';
 import type { Settings } from './settings';
 import type { SoundCatalogPage, SoundCatalogQuery, SoundMap, SoundTagPatch } from './sound';
@@ -111,6 +111,8 @@ export interface IpcEventMap {
   'library:scanProgress': { done: number; total: number };
   /** A match detail gained data (e.g. stats after its rounds were parsed in the background). */
   'library:matchUpdated': MatchDetail;
+  /** Progress of an interactive `library:getRound` (cache hits, parse worker steps, transfer; unit 32). */
+  'library:roundProgress': RoundLoadProgress;
   'settings:changed': Settings;
   'assets:progress': ExtractionProgress;
   'assets:status': AssetStatus;
