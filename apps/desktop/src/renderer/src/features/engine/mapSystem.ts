@@ -275,6 +275,9 @@ export function register(): void {
         registerTestHook('engine.loadStress', ((o?: Record<string, number>) =>
           import('./testing/stressScene').then(async (m) => {
             const s = m.createStressMapScene(o);
+            // unit 35: `{ breakables: 1, objects?, pieces? }` adds a synthetic breakables table (test only)
+            if (o?.breakables)
+              (await import('../destruction/testing/stressBreakables')).addStressBreakables(s, o);
             override = {
               manifest: s.manifest,
               baseUrl: 'mem://stress/',

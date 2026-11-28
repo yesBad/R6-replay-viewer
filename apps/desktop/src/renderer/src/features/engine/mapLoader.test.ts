@@ -58,7 +58,7 @@ describe('loadMapSceneGroup (mock scene)', () => {
     // no s3tc extension on the stub → the BC1 brick texture is decoded on the CPU; rgba8 uploads raw
     expect(h.stats.textures.failed).toBe(0);
     expect(h.stats.textures['cpu-ts'] + h.stats.textures['cpu-wasm']).toBe(1);
-    expect(h.stats.textures.raw).toBe(4);
+    expect(h.stats.textures.raw).toBe(5);
     // merged + instanced draws are far fewer than placements × submeshes
     expect(h.meshCount).toBeLessThan(mock.manifest.placements.length);
     expect(h.stats.mergedChunks).toBeGreaterThan(0);
@@ -108,7 +108,7 @@ describe('loadMapSceneGroup (mock scene)', () => {
       const m = o as THREE.Mesh;
       if (m.isMesh && (m.material as THREE.Material).transparent) expect(m.castShadow).toBe(false);
     });
-    expect(h.breakables.length).toBe(1);
+    expect(h.breakables.length).toBe(mock.manifest.placements.filter((p) => p.kind === 'breakable').length);
     h.dispose();
   });
 
@@ -133,7 +133,7 @@ describe('loadMapSceneGroup (mock scene)', () => {
     expect(hits.length).toBe(1);
     expect(hits[0].distance).toBeCloseTo(30 - MOCK_FLOOR_Z.R, 3);
     // hidden breakables stop blocking rays
-    const b = h.breakables[0];
+    const b = mock.manifest.breakables?.[0].intact[0] as number; // the 1F soft wall
     const bp = mock.manifest.placements[b];
     const mid: [number, number, number] = [
       (bp.bounds.min[0] + bp.bounds.max[0]) / 2,

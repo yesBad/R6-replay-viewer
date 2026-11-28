@@ -10,9 +10,19 @@
  *
  * Conventions: UVs are used as stored with flipY = false textures (v = 0 = first row of texture data,
  * D3D/glTF — unit 12). Instance matrices are column-major mesh → replay world.
+ *
+ * Breakables (unit 35): every breakable object's visual instances and pre-fractured pieces become
+ * **elements** with their own id (map/batchingBreakables.ts). Merged breakable chunks carry a per-vertex
+ * element id; the chunks a round touches render with destruction variants of their materials
+ * (features/destruction/shader.ts; the others keep the plain material, at no cost), so one object can be
+ * hidden, cut or swapped for its pieces from a state texture; instanced breakables are
+ * hidden per instance by the culler. Pieces go into their own piece chunks, hidden until something
+ * breaks. The handle's `destruction` (also `root.userData.breakables`) is what the destruction system
+ * drives.
  */
 import type { MapMaterial, MapMesh, MapSceneManifest } from '@r6/shared';
 import * as THREE from 'three';
+import { DestructionGpu, ELEM_MODE } from '../destruction/shader';
 import {
   analyzeMesh,
   computeNormals,
@@ -40,6 +50,7 @@ import {
   planBatches,
   splitParts,
 } from './map/batching';
+import { type BreakableIndex, buildBreakableIndex, placementIsProcedural } from './map/batchingBreakables';
 import { type CellRt, type ChunkRt, type InstancedGroupRt, type LodRt, MapCuller } from './map/culling';
 import {
   buildMapMaterial,
@@ -113,6 +124,38 @@ export interface MapSceneStats {
   cells: number;
   loadMs: number;
   phases: Record<string, number>;
+  breakables: {
+    source: BreakableIndex['source'];
+    objects: number;
+    procedural: number;
+    elements: number;
+    pieces: number;
+    /** Intact elements drawn from merged chunks (shader path) / instanced groups (culler path). */
+    mergedElements: number;
+    instancedElements: number;
+    destructionChunks: number;
+    pieceChunks: number;
+    issues: BreakableIndex['issues'];
+  };
+}
+
+/** Runtime view of the map's breakables (driven by features/destruction). */
+export interface MapBreakables {
+  index: BreakableIndex;
+  gpu: DestructionGpu;
+  /** Per element: world AABB centre (3) + half extents (3). */
+  elemBox: Float32Array;
+  /** Per element: 1 = drawn (culler + raycast view of the state). */
+  visible: Uint8Array;
+  /** Elements drawn through the culler (instanced groups): no holes or debris motion there. */
+  instanced: Uint8Array;
+  /**
+   * Merged chunks holding elements (`pieces`: piece chunks, hidden until something breaks). `base` is
+   * the plain map material: intact chunks draw with it until a round touches one of their objects.
+   */
+  chunks: { rt: ChunkRt; elems: number[]; pieces: boolean; base: THREE.Material; procedural: boolean }[];
+  culler: MapCuller;
+  raycaster: MapRaycaster;
 }
 
 /** Loaded scene with its runtime (culling, raycasts, toggles). */
@@ -126,7 +169,14 @@ export interface MapSceneHandle extends MapLoadResult {
   /** Replay-frame bounds of non-backdrop content (lighting / shadow fit). */
   coreBounds: THREE.Box3;
   empty: boolean;
+  /** Breakable objects / elements and their GPU state (unit 35). */
+  destruction: MapBreakables;
 }
+
+/** Extra bounds around piece chunks for debris flight (m): sideways, and down to the floor below. */
+const PIECE_REACH = { side: 5, down: 8 };
+/** Grid cell for piece chunks (m). */
+const PIECE_CELL = 32;
 
 const yieldNow = () => new Promise<void>((r) => setTimeout(r, 0));
 
@@ -256,6 +306,7 @@ export async function loadMapSceneGroup(
   root.userData.mapScene = true;
   /** Set once disposed: texture decodes still in flight dispose their result instead of keeping it. */
   let dead = false;
+  let gpu: DestructionGpu | null = null;
   /** Free everything built so far (unload / abort / failure). */
   const disposeAll = () => {
     dead = true;
@@ -270,6 +321,7 @@ export async function loadMapSceneGroup(
     for (const m of materials.values()) m.dispose();
     for (const t of textures.values()) t.dispose();
     fallback.dispose();
+    gpu?.dispose();
     root.clear();
   };
   let textureBytes = 0;
@@ -395,6 +447,60 @@ export async function loadMapSceneGroup(
       instanceCount += p.count;
       instancedTris += p.count * pm.shape.lod0Tris;
     }
+
+    // ── breakables: objects → elements (unit 35) ──
+    const infoByIndex = new Map(infos.map((p) => [p.index, p]));
+    const bbox = new Float32Array(6);
+    const index = buildBreakableIndex(
+      manifest,
+      (pg, inst) => {
+        const p = infoByIndex.get(pg);
+        if (!p || inst >= p.count) return null;
+        instanceAabb(p, inst, bbox);
+        return {
+          min: [bbox[0] - bbox[3], bbox[1] - bbox[4], bbox[2] - bbox[5]],
+          max: [bbox[0] + bbox[3], bbox[1] + bbox[4], bbox[2] + bbox[5]],
+        };
+      },
+      (id) => {
+        const m = matById.get(id);
+        return !!m && (m.alphaMode === 'blend' || (m.hint ?? '').toLowerCase().includes('glass'));
+      },
+    );
+    const elemCount = index.elemCount;
+    const elemBox = new Float32Array(elemCount * 6);
+    const elemVisible = new Uint8Array(elemCount);
+    const elemInstanced = new Uint8Array(elemCount);
+    for (let e = 0; e < elemCount; e++) {
+      const p = infoByIndex.get(index.elemPlacement[e]);
+      if (p) instanceAabb(p, index.elemInstance[e], elemBox, e * 6);
+      elemVisible[e] = index.elemPiece[e] < 0 ? 1 : 0;
+    }
+    for (let k = infos.length - 1; k >= 0; k--) {
+      const p = infos[k];
+      const elems = index.byPlacement.get(p.index);
+      if (index.fragmentPlacements.has(p.index)) {
+        // pieces: only the ones an object references are ever drawn
+        if (!elems?.some((e) => e >= 0)) {
+          instanceCount -= p.count;
+          instancedTris -= p.count * p.mesh.lod0Tris;
+          infos.splice(k, 1);
+          continue;
+        }
+        p.fragment = true;
+      }
+      if (elems?.some((e) => e >= 0)) {
+        p.elems = elems;
+        p.category = 'breakable';
+        p.procedural = placementIsProcedural(index, p.index);
+      }
+    }
+    gpu = new DestructionGpu(elemCount, index.objects.length);
+    for (let e = 0; e < elemCount; e++)
+      gpu.setElem(e, elemVisible[e] ? ELEM_MODE.rest : ELEM_MODE.hidden, index.elemObject[e]);
+    gpu.flush();
+    const destructionGpu = gpu;
+    const destructionChunks: MapBreakables['chunks'] = [];
     // ── wait for textures, build materials ──
     await texturesP;
     tf = mark('textures', tf);
@@ -583,7 +689,7 @@ export async function loadMapSceneGroup(
               : Number.POSITIVE_INFINITY;
           return { maxDistance, attr, meshes: meshesOut, count: 0, sig: 0 };
         });
-        groups.push({
+        const g: InstancedGroupRt = {
           placement: p.index,
           category: p.category,
           count: n,
@@ -594,7 +700,14 @@ export async function loadMapSceneGroup(
           groupMinZ: gmin[2],
           lods,
           cell,
-        });
+        };
+        const pe = p.elems;
+        if (pe) {
+          g.elems = Int32Array.from(list, (i) => pe[i]);
+          g.elemVisible = elemVisible;
+          for (const e of g.elems) if (e >= 0) elemInstanced[e] = 1;
+        }
+        groups.push(g);
       }
     }
     tf = mark('instanced', tf);
@@ -614,11 +727,14 @@ export async function loadMapSceneGroup(
         geom.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
         geom.setAttribute('normal', new THREE.BufferAttribute(data.normals, 4, true));
         geom.setAttribute('uv', new THREE.BufferAttribute(data.uvs, 2));
+        if (data.elems) geom.setAttribute('r6Elem', new THREE.BufferAttribute(data.elems, 1));
         geom.setIndex(new THREE.BufferAttribute(data.index, 1));
         for (const a of Object.values(geom.attributes) as THREE.BufferAttribute[]) a.onUpload(releaseArray);
         geom.index?.onUpload(releaseArray);
         geom.boundingBox = new THREE.Box3(new THREE.Vector3(...data.min), new THREE.Vector3(...data.max));
         geom.boundingSphere = geom.boundingBox.getBoundingSphere(new THREE.Sphere());
+        // breakable chunks start with the plain map material: the destruction system switches the ones a
+        // round touches to a destruction variant (features/destruction/runtime.ts, `bindRound`)
         const mesh = new THREE.Mesh(geom, materialFor(g.material));
         const info = infoFor(g.material);
         mesh.castShadow = info.castShadow;
@@ -646,16 +762,101 @@ export async function loadMapSceneGroup(
         }
         if (cell >= 0) growCell(cell, data.min, data.max);
         const s = geom.boundingSphere;
-        chunks.push({
+        const rt: ChunkRt = {
           mesh,
           category: g.category,
           cell,
           sphere: [s.center.x, s.center.y, s.center.z, s.radius],
           minZ: data.min[2],
-        });
+        };
+        chunks.push(rt);
+        if (data.elemIds)
+          destructionChunks.push({
+            rt,
+            elems: data.elemIds,
+            pieces: false,
+            base: mesh.material as THREE.Material,
+            procedural: !!g.procedural,
+          });
         mergedTris += data.tris;
       }
       progress('merge', ++done, chunking.groups.size);
+    }
+
+    // ── piece chunks: pre-fractured pieces per (material, grid cell), hidden until broken ──
+    const pieceGroups = new Map<string, { material: number; items: MergeItem[] }>();
+    for (const p of plan.pieces) {
+      const pe = p.elems;
+      if (!pe) continue;
+      for (let i = 0; i < p.count; i++) {
+        const e = pe[i];
+        if (e < 0) continue;
+        const cellKey = `${Math.floor(elemBox[e * 6] / PIECE_CELL)},${Math.floor(elemBox[e * 6 + 1] / PIECE_CELL)}`;
+        for (const sub of p.mesh.lods[0].submeshes) {
+          const material = p.materials[sub.slot] ?? -1;
+          const key = `${material}|${cellKey}`;
+          let pg = pieceGroups.get(key);
+          if (!pg) {
+            pg = { material, items: [] };
+            pieceGroups.set(key, pg);
+          }
+          pg.items.push({ p, inst: i, sub, material });
+        }
+      }
+    }
+    let pieceChunks = 0;
+    for (const [key, pg] of pieceGroups) {
+      for (const [part, items] of splitParts(pg.items).entries()) {
+        await step();
+        const meta = { material: pg.material, category: 'breakable' as const, cell: -1 };
+        const data = mergeItems(`piece:${key}#${part}`, meta, items, decode);
+        if (!data.elems || !data.elemIds) continue;
+        const geom = new THREE.BufferGeometry();
+        geom.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
+        geom.setAttribute('normal', new THREE.BufferAttribute(data.normals, 4, true));
+        geom.setAttribute('uv', new THREE.BufferAttribute(data.uvs, 2));
+        geom.setAttribute('r6Elem', new THREE.BufferAttribute(data.elems, 1));
+        geom.setIndex(new THREE.BufferAttribute(data.index, 1));
+        for (const a of Object.values(geom.attributes) as THREE.BufferAttribute[]) a.onUpload(releaseArray);
+        geom.index?.onUpload(releaseArray);
+        // debris flies sideways and falls to the floor: bounds cover the whole flight
+        const min = new THREE.Vector3(
+          data.min[0] - PIECE_REACH.side,
+          data.min[1] - PIECE_REACH.side,
+          data.min[2] - PIECE_REACH.down,
+        );
+        const max = new THREE.Vector3(
+          data.max[0] + PIECE_REACH.side,
+          data.max[1] + PIECE_REACH.side,
+          data.max[2] + 2,
+        );
+        geom.boundingBox = new THREE.Box3(min, max);
+        geom.boundingSphere = geom.boundingBox.getBoundingSphere(new THREE.Sphere());
+        const pieceBase = materialFor(pg.material);
+        const mesh = new THREE.Mesh(geom, destructionGpu.variant(pieceBase, 'solid'));
+        mesh.customDepthMaterial = destructionGpu.depthMaterial('solid');
+        // moving debris would leave stale marks in the static shadow map
+        mesh.castShadow = false;
+        mesh.receiveShadow = true;
+        mesh.renderOrder = infoFor(pg.material).renderOrder;
+        mesh.matrixAutoUpdate = false;
+        mesh.raycast = () => {};
+        mesh.name = `pieces:${data.key}`;
+        mesh.userData = { category: 'breakable', pieces: true, placements: data.placements };
+        root.add(mesh);
+        const s = geom.boundingSphere;
+        const rt: ChunkRt = {
+          mesh,
+          category: 'breakable',
+          cell: -1,
+          sphere: [s.center.x, s.center.y, s.center.z, s.radius],
+          minZ: min.z,
+          stateHidden: true,
+        };
+        chunks.push(rt);
+        destructionChunks.push({ rt, elems: data.elemIds, pieces: true, base: pieceBase, procedural: false });
+        pieceChunks++;
+      }
     }
     decodedCache.clear();
     tf = mark('merge', tf);
@@ -680,9 +881,13 @@ export async function loadMapSceneGroup(
     const rayItems: RayItem[] = [];
     const rayBoxes: number[] = [];
     for (const p of infos) {
+      if (p.fragment) continue; // debris never blocks rays
       for (let i = 0; i < p.count; i++) {
         instanceAabb(p, i, box);
-        rayItems.push({ mesh: p.mesh.id, placement: p.index, matrices: p.matrices, offset: i * 16 });
+        const item: RayItem = { mesh: p.mesh.id, placement: p.index, matrices: p.matrices, offset: i * 16 };
+        const e = p.elems?.[i] ?? -1;
+        if (e >= 0) item.elem = e;
+        rayItems.push(item);
         rayBoxes.push(
           box[0] - box[3],
           box[1] - box[4],
@@ -717,6 +922,11 @@ export async function loadMapSceneGroup(
     });
     const breakables = infos.filter((p) => p.category === 'breakable').map((p) => p.index);
     if (opts.showBreakables === false) for (const b of breakables) raycaster.disabled.add(b);
+    raycaster.elementFilter = {
+      hidden: (e) => elemVisible[e] === 0,
+      porous: () => false,
+      open: () => false,
+    };
     tf = mark('raycast', tf);
 
     // root.raycast: accelerated, and stops three's recursion into the (many) children
@@ -753,6 +963,19 @@ export async function loadMapSceneGroup(
     }
 
     const culler = new MapCuller(cells, groups, chunks);
+    let mergedElements = 0;
+    for (let e = 0; e < elemCount; e++) if (index.elemPiece[e] < 0 && !elemInstanced[e]) mergedElements++;
+    const destruction: MapBreakables = {
+      index,
+      gpu: destructionGpu,
+      elemBox,
+      visible: elemVisible,
+      instanced: elemInstanced,
+      chunks: destructionChunks,
+      culler,
+      raycaster,
+    };
+    root.userData.breakables = destruction;
     let uniqueTris = 0;
     for (const pm of prepared.values()) uniqueTris += pm.shape.lod0Tris;
     const stats: MapSceneStats = {
@@ -775,6 +998,18 @@ export async function loadMapSceneGroup(
       cells: cells.length,
       loadMs: Math.round(performance.now() - t0),
       phases,
+      breakables: {
+        source: index.source,
+        objects: index.objects.length,
+        procedural: index.objects.filter((o) => o.procedural).length,
+        elements: elemCount,
+        pieces: index.objects.reduce((n, o) => n + o.pieces.filter((e) => e >= 0).length, 0),
+        mergedElements,
+        instancedElements: elemInstanced.reduce((n, v) => n + v, 0),
+        destructionChunks: destructionChunks.filter((c) => !c.pieces).length,
+        pieceChunks,
+        issues: index.issues,
+      },
     };
     root.userData.stats = stats;
 
@@ -789,6 +1024,7 @@ export async function loadMapSceneGroup(
       breakables,
       coreBounds,
       empty: instanceCount === 0,
+      destruction,
       dispose() {
         disposeAll();
         raycaster.dispose();

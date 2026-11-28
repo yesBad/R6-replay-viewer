@@ -6,7 +6,10 @@
  *    distance against each LOD's `maxDistance` (scaled by quality and FOV); visible matrices are packed
  *    into one instance buffer per LOD (shared by that LOD's submesh draws) and uploaded only on change.
  * 3. Merged chunks: cell visibility + distance + clip; three's own frustum test does the rest.
- * Nothing runs while the camera, settings and clip height are unchanged.
+ * Destruction (unit 35): breakable instances whose element is hidden (`elemVisible[e] = 0`) are skipped,
+ * and chunks flagged `stateHidden` (every element in them hidden) are not drawn, even in the `all` pass.
+ * Nothing runs while the camera, settings, clip height and destruction state are unchanged (the
+ * destruction system calls `invalidate()` when it changes visibility).
  */
 import * as THREE from 'three';
 import type { Category } from './batching';
@@ -42,6 +45,10 @@ export interface InstancedGroupRt {
   groupMinZ: number;
   lods: LodRt[];
   cell: number;
+  /** Breakable element id per (group-local) instance, -1 = ordinary geometry. */
+  elems?: Int32Array;
+  /** Shared element visibility (1 = drawn), indexed by element id. */
+  elemVisible?: Uint8Array;
 }
 
 export interface ChunkRt {
@@ -50,6 +57,8 @@ export interface ChunkRt {
   cell: number;
   sphere: [number, number, number, number];
   minZ: number;
+  /** Destruction: nothing in this chunk is visible right now (set by the destruction system). */
+  stateHidden?: boolean;
 }
 
 export interface CullView {
@@ -204,7 +213,13 @@ export class MapCuller {
         const sp = g.spheres;
         const src = g.matrices;
         const nl = g.lods.length;
+        const ge = g.elems;
+        const gv = g.elemVisible;
         for (let i = 0; i < g.count; i++) {
+          if (ge && gv) {
+            const e = ge[i];
+            if (e >= 0 && gv[e] === 0) continue;
+          }
           const x = sp[i * 4];
           const y = sp[i * 4 + 1];
           const z = sp[i * 4 + 2];
@@ -250,7 +265,7 @@ export class MapCuller {
     }
 
     for (const c of this.chunks) {
-      const hidden = c.category === 'breakable' && !view.showBreakables;
+      const hidden = (c.category === 'breakable' && !view.showBreakables) || !!c.stateHidden;
       let vis = !hidden;
       if (vis && !all) {
         const cellOk = c.cell < 0 || this.cells[c.cell]?.visible !== false;

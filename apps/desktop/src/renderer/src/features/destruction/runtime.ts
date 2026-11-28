@@ -1,0 +1,541 @@
+/**
+ * Destruction runtime (unit 35): binds one loaded map's breakables (`MapBreakables`, mapLoader.ts) and one
+ * round's events to the fold (fold.ts), and writes the folded state where the renderer reads it:
+ *  - element modes / debris flights → state texture (shader.ts), and `visible[]` for the culler (instanced
+ *    breakables) and the raycaster (broken objects are gone);
+ *  - holes → the hole atlas (holes.ts); hit points inside a hole let rays through;
+ *  - piece chunks / destruction chunks with nothing visible → `stateHidden` (not drawn at all).
+ *
+ * Subjects: map breakables first (BreakableIndex objects), then replay-entity barricades that are not part
+ * of the map (rendered by barricades.ts). A misc `barricade` whose position lies inside a map breakable of
+ * kind `barricade` is that object (its entity id aliases it); its `data.despawn` (unit 04: the time it was
+ * broken) becomes a break when no decoded destruction event already breaks it then.
+ */
+import type { DestructionEvent, MeleeEvent, MiscObject, RoundData, Vec3 } from '@r6/shared';
+import type * as THREE from 'three';
+import type { BreakableObjectInfo } from '../engine/map/batchingBreakables';
+import type { MapBreakables } from '../engine/mapLoader';
+import { landingXY, type PieceMotion, pieceMotion, pieceSeed } from './debris';
+import {
+  DestructionFold,
+  type FoldSubject,
+  type HoleRec,
+  intactVisible,
+  pieceBreakTime,
+  type ResolvedEvent,
+  type SubjectState,
+} from './fold';
+import { discCovers, HoleAtlas, type SurfaceFrame, surfaceFrame, type Tile } from './holes';
+import { ELEM_MODE, type VariantMode } from './shader';
+
+/** A replay-entity barricade (not part of the map scene). */
+export interface BarricadeSubject {
+  subject: number;
+  entityId: string;
+  assetUid?: string;
+  pos: Vec3;
+  /** Spawn time (misc `t`). */
+  spawn: number;
+  /** Raw misc data (despawn, optional orientation from the decoder). */
+  data?: Record<string, number | string>;
+}
+
+/** Coverage at which a cut surface counts as gone. */
+export const COVERED = 0.985;
+
+export interface SubjectSummary {
+  subject: number;
+  object?: number;
+  id?: number;
+  uid?: string;
+  entityId?: string;
+  kind: string;
+  procedural: boolean;
+  state: 'intact' | 'holes' | 'partial' | 'broken' | 'removed' | 'unspawned';
+  holes: number;
+  coverage?: number;
+  tBreak?: number;
+  piecesShown?: number;
+  piecesFlying?: number;
+  center: Vec3;
+}
+
+function boxCenter(b: { min: Vec3 | number[]; max: Vec3 | number[] }): Vec3 {
+  return [(b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2, (b.min[2] + b.max[2]) / 2];
+}
+
+function inBox(b: { min: number[]; max: number[] }, p: Vec3, pad: number): boolean {
+  for (let a = 0; a < 3; a++) if (p[a] < b.min[a] - pad || p[a] > b.max[a] + pad) return false;
+  return true;
+}
+
+function volume(b: { min: number[]; max: number[] }): number {
+  return Math.max(1e-6, (b.max[0] - b.min[0]) * (b.max[1] - b.min[1]) * (b.max[2] - b.min[2]));
+}
+
+export class DestructionRuntime {
+  readonly atlas = new HoleAtlas();
+  fold: DestructionFold;
+  barricades: BarricadeSubject[] = [];
+  /** Entity id → subject. */
+  private entitySubject = new Map<string, number>();
+  private frames = new Map<number, SurfaceFrame>();
+  private tiles = new Map<number, { holes: HoleRec[]; count: number }>();
+  private covered = new Set<number>();
+  private floors = new Map<number, number>();
+  private motions = new Map<number, { key: string; motion: PieceMotion }>();
+  /** Element → destruction chunk indices. */
+  private elemChunks: Int32Array[];
+  private meleeTimes: Float64Array = new Float64Array(0);
+  private meleeHits = 0;
+  stats = { events: 0, unresolved: 0, byPosition: 0, synthetic: 0, melee: 0 };
+  /** Breakable chunks per material mode for the bound round. */
+  chunkModes = { plain: 0, solid: 0, holes: 0 };
+  /** Set when something visible changed since the last `takeVisibilityChange()`. */
+  private visChanged = false;
+  private atlasBound = false;
+
+  constructor(readonly map: MapBreakables) {
+    this.fold = new DestructionFold([], []);
+    const per: number[][] = Array.from({ length: map.index.elemCount }, () => []);
+    map.chunks.forEach((c, ci) => {
+      for (const e of c.elems) per[e]?.push(ci);
+    });
+    this.elemChunks = per.map((a) => Int32Array.from(a));
+    map.raycaster.elementFilter = {
+      hidden: (e) => map.visible[e] === 0,
+      porous: (e) => this.tiles.has(map.index.elemObject[e]) && !map.instanced[e],
+      open: (e, p) => {
+        const o = map.index.elemObject[e];
+        const t = this.atlas.tile(o);
+        return !!t && this.atlas.open(t, p);
+      },
+    };
+  }
+
+  get objects(): BreakableObjectInfo[] {
+    return this.map.index.objects;
+  }
+
+  frameOf(o: number): SurfaceFrame {
+    let f = this.frames.get(o);
+    if (!f) {
+      const obj = this.objects[o];
+      f = surfaceFrame(obj.bounds, obj.surface);
+      this.frames.set(o, f);
+    }
+    return f;
+  }
+
+  /**
+   * (Re)build the timeline for a round. State restarts from scratch (next `update` folds to `now`).
+   * `extra`: synthetic events for stress tests only (test hook `destruction.stress`), never replay data.
+   */
+  bindRound(round: RoundData | null, extra: DestructionEvent[] = []): void {
+    const objs = this.objects;
+    const n = objs.length;
+    const subjects: FoldSubject[] = objs.map((o) => ({
+      procedural: o.procedural,
+      pieces: o.pieces.length,
+      covers: o.procedural ? (pos, r) => discCovers(this.frameOf(o.index), pos, r) : undefined,
+    }));
+    this.barricades = [];
+    this.entitySubject.clear();
+    const misc: MiscObject[] = round?.misc ?? [];
+    for (const m of misc) {
+      if (m.kind !== 'barricade' || !m.entityId || !m.pos) continue;
+      const id = String(m.entityId);
+      if (this.entitySubject.has(id)) continue;
+      const host = this.mapBarricadeAt(m.pos);
+      if (host >= 0) {
+        this.entitySubject.set(id, host);
+        continue;
+      }
+      const subject = n + this.barricades.length;
+      subjects.push({ procedural: false, pieces: 0 });
+      this.barricades.push({
+        subject,
+        entityId: id,
+        assetUid: m.assetUid !== undefined ? String(m.assetUid) : undefined,
+        pos: m.pos,
+        spawn: m.t,
+        data: m.data,
+      });
+      this.entitySubject.set(id, subject);
+    }
+    const events: ResolvedEvent[] = [];
+    const melee: number[] = [];
+    this.stats = { events: 0, unresolved: 0, byPosition: 0, synthetic: 0, melee: 0 };
+    this.meleeHits = 0;
+    for (const ev of [...(round?.events ?? []), ...extra]) {
+      if (ev.kind === 'melee') {
+        const me = ev as MeleeEvent;
+        melee.push(me.t);
+        if (me.hit) this.meleeHits++;
+        continue;
+      }
+      if (ev.kind !== 'destruction') continue;
+      const d = ev as DestructionEvent;
+      this.stats.events++;
+      const s = this.resolve(d);
+      if (s < 0) {
+        this.stats.unresolved++;
+        continue;
+      }
+      events.push({
+        t: d.t,
+        subject: s,
+        action: d.action,
+        pos: d.pos,
+        dir: d.dir,
+        radius: d.radius,
+        pieces: d.pieces,
+        cause: d.cause,
+        player: d.player,
+      });
+    }
+    // barricade despawn = broken (unit 04), unless a decoded event already breaks it around then
+    for (const m of misc) {
+      if (m.kind !== 'barricade' || !m.entityId) continue;
+      const t = Number(m.data?.despawn);
+      if (!Number.isFinite(t)) continue;
+      const s = this.entitySubject.get(String(m.entityId));
+      if (s === undefined) continue;
+      if (events.some((e) => e.subject === s && e.action === 'break' && Math.abs(e.t - t) <= 1)) continue;
+      events.push({ t, subject: s, action: 'break', cause: 'unknown', synthetic: true });
+      this.stats.synthetic++;
+    }
+    melee.sort((a, b) => a - b);
+    this.meleeTimes = Float64Array.from(melee);
+    this.stats.melee = melee.length;
+    this.fold = new DestructionFold(subjects, events);
+    const active = new Uint8Array(n); // 1 = changes this round, 2 = gets holes
+    for (const e of events) {
+      if (e.subject >= n) continue;
+      if (e.action === 'hole' && this.objects[e.subject].procedural) active[e.subject] = 2;
+      else active[e.subject] = Math.max(active[e.subject], 1);
+    }
+    this.assignChunkMaterials(active);
+    // every hole-bearing surface of the round gets its atlas tile now (seek-path independent sizes)
+    const holed: { obj: number; frame: SurfaceFrame }[] = [];
+    for (let o = 0; o < n; o++) if (active[o] === 2) holed.push({ obj: o, frame: this.frameOf(o) });
+    this.atlas.plan(holed);
+    // reset the renderer to the intact state (clears hole tiles, gates piece chunks off); the next update
+    // folds to the playhead
+    this.motions.clear();
+    for (let o = 0; o < n; o++) this.applyObject(o, null);
+    this.tiles.clear();
+    this.covered.clear();
+    this.gateChunks(new Set(Array.from({ length: this.map.index.elemCount }, (_, e) => e)));
+    this.map.gpu.flush();
+    this.visChanged = true;
+  }
+
+  /**
+   * Only chunks holding objects this round changes pay for the destruction shader: `holes` where a
+   * procedural object gets holes, `solid` where objects only break or get repaired, the plain map material
+   * elsewhere (those objects stay intact the whole round). Fixed per round, so playback never swaps
+   * programs. Piece chunks always use `solid` (they are only drawn once something breaks).
+   */
+  private assignChunkMaterials(active: Uint8Array): void {
+    const { gpu, index } = this.map;
+    let solid = 0;
+    let holes = 0;
+    for (const c of this.map.chunks) {
+      if (c.pieces) continue;
+      let mode = 0;
+      for (const e of c.elems) {
+        mode = Math.max(mode, active[index.elemObject[e]] ?? 0);
+        if (mode === 2) break;
+      }
+      const mesh = c.rt.mesh;
+      if (mode === 0) {
+        mesh.material = c.base;
+        mesh.customDepthMaterial = undefined;
+      } else {
+        const m: VariantMode = mode === 2 ? 'holes' : 'solid';
+        mesh.material = gpu.variant(c.base, m, c.procedural);
+        mesh.customDepthMaterial = gpu.depthMaterial(m);
+        if (m === 'holes') holes++;
+        else solid++;
+      }
+    }
+    this.chunkModes = {
+      solid,
+      holes,
+      plain: this.map.chunks.filter((c) => !c.pieces).length - solid - holes,
+    };
+    this.visChanged = true; // shadow casters changed material
+  }
+
+  /** Map breakable of kind `barricade` containing a position (smallest wins), or -1. */
+  private mapBarricadeAt(pos: Vec3): number {
+    let best = -1;
+    let bestV = Number.POSITIVE_INFINITY;
+    for (const o of this.objects) {
+      if (o.kind !== 'barricade' || !inBox(o.bounds, pos, 0.3)) continue;
+      const v = volume(o.bounds);
+      if (v < bestV) {
+        bestV = v;
+        best = o.index;
+      }
+    }
+    return best;
+  }
+
+  /** Subject of an event: map uid, else replay entity, else the breakable containing its position. */
+  private resolve(d: DestructionEvent): number {
+    if (d.target !== undefined) {
+      const o = this.map.index.byUid.get(String(d.target));
+      if (o !== undefined) return o;
+      const s = this.entitySubject.get(String(d.target));
+      if (s !== undefined) return s;
+    }
+    if (d.entityId !== undefined) {
+      const s = this.entitySubject.get(String(d.entityId));
+      if (s !== undefined) return s;
+      const o = this.map.index.byUid.get(String(d.entityId));
+      if (o !== undefined) return o;
+    }
+    if (d.pos && d.target === undefined && d.entityId === undefined) {
+      let best = -1;
+      let bestV = Number.POSITIVE_INFINITY;
+      for (const o of this.objects) {
+        if (!inBox(o.bounds, d.pos, 0.05)) continue;
+        if (d.action === 'hole' && !o.procedural) continue;
+        const v = volume(o.bounds);
+        if (v < bestV) {
+          bestV = v;
+          best = o.index;
+        }
+      }
+      if (best >= 0) this.stats.byPosition++;
+      return best;
+    }
+    return -1;
+  }
+
+  /** Fold to `now` and push every change to the GPU / culler / raycaster. Returns changed subjects. */
+  update(now: number, renderer?: THREE.WebGLRenderer): number {
+    const changed = this.fold.seek(now);
+    if (!changed.size) return 0;
+    const n = this.objects.length;
+    const touched = new Set<number>();
+    for (const s of changed) {
+      if (s < n) {
+        this.applyObject(s, this.fold.states[s]);
+        for (const e of this.objects[s].intact) touched.add(e);
+        for (const e of this.objects[s].pieces) if (e >= 0) touched.add(e);
+      } else this.visChanged = true; // barricade layer reads the fold directly
+    }
+    this.gateChunks(touched);
+    this.map.gpu.flush();
+    if (this.atlas.data) {
+      if (!this.atlasBound) {
+        this.map.gpu.bindAtlas(this.atlas.data, this.atlas.size);
+        this.atlasBound = true;
+        this.atlas.takeDirty();
+      } else this.map.gpu.updateAtlas(this.atlas.takeDirty(), renderer);
+    }
+    if (this.visChanged) this.map.culler.invalidate();
+    return changed.size;
+  }
+
+  takeVisibilityChange(): boolean {
+    const v = this.visChanged;
+    this.visChanged = false;
+    return v;
+  }
+
+  /** Write one map object's state (null = intact). */
+  private applyObject(o: number, st: SubjectState | null): void {
+    const obj = this.objects[o];
+    const gpu = this.map.gpu;
+    const vis = this.map.visible;
+    // holes first: full coverage hides the surface
+    let tile: Tile | null = null;
+    if (st && obj.procedural && st.holes.length) tile = this.syncHoles(o, st);
+    else if (this.tiles.has(o)) {
+      const t = this.atlas.tile(o);
+      if (t) this.atlas.clear(t);
+      this.tiles.delete(o);
+      this.covered.delete(o);
+    }
+    gpu.setObjTile(o, tile);
+    const intact = !st || (intactVisible(st) && !this.covered.has(o));
+    for (const e of obj.intact) {
+      const v = intact ? 1 : 0;
+      if (vis[e] !== v) this.visChanged = true;
+      vis[e] = v;
+      gpu.setElem(e, intact ? ELEM_MODE.rest : ELEM_MODE.hidden, o);
+    }
+    obj.pieces.forEach((e, i) => {
+      if (e < 0) return;
+      const bt = st ? pieceBreakTime(st, i) : null;
+      const shown = bt !== null;
+      if (vis[e] !== (shown ? 1 : 0)) this.visChanged = true;
+      vis[e] = shown ? 1 : 0;
+      if (bt === null) gpu.setElem(e, ELEM_MODE.hidden, o);
+      else if (Number.isNaN(bt)) gpu.setElem(e, ELEM_MODE.rest, o);
+      else {
+        const motion = this.motionOf(o, e, i, bt, st as SubjectState);
+        const b = this.map.elemBox;
+        gpu.setElem(e, ELEM_MODE.flying, o, {
+          tBreak: bt,
+          pivot: [b[e * 6], b[e * 6 + 1], b[e * 6 + 2]],
+          motion,
+        });
+      }
+    });
+  }
+
+  private syncHoles(o: number, st: SubjectState): Tile | null {
+    const tile = this.atlas.ensure(o, this.frameOf(o));
+    if (!tile) return null;
+    const rec = this.tiles.get(o);
+    let from = 0;
+    if (!rec || rec.holes !== st.holes || rec.count > st.holes.length) {
+      this.atlas.clear(tile);
+      this.visChanged = true;
+    } else from = rec.count;
+    for (let k = from; k < st.holes.length; k++) this.atlas.stamp(tile, st.holes[k].pos, st.holes[k].radius);
+    if (st.holes.length > from) this.visChanged = true;
+    this.tiles.set(o, { holes: st.holes, count: st.holes.length });
+    if (this.atlas.coverage(tile) >= COVERED) this.covered.add(o);
+    else this.covered.delete(o);
+    return tile;
+  }
+
+  /** Floor height under a point (static map only), else `fallback`. */
+  private floorUnder(x: number, y: number, top: number, fallback: number): number {
+    const h = this.map.raycaster.raycast([x, y, top], [0, 0, -1], 40, { skipElements: true });
+    return h ? h.point[2] : fallback;
+  }
+
+  private motionOf(o: number, e: number, piece: number, tBreak: number, st: SubjectState): PieceMotion {
+    const key = `${tBreak}|${st.cause ?? ''}|${st.pos?.join(',') ?? ''}|${st.dir?.join(',') ?? ''}`;
+    const have = this.motions.get(e);
+    if (have && have.key === key) return have.motion;
+    const obj = this.objects[o];
+    const b = this.map.elemBox;
+    const pivot: Vec3 = [b[e * 6], b[e * 6 + 1], b[e * 6 + 2]];
+    const half: Vec3 = [b[e * 6 + 3], b[e * 6 + 4], b[e * 6 + 5]];
+    let floor = this.floors.get(o);
+    if (floor === undefined) {
+      const c = boxCenter(obj.bounds);
+      floor = this.floorUnder(c[0], c[1], obj.bounds.min[2] + 0.3, obj.bounds.min[2]);
+      this.floors.set(o, floor);
+    }
+    const f = this.frameOf(o);
+    const input = {
+      pivot,
+      half,
+      floorZ: floor,
+      kind: obj.kind,
+      cause: st.cause,
+      dir: st.dir,
+      pos: st.pos,
+      radius: st.radius,
+      normal: f.n,
+      seed: pieceSeed(o, piece),
+    };
+    let motion = pieceMotion(input);
+    // refine with the floor where the piece actually lands (it may fly off a ledge or out of a window)
+    const [lx, ly] = landingXY(pivot, motion);
+    const landFloor = this.floorUnder(lx, ly, Math.max(pivot[2], floor + 0.3), floor);
+    if (Math.abs(landFloor - floor) > 0.05) motion = pieceMotion({ ...input, floorZ: landFloor });
+    this.motions.set(e, { key, motion });
+    return motion;
+  }
+
+  /** Destruction chunks whose elements are all hidden are not drawn. */
+  private gateChunks(touched: Set<number>): void {
+    const chunks = new Set<number>();
+    for (const e of touched) for (const c of this.elemChunks[e] ?? []) chunks.add(c);
+    const vis = this.map.visible;
+    for (const ci of chunks) {
+      const c = this.map.chunks[ci];
+      const hidden = !c.elems.some((e) => vis[e] === 1);
+      if (c.rt.stateHidden !== hidden) {
+        c.rt.stateHidden = hidden;
+        this.visChanged = true;
+      }
+    }
+  }
+
+  /** Melee swings so far (and how many connected, over the whole round). */
+  meleeAt(now: number): { upToNow: number; total: number; hits: number } {
+    let lo = 0;
+    let hi = this.meleeTimes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.meleeTimes[mid] <= now) lo = mid + 1;
+      else hi = mid;
+    }
+    return { upToNow: lo, total: this.meleeTimes.length, hits: this.meleeHits };
+  }
+
+  /** State of one subject at the folded time. */
+  subjectSummary(s: number, now: number): SubjectSummary {
+    const st = this.fold.states[s];
+    const n = this.objects.length;
+    if (s >= n) {
+      const b = this.barricades[s - n];
+      const state = now < b.spawn ? 'unspawned' : st.broken ? 'broken' : 'intact';
+      return {
+        subject: s,
+        entityId: b.entityId,
+        kind: 'barricade',
+        procedural: false,
+        state,
+        holes: 0,
+        tBreak: Number.isFinite(st.tBreak) ? st.tBreak : undefined,
+        center: b.pos,
+      };
+    }
+    const o = this.objects[s];
+    const tile = this.atlas.tile(s);
+    let shown = 0;
+    let flying = 0;
+    o.pieces.forEach((e, i) => {
+      if (e < 0) return;
+      const bt = pieceBreakTime(st, i);
+      if (bt === null) return;
+      shown++;
+      if (!Number.isNaN(bt)) flying++;
+    });
+    const covered = this.covered.has(s);
+    const state = st.broken
+      ? 'broken'
+      : st.removed || covered
+        ? 'removed'
+        : st.pieceT
+          ? 'partial'
+          : st.holes.length
+            ? 'holes'
+            : 'intact';
+    return {
+      subject: s,
+      object: s,
+      id: o.id,
+      uid: o.uid || undefined,
+      kind: o.kind,
+      procedural: o.procedural,
+      state,
+      holes: st.holes.length,
+      coverage: tile && this.tiles.has(s) ? Math.round(this.atlas.coverage(tile) * 1000) / 1000 : undefined,
+      tBreak: Number.isFinite(st.tBreak) ? st.tBreak : undefined,
+      piecesShown: o.pieces.length ? shown : undefined,
+      piecesFlying: o.pieces.length ? flying : undefined,
+      center: boxCenter(o.bounds),
+    };
+  }
+
+  dispose(): void {
+    this.map.raycaster.elementFilter = {
+      hidden: (e) => this.map.visible[e] === 0,
+      porous: () => false,
+      open: () => false,
+    };
+  }
+}

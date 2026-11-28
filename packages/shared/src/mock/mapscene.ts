@@ -1,7 +1,11 @@
 /**
  * Procedural mock MapScene ("Mock House") in the frozen r6-mapscene format, matching the mock round
  * (layout.ts): basement, 1F, 2F, roof slabs, outer/inner walls with door gaps, a stair ramp to 2F,
- * instanced crates, a breakable wall, an alpha-masked fence, a glass pane and ground tiles.
+ * instanced crates, an alpha-masked fence, a glass pane and ground tiles.
+ *
+ * Breakables (unit 35, `manifest.breakables`, MOCK_BREAKABLES in layout.ts): a 1F soft wall, a 2F soft floor
+ * panel (four boxes) with a hatch, a map barricade in the 1F west door y ∈ [7, 9] with 6 pre-fractured
+ * planks, and a 2F cabinet with 12 pre-fractured pieces (one fragment placement group, 12 instances).
  *
  * Exercises: per-mesh f32x3 positions, snorm8x4 normals, f16x2 uvs, u16 indices, multi-instance
  * placements, LODs, cells, rgba8 (with mips + alpha) and BC1 textures, opaque / mask / blend materials.
@@ -9,6 +13,7 @@
  * `createMockMapScene()` returns the manifest plus its files keyed by manifest-relative uri, ready to be
  * written to `<cacheDir>/mapscene/<worldId>/` or served from memory.
  */
+import type { MapBreakable } from '../contracts/destruction';
 import type {
   Box3,
   BufferView,
@@ -20,6 +25,7 @@ import type {
 } from '../contracts/mapscene';
 import { toHalf } from '../util';
 import {
+  MOCK_BREAKABLES,
   MOCK_BUILDING,
   MOCK_FLOOR_Z,
   MOCK_FLOORS,
@@ -46,6 +52,9 @@ export const MOCK_MATERIALS = {
   glass: 5,
   ground: 6,
   siteMarker: 7,
+  drywall: 8,
+  plank: 9,
+  cabinet: 10,
 } as const;
 
 class Bytes {
@@ -306,6 +315,7 @@ export function createMockMapScene(): MockMapScene {
     const center: Size = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
     const mesh = addMesh(size, tile);
     place(mesh, material, [matrixTRS(center)], kind, extra);
+    return placements.length - 1;
   };
 
   const { minX, maxX, minY, maxY } = MOCK_BUILDING;
@@ -328,10 +338,34 @@ export function createMockMapScene(): MockMapScene {
   slab(MOCK_FLOOR_Z['1F'], M.woodFloor, [[minX, maxX, minY, maxY]]);
   const S = MOCK_STAIRS;
   slab(MOCK_FLOOR_Z['2F'], M.woodFloor, [
-    [minX, S.x0, minY, maxY],
+    // around the soft floor panel x ∈ [−13, −8], y ∈ [−9, −4]
+    [minX, -13, minY, maxY],
+    [-8, S.x0, minY, maxY],
+    [-13, -8, minY, -9],
+    [-13, -8, -4, maxY],
     [S.x0, maxX, S.y1, maxY],
     [S.x1, maxX, minY, S.y1],
   ]);
+  const z2 = MOCK_FLOOR_Z['2F'];
+  const B = MOCK_BREAKABLES;
+  // soft floor panel: four boxes around the hatch opening x ∈ [−11, −10], y ∈ [−7, −6]
+  const floorParts = (
+    [
+      [-13, -11, -9, -4],
+      [-10, -8, -9, -4],
+      [-11, -10, -9, -7],
+      [-11, -10, -6, -4],
+    ] as const
+  ).map(([x0, x1, y0, y1]) =>
+    box([x0, y0, z2 - SLAB], [x1, y1, z2], M.woodFloor, 'breakable', 2, {
+      breakableGroup: 2,
+      entityUids: [B.floor.uid],
+    }),
+  );
+  const hatchPg = box([-11, -7, z2 - 0.1], [-10, -6, z2], M.plank, 'breakable', 1, {
+    breakableGroup: 3,
+    entityUids: [B.hatch.uid],
+  });
   slab(MOCK_FLOOR_Z.R, M.concrete, [[minX, maxX, minY, maxY]]);
 
   // outer walls per storey; west wall has door gaps on 1F where the attackers enter
@@ -366,14 +400,68 @@ export function createMockMapScene(): MockMapScene {
   const [f1z0, f1z1] = storeys[1];
   box([-WALL / 2, minY + WALL, f1z0], [WALL / 2, -8, f1z1], M.concrete, 'static', 2);
   box([-WALL / 2, -4, f1z0], [WALL / 2, 0, f1z1], M.concrete, 'static', 2);
-  box([-WALL / 2, 4, f1z0], [WALL / 2, maxY - WALL, f1z1], M.wallBrick, 'breakable', 2, {
+  const softWallPg = box([-WALL / 2, 4, f1z0], [WALL / 2, maxY - WALL, f1z1], M.drywall, 'breakable', 2, {
     breakableGroup: 1,
+    entityUids: [B.softWall.uid],
   });
+
+  // map barricade in the 1F west door y ∈ [7, 9] (z 0 … 2.2): intact boards + 6 pre-fractured planks
+  const bx = B.barricade.center[0];
+  const doorTop = f1z1 - 0.9;
+  const barricadePg = box([bx - 0.025, 7, f1z0], [bx + 0.025, 9, doorTop], M.plank, 'breakable', 1, {
+    breakableGroup: 4,
+    entityUids: [B.barricade.uid],
+  });
+  const plankH = (doorTop - f1z0) / 6;
+  const plankMesh = addMesh([0.05, 2, plankH * 0.92], 1);
+  place(
+    plankMesh,
+    M.plank,
+    Array.from({ length: 6 }, (_, i) => matrixTRS([bx, 8, f1z0 + plankH * (i + 0.5)])),
+    'breakable',
+    { breakableGroup: 4, fragment: true, entityUids: Array.from({ length: 6 }, () => B.barricade.uid) },
+  );
+  const barricadePiecesPg = placements.length - 1;
 
   // 2F interior wall at y = 2 from x = 0 to east wall with a door x ∈ [8.5, 12]
   const [f2z0, f2z1] = storeys[2];
   box([0, 2 - WALL / 2, f2z0], [8.5, 2 + WALL / 2, f2z1], M.wallBrick);
   box([12, 2 - WALL / 2, f2z0], [maxX - WALL, 2 + WALL / 2, f2z1], M.wallBrick);
+
+  // 2F cabinet north of the y = 2 wall: intact box + 2 × 2 × 3 pre-fractured pieces
+  const cab = B.cabinet.center;
+  const cabSize: Size = [1.2, 0.5, 1.2];
+  const cabMin: Size = [cab[0] - cabSize[0] / 2, cab[1] - cabSize[1] / 2, z2];
+  const cabinetPg = box(
+    cabMin,
+    [cabMin[0] + cabSize[0], cabMin[1] + cabSize[1], z2 + cabSize[2]],
+    M.cabinet,
+    'breakable',
+    1,
+    {
+      breakableGroup: 5,
+      entityUids: [B.cabinet.uid],
+    },
+  );
+  const piece: Size = [cabSize[0] / 2, cabSize[1] / 2, cabSize[2] / 3];
+  const pieceMesh = addMesh([piece[0] * 0.98, piece[1] * 0.98, piece[2] * 0.98], 1);
+  const pieceMats: Float32Array[] = [];
+  for (let iz = 0; iz < 3; iz++)
+    for (let iy = 0; iy < 2; iy++)
+      for (let ix = 0; ix < 2; ix++)
+        pieceMats.push(
+          matrixTRS([
+            cabMin[0] + piece[0] * (ix + 0.5),
+            cabMin[1] + piece[1] * (iy + 0.5),
+            cabMin[2] + piece[2] * (iz + 0.5),
+          ]),
+        );
+  place(pieceMesh, M.cabinet, pieceMats, 'breakable', {
+    breakableGroup: 5,
+    fragment: true,
+    entityUids: pieceMats.map(() => B.cabinet.uid),
+  });
+  const cabinetPiecesPg = placements.length - 1;
 
   // stairs: 10 steps along +X
   const steps = 10;
@@ -469,6 +557,13 @@ export function createMockMapScene(): MockMapScene {
     'albedo',
   );
   const tGround = addTexture('rgba8', 32, rgbaChecker(32, [78, 92, 60], [70, 84, 54], 4), true, 'albedo');
+  const tDrywall = addTexture(
+    'rgba8',
+    64,
+    rgbaChecker(64, [204, 199, 188], [194, 189, 178], 16),
+    true,
+    'albedo',
+  );
 
   const materials: MapMaterial[] = [
     { id: M.concrete, albedo: tConcrete, color: [1, 1, 1, 1], alphaMode: 'opaque' },
@@ -487,6 +582,74 @@ export function createMockMapScene(): MockMapScene {
     { id: M.glass, color: [0.6, 0.75, 0.85, 0.3], alphaMode: 'blend', doubleSided: true, hint: 'glass' },
     { id: M.ground, albedo: tGround, color: [1, 1, 1, 1], alphaMode: 'opaque', hint: 'terrain' },
     { id: M.siteMarker, color: [0.85, 0.2, 0.15, 1], alphaMode: 'opaque' },
+    { id: M.drywall, albedo: tDrywall, color: [1, 1, 1, 1], alphaMode: 'opaque', hint: 'drywall' },
+    { id: M.plank, albedo: tWood, color: [0.8, 0.68, 0.55, 1], alphaMode: 'opaque', hint: 'wood' },
+    { id: M.cabinet, color: [0.28, 0.33, 0.38, 1], alphaMode: 'opaque' },
+  ];
+
+  // ── breakables table (contracts/destruction.ts) ──
+  const boundsOfPlacements = (pgs: number[]): Box3 => {
+    const min: Size = [Infinity, Infinity, Infinity];
+    const max: Size = [-Infinity, -Infinity, -Infinity];
+    for (const pg of pgs)
+      for (let a = 0; a < 3; a++) {
+        min[a] = Math.min(min[a], placements[pg].bounds.min[a]);
+        max[a] = Math.max(max[a], placements[pg].bounds.max[a]);
+      }
+    return { min, max };
+  };
+  const pairs = (pg: number, n = 1) => Array.from({ length: n }, (_, i) => [pg, i]).flat();
+  const breakables: MapBreakable[] = [
+    {
+      id: 0,
+      entityUid: B.softWall.uid,
+      kind: 'wall',
+      procedural: true,
+      intact: pairs(softWallPg),
+      bounds: boundsOfPlacements([softWallPg]),
+      surface: {
+        center: B.softWall.center,
+        normal: [1, 0, 0],
+        size: [maxY - WALL - 4, f1z1 - f1z0],
+        thickness: WALL,
+      },
+    },
+    {
+      id: 1,
+      entityUid: B.floor.uid,
+      kind: 'floor',
+      procedural: true,
+      intact: floorParts.flatMap((pg) => pairs(pg)),
+      bounds: boundsOfPlacements(floorParts),
+      surface: { center: B.floor.center, normal: [0, 0, 1], size: [5, 5], thickness: SLAB },
+    },
+    {
+      id: 2,
+      entityUid: B.hatch.uid,
+      kind: 'hatch',
+      procedural: true,
+      intact: pairs(hatchPg),
+      bounds: boundsOfPlacements([hatchPg]),
+      surface: { center: B.hatch.center, normal: [0, 0, 1], size: [1, 1], thickness: 0.1 },
+    },
+    {
+      id: 3,
+      entityUid: B.barricade.uid,
+      kind: 'barricade',
+      procedural: false,
+      intact: pairs(barricadePg),
+      fragments: pairs(barricadePiecesPg, 6),
+      bounds: boundsOfPlacements([barricadePg]),
+    },
+    {
+      id: 4,
+      entityUid: B.cabinet.uid,
+      kind: 'prop',
+      procedural: false,
+      intact: pairs(cabinetPg),
+      fragments: pairs(cabinetPiecesPg, 12),
+      bounds: boundsOfPlacements([cabinetPg]),
+    },
   ];
 
   // cells: inside the building / outside
@@ -531,6 +694,7 @@ export function createMockMapScene(): MockMapScene {
     ],
     floors: MOCK_FLOORS,
     stats: { meshes: meshes.length, instances, triangles, textures: textures.length, textureBytes },
+    breakables,
   };
   return { manifest, files };
 }
