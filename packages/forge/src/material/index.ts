@@ -20,10 +20,27 @@ export {
   TEXTURE_FORMATS,
 } from './formats';
 export * from './layout';
-export { GLASS_OPACITY, type MaterialTextureRef, resolveMaterial } from './material';
+export {
+  GLASS_OPACITY,
+  type MaterialLayerDef,
+  type MaterialTextureRef,
+  type ResolveStats,
+  resolveMaterial,
+} from './material';
 export { forgeSource, memorySource, type ResourceSource, type SourceResource } from './source';
 export { collectMapMaterials, type MaterialSweep, sweepMaterials } from './sweep';
 export { decodeTextureData, mipForSize, resolveTextureMap, surfaceLevels } from './texture';
+export {
+  isNeutralTint,
+  KIND_TINT_RECORD,
+  parseMaterialTints,
+  type Rgba,
+  srgbToLinear,
+  TINT_NEUTRAL,
+  type TintSet,
+  tintFactor,
+  tintKey,
+} from './tints';
 
 export async function readMaterial(forge: Forge, uid: bigint): Promise<MaterialDef | undefined> {
   return resolveMaterial(forgeSource(forge), uid);
