@@ -342,6 +342,19 @@
         "docs/research/lighting.md"
       ]
     },
+    "54": {
+      "slug": "viewmodel-anim",
+      "paths": [
+        "packages/forge/src/animation/**",
+        "packages/forge/src/character/**",
+        "apps/desktop/src/renderer/src/features/characters/**",
+        "apps/desktop/src/main/assets/anim*.ts",
+        "packages/shared/src/contracts/animation.ts",
+        "apps/desktop/e2e/{26,39,45,49,51,54}-*.ts",
+        "docs/research/animation.md",
+        "docs/research/characters.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
