@@ -65,6 +65,32 @@ describe('round timeline', () => {
     expect(reloadDip(1)).toBe(0);
   });
 
+  it('unit 54: keeps the tactical flag and indexes hand throws (switch to a gadget at the spawn)', () => {
+    const weapon = createMockRound(1).weapons[0].entityId;
+    const r = roundWith([
+      { kind: 'reload', t: 20, player: 2, tactical: true } as GameEvent,
+      { kind: 'reload', t: 30, player: 2, tactical: false } as GameEvent,
+      { kind: 'reload', t: 40, player: 2 },
+      // hand throws: the replay switches to the gadget at the release (here 0.04 s before, 0.03 s after)
+      { kind: 'weaponSwitch', t: 11.96, player: 1, to: 'gadget-1' },
+      { kind: 'gadget', t: 12, action: 'throw', player: 1 },
+      { kind: 'gadget', t: 80, action: 'throw', player: 1 },
+      { kind: 'weaponSwitch', t: 80.03, player: 1, to: 'gadget-1' },
+      // a launcher round (no switch), a switch to a weapon, a switch too early: not throws
+      { kind: 'gadget', t: 50, action: 'throw', player: 1 },
+      { kind: 'weaponSwitch', t: 59.98, player: 1, to: weapon },
+      { kind: 'gadget', t: 60, action: 'throw', player: 1 },
+      { kind: 'weaponSwitch', t: 69.5, player: 1, to: 'gadget-1' },
+      { kind: 'gadget', t: 70, action: 'throw', player: 1 },
+      { kind: 'gadget', t: 13, action: 'deploy', player: 1 },
+      { kind: 'gadget', t: 14, action: 'throw' },
+    ]);
+    const tl = buildTimeline(r);
+    expect(tl.players[2].reloads.map((s) => s.tactical)).toEqual([true, false, undefined]);
+    expect(Array.from(tl.players[1].throws)).toEqual([12, 80]);
+    expect(tl.players[0].throws.length).toBe(0);
+  });
+
   it('indexes the killing blow per victim (first kill wins) and DBNO/revive windows', () => {
     const r = roundWith([
       { kind: 'kill', t: 50, killer: 1, victim: 6, headshot: true, teamkill: false },

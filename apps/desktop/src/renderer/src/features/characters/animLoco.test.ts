@@ -351,5 +351,20 @@ describe('library fetch for locomotion', () => {
     const n = fetches;
     poll.poll(store, next, true, 60_000);
     expect(fetches).toBe(n);
+    // unit 54: a version-3 library (deaths, no first-person section) is re-read on the next round until one has it
+    const fp: AnimLibrary['fp'] = {
+      skeleton: { uid: '1', hash: [], parent: [], t: [], q: [] },
+      bones: { camera: 1, weapon: 2, weapon3p: 3 },
+      clips: {},
+      melee: [],
+    };
+    json = { ...lib, deaths: [], fp };
+    const third = { ...real };
+    poll.poll(store, third, true, 70_000);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.lib?.fp).toBeDefined();
+    const m = fetches;
+    poll.poll(store, third, true, 80_000);
+    expect(fetches).toBe(m);
   });
 });

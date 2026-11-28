@@ -6,7 +6,7 @@
  * Bone matrix per joint = delta(driver) · bindWorld(joint), bindWorld = inverse(glTF inverse bind), so the
  * skinning matrix reduces to the model-space delta whatever the bind orientations are.
  */
-import type { Vec3 } from '@r6/shared';
+import { crc32, type Vec3 } from '@r6/shared';
 import * as THREE from 'three';
 import type { LoadedCharacter, LoadedPart, LoadedWeapon } from './assets';
 import { gripCurl } from './hands';
@@ -22,7 +22,14 @@ import {
   type WeaponModelInfo,
 } from './proxy';
 import type { RigPose, WeaponKind } from './rig';
-import { CANON, inverseBindPosition, jointDriver, nearestCanon, type RigSkeleton } from './skeleton';
+import {
+  CANON,
+  hashFromName,
+  inverseBindPosition,
+  jointDriver,
+  nearestCanon,
+  type RigSkeleton,
+} from './skeleton';
 import { flashTexture } from './textures';
 
 interface SkinEntry {
@@ -32,6 +39,26 @@ interface SkinEntry {
   /** null → identity bind (proxy mannequin). */
   bindWorld: THREE.Matrix4[] | null;
   owned: THREE.Material[];
+  /** Unit 54: joint hashes, nearest-joint parents and original (uncurled) bind worlds of a GLB part. */
+  joints?: { hash: Uint32Array; parent: Int16Array; bind: THREE.Matrix4[] };
+}
+
+/** Unit 54: explicit joint transforms (rig frame) by bone hash, for `SkinnedRig.applyJoints`. */
+export interface JointPose {
+  index: ReadonlyMap<number, number>;
+  /** 4 floats (x y z w) / 3 floats per bone. */
+  q: Float64Array;
+  p: Float64Array;
+}
+
+const jm = new THREE.Matrix4();
+const jq = new THREE.Quaternion();
+const jv = new THREE.Vector3();
+const ONE = new THREE.Vector3(1, 1, 1);
+
+/** Bone hash of a GLB joint name: an encoded hash ("b_38E4FAFF") or the CRC32 of the name. */
+export function jointHash(name: string): number {
+  return hashFromName(name) ?? crc32(name) >>> 0;
 }
 
 interface RigidEntry {
@@ -112,6 +139,11 @@ export class SkinnedRig {
         src.jointParents,
       );
       const entry = this.entries[this.entries.length - 1];
+      entry.joints = {
+        hash: Uint32Array.from(src.jointNames, (n) => jointHash(n)),
+        parent: Int16Array.from(src.jointNames, (_, j) => src.jointParents?.[j] ?? -1),
+        bind: bindWorld,
+      };
       if (entry.bindWorld && curl.some(Boolean))
         entry.bindWorld = entry.bindWorld.map((m, j) => {
           const c = curl[j];
@@ -195,6 +227,54 @@ export class SkinnedRig {
       r.mesh.matrix.multiplyMatrices(this.dm[r.driver], r.local);
       r.mesh.matrixWorldNeedsUpdate = true;
     }
+  }
+
+  /**
+   * Unit 54: pose GLB joints from explicit transforms (rig frame), matched by bone hash. A joint without
+   * one follows its nearest posed ancestor joint rigidly (bind-relative: twist / helper bones); a joint
+   * with neither collapses. Proxy parts and rigid meshes are hidden. Returns the joints matched.
+   */
+  applyJoints(pose: JointPose): number {
+    let matched = 0;
+    for (const e of this.entries) {
+      const J = e.joints;
+      const n = e.bones.length;
+      if (!J) {
+        for (const b of e.bones) {
+          b.matrix.makeScale(1e-4, 1e-4, 1e-4);
+          b.matrixWorldNeedsUpdate = true;
+        }
+        continue;
+      }
+      const done = new Uint8Array(n);
+      const ok = new Uint8Array(n);
+      const visit = (j: number, depth: number): void => {
+        if (done[j]) return;
+        done[j] = 1;
+        const bone = e.bones[j];
+        const k = pose.index.get(J.hash[j]);
+        if (k !== undefined) {
+          jq.set(pose.q[4 * k], pose.q[4 * k + 1], pose.q[4 * k + 2], pose.q[4 * k + 3]);
+          jv.set(pose.p[3 * k], pose.p[3 * k + 1], pose.p[3 * k + 2]);
+          bone.matrix.compose(jv, jq, ONE);
+          ok[j] = 1;
+          matched++;
+        } else {
+          const p = J.parent[j];
+          if (p >= 0 && p !== j && depth < 64) visit(p, depth + 1);
+          if (p >= 0 && ok[p]) {
+            // posed(parent) · bind(parent)⁻¹ · bind(joint)
+            jm.copy(J.bind[p]).invert().premultiply(e.bones[p].matrix).multiply(J.bind[j]);
+            bone.matrix.copy(jm);
+            ok[j] = 1;
+          } else bone.matrix.makeScale(1e-4, 1e-4, 1e-4);
+        }
+        bone.matrixWorldNeedsUpdate = true;
+      };
+      for (let j = 0; j < n; j++) visit(j, 0);
+    }
+    for (const r of this.rigid) r.mesh.visible = false;
+    return matched;
   }
 
   dispose(): void {

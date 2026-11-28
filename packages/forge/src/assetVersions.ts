@@ -5,7 +5,7 @@
  */
 import type { JobKind } from '@r6/shared';
 import { ATTACHMENT_BUILD_VERSION } from './attachment/build';
-import { CHARACTER_BUILD_VERSION } from './character';
+import { CHARACTER_BUILD_VERSION, FP_ANIM_VERSION } from './character';
 import { OPERATOR_CACHE_VERSION } from './extract';
 import { GADGET_BUILD_VERSION } from './gadget/build';
 import { MAPSCENE_BUILD_VERSION } from './mapscene/cache';
@@ -28,7 +28,8 @@ export function assetCodeVersion(kind: JobKind): string | undefined {
     case 'mapScene':
       return `ms${MAPSCENE_BUILD_VERSION}.mm${MAP_MATERIAL_VERSION}.${FORGE_SOURCE_VERSION}`;
     case 'characters':
-      return `ch${CHARACTER_BUILD_VERSION}`;
+      // unit 54: fpanim.json has its own version; a change re-runs the (otherwise cached) character builds
+      return `ch${CHARACTER_BUILD_VERSION}.fp${FP_ANIM_VERSION}`;
     case 'gadgets':
       return `gd${GADGET_BUILD_VERSION}`;
     case 'attachments':

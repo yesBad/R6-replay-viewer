@@ -412,7 +412,8 @@ Its states:
   - duplicates `0x10C70B84C9` / `0x10C70B84CE`;
   - an `Equip` group, `Stand_Cr_ProneBelly`, and prone variants.
 - **Not played.** The clips carry no phase markers, so there is no release time. The replay's gadget
-  `throw` events are projectile spawns, which cannot be told apart from launcher rounds.
+  `throw` events are projectile spawns, which cannot be told apart from launcher rounds. (Unit 54:
+  they can, by the replay's switch to the gadget at the spawn; see First-person clips.)
 
 **Turn in place.**
 
@@ -420,6 +421,118 @@ Its states:
   `…B5` clips that unit 49 listed as turn steps are slope additives (`PawnGroundNav_ForwardSlopeAngle`).
 - **Turn states found.** `Reorient_*` in the death machine and the DBNO machine's `Aim_yaw` ±90° states
   are the only ones.
+
+### First-person clips (unit 54)
+
+Read by `packages/forge/src/animation/fp.ts` and `packages/forge/src/character/fpanim.ts`, played by
+`apps/desktop/src/renderer/src/features/characters/fpanim.ts`.
+
+**One skeleton for both views.** The FP clips pose skeleton `0x5BAB946D` (104 bones), which carries the
+body and the first-person bones:
+
+- the camera bone `b_A9CEFD4A` (under `b_22E53C03` < Root) and, under the camera via `b_88A408A0`, the
+  first-person root `b_FD4ABB12` and the **FP weapon socket `b_DF9A0D3A`**;
+- the arms hang off Hips → Spine2, as in third person;
+- the **third-person socket `b_02325860`** (< `b_C4C3F53F` < Spine2) sits at the same world transform as
+  the FP socket in every clip measured;
+- the right hand stays rigid on the socket: (0.042, −0.057, 0.008) m in the socket frame.
+
+The camera bone frame is the viewer's view frame (+Y forward, +Z up, origin at the eye). So a clip pose
+expressed relative to the camera bone is the viewmodel pose, and no retargeting is needed.
+
+**Arms mesh.** The operators' `fparms` GLB (group 2) has 92 joints. 44 of them are in `0x5BAB946D` with
+the same bind positions. The forearm binds are rotated 44.9° from the animation skeleton's, but the bone
+lengths are the same for every operator. A joint matrix is therefore the clip's FK world directly, and
+the 48 `b_` helpers follow their nearest posed parent bind-relatively.
+
+**Weapon sets** (kind `0x4E940857`, 1,011 records in `datapc64.forge`, scanned in about 0.3 s):
+
+- **Entry:** `02 00 CF C0 23 71 05 78 00 0A <u64 from> 00 0A <u64 to> <f32 0.2> 00`. `from` is a
+  placeholder clip of the generic FP machines and `to` the weapon's substitute. 0.2 is probably the
+  cross-fade.
+- **Finding a weapon's set:** item payload +8 → appearance (`0x7FE5F877`). Its clip references are the
+  `to` side of exactly one set, so pick the set with the most shared clips (at least 2; ties go to the
+  smaller set, then the lower uid).
+- **Roles** (`FP_WEAPON_ROLES`), with placeholder machines:
+
+  | Placeholder  | State (machine)                                 | Role       |
+  | ------------ | ----------------------------------------------- | ---------- |
+  | `0x6A128F4C` | `Default_PlacementShoulder` (`0x30ACF40876`)    | `hip`      |
+  | `0x6C327547` | `FP_Stand_Base` (`0x38359F0347`): sight on axis | `ads`      |
+  | `0x5B946B93` | reload (`0x4CE9C05F8C`)                         | `reload`   |
+  | `0x5B94678B` | tactical reload                                 | `tactical` |
+  | `0x5B9464CE` | hip fire kick (`0x3465067C44`)                  | `fireHip`  |
+  | `0xBBE535EC` | aimed fire kick                                 | `fireAds`  |
+  | `0x94A44DDB` | draw (equip `0x3465067C3F`)                     | `draw`     |
+
+- **Coverage:** 175 sets carry hip + aimed + reload. 15 sets are one-handed (shield-capable) pistols.
+  They replace `0x10B180B69` (`Shield_PlacementShoulder_Override`), `0x10B180D2E`, `0x6D763671` and/or
+  `0x6D7639E0`. 5 of them have neither rifle base and 6 have only one.
+- **One-handed sets** without rifle bases (Tubarão's secondary, set `0xBD168A2E1`): the set's hip fire clip
+  `0x1F43F103` starts exactly on the `0x6D763671` substitute `0x1F43DF2B`: socket (0.220, 0.313, −0.133) m
+  from the camera, the left hand down at the hip. So the bases are taken from the frame 0 of the set's
+  fire clips. The aimed one, `0x1F43EE15`, has the socket on the axis at (0, 0.244, −0.105).
+
+**Base poses measured** (weapon socket relative to the camera bone, m; ammo key = time of the refill
+event in the clip):
+
+| Weapon (set)                    | Hip                    | Aimed                  | Reload                       | Tactical                     |
+| ------------------------------- | ---------------------- | ---------------------- | ---------------------------- | ---------------------------- |
+| MPX (`0xBD168A3C1`)             | (0.107, 0.249, −0.134) | (0.000, 0.081, −0.138) | `0x57EC3524E` 3.10 s, 2.733  | `0x57EC39A3A` 2.40 s, 1.933  |
+| 556xi (`0xBD168A34C`)           | (0.096, 0.163, −0.176) | (0.000, 0.062, −0.175) | `0xB43CD3D9` 3.20 s, 2.800   | `0xB43CCE3B` 2.67 s, 2.367   |
+| Thermite pistol (`0xBD168A2D7`) | (0.060, 0.248, −0.125) | (0.000, 0.328, −0.100) | `0x94A46C52` 1.90 s, none    | `0xB1C58855` 1.60 s, none    |
+| Tubarão pistol (`0xBD168A2E1`)  | (0.220, 0.313, −0.133) | (0.000, 0.244, −0.105) | `0x5BFA5BA239` 1.90 s, 1.733 | `0x5BFA5BA240` 1.60 s, 1.433 |
+
+The aimed socket is on the view axis (|x| < 2 mm) in every set. The reload clips start on the hip pose
+(within 1 cm).
+
+**Generic FP clips** (library `fp.clips`):
+
+| Role                  | Clip                        | Length  | Use                                                          |
+| --------------------- | --------------------------- | ------- | ------------------------------------------------------------ |
+| `fireHip`             | `0x5B9464CE`                | 1.5 s   | additive kick, relative to frame 0                           |
+| `fireAds`             | `0xBBE535EC`                | 1.067 s | additive kick, relative to frame 0                           |
+| `nav`                 | `0x2D32C5F66B`              | 1.0 s   | `Normal_Nav` sway: ±22 mm, two dips per cycle (one per step) |
+| `idle`                | `0x2D42721893`              | 8.5 s   | breathing                                                    |
+| `sprint`              | `0x59213952D5`              | 9.8 s   | high ready, then across the chest; phases 0, 7.63, 9.8 s     |
+| `draw`                | `0x94A44DDB`                | 1.133 s | weapon switch                                                |
+| `throw`               | `0x7624EB`                  | 0.6 s   | `High` throw                                                 |
+| `reload` / `tactical` | `0x5B946B93` / `0x5B94678B` |         | used when a weapon has no set                                |
+
+- **FP melee machine `0x4CE9C05F8B`:** knife hit `Knife_Start` `0x7568227D` (impact phase 0.233 s), miss
+  `0x75682285`, punch `0x5974C62796` / `0x5974C6278F`. `Knife_Start` lists several clips before its name,
+  so the owner of a clip is the first state name after it (`clipOwners`).
+- **Sprint gate:** every `Sprint_Start*` state of the FP nav machine `0x3465067C3E` tests
+  `PawnSpeed_Speed` against 4.5 m/s. The third-person gate is 3.55.
+- **Hand throws in the replay.** The gadget `throw` events are projectile spawns, launcher rounds
+  included. A hand throw is the one the replay pairs with the thrower's `weaponSwitch` to a non-weapon
+  item at the spawn: 42 of the 44 uid-attributed throws of the reference match (−0.07 … +0.03 s; the
+  other two are repeat throws with the gadget already held). A launcher fires 1.4–17 s after its last
+  switch. The switch comes at the release, not at the equip, so the weapon is still "held" through the
+  wind-up.
+
+**Event curve `0xFFFFFFA0`.** u64 keys. In the reload clips, id `54525971` (`ANIM_EVENT_AMMO`) is keyed
+when the magazine goes in. That is the moment the replay's reload `t` records (the first refill of the
+ammo channel), so the clip is aligned on it. The replay's tactical `start` (magazine out) is 1.1 s
+before `t`, which puts it 0.83 s into the MPX tactical clip. Other ids: `125829155` (pistol reloads at
+0 s), `12582913` (draw at 0.1 s). Curve `0xFFFFFF0C` is the melee fade, but it is a constant 1.0 or 0.571
+in the reload clips, so it is not read as a weight there.
+
+**Aim sweep pitch mapping.** On the FP skeleton, which carries the weapon sockets, the sweep is linear in
+time. `MasterPitchSweep_Ready_Default_Handgrips` (`0x224C47D2FF`) pitches both sockets
+2.25°·(tick − 40), so ticks 5…80 → −79.5° … +90° (within 1.2° of linear), and frame 0 is the reference.
+Unit 51's −78° … 58° were the hand IK targets on the third-person skeleton, which lag at the top. The
+second sweep `0x224C47CAAE` is linear too but spans −64.5° … +76.8°. The FP sweeps `0x51C909DFC` / `E00`
+leave the socket still. Reading the normalised parameter as (view pitch + 90°) / 180° matches
+`0x224C47D2FF` exactly. The game's own parameter source is still not found, and third-person aim stays
+procedural.
+
+**Speed remaps.** Each `PawnSpeed_Speed` reference in the FP nav machine is
+`00 08 <crc32 variable>` followed by four `00 10 <f32>` fields. `Normal_Nav` has (0.03, 1.875, 0.001, 1)
+and (0.3, 3.4, 0.01, 1). Stairs and gadget states have (0.3, 3.4, 0.01, 1). Sprint `Exotic` has
+(2.3, 8.6, 0.5, 2). One reading is input range → output range, (speed 0.03…1.875 → 0.001…1). Another is
+min speed, reference speed, then rate clamps. The node type that would decide between them is not
+identified, so the nav sway stays on the procedural gait phase.
 
 ## 4. Packed library (`anims/`, contract `packages/shared/src/contracts/animation.ts`)
 
@@ -436,7 +549,20 @@ Its states:
     - `actions[]` gains `dbnoEntry` (by posture), `dbnoIdle`, `dbnoCrawl` (by direction) and `revive`.
 
     Readers still accept version 2. It has no deaths, so the renderer keeps unit 49's death and the procedural DBNO;
+  - version 4 (unit 54): `fp` (`AnimFpLibrary`):
+    - `skeleton` (`0x5BAB946D`, parents first: hash, parent, bind-local t / q);
+    - `bones` (camera, FP and third-person weapon sockets);
+    - `clips` (generic FP role → clip index);
+    - `melee` (FP knife / punch, hit / miss);
+    - `sprintSpeed` (4.5 m/s).
+
+    `AnimClipInfo.events` lists a clip's `0xFFFFFFA0` keys for the FP clips. A library without `fp` keeps the procedural viewmodel;
   - `stats`.
+- **`characters/<hero>/fpanim.json` + `fpanim.bin`** (`FpAnimAsset`, unit 54, own `FP_ANIM_VERSION` = 2):
+  - per weapon item: slot, set uid, and role → clip index (`hip`, `ads`, `reload`, `tactical`, `fireHip`, `fireAds`, `draw`);
+  - clips packed as in `clips.bin`, with phases and events.
+
+  Built with the character and topped up on an otherwise cached build: about 0.3 s for the first operator (the set scan), then a few ms each. Sizes: 665 KB (Tubarão), 502 KB (Thermite).
 - **`clips.bin`**: packed clips back to back. Each clip is:
 
 ```
@@ -450,7 +576,8 @@ per track: u32 bone · u8 kind (0 rot, 1 pos, 2 scalar) · u8 0 · u16 K
 - This build: 21 clips, 776,972 bytes, built in about 0.2 s from a fresh forge index (version 1). Version 2
   (unit 49): 46 clips, 1,666,868 bytes, about 1 s (the reference rig and the measurements). Version 3
   (unit 51): 207 clips, 9,792,828 bytes, about 0.7 s; 139 death entries and 27 DBNO / revive actions. The
-  leg and arm zone clips are not packed, because the replay cannot select them.
+  leg and arm zone clips are not packed, because the replay cannot select them. Version 4 (unit 54): 220
+  clips, 11,030,572 bytes, about 0.9 s; the 13 FP clips (9 generic, 4 melee) take 1,237,744 bytes.
 
 ## 5. Open questions
 
@@ -458,11 +585,16 @@ per track: u32 bone · u8 kind (0 rot, 1 pos, 2 scalar) · u8 0 · u16 K
   variants.
 - The 8-byte pads in the track list, the gap contents before T, and the exact meaning of the block size
   field.
-- The u64 event words (`0xFFFFFFA0` / `A1` / `C0` / `D2`) and most scalar curves.
+- The u64 event words (`0xFFFFFFA0` / `A1` / `C0` / `D2`) and most scalar curves. Unit 54 identified only
+  `0xFFFFFFA0` id `54525971`, the ammo refill of the reload clips.
 - The rate field (0.95 in 430 clips).
 - The node types of the locomotion machine's speed remaps (which values split walk / run and which scale
   the playback rate) and the transition blend times. Unit 51 decoded the direction samples, the sprint
-  gate (3.55 m/s) and the death / DBNO selection.
+  gate (3.55 m/s) and the death / DBNO selection. Unit 54 found the remap record layout (a variable then
+  four floats), but not its node type.
 - The compare operator in condition records.
-- The first-person melee arms clips, the aim sweep's pitch ↔ time mapping, throw release times and the
-  weapon attachment during reloads.
+- Throw release times (no key in the throw clips). The source of the aim sweep's normalised parameter: unit 54
+  measured the sweep as linear in weapon pitch.
+- The one-handed pistol sets' own sprint, idle and nav clips: the machines that play `0x6D763671` /
+  `0x10B180D2E` reference them through no named state found.
+- Weapon switch to and from gadgets: the draw clip plays on any switch.

@@ -815,8 +815,9 @@ export class LocoLibraryPoll {
       this.last = Number.NEGATIVE_INFINITY;
     }
     if (!round || isMockRound(round) || !charactersLoaded || store.state === 'loading') return;
-    // unit 51: a library without the death machine (version 2) is re-read too while the main process rebuilds it
-    if (store.ready && store.lib?.locomotion?.length && store.lib.deaths) return;
+    // unit 51: a library without the death machine (version 2) is re-read too while the main process rebuilds it;
+    // unit 54: likewise one without the first-person section (version 3)
+    if (store.ready && store.lib?.locomotion?.length && store.lib.deaths && store.lib.fp) return;
     if (this.tries >= this.attempts || now - this.last < this.retryMs) return;
     this.tries++;
     this.last = now;

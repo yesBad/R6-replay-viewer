@@ -20,6 +20,7 @@ import {
   characterUrl,
   crc32,
   createMockCharacter,
+  FP_ANIM_FILE,
 } from '@r6/shared';
 import type { DecodedMesh, JobContext } from '../contracts';
 import type { Forge } from '../core/forge';
@@ -27,6 +28,7 @@ import { parseTextureSpec, readMaterial, readTextureMap } from '../material';
 import { decodeMesh } from '../mesh';
 import { boneHash, SOCKET_BONES } from './boneNames';
 import * as forgeRead from './forgeRead';
+import { ensureFpAnims } from './fpanim';
 import {
   bakeBindPose,
   buildRigidGlb,
@@ -61,6 +63,7 @@ import { readCustomShader } from './shaderSource';
 
 export { boneHash, boneName, knownBoneName } from './boneNames';
 export { bakeEye, eyeIrisMask, glossToRoughness, maskEyeNormal } from './eye';
+export { buildFpAnims, ensureFpAnims, FP_ANIM_BIN, FP_ANIM_VERSION, readFpAnims } from './fpanim';
 export {
   bakeDetailNormals,
   bakeLayered,
@@ -91,6 +94,19 @@ export {
   parseShaderParamNames,
   readCustomShader,
 } from './shaderSource';
+
+/** Weapon items of a manifest's weapon list (fpanim input). */
+function weaponItems(ws: readonly CharacterWeapon[]): { slot?: number; itemUid: bigint }[] {
+  const out: { slot?: number; itemUid: bigint }[] = [];
+  for (const w of ws) {
+    try {
+      out.push({ slot: w.slot, itemUid: BigInt(w.itemUid) });
+    } catch {
+      // not a uid
+    }
+  }
+  return out;
+}
 
 /** Bumped when the output format/logic changes (invalidates caches). */
 export const CHARACTER_BUILD_VERSION = 7; // 7: game shaders ported (eyes, layered, detail normals; unit 48); 6: positional material reader (unit 37); 5: real layered materials, PBR bake
@@ -253,6 +269,8 @@ export async function buildCharacter(
       (!previews || prev.previews)
     ) {
       ctx.log(`character ${hero}: cached`);
+      // unit 54: the per-weapon FP clips carry their own version (no full rebuild when only they change)
+      ensureFpAnims(forge, dir, weaponItems(cached.weapons), (m) => ctx.log(`character ${hero}: ${m}`));
       // the asset service treats a run that leaves manifest.json untouched as a failure
       fs.writeFileSync(manifestFile, JSON.stringify(cached));
       return cached;
@@ -531,6 +549,8 @@ export async function buildCharacter(
     builtAt: info.builtAt,
   };
   if (previews) writeCharacterPreviews(dir, thirdPersonPreview, bones, { prefix: 'preview_' });
+  fs.rmSync(path.join(dir, FP_ANIM_FILE), { force: true });
+  ensureFpAnims(forge, dir, weaponItems(weapons), (msg) => ctx.log(`character ${hero}: ${msg}`));
   const res = finish(asset);
   ctx.log(
     `character ${hero}: op ${op.operatorUid.toString(16)} body ${bodyPart?.bones ?? 0}j/${bodyPart?.triangles ?? 0}t head ${headPart?.triangles ?? 0}t fp ${fpPart?.triangles ?? 0}t weapons ${weapons.length} bones ${bones.length} in ${info.ms} ms${info.complete ? '' : ' (incomplete)'}`,

@@ -276,6 +276,22 @@ export function clipPhases(c: AnimClip): { tick: number; value: number }[] {
   return out;
 }
 
+/** Gameplay event track (u64 keys: event id, 0 = none). Unit 54: reloads key 54525971 when the ammo refills. */
+export const CURVE_EVENTS = 0xffffffa0;
+
+/** Unit 54: non-zero keys of a clip's event tracks (curve 0xFFFFFFA0), in tick order. */
+export function clipEvents(c: AnimClip): { tick: number; id: number }[] {
+  const out: { tick: number; id: number }[] = [];
+  for (const t of c.tracks) {
+    if (t.bone >>> 0 !== CURVE_EVENTS || t.kind !== 'u64') continue;
+    for (let k = 0; k < t.ticks.length; k++) {
+      const id = t.values[2 * k];
+      if (id) out.push({ tick: t.ticks[k], id });
+    }
+  }
+  return out.sort((a, b) => a.tick - b.tick || a.id - b.id);
+}
+
 /** Last key tick over all tracks. */
 export function clipLastTick(c: AnimClip): number {
   let m = 0;

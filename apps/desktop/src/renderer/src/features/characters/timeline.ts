@@ -16,12 +16,22 @@ import { bump, clamp, smoothstep } from './math3';
 
 export const DEFAULT_SHOT_INTERVAL = 0.08;
 const MAX_ROUNDS_PER_EVENT = 64;
+/**
+ * Unit 54: a projectile spawn is a hand throw when the thrower's replay switches to a non-weapon item at
+ * most this long before it, or THROW_SWITCH_AFTER after it (−0.07…+0.03 s on 42 of the 44 uid-attributed
+ * throws of the reference match; the other two were repeat throws with the gadget already held).
+ * Launcher rounds fire from an item held for seconds, with no such switch.
+ */
+export const THROW_SWITCH_BEFORE = 0.15;
+export const THROW_SWITCH_AFTER = 0.05;
 
 export interface ReloadSpan {
   start: number;
   t: number;
   end: number;
   weapon?: U64;
+  /** Unit 54: magazine swapped before it was empty (the parser's `tactical`). */
+  tactical?: boolean;
 }
 
 /** A melee hit received (victim side). */
@@ -44,6 +54,11 @@ export interface PlayerTimeline {
   switches: { t: number; to: U64 }[];
   dbno: number[];
   revive: number[];
+  /**
+   * Unit 54: hand-throw release times, ascending: gadget `throw` events (projectile spawns) that coincide
+   * with a switch to a non-weapon item (THROW_SWITCH_BEFORE / _AFTER), so launcher rounds are left out.
+   */
+  throws: Float64Array;
 }
 
 export interface RoundTimeline {
@@ -53,7 +68,7 @@ export interface RoundTimeline {
   kills: KillEvent[];
 }
 
-type MaybeTimed = { start?: number; end?: number; interval?: number };
+type MaybeTimed = { start?: number; end?: number; interval?: number; tactical?: boolean };
 
 export function buildTimeline(round: RoundData): RoundTimeline {
   const n = round.players.length;
@@ -68,10 +83,13 @@ export function buildTimeline(round: RoundData): RoundTimeline {
     switches: [],
     dbno: [],
     revive: [],
+    throws: new Float64Array(0),
   }));
+  const throws: number[][] = Array.from({ length: n }, () => []);
   const deathBy = new Map<number, KillEvent>();
   const kills: KillEvent[] = [];
   const valid = (i: number | undefined): i is number => i !== undefined && i >= 0 && i < n;
+  const weaponIds = new Set<U64>((round.weapons ?? []).map((w) => w.entityId));
   for (const e of round.events) {
     switch (e.kind) {
       case 'shot': {
@@ -87,7 +105,9 @@ export function buildTimeline(round: RoundData): RoundTimeline {
         const x = e as typeof e & MaybeTimed;
         const start = x.start !== undefined && x.start <= e.t ? x.start : e.t - 1.6;
         const end = x.end !== undefined && x.end >= e.t ? x.end : e.t + 0.45;
-        players[e.player].reloads.push({ start, t: e.t, end, weapon: e.weaponEntity });
+        const span: ReloadSpan = { start, t: e.t, end, weapon: e.weaponEntity };
+        if (x.tactical !== undefined) span.tactical = x.tactical;
+        players[e.player].reloads.push(span);
         break;
       }
       case 'weaponSwitch':
@@ -95,6 +115,9 @@ export function buildTimeline(round: RoundData): RoundTimeline {
         break;
       case 'dbno':
         if (valid(e.victim)) players[e.victim].dbno.push(e.t);
+        break;
+      case 'gadget':
+        if (e.action === 'throw' && valid(e.player)) throws[e.player].push(e.t);
         break;
       case 'revive':
         if (valid(e.player)) players[e.player].revive.push(e.t);
@@ -124,6 +147,12 @@ export function buildTimeline(round: RoundData): RoundTimeline {
     players[i].meleeHits.sort((a, b) => a.t - b.t);
     players[i].reloads.sort((a, b) => a.start - b.start);
     players[i].switches.sort((a, b) => a.t - b.t);
+    const sws = players[i].switches;
+    const hand = (t: number) =>
+      sws.some(
+        (s) => s.t >= t - THROW_SWITCH_BEFORE && s.t <= t + THROW_SWITCH_AFTER && !weaponIds.has(s.to),
+      );
+    players[i].throws = Float64Array.from(throws[i].filter(hand).sort((a, b) => a - b));
     players[i].dbno.sort((a, b) => a - b);
     players[i].revive.sort((a, b) => a - b);
   }
