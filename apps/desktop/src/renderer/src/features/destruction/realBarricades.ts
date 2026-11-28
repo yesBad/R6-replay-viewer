@@ -24,15 +24,22 @@ const _inv = new THREE.Matrix4();
 const _m = new THREE.Matrix4();
 const _box = new THREE.Box3();
 
-/** Bounds of `object`'s meshes in its own frame, and the first mesh material. */
-function localBounds(object: THREE.Object3D): { box: THREE.Box3; material: THREE.Material | null } {
+/**
+ * Bounds of `object`'s meshes in the frame of `frame` (default: its own), and the first mesh material. The
+ * devices layer's ownership light (`team-light`) is not part of the model.
+ */
+export function localBounds(
+  object: THREE.Object3D,
+  frame: THREE.Object3D = object,
+): { box: THREE.Box3; material: THREE.Material | null } {
+  frame.updateWorldMatrix(true, true);
   object.updateWorldMatrix(true, true);
-  _inv.copy(object.matrixWorld).invert();
+  _inv.copy(frame.matrixWorld).invert();
   const box = new THREE.Box3();
   let material: THREE.Material | null = null;
   object.traverse((o) => {
     const mesh = o as THREE.Mesh;
-    if (!mesh.isMesh || !mesh.geometry) return;
+    if (!mesh.isMesh || !mesh.geometry || o.name === 'team-light') return;
     mesh.geometry.computeBoundingBox();
     const bb = mesh.geometry.boundingBox;
     if (!bb) return;

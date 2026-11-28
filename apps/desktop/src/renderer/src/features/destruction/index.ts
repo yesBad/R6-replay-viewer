@@ -17,6 +17,7 @@ import type { EngineContext } from '../engine/context';
 import { getLightingRig } from '../engine/lighting';
 import type { MapBreakables } from '../engine/mapLoader';
 import { registerSystem } from '../engine/registry';
+import { BarricadeHoles, barricadeHoleEvents } from './barricadeHoles';
 import { BarricadeLayer, type RayFn, setBarricadeModelProvider } from './barricades';
 import { realBarricadeProvider } from './realBarricades';
 import { DestructionRuntime, type SubjectSummary } from './runtime';
@@ -38,6 +39,7 @@ export function register(): void {
   let boundRoot: unknown = null;
   let boundRound: RoundData | null | undefined;
   let layer: BarricadeLayer | null = null;
+  let bholes: BarricadeHoles | null = null;
   let shadowDue = false;
   let lastShadow = 0;
   let seeked = false;
@@ -56,6 +58,8 @@ export function register(): void {
       // intact barricades are unit 36's real models (devices layer); this layer adds the break debris
       const offProvider = setBarricadeModelProvider(realBarricadeProvider(ctx.world));
       layer = new BarricadeLayer(ray);
+      // bullet / melee / blast holes in the real barricade models
+      bholes = new BarricadeHoles(ctx.world);
       ctx.world.add(layer.group);
       ctx.addRaycastTarget(layer.group);
       const offSeek = ctx.on('seek', () => {
@@ -91,6 +95,8 @@ export function register(): void {
           layer.dispose();
           layer = null;
         }
+        bholes?.dispose();
+        bholes = null;
         runtime?.dispose();
         runtime = null;
         boundRoot = null;
@@ -113,6 +119,7 @@ export function register(): void {
         boundRound = ctx.round;
         runtime.bindRound(ctx.round, stressExtra);
         layer?.bind(runtime.barricades);
+        bholes?.bind(barricadeHoleEvents(ctx.round, new Set(runtime.barricades.map((b) => b.entityId))));
         seeked = true;
       }
       runtime.update(ctx.time, ctx.renderer);
@@ -122,6 +129,7 @@ export function register(): void {
         layer.group.visible = ctx.settings.render?.showBreakables !== false;
         layer.update(ctx.time, (s) => rt.fold.states[s]);
       }
+      bholes?.update(ctx.time);
       if (runtime.takeVisibilityChange()) shadowDue = true;
       if (shadowDue) {
         const now = performance.now() / 1000;
@@ -190,6 +198,7 @@ export function register(): void {
         ...interesting.filter((s) => s.state === 'intact'),
       ].slice(0, 400),
       barricades: layer?.summary() ?? [],
+      barricadeHoles: bholes?.shown() ?? {},
     };
   }
 }
