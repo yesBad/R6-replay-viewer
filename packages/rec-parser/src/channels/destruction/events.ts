@@ -15,8 +15,15 @@ import type { DestructibleLife, Quat, TimedHit } from './scan';
 
 /** A break is attributed to the hit right before it when that hit is this recent. */
 export const BREAK_ATTRIBUTION_S = 0.25;
-/** Melee elements of one swing arrive together; merge elements this close in time. */
-export const MELEE_MERGE_S = 0.1;
+/**
+ * One swing: melee-category hits by one player within this time of the swing's FIRST hit (unit 43).
+ * A swing's hits usually arrive within 0.05 s, but one swing that cuts neighbouring cells of a soft wall
+ * can replicate them up to 0.38 s apart (the same wall gives the same 0.14 / 0.31 s pattern in different
+ * matches). Consecutive swings by one player are ≥ 0.66 s apart (150 intervals, first and last round of
+ * every corpus match; none in 0.4–0.66 s). Was 0.1 s chained hit-to-hit in unit 33 (6 duplicate swings
+ * in 272).
+ */
+export const MELEE_MERGE_S = 0.45;
 /**
  * Entry piece indices are 1-based (piece k = `MapBreakable.fragments` pair k − 1: 635 / 635 entries inside that
  * fragment's bounds on Villa / Outback, 0-based: 74 / 577); 0 = none, and 1024 / -1 mark points on runtime-cut
@@ -152,10 +159,13 @@ export function breakEvent(l: DestructibleLife, a: Attribution): DestructionEven
   return e;
 }
 
-/** One `melee` event per swing: melee-category hits by one player within MELEE_MERGE_S. */
+/**
+ * One `melee` event per swing: melee-category hits by one player within MELEE_MERGE_S of the swing's
+ * first hit. The event carries the first hit's time, target and impact point (`source: 'destruction'`).
+ */
 export function meleeEvents(holes: DestructionEvent[]): MeleeEvent[] {
-  const swings: { e: MeleeEvent; last: number }[] = [];
-  const open = new Map<number, { e: MeleeEvent; last: number }>();
+  const swings: MeleeEvent[] = [];
+  const open = new Map<number, MeleeEvent>();
   const melee = holes
     .filter(
       (h) => h.player !== undefined && h.damageUid && damageByUid(h.damageUid)?.category === MELEE_CATEGORY,
@@ -164,17 +174,13 @@ export function meleeEvents(holes: DestructionEvent[]): MeleeEvent[] {
   for (const h of melee) {
     const p = h.player as number;
     const cur = open.get(p);
-    if (cur && h.t - cur.last <= MELEE_MERGE_S) {
-      cur.last = h.t;
-      continue;
-    }
-    const e: MeleeEvent = { kind: 'melee', t: h.t, player: p, hit: true };
+    if (cur && h.t - cur.t <= MELEE_MERGE_S) continue;
+    const e: MeleeEvent = { kind: 'melee', t: h.t, player: p, hit: true, source: 'destruction' };
     const target = h.target ?? h.entityId;
     if (target) e.target = target;
     if (h.pos) e.pos = h.pos;
-    const s = { e, last: h.t };
-    open.set(p, s);
-    swings.push(s);
+    open.set(p, e);
+    swings.push(e);
   }
-  return swings.map((s) => s.e);
+  return swings;
 }

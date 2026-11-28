@@ -11,6 +11,8 @@ import {
   emptyDestructionScan,
   feedDestructionRecord,
   learnShooterIds,
+  MELEE_MERGE_S,
+  meleeEvents,
   parseElements,
   readDestructible,
   rotate,
@@ -293,7 +295,13 @@ describe('decodeDestruction (synthetic)', () => {
     });
     expect(d[0].target).toBeUndefined();
     expect(m.map((e) => e.t)).toEqual([10, 12]);
-    expect(m[0]).toMatchObject({ player: 0, target: BARRICADE.toString(), pos: [5, 5, 1], hit: true });
+    expect(m[0]).toMatchObject({
+      player: 0,
+      target: BARRICADE.toString(),
+      pos: [5, 5, 1],
+      hit: true,
+      source: 'destruction',
+    });
     expect(d.at(-1)).toMatchObject({ action: 'break', t: 12, cause: 'melee', player: 0 });
   });
 
@@ -361,7 +369,81 @@ describe('assembleDestruction', () => {
     const out = assembleDestruction([hole], devices, kills);
     expect(out[0]).toMatchObject({ player: 4 });
     expect(out.filter((e) => e.kind === 'melee')).toEqual([
-      { kind: 'melee', t: 9, player: 2, victim: 7, hit: true },
+      { kind: 'melee', t: 9, player: 2, victim: 7, hit: true, source: 'kill' },
     ]);
+  });
+
+  it('gives a melee kill to the swing that also hit an object (one event per swing)', () => {
+    const swing: MeleeEvent = {
+      kind: 'melee',
+      t: 20,
+      player: 2,
+      hit: true,
+      target: '42',
+      pos: [1, 2, 3],
+      source: 'destruction',
+    };
+    const other: MeleeEvent = { ...swing, t: 30 };
+    const kill = (t: number, killer: number): KillEvent => ({
+      kind: 'kill',
+      t,
+      killer,
+      victim: 7,
+      headshot: false,
+      teamkill: false,
+      weaponHash: '3099101909',
+    });
+    const out = assembleDestruction([swing, other], [], [kill(20.2, 2), kill(30.1, 5)]);
+    expect(out.filter((e) => e.kind === 'melee')).toEqual([
+      { ...swing, victim: 7, source: 'kill' },
+      other, // another player's kill at the same time stays separate
+      { kind: 'melee', t: 30.1, player: 5, victim: 7, hit: true, source: 'kill' },
+    ]);
+  });
+});
+
+describe('meleeEvents', () => {
+  const hole = (t: number, player: number, target = '9'): DestructionEvent => ({
+    kind: 'destruction',
+    t,
+    action: 'hole',
+    target,
+    player,
+    pos: [t, 0, 0],
+    cause: 'melee',
+    damageUid: MELEE.toString(),
+  });
+
+  it('merges the hits of one swing within MELEE_MERGE_S of its first hit', () => {
+    // one swing replicating neighbouring cells 0.05 / 0.14 / 0.31 s apart, then the next swing 0.93 s later
+    const hits = [hole(10, 1), hole(10.05, 1), hole(10.14, 1, '8'), hole(10.31, 1), hole(11.24, 1)];
+    const m = meleeEvents(hits);
+    expect(m.map((e) => e.t)).toEqual([10, 11.24]);
+    expect(m[0]).toEqual({
+      kind: 'melee',
+      t: 10,
+      player: 1,
+      hit: true,
+      source: 'destruction',
+      target: '9',
+      pos: [10, 0, 0],
+    });
+  });
+
+  it('does not chain hits beyond the window and keeps players apart', () => {
+    // hits 0.3 s apart: the third is 0.6 s after the swing's first hit → a new swing
+    const m = meleeEvents([hole(5, 0), hole(5.3, 0), hole(5.6, 0), hole(5.1, 3)]);
+    expect(m.map((e) => [e.t, e.player])).toEqual([
+      [5, 0],
+      [5.1, 3],
+      [5.6, 0],
+    ]);
+    expect(MELEE_MERGE_S).toBeLessThan(0.66); // fastest consecutive swings in the corpus
+  });
+
+  it('ignores non-melee and unattributed hits', () => {
+    const bullet = { ...hole(1, 0), damageUid: BULLET.toString(), cause: 'bullet' as const };
+    const anon = { ...hole(2, 0), player: undefined };
+    expect(meleeEvents([bullet, anon])).toEqual([]);
   });
 });

@@ -5,7 +5,9 @@
  *  - typed arrays that are views into a larger buffer (e.g. the 30–90 MB decompressed frame stream) are
  *    compacted into their own buffer, so cloning a track never drags the whole stream along;
  *  - Map → object, Set → array, Date → epoch ms, bigint → decimal string, class instance → own fields;
- *  - functions, symbols, DataViews and cycles are dropped; `undefined` object fields are removed.
+ *  - functions, symbols, DataViews and cycles are dropped; `undefined` object fields are removed;
+ *  - plain numbers −0 → 0 (the round cache stores them as JSON, which drops the sign of zero, so a cached
+ *    round would differ from a fresh parse; typed arrays are stored binary and keep it).
  * Shared references are preserved (the same input object maps to the same output object).
  */
 
@@ -43,6 +45,7 @@ export function plainify<T>(root: T, warnings: string[] = []): T & {} {
       warn(path, `${type} dropped`);
       return undefined;
     }
+    if (type === 'number') return Object.is(v, -0) ? 0 : v;
     if (type !== 'object') return v;
     const o = v as object;
     if (memo.has(o)) return memo.get(o);
@@ -117,7 +120,7 @@ export function plainify<T>(root: T, warnings: string[] = []): T & {} {
         }
         const nv = visit(target[k], path ? `${path}.${k}` : k);
         if (nv === undefined) delete target[k];
-        else if (nv !== target[k]) target[k] = nv;
+        else if (!Object.is(nv, target[k])) target[k] = nv;
       }
       out = target;
     }
