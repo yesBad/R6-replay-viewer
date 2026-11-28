@@ -1,5 +1,5 @@
 {
-  "$comment": "uid -> IconKey / worldId -> map art, identified by reading GUI contact sheets (unit 08, `cli catalog`). uids only, no images. GUI textures are stored bottom-up; the decoder flips them. Notes mark confidence.",
+  "$comment": "uid -> IconKey / worldId -> map art, identified by reading GUI contact sheets (unit 08, `cli catalog`). uids only, no images. GUI textures are stored bottom-up; the decoder flips them. Notes mark confidence. Map art: each pvp/tdm map forge (datapc64_<package>.forge) holds exactly one 3840x2160 GUI descriptor, its aerial; the uid is the ondemand_playgo image object pointing at it (catalog.real.test.ts checks this).",
   "version": 1,
   "build": "Y11S3",
   "icons": {
@@ -106,7 +106,11 @@
       "alt": ["222837136514"],
       "note": "visual: harbour, two buildings split by a canal"
     },
-    "454336658645": { "uid": "439014300398", "map": "yacht", "note": "visual: yacht frozen in ice" },
+    "454336658645": {
+      "uid": "454375803214",
+      "map": "yacht",
+      "note": "descriptor 454375803260 is the only 3840x2160 one in pvp06_yacht_v2.forge; ice floes, submarine top left (visual)"
+    },
     "413779563590": {
       "uid": "413789375518",
       "map": "bank",
@@ -119,10 +123,25 @@
       "note": "worldId + 7.7M; night street. Medium confidence."
     },
     "446546313105": {
-      "uid": "410113446792",
+      "uid": "446928548891",
       "map": "house",
+      "note": "descriptor 446928548922 is the only 3840x2160 one in pvp01_house_v3_mod.forge; house by a river at dusk (visual)"
+    },
+    "434715462383": {
+      "uid": "436363592771",
+      "map": "oregon",
+      "note": "descriptor 436363592808 is the only 3840x2160 one in pvp02_oregon_v2_mod.forge; farm compound with silos and greenhouses (visual)"
+    },
+    "407193663917": {
+      "uid": "410113446792",
+      "map": "clubhouse",
       "alt": ["1922854835"],
-      "note": "visual: suburban block"
+      "note": "descriptor 410113446793 is the only 3840x2160 one in pvp04_clubhouse_mod.forge; walled yard in a German block (visual). alt = older render of the same block"
+    },
+    "376550097074": {
+      "uid": "383526967061",
+      "map": "close_quarter",
+      "note": "descriptor 383526967059 is the only 3840x2160 one in tdm01_mtown.forge; construction site, cut-away floor plan (visual)"
     },
     "419965653950": {
       "uid": "446938539322",

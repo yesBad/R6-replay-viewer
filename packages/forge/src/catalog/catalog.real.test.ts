@@ -1,11 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { MAPS } from '@r6/game-data';
 import { type IconKey, iconUrl, mapArtUrl } from '@r6/shared';
 import { scratchDir, testEnv } from '@r6/shared/node';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Forge, openForge } from '../core/forge';
 import { decodePng } from '../core/png';
-import { buildGuiCatalog, extractKnownIcons, KNOWN_ICONS, resolveGuiImage } from './index';
+import {
+  buildGuiCatalog,
+  enumerateGuiImages,
+  extractKnownIcons,
+  KNOWN_ICONS,
+  resolveGuiImage,
+} from './index';
 import { ICON_KEYS } from './known';
 
 const env = testEnv();
@@ -43,8 +50,45 @@ describe.skipIf(!env.real || !env.hasOodle || !env.hasForgeIndex)('real GUI cata
       if (ref) expect(resolveGuiImage(forge, ref.uid), k).toBeDefined();
     }
     for (const [w, ref] of Object.entries(KNOWN_ICONS.mapArt))
-      expect(resolveGuiImage(forge, ref.uid), w).toBeDefined();
+      for (const uid of [ref.uid, ...(ref.alt ?? [])]) {
+        // every map art uid (alts included) is a 3840x2160 aerial
+        const r = resolveGuiImage(forge, uid);
+        expect([r?.width, r?.height], `${w} ${uid}`).toEqual([3840, 2160]);
+      }
   });
+
+  it("takes each map's art from the one 3840x2160 image in the map's own forge", () => {
+    // every pvp/tdm map forge (`datapc64_<package>.forge`) holds exactly one 3840x2160 GUI image: its
+    // aerial key art. The curated uid (an ondemand_playgo image object) must resolve to its pixels.
+    const problems: string[] = [];
+    let checked = 0;
+    for (const map of MAPS) {
+      // onboarding maps (shooting range, tutorials) have no aerial
+      if (!map.forgeStem || /^ONB\d/i.test(map.package ?? '')) continue;
+      const name = `${map.forgeStem}.forge`;
+      if (forge.index.forgeIndexOf(name) < 0) {
+        problems.push(`${map.key}: forge ${name} not installed`);
+        continue;
+      }
+      const aerials = enumerateGuiImages(forge, [name]).filter((r) => r.width === 3840 && r.height === 2160);
+      if (aerials.length !== 1) {
+        problems.push(`${map.key}: ${aerials.length} 3840x2160 images in ${name}`);
+        continue;
+      }
+      const ref = KNOWN_ICONS.mapArt[map.worldIds[0]];
+      if (!ref) {
+        problems.push(`${map.key}: no curated map art (aerial ${aerials[0].uid})`);
+        continue;
+      }
+      if (ref.map !== map.key) problems.push(`${map.key}: curated as "${ref.map}"`);
+      const tiers = resolveGuiImage(forge, ref.uid)?.tiers.join(',');
+      if (tiers !== aerials[0].tiers.join(','))
+        problems.push(`${map.key}: ${ref.uid} is not the aerial ${aerials[0].uid} of ${name}`);
+      checked++;
+    }
+    expect(problems).toEqual([]);
+    expect(checked).toBe(27); // 26 pvp maps + close_quarter (tdm)
+  }, 120_000);
 
   it('extracts the known HUD icons and map art as PNGs', async () => {
     const cache = path.join(scratchDir('08-test'), 'cache');
@@ -58,7 +102,10 @@ describe.skipIf(!env.real || !env.hasOodle || !env.hasForgeIndex)('real GUI cata
       expect([img.width, img.height]).toEqual([entry.w, entry.h]);
       expect(entry.url).toBe(iconUrl(key as IconKey));
     }
-    expect(Object.keys(r.mapArt).length).toBeGreaterThanOrEqual(12);
+    expect(Object.keys(r.mapArt).length).toBeGreaterThanOrEqual(27);
+    // clubhouse, oregon, close_quarter (unit 2a)
+    for (const w of ['407193663917', '434715462383', '376550097074'])
+      expect([r.mapArt[w]?.w, r.mapArt[w]?.h], w).toEqual([1920, 1080]);
     for (const [worldId, entry] of Object.entries(r.mapArt)) {
       const img = decodePng(
         new Uint8Array(fs.readFileSync(path.join(cache, 'ui', 'mapart', `${worldId}.png`))),
