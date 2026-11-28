@@ -264,6 +264,48 @@
         "docs/research/lighting.md"
       ]
     },
+    "47": {
+      "slug": "lighting-match",
+      "paths": [
+        "packages/forge/src/lighting/**",
+        "apps/desktop/src/renderer/src/features/engine/lighting*.ts",
+        "apps/desktop/src/renderer/src/features/engine/post/**",
+        "packages/shared/src/contracts/lighting.ts",
+        "apps/desktop/e2e/47-*.ts",
+        "docs/research/lighting.md"
+      ]
+    },
+    "48": {
+      "slug": "characters-detail",
+      "paths": [
+        "packages/forge/src/character/**",
+        "apps/desktop/src/renderer/src/features/characters/{materials,textures,assets,effects,character,proxy}*.ts",
+        "apps/desktop/e2e/48-*.ts",
+        "docs/research/characters.md"
+      ]
+    },
+    "49": {
+      "slug": "locomotion",
+      "paths": [
+        "packages/forge/src/animation/**",
+        "apps/desktop/src/renderer/src/features/characters/{anim,drive,pose,ik,rig,skeleton,timeline,hands,melee,mockMelee,math3,sight,viewmodel,devices}*.ts",
+        "apps/desktop/src/main/assets/anim*.ts",
+        "packages/shared/src/contracts/animation.ts",
+        "apps/desktop/e2e/49-*.ts",
+        "docs/research/animation.md"
+      ]
+    },
+    "50": {
+      "slug": "fx-params",
+      "paths": [
+        "packages/forge/src/fx/**",
+        "apps/desktop/src/renderer/src/features/fx/**",
+        "apps/desktop/src/main/assets/fx*.ts",
+        "packages/shared/src/contracts/fx.ts",
+        "apps/desktop/e2e/50-*.ts",
+        "docs/research/fx.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
