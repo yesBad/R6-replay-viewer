@@ -24,7 +24,9 @@ import { approach, gaitCycleLength, leanSide, stanceIndex } from './pose';
 import type { RigInput, ViewmodelMotion, WeaponKind, WeaponState } from './rig';
 import {
   dbnoSince,
+  flinchAt,
   heldEntityAt,
+  meleeAt,
   type RoundTimeline,
   recoilAt,
   reloadAt,
@@ -142,6 +144,26 @@ export function fallDirection(round: RoundData, tl: RoundTimeline, victim: numbe
   return Math.atan2(-local[0], local[1]);
 }
 
+/** Body-frame direction of an attacker at time t (0 = in front, +π/2 = to the right). */
+export function attackerDirection(
+  round: RoundData,
+  attacker: number,
+  victim: number,
+  t: number,
+  bodyYaw: number,
+): number {
+  const at = round.tracks[attacker];
+  const vt = round.tracks[victim];
+  if (!at?.t.length || !vt?.t.length) return 0;
+  const ap: Vec3 = [0, 0, 0];
+  const vp: Vec3 = [0, 0, 0];
+  sampleVec3(at.t, at.pos, t, ap);
+  sampleVec3(vt.t, vt.pos, t, vp);
+  const local = unrotateYaw([ap[0] - vp[0], ap[1] - vp[1], 0], bodyYaw);
+  if (Math.hypot(local[0], local[1]) < 1e-3) return 0;
+  return Math.atan2(local[0], local[1]);
+}
+
 export interface DriveOptions {
   /** Replay dt since the previous frame (s). */
   dt: number;
@@ -205,7 +227,9 @@ export function drivePlayer(
     recoil: pt ? recoilAt(pt.shots, t) : 0,
     reload: rl ? rl.u : -1,
     lower: Math.max(pt ? switchLower(pt.switches, t) : 0, p.viewing ? 1 : 0),
+    melee: pt && p.alive && dbno < 0.5 ? meleeAt(pt.melees, t) : -1,
   };
+  const hit = pt && p.alive ? flinchAt(pt.meleeHits, t) : null;
 
   const input: RigInput = {
     crouch: st.crouch,
@@ -222,6 +246,9 @@ export function drivePlayer(
     gait: st.gait,
     feet: feetAt(round, p, t),
     weapon,
+    flinch: hit
+      ? { amount: hit.amount, dir: attackerDirection(round, hit.hit.from, i, hit.hit.t, bodyYaw) }
+      : null,
   };
 
   // viewmodel: bob from the gait, sway lagging behind view turns, lean cant

@@ -6,6 +6,10 @@
  * Unit 02 conventions: a shot event with `count` > 1 has `t` = the LAST round, earlier rounds `interval`
  * seconds apart (≈ 0.08 s when absent). Reloads carry `start` (old magazine out), `t` (new magazine in)
  * and `end`; older rounds only have `t`.
+ *
+ * Melee (unit 39, `MeleeEvent` from units 33/35): `t` is taken as the moment of impact; the swing starts
+ * MELEE_LEAD s before it and lasts MELEE_TIME s, so the strike is at full reach on the event and a hit
+ * victim flinches from it. Both are pure functions of (t − event.t), so seeking lands on the exact pose.
  */
 import { type KillEvent, lowerIndex, type RoundData, type U64 } from '@r6/shared';
 import { bump, clamp, smoothstep } from './math3';
@@ -20,9 +24,20 @@ export interface ReloadSpan {
   weapon?: U64;
 }
 
+/** A melee hit received (victim side). */
+export interface MeleeHit {
+  t: number;
+  /** Attacker player index. */
+  from: number;
+}
+
 export interface PlayerTimeline {
   /** Every fired round, ascending. */
   shots: Float64Array;
+  /** Melee swing (impact) times, ascending. */
+  melees: Float64Array;
+  /** Melee hits taken, ascending by t. */
+  meleeHits: MeleeHit[];
   reloads: ReloadSpan[];
   switches: { t: number; to: U64 }[];
   dbno: number[];
@@ -41,8 +56,11 @@ type MaybeTimed = { start?: number; end?: number; interval?: number };
 export function buildTimeline(round: RoundData): RoundTimeline {
   const n = round.players.length;
   const shots: number[][] = Array.from({ length: n }, () => []);
+  const melees: number[][] = Array.from({ length: n }, () => []);
   const players: PlayerTimeline[] = Array.from({ length: n }, () => ({
     shots: new Float64Array(0),
+    melees: new Float64Array(0),
+    meleeHits: [],
     reloads: [],
     switches: [],
     dbno: [],
@@ -78,6 +96,12 @@ export function buildTimeline(round: RoundData): RoundTimeline {
       case 'revive':
         if (valid(e.player)) players[e.player].revive.push(e.t);
         break;
+      case 'melee':
+        if (!valid(e.player) || !Number.isFinite(e.t)) break;
+        melees[e.player].push(e.t);
+        if (valid(e.victim) && e.victim !== e.player && e.hit !== false)
+          players[e.victim].meleeHits.push({ t: e.t, from: e.player });
+        break;
       case 'kill':
         kills.push(e);
         if (valid(e.victim) && !deathBy.has(e.victim)) deathBy.set(e.victim, e);
@@ -88,6 +112,8 @@ export function buildTimeline(round: RoundData): RoundTimeline {
   }
   for (let i = 0; i < n; i++) {
     players[i].shots = Float64Array.from(shots[i].sort((a, b) => a - b));
+    players[i].melees = Float64Array.from(melees[i].sort((a, b) => a - b));
+    players[i].meleeHits.sort((a, b) => a.t - b.t);
     players[i].reloads.sort((a, b) => a.start - b.start);
     players[i].switches.sort((a, b) => a.t - b.t);
     players[i].dbno.sort((a, b) => a - b);
@@ -209,4 +235,51 @@ export function dbnoSince(pt: PlayerTimeline, t: number): number | undefined {
 export function reviveSince(pt: PlayerTimeline, t: number): number | undefined {
   const r = lastAtOrBefore(pt.revive, t);
   return r === undefined ? undefined : t - r;
+}
+
+// ── melee ──
+
+/** Swing length (s) and the lead of the impact over the swing start. */
+export const MELEE_TIME = 0.62;
+export const MELEE_LEAD = 0.17;
+/** Impact point of a swing as a fraction of MELEE_TIME. */
+export const MELEE_IMPACT = MELEE_LEAD / MELEE_TIME;
+
+/** Swing progress u ∈ [0, 1] of the melee in progress at t (latest swing wins), or −1. */
+export function meleeAt(melees: ArrayLike<number>, t: number): number {
+  const i = lowerIndex(melees, t + MELEE_LEAD);
+  if (i < 0) return -1;
+  const start = melees[i] - MELEE_LEAD;
+  const u = (t - start) / MELEE_TIME;
+  return u >= 0 && u <= 1 ? u : -1;
+}
+
+/**
+ * Swing curves for a progress u (−1 = none): `windup` (weapon drawn back and to the right, 0 → 1 → 0
+ * before the impact) and `strike` (thrust across to the left, full at the impact, then recovered).
+ */
+export function meleeSwing(u: number): { windup: number; strike: number } {
+  if (u < 0 || u > 1) return { windup: 0, strike: 0 };
+  const k = MELEE_IMPACT;
+  return {
+    windup: bump(0, k * 0.55, k, u),
+    strike: smoothstep(k * 0.5, k, u) * (1 - smoothstep(k + 0.12, 1, u)),
+  };
+}
+
+export const FLINCH_TIME = 0.45;
+
+/** Most recent melee hit taken within FLINCH_TIME of t: hit, and the flinch envelope (0..1). */
+export function flinchAt(hits: readonly MeleeHit[], t: number): { hit: MeleeHit; amount: number } | null {
+  for (let i = hits.length - 1; i >= 0; i--) {
+    const age = t - hits[i].t;
+    if (age < 0) continue;
+    if (age > FLINCH_TIME) return null;
+    const tau = 0.06;
+    return {
+      hit: hits[i],
+      amount: (age / tau) * Math.exp(1 - age / tau) * (1 - smoothstep(0.3, FLINCH_TIME, age)),
+    };
+  }
+  return null;
 }

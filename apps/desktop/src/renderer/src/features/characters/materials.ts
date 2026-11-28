@@ -2,7 +2,8 @@
  * Team materials: body (rim-lit), outline hull and x-ray silhouette.
  *
  * Siege outlines players in their team colour (ux-style.md). We do it in three passes per character:
- *   - rim highlight: a fresnel term in the team colour patched into MeshStandardMaterial (onBeforeCompile)
+ *   - rim highlight: a fresnel term in the team colour patched into MeshStandardMaterial (onBeforeCompile),
+ *     on the geometric normal so normal-mapped GLB materials keep their look away from the silhouette
  *   - outline hull: back faces inflated along view-space normals by a constant pixel width
  *   - x-ray: the body drawn with depthFunc = Greater (only where it is behind map geometry), additive
  *     with a fresnel falloff. renderOrder 1 places it after the map (0) and before characters (2), so
@@ -107,7 +108,8 @@ export function patchRim<M extends THREE.Material>(material: M, rim: RimUniforms
         '#include <emissivemap_fragment>',
         `#include <emissivemap_fragment>
         {
-          float rimF = 1.0 - saturate( dot( normalize( normal ), normalize( vViewPosition ) ) );
+          // geometric normal: with the game normal maps (unit 39) the perturbed one lit whole surfaces
+          float rimF = 1.0 - saturate( dot( normalize( nonPerturbedNormal ), normalize( vViewPosition ) ) );
           totalEmissiveRadiance += uRimColor * uRimStrength * pow( rimF, 2.5 );
         }`,
       );
