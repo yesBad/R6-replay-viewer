@@ -524,6 +524,43 @@ describe('AssetService jobs over IPC', () => {
     await svc.runner.idle();
     expect(exec.tags()).toEqual(['index', `mapScene:${W}`, 'ui', 'sound']);
   });
+  it('a running warm-up job yields to on-demand map work, then runs again (unit 32 cold open)', async () => {
+    const { svc, exec, logs } = setup();
+    exec.block.add('ui');
+    await svc.warmup();
+    await until(() => exec.tags().includes('ui'));
+    const scene = svc.ensureMapScene(W);
+    exec.block.delete('ui');
+    await scene;
+    await svc.runner.idle();
+    expect(exec.tags()).toEqual(['index', 'ui', `mapScene:${W}`, 'ui', 'sound']);
+    expect(exec.cancels).toBe(1);
+    expect(logs.some((l) => l.includes('warm-up ui job yields to on-demand mapScene'))).toBe(true);
+    // the re-run ui job completed under its original id: one ui manifest, nothing left active
+    expect(svc.runner.active()).toEqual([]);
+    expect(
+      svc.runner
+        .list()
+        .filter((j) => j.kind === 'ui')
+        .map((j) => j.state),
+    ).toEqual(['done']);
+  });
+
+  it('a warm-up job someone is waiting on at on-demand priority is not preempted', async () => {
+    const { svc, exec } = setup();
+    exec.block.add('ui');
+    await svc.warmup();
+    await until(() => exec.tags().includes('ui'));
+    const manifest = svc.getManifest();
+    await sleep(10);
+    const scene = svc.ensureMapScene(W);
+    await sleep(10);
+    expect(exec.cancels).toBe(0);
+    exec.release('ui');
+    exec.block.delete('ui');
+    await Promise.all([manifest, scene]);
+    expect(exec.tags().slice(0, 3)).toEqual(['index', 'ui', `mapScene:${W}`]);
+  });
 });
 
 describe('AssetService cache management', () => {

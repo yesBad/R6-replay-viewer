@@ -100,6 +100,8 @@ interface Internal extends JobRecord {
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
   cancelRequested: boolean;
+  /** Set by `preempt`: the cancelled run goes back to the queue instead of finishing. */
+  requeue?: boolean;
   controller: AbortController;
   abortRun?: (e: Error) => void;
   /** Submission order (FIFO tie-break). */
@@ -160,7 +162,11 @@ export class JobRunner {
     }
     const run = this.running;
     if (run && ACTIVE.has(run.state) && !run.cancelRequested && dedupeKey(run) === key) {
-      if (!req.force || run.req.force) return { jobId: run.jobId, deduped: true, promise: run.promise };
+      if (!req.force || run.req.force) {
+        // a joined running job keeps the higher priority (so `preempt` leaves demanded work alone)
+        if (priority > run.priority) run.priority = priority;
+        return { jobId: run.jobId, deduped: true, promise: run.promise };
+      }
     }
     const jobId = `job-${this.o.now().toString(36)}-${(++this.seq).toString(36)}`;
     let resolve!: (v: unknown) => void;
@@ -225,6 +231,19 @@ export class JobRunner {
       .catch(() => undefined)
       .then(() => undefined);
     job.abortRun?.(new JobCancelledError(jobId));
+    return true;
+  }
+
+  /**
+   * Stop the running job and put it back in the queue (same job id and promise, so waiters keep waiting):
+   * more urgent work queued behind it runs first. The executor run is cancelled like `cancel` (the worker
+   * is terminated); the job later runs again from the start. Returns false unless `jobId` is running.
+   */
+  preempt(jobId: string): boolean {
+    const job = this.jobs.get(jobId);
+    if (!job || job !== this.running || job.state !== 'running' || job.cancelRequested) return false;
+    job.requeue = true;
+    this.cancel(jobId);
     return true;
   }
 
@@ -375,12 +394,19 @@ export class JobRunner {
           p.then(resolve, reject);
         });
         job.abortRun = undefined;
-        if (job.cancelRequested) throw new JobCancelledError(job.jobId);
+        if (job.cancelRequested && !job.requeue) throw new JobCancelledError(job.jobId);
+        // a preempted run that finished anyway is simply done
+        job.requeue = false;
+        job.cancelRequested = false;
         this.finish(job, 'done', result);
         return;
       } catch (e) {
         job.abortRun = undefined;
         const err = e instanceof Error ? e : new Error(String(e));
+        if (job.requeue) {
+          this.requeue(job);
+          return;
+        }
         if (job.cancelRequested || err instanceof JobCancelledError) {
           this.finish(job, 'cancelled', undefined, new JobCancelledError(job.jobId));
           return;
@@ -389,6 +415,10 @@ export class JobRunner {
           job.message = `retrying after: ${errorMessage(err)}`;
           this.emitProgress(job, true);
           await new Promise((r) => setTimeout(r, this.o.retryDelayMs));
+          if (job.requeue) {
+            this.requeue(job);
+            return;
+          }
           if (job.cancelRequested) {
             this.finish(job, 'cancelled', undefined, new JobCancelledError(job.jobId));
             return;
@@ -399,6 +429,22 @@ export class JobRunner {
         return;
       }
     }
+  }
+
+  /** Back to the queue after `preempt`: fresh abort signal and counters, same id, order and promise. */
+  private requeue(job: Internal): void {
+    job.requeue = false;
+    job.cancelRequested = false;
+    job.controller = new AbortController();
+    job.state = 'queued';
+    job.phase = 'queued';
+    job.done = 0;
+    job.total = 0;
+    job.attempts = 0;
+    job.startedAt = undefined;
+    job.message = 'waiting for on-demand work';
+    this.queue.push(job);
+    this.transition(job);
   }
 
   private onWorkerProgress(job: Internal, p: WorkerProgress): void {

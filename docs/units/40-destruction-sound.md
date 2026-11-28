@@ -106,19 +106,19 @@ first run). Results are in `%TEMP%\r6-e2e\40\destruction-stats.json` and `soundm
   22 (23 states), `melee.hit` 12 (21 states).
 - **Own recipes per new category.**
 
-  | Category               | Recipes | Banks matched                                      | Rule (confidence)                     |
-  | ---------------------- | ------- | -------------------------------------------------- | ------------------------------------- |
-  | `melee.hit`            | 13      | BNK_F_G_Jordan_Melee #4056870248 (+12 per material) | material switch (medium)              |
-  | `melee.swing`          | 2       | BNK_F_G_Jordan_Melee #547609054, #1341386386        | unswitched (low, guess)               |
-  | `melee.hitPlayer`      | —       | fallback → bullet impact                           | fallback (low)                        |
-  | `barricade.deploy`     | 3       | BNK_G_Barricade, BNK_G_ArmoredBarricade            | named (high)                          |
-  | `barricade.hit`        | 1       | BNK_G_Barricade `Play_F_G_Barricade_Hit`           | named (high)                          |
-  | `barricade.break`      | 2       | BNK_G_Barricade `_Remove`, `_Remove_Rumble`        | named (high; "Remove" = break, guess) |
-  | `destruction.hit`      | 78      | BNK_S_Object, BNK_Global_Foley_Weapon              | game data + structure (medium)        |
-  | `destruction.break`    | 117     | BNK_S_Object                                       | game data + structure (medium)        |
-  | `destruction.destroy`  | 48      | BNK_S_Object                                       | game data + structure (medium)        |
-  | `reinforcement.deploy` | 1       | BNK_G_Reinforcement #2303763315                    | structure (low)                       |
-  | `reinforcement.destroy`| —       | fallback → `destruction.destroy`                   | fallback (low)                        |
+  | Category                | Recipes | Banks matched                                       | Rule (confidence)                     |
+  | ----------------------- | ------- | --------------------------------------------------- | ------------------------------------- |
+  | `melee.hit`             | 13      | BNK_F_G_Jordan_Melee #4056870248 (+12 per material) | material switch (medium)              |
+  | `melee.swing`           | 2       | BNK_F_G_Jordan_Melee #547609054, #1341386386        | unswitched (low, guess)               |
+  | `melee.hitPlayer`       | —       | fallback → bullet impact                            | fallback (low)                        |
+  | `barricade.deploy`      | 3       | BNK_G_Barricade, BNK_G_ArmoredBarricade             | named (high)                          |
+  | `barricade.hit`         | 1       | BNK_G_Barricade `Play_F_G_Barricade_Hit`            | named (high)                          |
+  | `barricade.break`       | 2       | BNK_G_Barricade `_Remove`, `_Remove_Rumble`         | named (high; "Remove" = break, guess) |
+  | `destruction.hit`       | 78      | BNK_S_Object, BNK_Global_Foley_Weapon               | game data + structure (medium)        |
+  | `destruction.break`     | 117     | BNK_S_Object                                        | game data + structure (medium)        |
+  | `destruction.destroy`   | 48      | BNK_S_Object                                        | game data + structure (medium)        |
+  | `reinforcement.deploy`  | 1       | BNK_G_Reinforcement #2303763315                     | structure (low)                       |
+  | `reinforcement.destroy` | —       | fallback → `destruction.destroy`                    | fallback (low)                        |
 
 - **Object sounds.** 252 sets for 31,058 map entities.
 - **Gadgets by name.** 8 (armorcrate, barbedwire, deployableshield, zapper, boobytrap, claymore,

@@ -89,6 +89,9 @@ const DEMAND_BOOST: Record<JobKind, number> = {
 };
 const demand = (kind: JobKind) => PRIORITY.demand + DEMAND_BOOST[kind];
 const OODLE_RETRY_MS = 30_000;
+/** On-demand kinds a replay waits for, and the background kinds that yield to them (`preemptWarmup`). */
+const YIELDS_TO: ReadonlySet<JobKind> = new Set(['mapScene', 'characters', 'gadgets']);
+const WARMUP_KINDS: ReadonlySet<JobKind> = new Set(['ui', 'sound']);
 
 const JOB_KINDS: ReadonlySet<JobKind> = new Set([
   'index',
@@ -447,7 +450,21 @@ export class AssetService {
       else if ((await this.indexInfo()).state !== 'fresh')
         after = this.runner.submit({ kind: 'index' }, { priority }).jobId;
     }
-    return this.runner.submit(req, { priority, after });
+    const h = this.runner.submit(req, { priority, after });
+    // after queueing, so the demanded job is what runs next once the warm-up job has stopped
+    if (priority >= PRIORITY.demand && YIELDS_TO.has(req.kind)) this.preemptWarmup(req.kind);
+    return h;
+  }
+
+  /**
+   * A replay is waiting for `kind`: a running background warm-up job (menu art, sound map; nobody waiting
+   * on it at on-demand priority) goes back to the queue so the replay's map / operators build first.
+   * Unit 32 measured the open round queued ~15 s behind the menu-art job on a cold first run.
+   */
+  private preemptWarmup(kind: JobKind): void {
+    const run = this.runner.active()[0];
+    if (run?.state !== 'running' || run.priority >= PRIORITY.user || !WARMUP_KINDS.has(run.kind)) return;
+    if (this.runner.preempt(run.jobId)) this.d.log(`warm-up ${run.kind} job yields to on-demand ${kind}`);
   }
 
   async startJob(raw: JobRequest): Promise<{ jobId: string }> {
