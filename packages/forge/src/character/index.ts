@@ -57,12 +57,17 @@ import {
   SLOT,
 } from './resolve';
 import { bindPoseMatrices, buildRig, manifestBones, type Rig, rigInverseBinds } from './rig';
+import { readCustomShader } from './shaderSource';
 
 export { boneHash, boneName, knownBoneName } from './boneNames';
+export { bakeEye, eyeIrisMask, glossToRoughness, maskEyeNormal } from './eye';
 export {
-  bakeLayerTints,
+  bakeDetailNormals,
+  bakeLayered,
   bakeLegacyTint,
+  type CamoSource,
   collectMaterialRemaps,
+  colorMaskAt,
   defaultWeaponSkin,
   type LegacyTint,
   type MaterialLayer,
@@ -78,9 +83,17 @@ export {
 export type { CharacterDeps } from './materials';
 export { collectModel, findOperatorRecords, operatorIndex, parseHeroName, resolveOperator } from './resolve';
 export { buildRig, manifestBones } from './rig';
+export {
+  type CustomShader,
+  type CustomShaderKind,
+  eyeFilmParams,
+  eyeParams,
+  parseShaderParamNames,
+  readCustomShader,
+} from './shaderSource';
 
 /** Bumped when the output format/logic changes (invalidates caches). */
-export const CHARACTER_BUILD_VERSION = 6; // 6: positional material reader (unit 37); 5: real layered materials, PBR bake
+export const CHARACTER_BUILD_VERSION = 7; // 7: game shaders ported (eyes, layered, detail normals; unit 48); 6: positional material reader (unit 37); 5: real layered materials, PBR bake
 
 /** Layer blocks of a layered material (undefined for other materials). */
 export function readMaterialLayers(forge: Forge, uid: bigint): MaterialLayers | undefined {
@@ -145,6 +158,11 @@ export interface CharacterBuildInfo {
     tinted?: number;
     layered?: number;
     layeredChanged?: number;
+    /** Unit 48: eye / eye-film materials, layered materials with detail normals and their mean change (°). */
+    eyes?: number;
+    films?: number;
+    detailNormals?: number;
+    detailAngle?: number;
   };
 }
 
@@ -247,6 +265,7 @@ export async function buildCharacter(
     readTextureMap: opts.deps?.readTextureMap ?? readTextureMap,
     readLayers: opts.deps?.readLayers ?? (async (f, uid) => readMaterialLayers(f, uid)),
     resolveSpec: opts.deps?.resolveSpec ?? (async (f, spec) => specMap(f, spec)),
+    readShader: opts.deps?.readShader ?? (async (f, uid) => readCustomShader(f, uid)),
   };
   const checkAbort = () => {
     if (ctx.signal?.aborted) throw new Error('aborted');
@@ -490,6 +509,10 @@ export async function buildCharacter(
     tinted: m.tinted,
     layered: m.layered,
     layeredChanged: m.layered ? Math.round((1000 * m.layeredChanged) / m.layered) / 1000 : 0,
+    eyes: m.eyes,
+    films: m.films,
+    detailNormals: m.detailNormals,
+    detailAngle: m.detailNormals ? Math.round((100 * m.detailAngle) / m.detailNormals) / 100 : 0,
   };
   info.complete = complete && !!bodyMain;
   const asset: CharacterAsset = {

@@ -5,7 +5,8 @@
  *   character list            operator records in datapc64.forge (name uid → record count)
  *   character inspect <heroName>   print the resolved chain (items, models, bindings, skeletons)
  *   character look <heroName…>     build (cached) + textured GLB previews beside the game's full-body
- *                                   render: look_<hero>.png (front | back | game art), look_<hero>_fp.png
+ *                                   render: look_<hero>.png (front | back | game art), look_<hero>_fp.png,
+ *                                   look_<hero>_eyes.png (eye close-up, unit 48)
  *                                   (first-person body + weapons)
  *   character anim …               animation clips / graphs / library (unit 45, animation/cli.ts)
  * heroName = replay header `heroname` (decimal or 0x hex), e.g. 423855929 (Thermite).
@@ -137,6 +138,14 @@ async function writeLook(
   if (art) panels.push(resizeToHeight(art, LOOK_H));
   const file = path.join(out, `look_${hero}.png`);
   fs.writeFileSync(file, lookPng(hstack(panels)));
+  // eye close-up: the head fit to its eye primitives (or the whole head) with a 3 cm margin
+  const head = await loadGlbPrims(read('head.glb').map((b) => new Uint8Array(b)));
+  const eyes = head.filter((p) => p.shader === 'eye');
+  if (head.length)
+    fs.writeFileSync(
+      path.join(out, `look_${hero}_eyes.png`),
+      lookPng(renderLook(head, 'front', 500, 10, { prims: eyes.length ? eyes : head, margin: 0.03 })),
+    );
   const fpPanels: LookImage[] = [];
   const fp = await loadGlbPrims(read('fparms.glb').map((b) => new Uint8Array(b)));
   if (fp.length) fpPanels.push(renderLook(fp, 'front', 600));

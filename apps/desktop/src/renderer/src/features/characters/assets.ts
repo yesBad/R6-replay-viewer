@@ -8,6 +8,8 @@ import type { CharacterAsset, CharacterRef, Vec3 } from '@r6/shared';
 import * as THREE from 'three';
 import { type GLTF, GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { invoke } from '../../bridge';
+import { getSettings } from '../../data';
+import { qualityOf } from '../engine/quality';
 import { type RigSkeleton, resolveSkeleton } from './skeleton';
 
 export interface SkinnedSource {
@@ -67,13 +69,73 @@ export interface LoadedCharacter {
 const gltfCache = new Map<string, Promise<GLTF>>();
 let loader: GLTFLoader | null = null;
 
+/** Longest character texture edge of the current quality preset (0 = no cap; unit 48). */
+export function characterTextureCap(): number {
+  try {
+    return qualityOf(getSettings()).maxTextureSize ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Textures of the materials under `root` (each once). */
+function sceneTextures(root: THREE.Object3D): THREE.Texture[] {
+  const out = new Set<THREE.Texture>();
+  root.traverse((o) => {
+    const m = (o as THREE.Mesh).material;
+    for (const mat of Array.isArray(m) ? m : m ? [m] : [])
+      for (const v of Object.values(mat))
+        if ((v as THREE.Texture | null)?.isTexture) out.add(v as THREE.Texture);
+  });
+  return [...out];
+}
+
+/**
+ * Downscale the textures of a loaded GLB to the quality preset's longest edge (the forge bakes albedos up
+ * to 2048 px; low / medium keep 512 / 1024). Returns how many were resized.
+ */
+export async function capTextures(root: THREE.Object3D, cap: number): Promise<number> {
+  if (!cap || typeof createImageBitmap !== 'function') return 0;
+  let n = 0;
+  await Promise.all(
+    sceneTextures(root).map(async (t) => {
+      const img = t.image as { width?: number; height?: number } | null;
+      const w = img?.width ?? 0;
+      const h = img?.height ?? 0;
+      if (Math.max(w, h) <= cap) return;
+      const k = cap / Math.max(w, h);
+      try {
+        const bmp = await createImageBitmap(t.image as ImageBitmapSource, {
+          resizeWidth: Math.max(1, Math.round(w * k)),
+          resizeHeight: Math.max(1, Math.round(h * k)),
+          resizeQuality: 'high',
+          premultiplyAlpha: 'none',
+          colorSpaceConversion: 'none',
+        });
+        (t.image as Partial<ImageBitmap>).close?.();
+        t.image = bmp;
+        t.needsUpdate = true;
+        n++;
+      } catch {
+        // keep the full-size image
+      }
+    }),
+  );
+  return n;
+}
+
 function loadGltf(url: string): Promise<GLTF> {
-  let p = gltfCache.get(url);
+  const cap = characterTextureCap();
+  const key = `${url}|${cap}`;
+  let p = gltfCache.get(key);
   if (!p) {
     loader ??= new GLTFLoader();
-    p = loader.loadAsync(url);
-    gltfCache.set(url, p);
-    p.catch(() => gltfCache.delete(url));
+    p = loader.loadAsync(url).then(async (g) => {
+      await capTextures(g.scene, cap);
+      return g;
+    });
+    gltfCache.set(key, p);
+    p.catch(() => gltfCache.delete(key));
   }
   return p;
 }

@@ -11,9 +11,10 @@
  *   `NN 00 F8 FB 00 00 00 00` object header). The real material is an ordinary 0x505A2021 with a full
  *   texture set: albedo (role 0, BC3 1–2 k), normal (role 1, BC5), spec (role 2, BC1: R metal,
  *   G gloss, B cavity/AO) and, on class-16 materials, a role-7 RGB **layer mask** that selects three
- *   detail layers: named shader params {tint colour, layer albedo (usually the neutral 8×8 mid-grey),
- *   tiling, detail normal} (`parseMaterialLayers`). The tints recolour the masked regions (black
- *   uniform, tan gloves…) and are baked into the base colour (`bakeLayerTints`). Legacy class-15
+ *   detail layers: named shader params {tint colour, camo texture (usually the neutral 8×8 mid-grey),
+ *   camo tiling / rotation / gloss / metal, detail normal + tiling} (`parseMaterialLayers`). The game's
+ *   shader for them is in the data (shaderSource.ts); `bakeLayered` and `bakeDetailNormals` port it
+ *   (unit 48: tint ×2 over an overlay camo in linear space, RNM detail normals). Legacy class-15
  *   materials (launch-era operators) have no named params; their tint pair sits at fixed offsets
  *   (`parseLegacyTint`). A remap to 0 exists for parts no binding uses (kept as-is).
  *
@@ -26,6 +27,7 @@
  * Pure parsers + forge lookups; no texture decoding here (see materials.ts).
  */
 import type { Forge } from '../core/forge';
+import { lin8, srgb8 } from './eye';
 import { kindOf, readSub } from './forgeRead';
 import { KIND, scanU64Refs } from './records';
 
@@ -210,15 +212,23 @@ export function parseShaderParams(p: Uint8Array): ShaderParam[] {
   return out;
 }
 
-/** One detail layer of a layered (class 16) character material, selected by a role-7 mask channel. */
+/**
+ * One detail layer of a layered (class 16) character material, selected by a colour-mask channel
+ * (names from the shader's code record: `MaskRed_Color`, `MaskRed_Camo_Texture`, …).
+ */
 export interface MaterialLayer {
-  /** Tint, 8-bit colour-picker value 0..1 (0.5 / 0.502 = neutral). */
+  /** `MaskX_Color`: tint, raw shader value (0.5 = neutral; the shader multiplies by 2). */
   tint: [number, number, number];
-  /** Layer albedo TextureMapSpec uid (usually the neutral 8×8 mid-grey placeholder). */
+  /** `MaskX_Camo_Texture` TextureMapSpec uid (usually the neutral 8×8 mid-grey placeholder). */
   albedo?: bigint;
-  /** Layer albedo UV tiling. */
+  /** `MaskX_Camo_UV_Factor`, `_V`: camo tiling. */
   tile: [number, number];
-  /** Detail normal TextureMapSpec uid and its tiling (not baked). */
+  /** `MaskX_Camo_UV_Rot`: camo rotation in degrees. */
+  rotation?: number;
+  /** `MaskX_Camo_Gloss` / `_Metal`: camo alpha × these are added to gloss / metalness. */
+  camoGloss?: number;
+  camoMetal?: number;
+  /** `MaskX_Detail` TextureMapSpec uid (detail normal) and `MaskX_Detail_UV_Factor`. */
   normal?: bigint;
   normalTile?: number;
 }
@@ -227,8 +237,8 @@ export interface MaterialLayers {
   /** With `masked`, layer i is selected by role-7 mask channel i (R, G, B). */
   layers: MaterialLayer[];
   /**
-   * Trailing switch `0x7E59E3AB`: 1 → the role-7 mask selects the layers; 0 → layer 1 covers the
-   * whole surface (materials without a mask, whose layer-1 albedo is the base albedo itself, e.g. Ash).
+   * Trailing switch `0x7E59E3AB` (`HasColorMask`): 1 → the role-7 mask selects the layers; 0 → the
+   * albedo alpha does (`round(a · 2)`: 2 red, 1 green, 0 none; `colorMaskAt`).
    */
   masked: boolean;
   /** All three layer blocks carried the name hashes measured on Y11 operators. */
@@ -246,8 +256,8 @@ export const LAYER_HASHES = [
 export const LAYERS_MASKED_HASH = 0x7e59e3ab;
 
 /**
- * Layer blocks of a layered material: each is `colour (tint), texture (albedo), f32 tileU, f32 tileV,
- * 3 × f32 (offset / rotation, 0 on every material seen), texture (detail normal), f32 normal tiling`.
+ * Layer blocks of a layered material: each is `colour (tint), texture (camo), f32 tileU, f32 tileV,
+ * f32 rotation, f32 camo gloss, f32 camo metal, texture (detail normal), f32 detail tiling`.
  * Parsed by position (colour followed by a texture opens a block) so unknown hash sets still parse.
  */
 export function parseMaterialLayers(p: Uint8Array): MaterialLayers | undefined {
@@ -267,6 +277,9 @@ export function parseMaterialLayers(p: Uint8Array): MaterialLayers | undefined {
       tint: [col[0], col[1], col[2]],
       albedo: tex[0]?.value as bigint | undefined,
       tile: [floats[0] ?? 1, floats[1] ?? 1],
+      rotation: floats[2],
+      camoGloss: floats[3],
+      camoMetal: floats[4],
       normal: tex[1]?.value as bigint | undefined,
       normalTile: floats[5],
     });
@@ -290,74 +303,285 @@ export interface LayerImage {
   height: number;
 }
 
+const saturate = (x: number) => Math.min(1, Math.max(0, x));
+
+/** RGBA image with float or byte texels (`scale` maps a stored value to 0..1). */
+interface Texels {
+  data: ArrayLike<number>;
+  width: number;
+  height: number;
+  scale: number;
+}
+
+const texels = (img: LayerImage): Texels => ({
+  data: img.rgba,
+  width: img.width,
+  height: img.height,
+  scale: 1 / 255,
+});
+
+/** An sRGB image as linear float texels (alpha kept raw), as a GPU sampler of an sRGB texture returns them. */
+function linearTexels(img: LayerImage): Texels {
+  const data = new Float32Array(img.rgba.length);
+  for (let i = 0; i < data.length; i += 4) {
+    data[i] = lin8(img.rgba[i]);
+    data[i + 1] = lin8(img.rgba[i + 1]);
+    data[i + 2] = lin8(img.rgba[i + 2]);
+    data[i + 3] = img.rgba[i + 3] / 255;
+  }
+  return { data, width: img.width, height: img.height, scale: 1 };
+}
+
+/** Bilinear sample (texel centres at (i + 0.5) / size) with wrap or clamp addressing, into `out`. */
+function sample(t: Texels, u: number, v: number, wrap: boolean, out: Float32Array): Float32Array {
+  const { width: w, height: h, data } = t;
+  const x = u * w - 0.5;
+  const y = v * h - 0.5;
+  const x0 = Math.floor(x);
+  const y0 = Math.floor(y);
+  const fx = x - x0;
+  const fy = y - y0;
+  const ax = (k: number) => (wrap ? ((k % w) + w) % w : k < 0 ? 0 : k >= w ? w - 1 : k);
+  const ay = (k: number) => (wrap ? ((k % h) + h) % h : k < 0 ? 0 : k >= h ? h - 1 : k);
+  const r0 = ay(y0) * w;
+  const r1 = ay(y0 + 1) * w;
+  const c0 = ax(x0);
+  const c1 = ax(x0 + 1);
+  const a = (r0 + c0) * 4;
+  const b = (r0 + c1) * 4;
+  const c = (r1 + c0) * 4;
+  const d = (r1 + c1) * 4;
+  for (let k = 0; k < 4; k++) {
+    const top = data[a + k] + (data[b + k] - data[a + k]) * fx;
+    const bot = data[c + k] + (data[d + k] - data[c + k]) * fx;
+    out[k] = (top + (bot - top) * fy) * t.scale;
+  }
+  return out;
+}
+
+/** Bilinear sample of a byte image (0..1 per channel) into `out`. */
+export function sampleBilinear(
+  img: LayerImage,
+  u: number,
+  v: number,
+  wrap: boolean,
+  out: Float32Array,
+): Float32Array {
+  return sample(texels(img), u, v, wrap, out);
+}
+
 /**
- * Bake the layer tints into an albedo (sRGB bytes, in place). Per texel, with mask weights w1..w3 =
- * R, G, B / 255 (no mask: w1 = 1) and w0 = 1 − Σw (clamped): factor = w0 + Σ wᵢ · (2·tintᵢ) ·
- * (2·layerAlbedoᵢ(uv·tileᵢ)), so a neutral 128 tint over the mid-grey placeholder leaves the texel
- * unchanged. Pass 0.5 as the layer albedo of a layer that reuses the base albedo. The blend (×2 multiply
- * in display space) is our reading of the data — tinted regions hold neutral ~50 % grey detail and the
- * results match the operators' full-body art — not a decoded shader. Returns the fraction of texels
- * changed by more than 2/255.
+ * Colour mask of the layered shader at one texel, normalised as the HLSL does, into `m` (R, G, B weights).
+ * `hasColorMask`: the `_Map_ColorMask` texture (role 7) ÷ max(Σ, 1). Otherwise the albedo alpha picks one
+ * layer, `round(a · 2)`: 2 → red, 1 → green, 0 → none.
  */
-export function bakeLayerTints(
+export function colorMaskAt(
+  mask: LayerImage | undefined,
+  hasColorMask: boolean,
+  u: number,
+  v: number,
+  alpha: number,
+  m: Float32Array,
+): Float32Array {
+  if (hasColorMask) {
+    if (!mask) {
+      m[0] = m[1] = m[2] = 0;
+      return m;
+    }
+    sampleBilinear(mask, u, v, false, m);
+    const s = Math.max(m[0] + m[1] + m[2], 1);
+    m[0] /= s;
+    m[1] /= s;
+    m[2] /= s;
+    return m;
+  }
+  const idx = Math.round(alpha * 2);
+  m[0] = idx === 2 ? 1 : 0;
+  m[1] = idx === 1 ? 1 : 0;
+  m[2] = 0;
+  return m;
+}
+
+/** `BlendOverlayf(base, blend)` of the layered shader. */
+export const overlay = (base: number, blend: number): number =>
+  base < 0.5 ? 2 * base * blend : 1 - 2 * (1 - base) * (1 - blend);
+
+/**
+ * Camo UV of layer `l` (0 red, 1 green, 2 blue) as the HLSL computes it: rotation by `UV_Rot` degrees
+ * about (0.5, 0.5) with `mul(float2x2(c, −s, s, c), p)`; the red layer rotates and then scales by
+ * (`UV_Factor`, `UV_Factor_V`), green and blue scale and then rotate.
+ */
+export function camoUv(layer: MaterialLayer, l: number, u: number, v: number): [number, number] {
+  const rot = ((layer.rotation ?? 0) * Math.PI) / 180;
+  const [su, sv] = layer.tile;
+  const rotate = (x: number, y: number): [number, number] => {
+    if (!rot) return [x, y];
+    const c = Math.cos(rot);
+    const s = Math.sin(rot);
+    const dx = x - 0.5;
+    const dy = y - 0.5;
+    return [c * dx - s * dy + 0.5, s * dx + c * dy + 0.5];
+  };
+  if (l === 0) {
+    const [x, y] = rotate(u, v);
+    return [x * su, y * sv];
+  }
+  return rotate(u * su, v * sv);
+}
+
+/** Camo texture of a layer: decoded sRGB bytes, or the sRGB value of a flat placeholder. */
+export type CamoSource = LayerImage | number | undefined;
+
+/**
+ * Layered (class 16) base colour, in place, ported from the game's shader 0x1397A32F38 (its code record,
+ * docs/research/characters.md §4):
+ *
+ *   ColorMask (colorMaskAt);  f = saturate(length(ColorMask.rgb))
+ *   tint = lerp(0.5, Σ MaskX_Color · ColorMask.x, f)
+ *   camo = Σ Sample(MaskX_Camo_Texture, camoUv) · ColorMask.x
+ *   Base = lerp(diffuse, BlendOverlayf(camo, diffuse), f) · tint · 2
+ *
+ * in linear space: the albedo and camo maps are sRGB textures (the sampler returns linear values), the
+ * colours are raw parameters and the mask is linear. `albedo` holds sRGB bytes (with `hasColorMask` false
+ * its alpha is the layer index); the mask is sampled bilinearly at the albedo's texel centres. A missing
+ * camo source counts as the 8-bit mid-grey placeholder. Returns the fraction of texels changed by more
+ * than 2/255.
+ */
+export function bakeLayered(
   albedo: LayerImage,
   mask: LayerImage | undefined,
-  layers: MaterialLayer[],
-  layerAlbedo: (LayerImage | number | undefined)[],
+  hasColorMask: boolean,
+  layers: readonly MaterialLayer[],
+  camo: readonly CamoSource[],
 ): number {
   const { width: w, height: h, rgba } = albedo;
-  const f = new Float32Array(3);
+  const m = new Float32Array(4);
+  const s = new Float32Array(4);
+  const tint = new Float32Array(3);
+  const cam = new Float32Array(3);
+  // flat camo (a value, a 1×1 image or none = mid grey) → one linear colour; textures → linear texels
+  const flat = (c: CamoSource): number[] | undefined => {
+    if (c === undefined) return [lin8(128), lin8(128), lin8(128)];
+    if (typeof c === 'number') return Array(3).fill(lin8(Math.round(saturate(c) * 255)));
+    return c.width * c.height === 1 ? [lin8(c.rgba[0]), lin8(c.rgba[1]), lin8(c.rgba[2])] : undefined;
+  };
+  const camoFlat = camo.map(flat);
+  const mid = flat(undefined) as number[];
+  const camoT = camo.map((c, i) =>
+    c && typeof c === 'object' && !camoFlat[i] ? linearTexels(c) : undefined,
+  );
   let changed = 0;
-  const whole = [1, 0, 0];
   for (let y = 0; y < h; y++) {
-    const my = mask ? Math.min(mask.height - 1, Math.floor(((y + 0.5) * mask.height) / h)) : 0;
+    const v = (y + 0.5) / h;
     for (let x = 0; x < w; x++) {
-      let wts = whole;
-      if (mask) {
-        const mx = Math.min(mask.width - 1, Math.floor(((x + 0.5) * mask.width) / w));
-        const mi = (my * mask.width + mx) * 4;
-        wts = [mask.rgba[mi] / 255, mask.rgba[mi + 1] / 255, mask.rgba[mi + 2] / 255];
-      }
-      const sum = wts[0] + wts[1] + wts[2];
-      if (sum < 1e-3) continue;
-      const norm = sum > 1 ? 1 / sum : 1;
-      const w0 = Math.max(0, 1 - sum);
-      f[0] = f[1] = f[2] = w0;
-      for (let l = 0; l < 3; l++) {
-        const wl = wts[l] * norm;
-        const layer = layers[l];
-        if (!wl) continue;
-        if (!layer) {
-          f[0] += wl;
-          f[1] += wl;
-          f[2] += wl;
-          continue;
-        }
-        const la = layerAlbedo[l];
-        for (let c = 0; c < 3; c++) {
-          let a = NEUTRAL_TINT;
-          if (typeof la === 'number') a = la;
-          else if (la) {
-            const u = ((x + 0.5) / w) * layer.tile[0];
-            const v = ((y + 0.5) / h) * layer.tile[1];
-            const tx = Math.floor((u - Math.floor(u)) * la.width) % la.width;
-            const ty = Math.floor((v - Math.floor(v)) * la.height) % la.height;
-            a = la.rgba[(ty * la.width + tx) * 4 + c] / 255;
-          }
-          f[c] += wl * 2 * layer.tint[c] * 2 * a;
-        }
-      }
+      const u = (x + 0.5) / w;
       const o = (y * w + x) * 4;
+      colorMaskAt(mask, hasColorMask, u, v, rgba[o + 3] / 255, m);
+      const f = saturate(Math.hypot(m[0], m[1], m[2]));
+      if (f < 1e-4) continue;
+      tint[0] = tint[1] = tint[2] = 0;
+      cam[0] = cam[1] = cam[2] = 0;
+      for (let l = 0; l < 3; l++) {
+        const wl = m[l];
+        const layer = layers[l];
+        if (!wl || !layer) continue;
+        for (let c = 0; c < 3; c++) tint[c] += layer.tint[c] * wl;
+        const t = camoT[l];
+        if (t) {
+          const [cu, cv] = camoUv(layer, l, u, v);
+          sample(t, cu, cv, true, s);
+          for (let c = 0; c < 3; c++) cam[c] += s[c] * wl;
+        } else {
+          const k = camoFlat[l] ?? mid;
+          for (let c = 0; c < 3; c++) cam[c] += k[c] * wl;
+        }
+      }
       let diff = 0;
       for (let c = 0; c < 3; c++) {
-        const v = Math.min(255, Math.max(0, Math.round(rgba[o + c] * f[c])));
-        diff = Math.max(diff, Math.abs(v - rgba[o + c]));
-        rgba[o + c] = v;
+        const d = lin8(rgba[o + c]);
+        const t = 0.5 + (tint[c] - 0.5) * f;
+        const out = srgb8((d + (overlay(cam[c], d) - d) * f) * t * 2);
+        diff = Math.max(diff, Math.abs(out - rgba[o + c]));
+        rgba[o + c] = out;
       }
       if (diff > 2) changed++;
     }
   }
   return changed / (w * h);
+}
+
+/**
+ * Layer detail normals, in place, ported from the same shader:
+ *
+ *   detail = lerp(lerp(lerp(0.5, Sample(MaskRed_Detail, UV · MaskRed_Detail_UV_Factor).rg, m.r), …green, m.g), …blue, m.b)
+ *   BlendDetailMap(n, detail): t = n + (0, 0, 1);  d.xy = 1 − 2 · detail, d.z = sqrt(1 − saturate(|d.xy|²))
+ *                              n' = normalize(t · dot(t, d) − d · t.z)
+ *
+ * i.e. reoriented normal mapping (the xy negation is part of that formulation: on a flat base the result
+ * is the detail decoded as 2 · raw − 1). `normal` holds the base normal as bytes (xyz · 0.5 + 0.5, the
+ * glTF encoding). `alpha` is the albedo (its alpha is the layer index when `hasColorMask` is false).
+ * Details wrap; the mask clamps. Returns the mean angle (degrees) the detail turned the normals by, over
+ * all texels.
+ */
+export function bakeDetailNormals(
+  normal: LayerImage,
+  mask: LayerImage | undefined,
+  hasColorMask: boolean,
+  alpha: LayerImage | undefined,
+  layers: readonly MaterialLayer[],
+  details: readonly (LayerImage | undefined)[],
+): number {
+  const { width: w, height: h, rgba } = normal;
+  const m = new Float32Array(4);
+  const s = new Float32Array(4);
+  const detT = details.map((d) => (d ? texels(d) : undefined));
+  const alphaT = alpha && texels(alpha);
+  let sum = 0;
+  for (let y = 0; y < h; y++) {
+    const v = (y + 0.5) / h;
+    for (let x = 0; x < w; x++) {
+      const u = (x + 0.5) / w;
+      const o = (y * w + x) * 4;
+      const a = alphaT ? sample(alphaT, u, v, false, s)[3] : 1;
+      colorMaskAt(mask, hasColorMask, u, v, a, m);
+      let dx = 0.5;
+      let dy = 0.5;
+      for (let l = 0; l < 3; l++) {
+        const wl = m[l];
+        const t = detT[l];
+        if (!wl || !t) continue;
+        const k = layers[l]?.normalTile ?? 1;
+        sample(t, u * k, v * k, true, s);
+        dx += (s[0] - dx) * wl;
+        dy += (s[1] - dy) * wl;
+      }
+      if (Math.abs(dx - 0.5) < 1e-4 && Math.abs(dy - 0.5) < 1e-4) continue;
+      let nx = (rgba[o] / 255) * 2 - 1;
+      let ny = (rgba[o + 1] / 255) * 2 - 1;
+      let nz = (rgba[o + 2] / 255) * 2 - 1;
+      const nl = Math.hypot(nx, ny, nz) || 1;
+      nx /= nl;
+      ny /= nl;
+      nz /= nl;
+      const tz = nz + 1;
+      const ux = 1 - 2 * dx;
+      const uy = 1 - 2 * dy;
+      const uz = Math.sqrt(1 - saturate(ux * ux + uy * uy));
+      const dot = nx * ux + ny * uy + tz * uz;
+      let rx = nx * dot - ux * tz;
+      let ry = ny * dot - uy * tz;
+      let rz = tz * dot - uz * tz;
+      const rl = Math.hypot(rx, ry, rz) || 1;
+      rx /= rl;
+      ry /= rl;
+      rz /= rl;
+      sum += (Math.acos(Math.min(1, Math.max(-1, rx * nx + ry * ny + rz * nz))) * 180) / Math.PI;
+      rgba[o] = Math.round((rx * 0.5 + 0.5) * 255);
+      rgba[o + 1] = Math.round((ry * 0.5 + 0.5) * 255);
+      rgba[o + 2] = Math.round((rz * 0.5 + 0.5) * 255);
+    }
+  }
+  return sum / (w * h);
 }
 
 /**
