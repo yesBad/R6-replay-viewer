@@ -87,13 +87,71 @@ export interface AnimLocoClip {
   clip: number;
 }
 
-/** One-shot clip triggered by a replay event (unit 49). */
-export type AnimActionKind = 'death';
+/**
+ * One-shot or state clip triggered by a replay event (unit 49: `death` = DefaultDeath). Unit 51 adds the
+ * down-but-not-out states of the game's DBNO machine: `dbnoEntry` (going down, per posture, random
+ * variants of one state), `dbnoIdle` (lying on the back), `dbnoCrawl` (in-place crawl cycles, `dir`), and
+ * `revive` (the revived player getting up; `AnimClipInfo.phases`).
+ */
+export type AnimActionKind = 'death' | 'dbnoEntry' | 'dbnoIdle' | 'dbnoCrawl' | 'revive';
 
 export interface AnimActionClip {
   action: AnimActionKind;
   /** Index into `AnimLibrary.clips`. */
   clip: number;
+  /** Unit 51: posture the clip starts in (`dbnoEntry`). */
+  posture?: AnimDeathPosture;
+  /** Unit 51: body-frame direction (deg; 0 forward, +90 right): `dbnoCrawl` travel. */
+  dir?: number;
+  /** Unit 51: the game state path, leaf first, e.g. "Stand/Entry_Oriented". */
+  state?: string;
+}
+
+/** Unit 51: what killed the player, as the death machine's branches (HitReaction_DamageType / _Context). */
+export type AnimDeathCause = 'bullet' | 'shotgun' | 'explosion' | 'melee';
+/** Unit 51: body posture of a death clip (PawnPosture_Posture_Type; `dbno` = finished while down). */
+export type AnimDeathPosture = 'stand' | 'crouch' | 'prone' | 'proneBack' | 'dbno';
+/**
+ * Unit 51: side the hit came from (HitReaction_HitSide: 1 front, 2 back, 3 left, 4 right). For `dbno`
+ * deaths it is the side the body lies on (`back` starts at the DBNO idle pose).
+ */
+export type AnimHitSide = 'front' | 'back' | 'left' | 'right';
+/** Unit 51: body part hit (HitReaction_HitZone). `upperBody` / `legs` are the standing groups. */
+export type AnimHitZone = 'head' | 'upperBody' | 'chest' | 'legs' | 'leftArm' | 'rightArm';
+/** Unit 51: the Moving branch (PawnSpeed_CachedHighSpeed / PawnRotation_Move_yaw), `still` below it. */
+export type AnimDeathMotion = 'still' | 'slow' | 'fast' | 'backward';
+
+/**
+ * Unit 51: a death clip of the game's death machine. Fields left out match anything (e.g. the Explosion
+ * branch has no posture split). Clips sharing every field are the game's random variants (equal weights).
+ */
+export interface AnimDeathClip {
+  cause?: AnimDeathCause;
+  posture?: AnimDeathPosture;
+  side?: AnimHitSide;
+  zone?: AnimHitZone;
+  motion?: AnimDeathMotion;
+  /**
+   * Measured from the clip's Hips track: body-frame heading (deg; 0 forward, +90 right) and distance (m)
+   * the Hips travel from the first to the last key, and their final height (m).
+   */
+  fall: number;
+  travel: number;
+  rest: number;
+  /** The game state path, leaf first, e.g. "Head/Cr_Front/Crouch/StandingStill/Bullets". */
+  state: string;
+  /** Index into `AnimLibrary.clips`. */
+  clip: number;
+}
+
+/** Unit 51: thresholds of the death machine's transition conditions. */
+export interface AnimDeathParams {
+  /** PawnSpeed_CachedHighSpeed (m/s) at or above which the Moving branch plays. */
+  moving: number;
+  /** PawnSpeed_CachedHighSpeed (m/s) at or above which death_Forward plays its Fast clips. */
+  fast: number;
+  /** |PawnRotation_Move_yaw| (deg) above which death_Backward plays. */
+  backward: number;
 }
 
 export interface AnimLibrary {
@@ -112,8 +170,12 @@ export interface AnimLibrary {
   melee: AnimMeleeClip[];
   /** Unit 49: locomotion cycles (absent in libraries built before version 2). */
   locomotion?: AnimLocoClip[];
-  /** Unit 49: event-triggered clips (death). */
+  /** Unit 49: event-triggered clips (death); unit 51: DBNO entry / idle / crawl and revive. */
   actions?: AnimActionClip[];
+  /** Unit 51: the death machine's clips (version 3). */
+  deaths?: AnimDeathClip[];
+  /** Unit 51: the death machine's speed / direction thresholds (version 3). */
+  deathParams?: AnimDeathParams;
   /**
    * Unit 49: the skeleton the locomotion speeds were measured on, by its bind Hips height (m). A skeleton
    * plays the clips with root height and speeds scaled by its own bind Hips height / this.

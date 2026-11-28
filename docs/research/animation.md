@@ -174,7 +174,7 @@ In `Knife_Hit` (ticks as in §2.1):
   state name as `FF FF FF FF <u8 length> 01 <ASCII name>`. `namedClipRefs` searches up to 120 bytes after
   the reference.
 - **Blend-tree nodes** (locomotion, aim sweeps) reference clips with no name next to them; they would need
-  the node parameters (not decoded).
+  the node parameters (only partly decoded, see unit 51 below).
 
 ### Melee state machine
 
@@ -249,7 +249,7 @@ height and loop error separate the stance sets and the cycles from transitions. 
   the travel direction. The replay's foot IK targets (`IkTrack`, the game's own foot positions) give the
   same event in replay time, so the renderer syncs every blended cycle to the game's actual steps.
 
-**Death machine `0xBD168A539`.**
+**Death machine `0xBD168A539`** (as unit 49 read it; unit 51 decodes the selection below).
 
 - `DefaultDeath` (`0x6C3254DD`, 0.67 s) is a stagger: the knees give and the torso folds forward, and it
   ends crouched. The game hands over to its ragdoll here, and so does the viewer (procedural fall from the
@@ -264,7 +264,7 @@ height and loop error separate the stance sets and the cycles from transitions. 
 
 **DBNO.** The prone machine `0x3B3626D781` and `0x28C22BBC6A` / `0x3F38DBCE75` hold the revive states
 (`Incap_Solo_Revive`, `Incap_Distant_Revive`, `Incapacitated_Revive_Master/Slave`). The down-and-crawl
-cycles were not identified.
+cycles were not identified by unit 49; unit 51 found them in `0x28C22BBC6B` (below).
 
 **Aim.**
 
@@ -279,6 +279,148 @@ cycles were not identified.
 - No standing lean clips are named. The prone machine `0x2BA06426E5` has `ProneBelly/BackLean*` and lying
   throws.
 
+### State-machine records, deaths, DBNO and revive (unit 51)
+
+**Record grammar** (kind `0x49B72A1D`, read by `packages/forge/src/animation/actions.ts`):
+
+- **Names are post-order.** A state's clips come first, then its name, then its ancestors' names as each
+  parent closes: `<clips of Back> "Back" <clips of Front> "Front" "Stand_and_Crouch" "Explosion"`. Each name
+  closes the clips since the previous name (`stateGroups`). A group's ancestors are the first later names
+  out of a known set (`scopeOf`). Random selectors list their clips 52 bytes apart.
+- **Transition conditions** start with `6A 4E 2D B8 03 60`:
+  - integer compare: `00 08 <u32 value> <u32 2> <u32 variable>`;
+  - float compare: `00 10 <f32 value> <u32 0> <u32 variable> [f32]`.
+
+  The compare operator is not identified (`>` and `<` read the same). The branch structure says which.
+- **Variable table** at the end of the record: `<u32 hash> <u8 length> 01 <ASCII name>`. The hash is the
+  CRC32 of the name (checked for every entry), so each condition's variable has a name.
+- **Reflection tokens.** Other parameters are tagged values (`00 10 <f32>`, `00 07 <u32>`, `00 08 …`) and
+  nodes (`02 00 <u32 type hash> …` with a 16-byte GUID). Only the pieces below are decoded.
+
+**Death machine `0xBD168A539`: what selects a clip.** It reads ten variables, all named through CRC32:
+
+- `PawnPosture_Posture_Type`, `PawnRappel_Stance`;
+- `HitReaction_Context`, `HitReaction_DamageType`, `HitReaction_ShootingType`;
+- `PawnSpeed_CachedHighSpeed`, `PawnRotation_Move_yaw`;
+- `HitReaction_HitSide`, `HitReaction_HitZone`;
+- `Is_China`.
+
+| Branch                                           | Selected by                                                                                     | Groups (clips)                                                                         |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `Explosion` / `Shotgun`                          | damage type / context, then `HitReaction_HitSide` (1 front, 2 back, 3 left, 4 right)            | explosion Back / Front / Left / Right 3 each; shotgun Front 3, Back 2, Left 3, Right 2 |
+| `Melee`                                          | context                                                                                         | `DefaultDeath` (1)                                                                     |
+| `Bullets` → `StandingStill` → `Standing`         | speed < 1.5 m/s, posture stand, `HitReaction_HitZone`                                           | `UpperBody_Randomized` 17, `Head_Randomized` 36, `Legs_Randomized`                     |
+| `Bullets` → `StandingStill` → `Crouch`           | posture crouch, hit side (`Cr_Front` / `Cr_Back` / `Cr_Left` / `Cr_Right`), then zone           | Head F7 B8 L7 R4, Chest F2 B1 L1 R2, Leg, LeftArm, RightArm                            |
+| `Bullets` → `Moving`                             | `PawnSpeed_CachedHighSpeed` ≥ 1.5 (≥ 3.01: Fast), `PawnRotation_Move_yaw` beyond ±90°: backward | `death_Forward` Fast 12, Slow 12; `death_Backward` Slow 3                              |
+| `Incapacitated`                                  | killed while down, hit side                                                                     | Back (starts on the DBNO idle pose), Front (starts on the belly pose)                  |
+| `Prone_NoDeathAnims`                             | posture prone                                                                                   | `Prone` (belly), `Prone_Back`                                                          |
+| `FreeRagdoll`, `BearTrap`, `Seated`, `Ladders` … | special contexts                                                                                | not used (no replay trigger)                                                           |
+
+- **Thresholds.** The float conditions give `PawnSpeed_CachedHighSpeed` 1.5 and 3.01 m/s and
+  `PawnRotation_Move_yaw` ±90° (the library's `deathParams`). `Reorient_*` under `Moving` are turn
+  transitions, not deaths. `Aussie`, `Rope` and `Freeze_Deaths` are further special branches.
+- **Variants.** The clips in a random group have equal weight.
+- **Landings.** Each clip's landing is measured at build time:
+  - `fall`: heading of the head's final position from the Hips start;
+  - `travel`: the Hips' horizontal travel;
+  - `rest`: the final Hips height.
+
+  The crouched head groups land away from the shot: `Cr_Front` 134…−175°, `Cr_Back` −36…62°,
+  `Cr_Left` 61–109°, `Cr_Right` −58…−103°. Shotgun Front lands at 141–177° and Left at 44–83°. The
+  crouched Chest groups, the other shotgun groups, Explosion, the standing random groups and
+  `death_Forward` land in mixed directions. `death_Backward` lands at 113–164°.
+- **Hit zones.** `HitReaction_HitZone` takes 17 values (1–17). The replay records only `headshot`, so the
+  Head groups are the only zone it can select.
+
+**DBNO machine `0x28C22BBC6B`.** It reads these variables:
+
+- `PawnIncapacitated_Anim_State`, `PawnIncapacitated_Type`;
+- `PawnIncapacitated_EntryPosture` (0 stand, 1 crouch, 2 prone);
+- `PawnGroundNav_ProneStance`, `IncapacitatedStance`, `Incapacitated_Angle`;
+- `HitReaction_HitSide`;
+- `PawnRotation_Aim_yaw` (±90°: turns), `PawnRotation_Move_yaw` (±45° / ±135°), `PawnSpeed_Speed`.
+
+Its states:
+
+- **`Entry` → `Entry_Oriented`** → Stand / Crouch / Prone_Back / Prone_Belly: 20 entry clips. Every one
+  ends within 0.05 m (mean joint distance) of `Idle_BackLt`.
+- **Plain `DBNO` entries.** There is also a plain `DBNO` entry by hit side (Front / Back / Left / Right under
+  Stand, plus Escort and others). Most of these end in a belly pose, not the idle. Which entry family plays
+  depends on `PawnIncapacitated_Type`, which the replay does not record.
+- **`BasePose` → `Idle_BackLt`**: the idle, lying on the back.
+- **`Nav` → `Nav_BackLt`** → Forward / Backward / Leftward / Rightward: the crawl.
+  - The states switch on `PawnRotation_Move_yaw` at ±45° and ±135°: one state per quadrant, not a blend
+    of neighbours.
+  - The clips are authored in place. The feet slide at 0.02–0.1 m/s, so no travel speed can be measured
+    from them.
+
+**Revive machine `0x28C22BBC6A`.**
+
+- **States.** `Front_Pose` / `Back_Pose` → `Incapacitated_Revive_Slave` (the revived player) and
+  `_Master` (the reviver).
+- **The Back_Pose slave clip** `0x4CF8F509` lasts 4.0 s, with phases at 0 / 0.133 / 2.867 / 4. A second
+  slave clip, `0x8C4D17EE2`, also exists.
+- **Variables.**
+  - `PawnToPawn_Interaction_Type` and `PawnToPawn_InteractionState` (hash values);
+  - `PawnPosture_Posture_Type`, `PawnIncapacitated_Type`;
+  - `PawnInteraction_InteractTime`, `PawnToPawn_InitialInteractionAngle`.
+- **Start time.** The replay records only the completed revive, so it does not record when the clip
+  starts.
+
+**Locomotion machine `0x3962EA2216`: what is decoded and what is not.**
+
+- **Variables.** There are 27, named through CRC32. They include:
+  - `PawnSpeed_Speed`;
+  - `PawnRotation_Move_yaw`, `PawnRotation_Aim_yaw`, `PawnRotation_Aim_pitch`,
+    `PawnRotation_Aim_Yaw_Speed`;
+  - `PawnGroundNav_Move_Type`, `PawnGroundNav_ForwardSlopeAngle` (conditions at ±2°, ±10° and ±30°);
+  - `PawnPosture_PostureBlend`, `DashAnimState`, `PawnWeapon_*`.
+- **Sprint gate.** The only speed condition is `PawnSpeed_Speed` 3.55 m/s. It is stored right after the
+  sprint clip references (`0x2D32C41EC6` at @58510 and @84478), so it is the sprint state's gate.
+- **Blend samples.** Samples are records of type `0xEB8598EE` (36 bytes, one f32 at +18). They are grouped
+  under blend nodes of type `0x12E2CE59` (`… <guid> 00 00 00 00 <u8 count>`). There are 278 samples, in
+  clusters of 2, 3, 5 or 9:
+  - 9-sample clusters run from −180° to 180° in 45° steps (the crouched 8-way walk);
+  - 5-sample clusters use 90° steps (the standing 4-way cycles);
+  - 2- and 3-sample clusters hold 0 / 1 and 0 / 0.5 / 1.
+
+  So the directional blends are linear between neighbours in Move_yaw, which is what unit 49 does. The
+  speed blends run on a normalised 0–1 parameter.
+- **Speed mapping (not decoded).** The mapping from `PawnSpeed_Speed` to that parameter sits in remap-like
+  tokens next to the variable. Examples: `PawnSpeed_Speed, 0, 4.5, 0.6, 1.3`; `0, 4, 1`;
+  `0, 10, 0.1, 10`; `(2.5 | 3 | 5 | 7.5), 0.001, 2`. Their node types are not identified.
+  - The bytes alone do not show which pair is the walk / run split and which is a playback-rate scale.
+  - So the renderer keeps unit 49's measured clip speeds.
+- **Sync groups.** No sync groups were found as named data.
+
+**Aim sweep `0x224C47D2FF`.**
+
+- **The sweep.** Frame 0 is a reference pose. Ticks 10–80 raise the line of the hands steadily:
+
+  | Tick       | 10   | 20   | 30   | 40  | 50  | 60  | 70  | 80  |
+  | ---------- | ---- | ---- | ---- | --- | --- | --- | --- | --- |
+  | Hand pitch | −78° | −51° | −26° | 0°  | 20° | 40° | 53° | 58° |
+
+- **Bones.** `b_63DADDF5` and `b_F92A73B3` are hand IK targets. `b_A9CEFD4A` behaves like a camera.
+- **Not used.** The game's pitch ↔ time mapping is a blend parameter, not stored next to the clip, and the
+  curve is not linear in pitch. The viewer keeps the procedural aim.
+
+**Throws** (prone / throw machine `0x2BA06426E5`).
+
+- **Clips.**
+  - `ThrowHigh` `0x5C1A9ED5` (0.6 s) and `ThrowLow` `0x5C1A9F08` (1.0 s);
+  - duplicates `0x10C70B84C9` / `0x10C70B84CE`;
+  - an `Equip` group, `Stand_Cr_ProneBelly`, and prone variants.
+- **Not played.** The clips carry no phase markers, so there is no release time. The replay's gadget
+  `throw` events are projectile spawns, which cannot be told apart from launcher rounds.
+
+**Turn in place.**
+
+- **No standing turn steps.** The locomotion machine has no standing turn-step clips. The `0x3257C562BC` /
+  `…B5` clips that unit 49 listed as turn steps are slope additives (`PawnGroundNav_ForwardSlopeAngle`).
+- **Turn states found.** `Reorient_*` in the death machine and the DBNO machine's `Aim_yaw` ±90° states
+  are the only ones.
+
 ## 4. Packed library (`anims/`, contract `packages/shared/src/contracts/animation.ts`)
 
 - **`library.json`** (`AnimLibrary`):
@@ -288,6 +430,12 @@ cycles were not identified.
     phase times);
   - `melee[]` (`AnimMeleeClip`: kind × posture × outcome → clip index);
   - `locomotion[]` (`AnimLocoClip`: set, gait, direction, measured speed, `lead` phase, `lift` → clip index), `actions[]` (`death` → clip index) and `reference` (bind Hips height of the measuring rig, 1.01 m) — unit 49;
+  - version 3 (unit 51):
+    - `deaths[]` (`AnimDeathClip`: cause, posture, hit side, zone, motion, measured `fall` / `travel` / `rest`, state path → clip index);
+    - `deathParams` (1.5 / 3.01 m/s, ±90°);
+    - `actions[]` gains `dbnoEntry` (by posture), `dbnoIdle`, `dbnoCrawl` (by direction) and `revive`.
+
+    Readers still accept version 2. It has no deaths, so the renderer keeps unit 49's death and the procedural DBNO;
   - `stats`.
 - **`clips.bin`**: packed clips back to back. Each clip is:
 
@@ -300,7 +448,9 @@ per track: u32 bone · u8 kind (0 rot, 1 pos, 2 scalar) · u8 0 · u16 K
 - Key → value maps and shared sets are expanded, so every track carries its own ticks.
 - u8 and u64 tracks are dropped; the phases live in `library.json`.
 - This build: 21 clips, 776,972 bytes, built in about 0.2 s from a fresh forge index (version 1). Version 2
-  (unit 49): 46 clips, 1,666,868 bytes, about 1 s (the reference rig and the measurements).
+  (unit 49): 46 clips, 1,666,868 bytes, about 1 s (the reference rig and the measurements). Version 3
+  (unit 51): 207 clips, 9,792,828 bytes, about 0.7 s; 139 death entries and 27 DBNO / revive actions. The
+  leg and arm zone clips are not packed, because the replay cannot select them.
 
 ## 5. Open questions
 
@@ -310,7 +460,9 @@ per track: u32 bone · u8 kind (0 rot, 1 pos, 2 scalar) · u8 0 · u16 K
   field.
 - The u64 event words (`0xFFFFFFA0` / `A1` / `C0` / `D2`) and most scalar curves.
 - The rate field (0.95 in 430 clips).
-- The parameters of blend-tree nodes (locomotion speed and direction, aim pitch, death selection). Unit 49
-  picks the locomotion cycles by measured foot slide instead; the thresholds the game uses between walk,
-  run and sprint are still unknown.
-- The DBNO crawl cycles, the first-person melee arms clips and the sweep tick ↔ pitch mapping.
+- The node types of the locomotion machine's speed remaps (which values split walk / run and which scale
+  the playback rate) and the transition blend times. Unit 51 decoded the direction samples, the sprint
+  gate (3.55 m/s) and the death / DBNO selection.
+- The compare operator in condition records.
+- The first-person melee arms clips, the aim sweep's pitch ↔ time mapping, throw release times and the
+  weapon attachment during reloads.

@@ -18,6 +18,7 @@ import path from 'node:path';
 import type {
   AnimActionClip,
   AnimClipInfo,
+  AnimDeathClip,
   AnimLibrary,
   AnimLocoClip,
   AnimMeleeClip,
@@ -31,6 +32,20 @@ import { translationOf } from '../character/math';
 import { collectModel, resolveOperator } from '../character/resolve';
 import { buildRig } from '../character/rig';
 import type { Forge } from '../core/forge';
+import {
+  classifyDbno,
+  classifyDeaths,
+  DBNO_MACHINE,
+  DBNO_NAMES,
+  DEATH_MACHINE,
+  DEATH_NAMES,
+  deathParams,
+  findMachines,
+  measureFall,
+  REVIVE_MACHINE,
+  REVIVE_NAMES,
+  stateGroups,
+} from './actions';
 import { type AnimClip, CLIP_TICK_RATE, type ClipTrack, clipPhases, KIND_ANIM_CLIP, parseClip } from './clip';
 import { hasStateNames, KIND_STATE_MACHINE, type NamedClipRef, namedClipRefs } from './graph';
 import { ACTION_TABLE, LOCO_MACHINE, LOCO_TABLE, measureLocoClip } from './locomotion';
@@ -39,8 +54,16 @@ import { clipPose, type PoseRig, poseRigFromNodes } from './sheet';
 /**
  * Bump when the library output changes for the same install (readers treat other versions as stale).
  * 2 (unit 49): locomotion cycles, death clips and the reference skeleton.
+ * 3 (unit 51): the death machine's clips and thresholds (`deaths`, `deathParams`), DBNO entry / idle /
+ * crawl and revive actions.
  */
-export const ANIM_LIBRARY_VERSION = 2;
+export const ANIM_LIBRARY_VERSION = 3;
+
+/**
+ * Hit zones the replay can't tell apart (it records only `headshot`): their clips are not packed, so the
+ * standing Legs_Randomized group and the crouched Leg / arm groups never play.
+ */
+const UNSELECTABLE_ZONES = new Set(['legs', 'leftArm', 'rightArm']);
 export const ANIM_LIBRARY_FILE = 'library.json';
 export const ANIM_LIBRARY_BIN = 'clips.bin';
 
@@ -358,6 +381,42 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
     const ci = add(a.uid, a.name);
     if (ci !== undefined) actions.push({ action: a.action, clip: ci });
   }
+
+  // unit 51: the death machine (cause × posture × hit side × zone × motion) and the DBNO / revive machines
+  opts.progress?.('deaths', 0, 1);
+  const machines = findMachines(src, {
+    death: { uid: DEATH_MACHINE, names: DEATH_NAMES },
+    dbno: { uid: DBNO_MACHINE, names: DBNO_NAMES },
+    revive: { uid: REVIVE_MACHINE, names: REVIVE_NAMES },
+  });
+  const deaths: AnimDeathClip[] = [];
+  const dm = machines.death;
+  const params = dm ? deathParams(dm.payload) : undefined;
+  if (dm) {
+    const g = stateGroups(dm.payload, isClip);
+    for (const e of classifyDeaths(g.names, g.groups)) {
+      opts.signal?.throwIfAborted();
+      if (e.zone && UNSELECTABLE_ZONES.has(e.zone)) continue;
+      const c = clipOf(e.uid);
+      const ci = c ? add(e.uid, e.state) : undefined;
+      if (!c || ci === undefined) continue;
+      const { uid: _u, ...fields } = e;
+      deaths.push({ ...fields, ...measureFall(c, rig), clip: ci });
+    }
+  }
+  const dbnoG = machines.dbno ? stateGroups(machines.dbno.payload, isClip) : undefined;
+  const reviveG = machines.revive ? stateGroups(machines.revive.payload, isClip) : undefined;
+  let dbnoActions = 0;
+  for (const e of classifyDbno(dbnoG, reviveG)) {
+    const ci = add(e.uid, e.state);
+    if (ci === undefined) continue;
+    const a: AnimActionClip = { action: e.action, clip: ci, state: e.state };
+    if (e.posture) a.posture = e.posture;
+    if (e.dir !== undefined) a.dir = e.dir;
+    actions.push(a);
+    dbnoActions++;
+  }
+  opts.progress?.('deaths', 1, 1);
   const bin = new Uint8Array(offset);
   let o = 0;
   for (const p of parts) {
@@ -373,6 +432,7 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
     melee,
     locomotion,
     actions,
+    deaths,
     stats: {
       meleeMachine: Number(sm.uid & 0xffffffffffffn),
       clipRefs: refs.length,
@@ -385,8 +445,12 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
       locoInMachine: LOCO_TABLE.filter((e) => locoRefs.has(e.uid)).length,
       actions: actions.length,
       measured: measured.filter(Boolean).length,
+      deaths: deaths.length,
+      dbnoActions,
+      deathMachine: dm ? Number(dm.uid & 0xffffffffffffn) : 0,
     },
   };
+  if (params) library.deathParams = params;
   if (refHips !== undefined) library.reference = { hips: round3(refHips) };
   if (src.gameBuild) library.gameBuild = src.gameBuild;
   if (opts.fingerprint) library.fingerprint = opts.fingerprint;

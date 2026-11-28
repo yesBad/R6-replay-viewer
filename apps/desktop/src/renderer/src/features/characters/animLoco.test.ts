@@ -343,6 +343,11 @@ describe('library fetch for locomotion', () => {
     poll.poll(store, next, true, 21_000);
     await new Promise((r) => setTimeout(r, 0));
     expect(store.lib?.locomotion?.length).toBe(4);
+    // unit 51: a version-2 library (locomotion, no death machine) is re-read too, until one has it
+    json = { ...lib, deaths: [] };
+    poll.poll(store, next, true, 22_000);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.lib?.deaths).toEqual([]);
     const n = fetches;
     poll.poll(store, next, true, 60_000);
     expect(fetches).toBe(n);
