@@ -7,8 +7,8 @@
  *   fx/library.json   FxLibrary (written last)
  *   fx/atlas.bin      RGBA8, `atlas.width` × `atlas.height`, rows bottom-up (GL order: row 0 = bottom)
  *
- * The atlas is a grid of `grid` × `grid` square cells of `cell` px; cell k sits at column k % grid, row
- * ⌊k / grid⌋ from the bottom. The first `reserved` cells are left empty for the renderer's procedural
+ * The atlas is a grid of `grid` columns × `rows` (default `grid`) square cells of `cell` px; cell k sits at
+ * column k % grid, row ⌊k / grid⌋ from the bottom. The first `reserved` cells are left empty for the renderer's procedural
  * sprites (unit 42's fallback atlas). Each frame keeps a transparent border of `pad` px. Straight alpha.
  * Ids are decimal-string u64.
  */
@@ -143,8 +143,12 @@ export interface FxEmitterInfo {
   sprite?: FxSpriteKey;
   /** No spawn module: a sub-emitter spawned by another emitter's particles. */
   child?: boolean;
-  /** Its particles spawn another emitter. */
+  /** Its particles spawn another emitter (unit 52: set only when `events` link one; unit 50 set it for any event module). */
   spawnsChild?: boolean;
+  /** Unit 52: the event module's links to sub-emitters (type 1 on death, 2 during life). */
+  events?: FxEmitterEvent[];
+  /** Unit 52: renderer-module flags (docs/research/fx.md § Renderer flags). */
+  render?: FxRenderFlags;
   spawn?: {
     /** All particles at once (flag 1); otherwise `rate` per s over `duration`. */
     burst: boolean;
@@ -192,6 +196,88 @@ export interface FxEmitterInfo {
   shape?: { type: number; radius: number; angle: number; offset: number[]; axis: number[] };
 }
 
+/**
+ * Renderer-module flags of an emitter (unit 52; offsets in the renderer module data). Names follow what
+ * the values do across the 4,188 renderer modules; the exe does not name them.
+ */
+export interface FxRenderFlags {
+  /** u8 @63, the blend enum: 0 opaque cut-out (chips, leaves), 1 and 6 additive, 4 and 15 alpha. */
+  blend: number;
+  additive: boolean;
+  /** u8 @79 = 1: emissive (unlit, colour × the colour factor); 0: lit like the scene. */
+  emissive: boolean;
+  /** u8 @75 = 1: a screen-space distortion pass (refraction map / red ring mask), not a visible sprite. */
+  distortion: boolean;
+  /** u8 @80 = 1: soft particles (depth fade near geometry) — interpretation. */
+  soft: boolean;
+}
+
+/** A sub-emitter link of an emitter's event module (class B4C40B97, unit 52). */
+export interface FxEmitterEvent {
+  /** 1 = when the particle dies; 2 = during its life (every `interval` s from birth; once at birth when 0). */
+  type: number;
+  /** Child emitter uid, and its index in the effect when it is one of its emitters. */
+  childUid: U64;
+  child?: number;
+  /** Particles spawned per event. */
+  count: number;
+  /** The event's float parameter: the interval in s on type 2; unknown on type 1 (0.13 + 0.24 on metal). */
+  param?: FxRand;
+}
+
+/**
+ * The light of a gadget or weapon effect (unit 52). Effects are placed by an effect set (kind 5903F0D0)
+ * that also places a light entity (3ADFCF6C with the light component 0x0D6DBCA9, a shared template:
+ * spot, 137,325 lm, range 5 or 8 m) and animates it with named parameters and keyed curves. Parameter
+ * names are the CRC32s of plain names (`Light Color`, `Light Radius`, `Light Intensity` …).
+ */
+export interface FxEffectLight {
+  /** Renderer role: `frag`, `nitro`, `stun`, `muzzle` … */
+  role: string;
+  /** Effect set and light entity uids. */
+  set: U64;
+  entity: U64;
+  /** Linear RGB, max component 1: the set's `Light Color`, else the entity's colour. */
+  color: [number, number, number];
+  /** Metres: the set's `Light Radius`, else the entity's attenuation range. */
+  radius: number;
+  /** The entity's luminous power (lm) and raw colour (before normalising). */
+  lumens: number;
+  entityColor: [number, number, number];
+  /** Named scalar parameters of the set (decoded names only). */
+  params: Record<string, number>;
+  /**
+   * Intensity over the event's age: the set's first keyed curve (keys in 1/120 s ticks, here in s),
+   * values as stored. The peak brightness is not decoded (`Light Intensity` has no known unit).
+   */
+  curve?: { t: number[]; v: number[] };
+  /** Every keyed curve of the set: class hash, key times (s) and values. */
+  curves: { cls: string; t: number[]; v: number[] }[];
+}
+
+/**
+ * Unit 52: the emissive material of an effect set's mesh (the muzzle flash: binding 7DFEB735 → material
+ * 505A2021), read with the forge's material parser.
+ */
+export interface FxMeshMaterial {
+  /** Renderer role (`muzzle`). */
+  role: string;
+  set: U64;
+  material: U64;
+  /** Emissive map (TextureMap uid). */
+  map?: U64;
+  /** Emissive colour as stored (sRGB). */
+  emissiveColor: [number, number, number];
+  /** The same in linear RGB. */
+  color: [number, number, number];
+  /** Emissive strength as stored. */
+  emissiveStrength: number;
+  /** The viewer's intensity for that strength, as map materials get it (strength / (24 / 1024), at most 16). */
+  intensity: number;
+  /** Alpha of the material colour, as stored (the flash's is 15/255). */
+  opacity: number;
+}
+
 /** Research data per source effect (provenance of the sprites). */
 export interface FxEffectInfo {
   uid: U64;
@@ -234,8 +320,23 @@ export interface FxLibrary {
     /** Cells 0 … reserved − 1 are empty (procedural sprites). */
     reserved: number;
     pad: number;
+    /**
+     * Unit 52: rows of cells (`height` = rows × cell); `grid` is then the column count. Absent: a square
+     * `grid` × `grid` atlas (v1, v2).
+     */
+    rows?: number;
   };
   sprites: FxLibrarySprite[];
   effects: FxEffectInfo[];
+  /** Unit 52: lights of the effect sets the renderer uses. */
+  lights?: FxEffectLight[];
+  /** Unit 52: emissive mesh materials of the effect sets the renderer uses (the muzzle flash). */
+  meshes?: FxMeshMaterial[];
+  /**
+   * Unit 52: surface response uid (kind 2FDE1A62, as in `MapBreakable.surfaceTypes`) → the impact surface
+   * family of its bullet-impact effect (`dust`, `wood`, `metal` …), for responses whose effect is one of
+   * the families the renderer draws.
+   */
+  surfaces?: Record<U64, string>;
   stats: FxLibraryStats;
 }

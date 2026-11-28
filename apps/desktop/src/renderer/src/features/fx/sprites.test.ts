@@ -144,6 +144,21 @@ describe('sprite library loading', () => {
     expect(parseFxLibrary(library({ sprites: [sprite('smoke', 250, 16, 'flipbook')] }))).toBeNull();
   });
 
+  it('accepts an atlas grown by rows (unit 52)', () => {
+    const a = library().atlas;
+    const tall = { ...a, height: 3072, rows: 24 };
+    // a sprite past the square: inside the 24 rows
+    expect(
+      parseFxLibrary(library({ atlas: tall, sprites: [sprite('smoke', 300, 16, 'flipbook')] })),
+    ).not.toBeNull();
+    expect(
+      parseFxLibrary(library({ atlas: tall, sprites: [sprite('smoke', 380, 16, 'flipbook')] })),
+    ).toBeNull();
+    // the height must match the rows, and the atlas is never shorter than square
+    expect(parseFxLibrary(library({ atlas: { ...a, rows: 24 } }))).toBeNull();
+    expect(parseFxLibrary(library({ atlas: { ...a, height: 1536, rows: 12 } }))).toBeNull();
+  });
+
   it('loads the manifest and the atlas; anything missing or short is no library', async () => {
     const json = new TextEncoder().encode(JSON.stringify(library()));
     const atlas = new Uint8Array(2048 * 2048 * 4);

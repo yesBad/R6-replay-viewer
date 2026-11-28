@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Forge, openForge } from '../core/forge';
 import {
   FX_ATLAS_GRID,
+  FX_ATLAS_MAX_ROWS,
   FX_ATLAS_RESERVED,
   forgeFxSource,
   readEffectInfo,
@@ -54,7 +55,11 @@ describe.skipIf(!env.real || !env.hasOodle || !env.hasForgeIndex)('fx sprite lib
     // every sprite's sheet is referenced by the effect it is attributed to
     expect(lib.stats.unverified).toEqual([]);
     expect(lib.sprites.map((s) => s.key)).toEqual(FX_SPRITE_TABLE.map((s) => s.key));
-    expect(lib.stats.cells).toBeLessThanOrEqual(FX_ATLAS_GRID * FX_ATLAS_GRID - FX_ATLAS_RESERVED);
+    // unit 52: the atlas grows by rows so no emitter's sheet is dropped
+    expect(lib.stats.cells).toBeLessThanOrEqual(FX_ATLAS_GRID * FX_ATLAS_MAX_ROWS - FX_ATLAS_RESERVED);
+    const rows = lib.atlas.rows ?? FX_ATLAS_GRID;
+    expect(lib.atlas.height).toBe(rows * lib.atlas.cell);
+    expect(rows * FX_ATLAS_GRID).toBeGreaterThanOrEqual(lib.stats.cells + FX_ATLAS_RESERVED);
     const by = new Map<string, (typeof lib.sprites)[number]>(lib.sprites.map((s) => [s.key, s]));
     // sheet grids measured on Y11S3 (detected, not tabled)
     const grids: Record<string, [number, number]> = {
@@ -95,6 +100,26 @@ describe.skipIf(!env.real || !env.hasOodle || !env.hasForgeIndex)('fx sprite lib
     ]);
     expect(blood?.emitters?.[4].spawn?.burst).toBe(true);
     expect(blood?.emitters?.[4].speed).toEqual([3, 4]);
+    // unit 52: the effect sets' lights (docs/research/fx.md § Effect lights)
+    const light = (role: string) => lib.lights?.find((l) => l.role === role);
+    expect(light('frag')?.color).toEqual([1, 0.4524, 0.2143]);
+    expect(light('frag')?.radius).toBe(5);
+    expect(light('frag')?.curve?.t.at(-1)).toBe(1);
+    expect(light('stun')?.radius).toBe(8);
+    expect(light('muzzle')?.radius).toBeCloseTo(2.4, 1);
+    // unit 52: the muzzle flash mesh's material (docs/research/fx.md § Muzzle flash)
+    const flash = lib.meshes?.find((m) => m.role === 'muzzle');
+    expect(flash?.map).toBe('141709239972');
+    expect(flash?.emissiveColor).toEqual([0.9804, 0.8745, 0.4902]);
+    expect(flash?.emissiveStrength).toBeCloseTo(0.9229, 3);
+    expect(flash?.intensity).toBe(16);
+    expect(flash?.opacity).toBeCloseTo(15 / 255, 3);
+    // unit 52: surface responses → impact families (the Outback breakables' most common responses)
+    expect(lib.surfaces?.['3867602270']).toBe('wood');
+    expect(lib.surfaces?.['3275350626']).toBe('dust');
+    expect(lib.surfaces?.['3867602264']).toBe('metal');
+    expect(lib.surfaces?.['3867602281']).toBe('plaster');
+    expect(Object.keys(lib.surfaces ?? {}).length).toBeGreaterThan(50);
   });
 
   it('reads the metal sparks colour table of the metal impact effect', () => {
@@ -126,6 +151,23 @@ describe.skipIf(!env.real || !env.hasOodle || !env.hasForgeIndex)('fx emitters (
     const debris = e.find((m) => m.spawn?.count[0] === 75);
     expect(debris?.accel?.[0]).toEqual([0, 0, -9.81]);
     expect(debris?.sheet?.grid).toEqual([4, 2]);
+  });
+
+  it('decodes the render flags and sub-emitter events (unit 52)', () => {
+    const src = forgeFxSource(forge);
+    const nitro = readEffectInfo(src, BigInt(FX_GADGET_EFFECTS.nitro))?.emitters ?? [];
+    // the fireball is alpha-blended and emissive (not a lit tan puff)
+    const ballMap = FX_SPRITE_TABLE.find((s) => s.key === 'fx.ball')?.map.toString();
+    const ball = nitro.find((m) => m.map === ballMap);
+    expect(ball?.render).toMatchObject({ blend: 4, additive: false, emissive: true });
+    // frag: E4 spawns E14 and E10 spawns ten E13 during their life; E11 / E12 are distortion
+    const frag = readEffectInfo(src, BigInt(FX_GADGET_EFFECTS.frag))?.emitters ?? [];
+    expect(frag[4].events?.map((e) => [e.type, e.child])).toEqual([[2, 14]]);
+    expect(frag[10].events?.map((e) => [e.type, e.child, e.count])).toEqual([[2, 13, 10]]);
+    expect(frag[11].render?.distortion).toBe(true);
+    expect(frag[12].render?.distortion).toBe(true);
+    // spawnsChild marks exactly the emitters with an event link
+    for (const [i, m] of frag.entries()) expect(!!m.spawnsChild, `E${i}`).toBe(!!m.events?.length);
   });
 
   it('decodes the smoke grenade: 14 s puffs fading over their last fifth', () => {

@@ -60,6 +60,8 @@ export interface FxEvent {
   surface?: Surface;
   source: FxSource;
   entityId?: string;
+  /** Map entity uid of the breakable a destruction hit (= `MapBreakable.entityUid`), when resolved. */
+  target?: string;
   priority: number;
 }
 
@@ -247,6 +249,7 @@ function eventEffects(round: RoundData, out: Draft[], handled: Set<string>, shot
           span: 0,
           player: x.player,
           source: 'destruction',
+          target: x.target,
         });
         break;
       }

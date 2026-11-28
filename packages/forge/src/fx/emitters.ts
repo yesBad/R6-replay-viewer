@@ -19,7 +19,7 @@
  * fields do across the 3,473 emitters of the 854 effects that parse (docs/research/fx.md has the survey).
  * Pure functions of the payload: no forge access here.
  */
-import type { FxCurve, FxEmitterInfo, FxRand } from '@r6/shared';
+import type { FxCurve, FxEmitterEvent, FxEmitterInfo, FxRand, FxRenderFlags } from '@r6/shared';
 import type { EffectTextureRef } from './effect';
 
 export const FX_EMITTER_CLASS = 0x7b749b87;
@@ -51,7 +51,10 @@ export const FX_MODULE = {
   lifeCurve: 0x6713f006,
   /** Velocity-aligned streak (floats 5, 5, 5 on sparks). */
   stretch: 0x683b454b,
-  /** Parameter that names another emitter (sub-emitter spawned per particle). */
+  /**
+   * Event: u32 type @0 (0 none, 1 on death, 2 during life), u8 count @5, u32 event bit @17, u64 child
+   * emitter @22, then a float parameter (the interval on type 2). Unit 50 called it `child`.
+   */
   child: 0xb4c40b97,
 } as const;
 
@@ -344,9 +347,54 @@ function firstSpec(m: FxModule, specs: ReadonlyMap<bigint, bigint>): bigint | un
  * Decoded parameters of one emitter. `specs` maps the effect's TextureMapSpec uids to their maps
  * (`specMaps`); the first spec inside the emitter's renderer module is its sheet.
  */
+/** Byte offsets in the renderer module data (unit 52; docs/research/fx.md § Renderer flags). */
+export const FX_RENDER_FIELDS = { blend: 63, distortion: 75, emissive: 79, soft: 80 } as const;
+/** Blend enum values drawn additively (1: fireballs, glows; 6: sparks, petals, flecks — opaque BC1 sheets). */
+export const FX_ADDITIVE_BLENDS: readonly number[] = [1, 6];
+
+/** Renderer flags of a renderer module, when its leading field block is there. */
+export function renderFlags(m: FxModule | undefined): FxRenderFlags | undefined {
+  const r0 = raws(m)[0];
+  if (!m || !r0 || r0.at !== m.start || r0.raw.length <= FX_RENDER_FIELDS.soft) return undefined;
+  const d = r0.raw;
+  const blend = d[FX_RENDER_FIELDS.blend];
+  return {
+    blend,
+    additive: FX_ADDITIVE_BLENDS.includes(blend),
+    emissive: d[FX_RENDER_FIELDS.emissive] === 1,
+    distortion: d[FX_RENDER_FIELDS.distortion] === 1,
+    soft: d[FX_RENDER_FIELDS.soft] === 1,
+  };
+}
+
+/** Sub-emitter links of an emitter's event modules (type 0 = no event, skipped). */
+export function emitterEvents(
+  em: FxGraphEmitter,
+  index: ReadonlyMap<bigint, number> = new Map(),
+): FxEmitterEvent[] {
+  const out: FxEmitterEvent[] = [];
+  for (const m of em.modules) {
+    if (m.cls !== FX_MODULE.child) continue;
+    const r0 = raws(m)[0];
+    if (!r0 || r0.raw.length < 30) continue;
+    const dv = view(r0.raw);
+    const type = dv.getUint32(0, true);
+    if (type !== 1 && type !== 2) continue;
+    const uid = dv.getBigUint64(22, true);
+    const ev: FxEmitterEvent = { type, childUid: uid.toString(), count: Math.max(1, r0.raw[5]) };
+    const k = index.get(uid);
+    if (k !== undefined) ev.child = k;
+    const p = readRand(subs(m, FX_SUB.float)[0]);
+    if (p) ev.param = p;
+    out.push(ev);
+  }
+  return out;
+}
+
 export function decodeEmitter(
   em: FxGraphEmitter,
   specs: ReadonlyMap<bigint, bigint> = new Map(),
+  index: ReadonlyMap<bigint, number> = new Map(),
 ): FxEmitterInfo {
   const mod = (cls: number) => em.modules.find((m) => m.cls === cls);
   const out: FxEmitterInfo = {
@@ -357,6 +405,8 @@ export function decodeEmitter(
   const rend = mod(FX_MODULE.renderer);
   const map = rend ? firstSpec(rend, specs) : undefined;
   if (map !== undefined) out.map = map.toString();
+  const flags = renderFlags(rend);
+  if (flags) out.render = flags;
 
   const sp = mod(FX_MODULE.spawn);
   if (sp) {
@@ -399,7 +449,11 @@ export function decodeEmitter(
     const r0 = raws(st)[0];
     if (r0 && r0.raw.length >= 4) out.stretch = r3(view(r0.raw).getFloat32(0, true));
   }
-  if (mod(FX_MODULE.child)) out.spawnsChild = true;
+  const events = emitterEvents(em, index);
+  if (events.length) {
+    out.events = events;
+    out.spawnsChild = true;
+  }
 
   const size = mod(FX_MODULE.size);
   if (size) {
@@ -477,5 +531,6 @@ export function effectEmitters(
   const g = parseEffectGraph(payload);
   if (!g) return [];
   const specs = specMaps(textures);
-  return g.emitters.map((e) => decodeEmitter(e, specs));
+  const index = new Map(g.emitters.map((e, i) => [e.uid, i]));
+  return g.emitters.map((e) => decodeEmitter(e, specs, index));
 }

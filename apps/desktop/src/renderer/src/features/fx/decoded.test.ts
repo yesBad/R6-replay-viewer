@@ -1,8 +1,35 @@
-import type { FxEffectInfo, FxEmitterInfo, FxLibrarySprite, FxSpriteKey } from '@r6/shared';
+import type {
+  FxEffectInfo,
+  FxEffectLight,
+  FxEmitterInfo,
+  FxLibrarySprite,
+  FxMeshMaterial,
+  FxSpriteKey,
+} from '@r6/shared';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildDecodedRecipes, DECODED_MAX_COUNT, emitterLayer, spawnCount, tileOf } from './decoded';
-import { emitEvent, FLAT_ENV, type Particle, type Sink } from './emit';
-import { decodedRecipes, estimateOf, recipeOf, setDecodedRecipes, TILE } from './recipes';
+import {
+  buildDecodedRecipes,
+  DECODED_MAX_COUNT,
+  decodedLight,
+  effectLayers,
+  emitterLayer,
+  meshTint,
+  spawnCount,
+  tileOf,
+  withoutUnit52,
+} from './decoded';
+import { emitEvent, eventLight, FLAT_ENV, type Particle, type Sink } from './emit';
+import {
+  decodedRecipes,
+  estimateOf,
+  MUZZLE,
+  MUZZLE_LIGHT,
+  muzzleFlashTint,
+  muzzleLight,
+  recipeOf,
+  setDecodedRecipes,
+  TILE,
+} from './recipes';
 import { SpriteTable, setSprites } from './sprites';
 import { durationOf, type FxEvent } from './timeline';
 
@@ -338,5 +365,226 @@ describe('decoded recipes', () => {
     const blood = snap(ev('blood', 5, [0, 1, 0]), 0.03);
     expect(blood.length).toBe(3);
     for (const p of blood) expect(p.y).toBeGreaterThan(2);
+  });
+});
+
+describe('sub-emitters and renderer flags (unit 52)', () => {
+  const RENDER = { blend: 0, additive: false, emissive: false, distortion: false, soft: false };
+
+  it('links a child to its parent layer; a parent without a sheet becomes a hidden carrier', () => {
+    const layers = effectLayers(
+      effect('frag', [
+        // E0: no sheet, its particles spawn E2 every 0.05 s
+        plume({
+          sprite: undefined,
+          events: [{ type: 2, childUid: '12', child: 2, count: 1, param: [0.05, 0] }],
+        }),
+        // E1: the distortion pass
+        plume({ render: { ...RENDER, blend: 15, distortion: true } }),
+        // E2: the child, along its parent's direction (velocity mode 7)
+        plume({ child: true, spawn: undefined, sprite: 'glow', velocityMode: 7 }),
+        // E3: a sub-emitter nobody links: not drawn
+        plume({ child: true, spawn: undefined }),
+        // E4: an event whose child is not in the effect: drawn as a plain emitter
+        plume({ events: [{ type: 1, childUid: '77', count: 3 }] }),
+      ]),
+      'frag',
+      BY_KEY,
+    );
+    expect(layers.map((l) => l.src)).toEqual(['99/E0', '99/E2', '99/E4']);
+    expect(layers[0].hidden).toBe(true);
+    expect(layers[1].parent).toEqual({ layer: 0, type: 2, count: 1, interval: 0.05, inherit: true });
+    expect(layers[1]).toMatchObject({
+      emit: 'burst',
+      delay: [0, 0],
+      offset: [0, 0],
+      count: 1,
+      dir: 'normal',
+    });
+    expect(layers[1].lift).toBeUndefined();
+    expect(layers[2].hidden).toBeUndefined();
+    expect(layers[2].parent).toBeUndefined();
+  });
+
+  it('drops a carrier whose children are not drawn, and children of dropped parents', () => {
+    const layers = effectLayers(
+      effect('frag', [
+        plume({ sprite: undefined, events: [{ type: 1, childUid: '11', child: 1, count: 2 }] }),
+        plume({ child: true, spawn: undefined, sprite: 'fx.soot' }), // sheet not in the library
+      ]),
+      'frag',
+      BY_KEY,
+    );
+    expect(layers).toEqual([]);
+    // a child whose parent is itself an unlinked child
+    const chain = effectLayers(
+      effect('frag', [
+        plume({ child: true, spawn: undefined, events: [{ type: 1, childUid: '11', child: 1, count: 1 }] }),
+        plume({ child: true, spawn: undefined }),
+      ]),
+      'frag',
+      BY_KEY,
+    );
+    expect(chain).toEqual([]);
+  });
+
+  it('takes blend and lighting from the renderer flags', () => {
+    // alpha-blended and emissive (the nitro fireball): drawn at colour × factor, unlit
+    const ball = emitterLayer(
+      plume({ render: { ...RENDER, blend: 4, emissive: true }, colorFactor: 5 }),
+      0,
+      '99',
+      'nitro',
+      BY_KEY,
+    );
+    expect(ball).toMatchObject({ add: 0, lit: 0, lutScale: 5 });
+    // additive but lit (the stun flare, the metal impact's soot)
+    const lit = emitterLayer(
+      plume({ sprite: 'glow', render: { ...RENDER, blend: 1, additive: true }, colorFactor: 3 }),
+      0,
+      '99',
+      'stun',
+      BY_KEY,
+    );
+    expect(lit).toMatchObject({ add: 1, lit: 1, lutScale: 1 });
+  });
+
+  it('sub-emitter particles are pure functions of the event age', () => {
+    setSprites(
+      new SpriteTable({
+        atlas: {
+          uri: '',
+          width: 2048,
+          height: 2048,
+          format: 'rgba8',
+          cell: 128,
+          grid: 16,
+          reserved: 16,
+          pad: 2,
+        },
+        sprites: SPRITES,
+      }),
+    );
+    const burst = {
+      burst: true,
+      count: [3, 0] as [number, number],
+      rate: [0, 0] as [number, number],
+      duration: 0,
+    };
+    setDecodedRecipes(
+      buildDecodedRecipes({
+        sprites: SPRITES,
+        effects: [
+          effect('frag', [
+            plume({
+              sprite: undefined,
+              spawn: burst,
+              life: [0.4, 0],
+              events: [{ type: 2, childUid: '11', child: 1, count: 2, param: [0.1, 0] }],
+            }),
+            plume({ child: true, spawn: undefined, sprite: 'glow', life: [0.3, 0], velocityMode: 7 }),
+          ]),
+        ],
+      }),
+    );
+    const snap = (a: number) => {
+      const r = new Rec();
+      emitEvent(ev('frag'), a, FLAT_ENV, r);
+      return r.ps;
+    };
+    const ages = [0.01, 0.12, 0.25, 0.38, 0.55, 0.8];
+    const fwd = ages.map(snap);
+    const back = [...ages].reverse().map(snap).reverse();
+    expect(back).toEqual(fwd);
+    // 3 carriers × 2 per event, every 0.1 s over their 0.4 s: 4 events, each child living 0.3 s
+    expect(fwd[0].length).toBe(6);
+    expect(Math.max(...fwd.map((f) => f.length))).toBeGreaterThan(6);
+    expect(fwd.at(-1)?.length).toBe(0); // the last event (0.3 s) is over by 0.6 s
+    for (const p of fwd.flat()) expect(Number.isFinite(p.x + p.y + p.z)).toBe(true);
+  });
+});
+
+describe('effect-set lights (unit 52)', () => {
+  const light = (role: string, over: Partial<FxEffectLight> = {}): FxEffectLight => ({
+    role,
+    set: '5',
+    entity: '6',
+    color: [1, 0.4524, 0.2143],
+    radius: 5,
+    lumens: 137325,
+    entityColor: [1, 1, 1],
+    params: { 'Light Intensity': 18 },
+    curve: { t: [0, 0.0417, 0.125, 0.2083, 0.3, 1], v: [0.72, 1, 0.205, 0.067, 0, 0] },
+    curves: [],
+    ...over,
+  });
+
+  it('takes the colour, radius and curve; the peak stays the estimate', () => {
+    const base = estimateOf('frag').light;
+    if (!base) throw new Error('frag has a light');
+    const l = decodedLight(light('frag'), base);
+    expect(l.peak).toBe(base.peak);
+    expect(l.color).toEqual([1, 0.4524, 0.2143]);
+    expect(l.radius).toBe(5);
+    expect(l.dur).toBeCloseTo(0.3); // out at the first key after the last lit one
+    expect(l.curve?.v[1]).toBe(1);
+    expect(l.src).toBe('5/6');
+    // a curve that never lights keeps the estimate's shape
+    const dark = decodedLight(light('frag', { curve: { t: [0, 1], v: [0, 0] } }), base);
+    expect(dark.curve).toBeUndefined();
+    expect(dark.dur).toBe(base.dur);
+  });
+
+  it('applies the decoded roles to the recipes and the muzzle light', () => {
+    setDecodedRecipes(
+      buildDecodedRecipes({
+        sprites: SPRITES,
+        effects: [effect('frag', [plume()])],
+        lights: [
+          light('frag'),
+          light('stun', { curve: undefined, radius: 8, color: [1, 1, 1] }),
+          light('muzzle', { radius: 2.4, curve: { t: [0, 0.05, 0.058], v: [1, 1, 0] } }),
+          light('smoke'), // decoded, not applied (docs/research/fx.md)
+        ],
+      }),
+    );
+    expect(recipeOf('frag').light?.radius).toBe(5);
+    expect(recipeOf('stun').light?.radius).toBe(8);
+    expect(recipeOf('stun').layers).toBe(estimateOf('stun').layers);
+    expect(recipeOf('smoke').light).toEqual(estimateOf('smoke').light);
+    expect(muzzleLight().radius).toBe(2.4);
+    expect(muzzleLight().dur).toBeCloseTo(0.058);
+    // the intensity follows the keyed curve: peak at 0.0417 s, a fifth at 0.125 s, out after 0.3 s
+    const peak = recipeOf('frag').light?.peak ?? 0;
+    expect(eventLight(ev('frag'), 0.0417)?.intensity).toBeCloseTo(peak);
+    expect(eventLight(ev('frag'), 0.125)?.intensity).toBeCloseTo(peak * 0.205);
+    expect(eventLight(ev('frag'), 0.31)).toBeNull();
+    setDecodedRecipes(new Map());
+    expect(muzzleLight()).toBe(MUZZLE_LIGHT);
+  });
+
+  it("tints the muzzle flash with its mesh material's emission, else unit 42's colours", () => {
+    const flash: FxMeshMaterial = {
+      role: 'muzzle',
+      set: '1',
+      material: '2',
+      emissiveColor: [0.9804, 0.8745, 0.4902],
+      color: [0.9551, 0.7379, 0.2051],
+      emissiveStrength: 0.9229,
+      intensity: 16,
+      opacity: 0.0588,
+    };
+    const tint = meshTint(flash);
+    expect(tint[0]).toBeCloseTo(0.9551 * 16 * 0.0588);
+    expect(tint[2]).toBeCloseTo(0.193, 3);
+    expect(muzzleFlashTint()).toEqual({ side: MUZZLE.petal, core: MUZZLE.core });
+    const lib = { sprites: SPRITES, effects: [], meshes: [flash] };
+    setDecodedRecipes(buildDecodedRecipes(lib));
+    expect(muzzleFlashTint()).toEqual({ side: tint, core: tint });
+    expect(muzzleLight()).toBe(MUZZLE_LIGHT); // a tint alone leaves the light estimated
+    // the unit 50 A/B drops it
+    setDecodedRecipes(buildDecodedRecipes(withoutUnit52(lib)));
+    expect(muzzleFlashTint()).toEqual({ side: MUZZLE.petal, core: MUZZLE.core });
+    setDecodedRecipes(new Map());
   });
 });

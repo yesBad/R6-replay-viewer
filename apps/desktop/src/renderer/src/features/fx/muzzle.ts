@@ -58,13 +58,30 @@ export function muzzleAt(round: RoundData, player: number, t: number): MuzzlePos
 }
 
 /**
- * Positions (replay frame) of the characters system's visible muzzle-flash sprites this frame. Read-only
- * scene lookup by object name; empty when the characters system changes its scene graph.
+ * Positions (replay frame) of the characters system's visible muzzle-flash sprites this frame: a scene
+ * lookup by object name; empty when the characters system changes its scene graph. Unit 52: while fx
+ * draws the game's flash mesh at those positions, the third-person sprites (depth-tested; the viewmodel's
+ * is not) are not rendered (`material.visible` off, the object stays visible so its position still
+ * counts); `setHidden(false)` gives them back.
  */
 export class CharacterMuzzles {
   private sprites: THREE.Object3D[] = [];
   private scanned = Number.NEGATIVE_INFINITY;
   private readonly v = new THREE.Vector3();
+  private hidden = false;
+
+  setHidden(on: boolean): void {
+    if (on === this.hidden) return;
+    this.hidden = on;
+    this.apply();
+  }
+
+  private apply(): void {
+    for (const s of this.sprites) {
+      const m = (s as THREE.Sprite).material as THREE.Material | undefined;
+      if (m?.depthTest) m.visible = !this.hidden;
+    }
+  }
 
   collect(world: THREE.Object3D, now: number, out: Vec3[]): Vec3[] {
     out.length = 0;
@@ -75,6 +92,7 @@ export class CharacterMuzzles {
       group?.traverse((o) => {
         if (o.name === 'muzzle-flash') this.sprites.push(o);
       });
+      this.apply();
     }
     for (const s of this.sprites) {
       if (!s.visible || !s.parent?.visible) continue;
@@ -87,6 +105,12 @@ export class CharacterMuzzles {
 
   reset(): void {
     this.scanned = Number.NEGATIVE_INFINITY;
+  }
+
+  /** Give the characters system its sprites back (fx disposed). */
+  release(): void {
+    this.setHidden(false);
+    this.sprites = [];
   }
 }
 

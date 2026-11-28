@@ -7,12 +7,21 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { FxEffectInfo, FxLibrary, FxLibrarySprite } from '@r6/shared';
-import type { TextureData } from '../contracts';
+import type { FxEffectInfo, FxEffectLight, FxLibrary, FxLibrarySprite, FxMeshMaterial } from '@r6/shared';
+import type { MaterialDef, TextureData } from '../contracts';
 import type { Forge } from '../core/forge';
-import { decodeTextureData, mipForSize, readTextureMap } from '../material';
+import { EMISSIVE_MAX_INTENSITY, EMISSIVE_REFERENCE } from '../mapscene/materials';
+import { decodeTextureData, mipForSize, readTextureMap, resolveMaterial } from '../material';
 import { forgeSource } from '../material/source';
+import { srgbToLinear } from '../material/tints';
 import { effectLuts, effectTextureRefs, type FxRefSource, KIND_EFFECT, sampleLut } from './effect';
+import {
+  effectSetLight,
+  effectSetMeshMaps,
+  effectSetMeshMaterials,
+  KIND_SURFACE_RESPONSE,
+  responseImpactEffect,
+} from './effectSet';
 import { effectEmitters } from './emitters';
 import {
   blitCell,
@@ -24,19 +33,29 @@ import {
   type Rgba,
   subsample,
 } from './sheet';
-import { FX_DECODED_EFFECTS, FX_SPRITE_TABLE, type FxSpriteSpec } from './sprites';
+import {
+  FX_DECODED_EFFECTS,
+  FX_EFFECT_SETS,
+  FX_SPRITE_TABLE,
+  type FxSpriteSpec,
+  impactFamilyOf,
+} from './sprites';
 
 /**
  * Bump when the library output changes for the same install (readers treat other versions as stale).
  * 2 (unit 50): decoded emitters and roles per effect, blood sprites.
  */
-export const FX_LIBRARY_VERSION = 2;
+export const FX_LIBRARY_VERSION = 3;
 export const FX_LIBRARY_DIRNAME = 'fx';
 export const FX_LIBRARY_FILE = 'library.json';
 export const FX_ATLAS_FILE = 'atlas.bin';
-/** Atlas layout: 16 × 16 cells of 128 px (2048² RGBA8, 16 MiB); cells 0–15 stay free for the renderer. */
+/**
+ * Atlas layout: 16 columns of 128 px cells (2048 px wide, RGBA8); cells 0–15 stay free for the renderer.
+ * Unit 52: the rows grow with the sheets (at least 16, at most `FX_ATLAS_MAX_ROWS`, a multiple of 4).
+ */
 export const FX_ATLAS_CELL = 128;
 export const FX_ATLAS_GRID = 16;
+export const FX_ATLAS_MAX_ROWS = 32;
 export const FX_ATLAS_RESERVED = 16;
 export const FX_ATLAS_PAD = 2;
 /** Frames kept per sheet (longer flipbooks are sub-sampled evenly; the renderer blends neighbours). */
@@ -48,7 +67,38 @@ export const FX_GREY_TARGET = 0.85;
 export interface FxBuildSource extends FxRefSource {
   /** Best tier ≤ `tierCap` of a TextureMap. */
   texture(uid: bigint, tierCap: number): Promise<TextureData | undefined>;
+  /** Unit 52: every surface response (kind 2FDE1A62) of the install, with its payload. */
+  responses?(): Iterable<[bigint, Uint8Array]>;
+  /** Unit 52: a material through the forge's material parser (the effect sets' mesh materials). */
+  material?(uid: bigint): MaterialDef | undefined;
   gameBuild?: string;
+}
+
+/** Forges holding the surface responses (unit 40's surface scan reads the same: base + per-map). */
+const RESPONSE_FORGES = /^datapc64(_pvp\d+\w*_mod|_tdm\d+\w*|_r6_menuworld_playgo)?\.forge$/i;
+
+/** Surface responses of the base and per-map forges (≈ 25 files). */
+function* forgeResponses(forge: Forge): Iterable<[bigint, Uint8Array]> {
+  const idx = forge.index;
+  const seen = new Set<bigint>();
+  for (let f = 0; f < idx.forges.length; f++) {
+    if (!RESPONSE_FORGES.test(idx.forges[f].name)) continue;
+    const assets = new Set<number>();
+    for (const e of idx.entriesOfForge(f)) assets.add(idx.d.entryAsset[e]);
+    for (const a of assets) {
+      let item: ReturnType<typeof forge.reader.readAsset>;
+      try {
+        item = forge.reader.readAsset(a);
+      } catch {
+        continue;
+      }
+      for (const s of item.subs)
+        if (s.kind === KIND_SURFACE_RESPONSE && !seen.has(s.uid)) {
+          seen.add(s.uid);
+          yield [s.uid, s.payload];
+        }
+    }
+  }
 }
 
 export function forgeFxSource(forge: Forge): FxBuildSource {
@@ -57,6 +107,8 @@ export function forgeFxSource(forge: Forge): FxBuildSource {
     has: (uid) => src.has(uid),
     read: (uid, kind) => src.read(uid, kind),
     texture: (uid, tier) => readTextureMap(forge, uid, tier),
+    responses: () => forgeResponses(forge),
+    material: (uid) => resolveMaterial(src, uid),
   };
 }
 
@@ -68,6 +120,14 @@ export interface FxBuildOptions {
   table?: readonly FxSpriteSpec[];
   /** Effects decoded for the renderer, by role (default FX_DECODED_EFFECTS). */
   decoded?: Readonly<Record<string, bigint>>;
+  /** Effect sets whose light the renderer uses, by role (default FX_EFFECT_SETS). */
+  sets?: Readonly<Record<string, bigint>>;
+  /** Roles in `sets` whose mesh material the renderer uses (default `muzzle`). */
+  meshRoles?: readonly string[];
+  /** Most cell rows the atlas may grow to (default FX_ATLAS_MAX_ROWS). */
+  maxRows?: number;
+  /** Resolve the install's surface responses to surface families (default true when the source can list them). */
+  responses?: boolean;
   signal?: AbortSignal;
   progress?: (phase: string, done: number, total: number) => void;
 }
@@ -76,6 +136,40 @@ export interface FxBuildResult {
   lib: FxLibrary;
   /** RGBA8 atlas, rows bottom-up. */
   atlas: Uint8Array;
+}
+
+const round4 = (v: number) => Math.round(v * 1e4) / 1e4;
+
+/**
+ * The first emissive material of an effect set's meshes, as an `FxMeshMaterial`: colour as stored and
+ * linear, strength as stored and the intensity map materials get for it (`EMISSIVE_REFERENCE`), and the
+ * material colour's alpha. Undefined without a source material parser or an emissive mesh material.
+ */
+export function effectSetMeshMaterial(
+  src: FxBuildSource,
+  set: bigint,
+  role: string,
+): FxMeshMaterial | undefined {
+  for (const uid of effectSetMeshMaterials(src, set)) {
+    const def = src.material?.(uid);
+    const ec = def?.emissiveColor;
+    const es = def?.emissiveStrength;
+    if (!def || !ec || es === undefined || !Number.isFinite(es)) continue;
+    const out: FxMeshMaterial = {
+      role,
+      set: set.toString(),
+      material: uid.toString(),
+      emissiveColor: [round4(ec[0]), round4(ec[1]), round4(ec[2])],
+      color: [round4(srgbToLinear(ec[0])), round4(srgbToLinear(ec[1])), round4(srgbToLinear(ec[2]))],
+      emissiveStrength: round4(es),
+      intensity: round4(Math.min(EMISSIVE_MAX_INTENSITY, Math.max(0, es / EMISSIVE_REFERENCE))),
+      opacity: round4(def.color[3] ?? 1),
+    };
+    const map = def.emissive ?? def.albedo;
+    if (map !== undefined) out.map = map.toString();
+    return out;
+  }
+  return undefined;
 }
 
 /**
@@ -111,12 +205,35 @@ export function readEffectInfo(
 }
 
 /** Mip whose frames are at least `cell` px (the smallest such), else the largest mip. */
-function mipForFrames(t: TextureData, cols: number, rows: number, cell: number): number {
+function mipForFrames(
+  t: TextureData,
+  cols: number,
+  rows: number,
+  cell: number,
+  part?: FxSpriteSpec['crop'],
+): number {
+  const cw = part ? part[2] - part[0] : 1;
+  const ch = part ? part[3] - part[1] : 1;
   for (let i = t.mips.length - 1; i >= 0; i--) {
     const m = t.mips[i];
-    if (Math.min(m.width / cols, m.height / rows) >= cell) return i;
+    if (Math.min((m.width * cw) / cols, (m.height * ch) / rows) >= cell) return i;
   }
   return 0;
+}
+
+/** The `part` of an image ([u0, v0, u1, v1], v from the top), or the image itself. */
+export function crop<T extends Rgba | undefined | null>(img: T, part?: FxSpriteSpec['crop']): T {
+  if (!img || !part) return img;
+  const x0 = Math.max(0, Math.floor(part[0] * img.width));
+  const x1 = Math.min(img.width, Math.max(x0 + 1, Math.round(part[2] * img.width)));
+  const y0 = Math.max(0, Math.floor(part[1] * img.height));
+  const y1 = Math.min(img.height, Math.max(y0 + 1, Math.round(part[3] * img.height)));
+  const w = x1 - x0;
+  const h = y1 - y0;
+  const rgba = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++)
+    rgba.set(img.rgba.subarray(((y0 + y) * img.width + x0) * 4, ((y0 + y) * img.width + x1) * 4), y * w * 4);
+  return { ...img, rgba, width: w, height: h } as T;
 }
 
 /**
@@ -146,10 +263,20 @@ export async function buildFxLibrary(src: FxBuildSource, opts: FxBuildOptions = 
   const table = opts.table ?? FX_SPRITE_TABLE;
   const tier = opts.textureTier ?? 2;
   const W = FX_ATLAS_GRID * FX_ATLAS_CELL;
-  const atlas = new Uint8Array(W * W * 4);
+  const maxRows = Math.max(FX_ATLAS_GRID, opts.maxRows ?? FX_ATLAS_MAX_ROWS);
+  const full = new Uint8Array(W * maxRows * FX_ATLAS_CELL * 4);
   const sprites: FxLibrarySprite[] = [];
   const missing: string[] = [];
   const unverified: string[] = [];
+  const meshMaps = new Map<bigint, bigint[]>();
+  const meshMapsOf = (set: bigint) => {
+    let m = meshMaps.get(set);
+    if (!m) {
+      m = effectSetMeshMaps(src, set);
+      meshMaps.set(set, m);
+    }
+    return m;
+  };
   const effects = new Map<string, FxEffectInfo | null>();
   // one sprite per map (the first table entry wins), so decoded emitters can name their sheet
   const keyOfMap = new Map<string, FxSpriteSpec['key']>();
@@ -158,27 +285,33 @@ export async function buildFxLibrary(src: FxBuildSource, opts: FxBuildOptions = 
     for (const m of s.stands ?? []) if (!keyOfMap.has(m.toString())) keyOfMap.set(m.toString(), s.key);
   const spriteOf = (map: string) => keyOfMap.get(map);
   let next = FX_ATLAS_RESERVED;
-  const capacity = FX_ATLAS_GRID * FX_ATLAS_GRID;
+  const capacity = FX_ATLAS_GRID * maxRows;
   for (const [i, spec] of table.entries()) {
     opts.signal?.throwIfAborted();
     opts.progress?.('sprites', i, table.length);
     const ek = spec.effect.toString();
     if (!effects.has(ek)) effects.set(ek, readEffectInfo(src, spec.effect, spriteOf) ?? null);
     const eff = effects.get(ek);
-    const verified = !!eff?.textures.some((t) => t.map === spec.map.toString());
+    const setMaps = spec.set !== undefined ? meshMapsOf(spec.set) : undefined;
+    const verified = setMaps
+      ? setMaps.includes(spec.map)
+      : !!eff?.textures.some((t) => t.map === spec.map.toString());
     const t = await src.texture(spec.map, tier);
     if (!t) {
       missing.push(spec.key);
       continue;
     }
-    const probe = await decodeTextureData(t, mipForSize(t, 512));
+    const probe = crop(await decodeTextureData(t, mipForSize(t, 512)), spec.crop);
     if (!probe) {
       missing.push(spec.key);
       continue;
     }
     const guess = spec.grid ? undefined : detectGrid(probe);
     const [cols, rows] = spec.grid ?? [guess?.cols ?? 1, guess?.rows ?? 1];
-    const img = await decodeTextureData(t, mipForFrames(t, cols, rows, FX_ATLAS_CELL - 2 * FX_ATLAS_PAD));
+    const img = crop(
+      await decodeTextureData(t, mipForFrames(t, cols, rows, FX_ATLAS_CELL - 2 * FX_ATLAS_PAD, spec.crop)),
+      spec.crop,
+    );
     if (!img) {
       missing.push(spec.key);
       continue;
@@ -202,11 +335,13 @@ export async function buildFxLibrary(src: FxBuildSource, opts: FxBuildOptions = 
         gain,
         rotate: spec.rotate,
       });
-      blitCell(atlas, FX_ATLAS_GRID, FX_ATLAS_CELL, next++, tile);
+      blitCell(full, FX_ATLAS_GRID, FX_ATLAS_CELL, next++, tile);
     }
     if (!verified) unverified.push(spec.key);
-    const fw = t.width / cols;
-    const fh = t.height / rows;
+    const cw = spec.crop ? spec.crop[2] - spec.crop[0] : 1;
+    const ch = spec.crop ? spec.crop[3] - spec.crop[1] : 1;
+    const fw = (t.width * cw) / cols;
+    const fh = (t.height * ch) / rows;
     sprites.push({
       key: spec.key,
       map: spec.map.toString(),
@@ -241,6 +376,35 @@ export async function buildFxLibrary(src: FxBuildSource, opts: FxBuildOptions = 
     const e = effects.get(ek);
     if (e && !e.role) e.role = role;
   }
+  // unit 52: the lights of the effect sets the renderer uses
+  const lights: FxEffectLight[] = [];
+  for (const [role, set] of Object.entries(opts.sets ?? FX_EFFECT_SETS)) {
+    opts.signal?.throwIfAborted();
+    const l = effectSetLight(src, set, role);
+    if (l) lights.push(l);
+  }
+  // unit 52: the emissive material of the sets' meshes (the muzzle flash's colour and strength)
+  const meshes: FxMeshMaterial[] = [];
+  for (const role of src.material ? (opts.meshRoles ?? ['muzzle']) : []) {
+    const set = (opts.sets ?? FX_EFFECT_SETS)[role];
+    const m = set !== undefined ? effectSetMeshMaterial(src, set, role) : undefined;
+    if (m) meshes.push(m);
+  }
+  // unit 52: surface family of every surface response (breakables name theirs: MapBreakable.surfaceTypes)
+  const surfaces: Record<string, string> = {};
+  if (src.responses && opts.responses !== false) {
+    const memo = new Map<bigint, bigint | undefined>();
+    for (const [uid, payload] of src.responses()) {
+      opts.signal?.throwIfAborted();
+      const fx = responseImpactEffect(src, payload, memo);
+      const fam = fx !== undefined ? impactFamilyOf(fx) : undefined;
+      if (fam) surfaces[uid.toString()] = fam;
+    }
+  }
+  // the atlas keeps the rows in use (a multiple of 4, at least square)
+  const used = Math.ceil(next / FX_ATLAS_GRID);
+  const atlasRows = Math.min(maxRows, Math.max(FX_ATLAS_GRID, Math.ceil(used / 4) * 4));
+  const atlas = full.slice(0, W * atlasRows * FX_ATLAS_CELL * 4);
   // sprites whose map is gone are not in the atlas: drop their keys from the emitters
   const present = new Set(sprites.map((s) => s.key as string));
   for (const e of effects.values())
@@ -253,15 +417,19 @@ export async function buildFxLibrary(src: FxBuildSource, opts: FxBuildOptions = 
     atlas: {
       uri: FX_ATLAS_FILE,
       width: W,
-      height: W,
+      height: atlasRows * FX_ATLAS_CELL,
       format: 'rgba8',
       cell: FX_ATLAS_CELL,
       grid: FX_ATLAS_GRID,
       reserved: FX_ATLAS_RESERVED,
       pad: FX_ATLAS_PAD,
+      rows: atlasRows,
     },
     sprites,
     effects: [...effects.values()].filter((e): e is FxEffectInfo => !!e),
+    lights,
+    meshes,
+    surfaces,
     stats: {
       sprites: sprites.length,
       cells: next - FX_ATLAS_RESERVED,

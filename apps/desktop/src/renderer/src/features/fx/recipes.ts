@@ -90,6 +90,15 @@ export interface Layer {
   lift?: number;
   /** Provenance of a decoded layer: `<effect uid>/E<emitter>`. */
   src?: string;
+  // ── unit 52: sub-emitters ──
+  /** A carrier: its particles are not drawn, they only move the sub-emitters they spawn. */
+  hidden?: boolean;
+  /**
+   * A sub-emitter: spawned by the particles of layer `layer` (same recipe) — `count` per event, on death
+   * (type 1) or during life (type 2, every `interval` s from birth, once at birth when 0) — starting where
+   * the parent is, along its direction (`inherit`) or in this layer's cone around it.
+   */
+  parent?: { layer: number; type: number; count: number; interval: number; inherit: boolean };
 }
 
 export interface CloudSpec {
@@ -121,6 +130,13 @@ export interface LightSpec {
   /** Flicker amplitude 0..1 (fires). Loop lights last for the event span. */
   flicker: number;
   radius: number;
+  /**
+   * Unit 52: the effect set's intensity curve (key times s, values normalised to peak 1); replaces
+   * rise / decay, and `dur` is its last key above 0.
+   */
+  curve?: { t: number[]; v: number[] };
+  /** Provenance of a decoded light: `<effect set uid>/<light entity uid>`. */
+  src?: string;
 }
 
 export interface BlindSpec {
@@ -138,6 +154,11 @@ export interface Recipe {
   cloud?: CloudSpec;
   light?: LightSpec;
   blind?: BlindSpec;
+  /**
+   * Unit 52: emission of a mesh effect (the muzzle flash), linear RGB: the mesh material's emissive colour ×
+   * intensity × opacity.
+   */
+  tint?: RGB;
   /** Size / speed scale applied to all layers. */
   scale: number;
 }
@@ -1000,4 +1021,35 @@ export const MUZZLE = {
   core: [7, 5, 2.4] as RGB,
   petal: [5, 2.9, 1.1] as RGB,
   wispColor: [0.72, 0.72, 0.71] as RGB,
+  /**
+   * Unit 52: the flash mesh's part sizes (m, from mesh 141709239999's vertices): side planes [length,
+   * width], small flames and star (square) and how far out along the barrel their centres sit.
+   */
+  mesh: { side: [0.7, 0.48] as const, mid: 0.35, midAt: 0.09, star: 0.59, starAt: 0.03 },
 };
+
+/** The estimated muzzle light as a recipe light: linear fade over `dur` (unit 42's). */
+export const MUZZLE_LIGHT: LightSpec = {
+  peak: MUZZLE.light.peak,
+  color: MUZZLE.light.color,
+  rise: 0,
+  decay: MUZZLE.light.dur,
+  dur: MUZZLE.light.dur,
+  flicker: 0,
+  radius: MUZZLE.light.radius,
+  curve: { t: [0, MUZZLE.light.dur], v: [1, 0] },
+};
+
+/** The muzzle light: the weapon effect set's (decoded, unit 52) when the library has it, else the estimate. */
+export function muzzleLight(): LightSpec {
+  return decoded.get('muzzle')?.light ?? MUZZLE_LIGHT;
+}
+
+/**
+ * Colour of the game's flash mesh, side flames and small flames / star: the flash material's (decoded,
+ * unit 52) when the library has it, else unit 42's estimated petal and core colours.
+ */
+export function muzzleFlashTint(): { side: RGB; core: RGB } {
+  const t = decoded.get('muzzle')?.tint;
+  return t ? { side: t, core: t } : { side: MUZZLE.petal, core: MUZZLE.core };
+}

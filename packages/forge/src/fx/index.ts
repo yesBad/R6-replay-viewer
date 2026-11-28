@@ -20,14 +20,25 @@ import {
 
 // unit 44: particle sprite library
 export { type EffectLut, type EffectTextureRef, effectLuts, effectTextureRefs, KIND_EFFECT } from './effect';
+// unit 52: effect sets (lights, surface responses, mesh maps), renderer flags and sub-emitter events
+export {
+  effectSetLight,
+  effectSetMeshMaps,
+  KIND_EFFECT_SET,
+  parseEffectSet,
+  responseImpactEffect,
+} from './effectSet';
 export {
   decodeEmitter,
   effectEmitters,
+  emitterEvents,
   FX_CURVE_SAMPLES,
   FX_MODULE,
+  FX_RENDER_FIELDS,
   type FxGraph,
   type FxModule,
   parseEffectGraph,
+  renderFlags,
 } from './emitters';
 export {
   buildFxLibrary,
@@ -43,10 +54,13 @@ export {
 export {
   FX_BLOOD_EFFECTS,
   FX_DECODED_EFFECTS,
+  FX_EFFECT_SETS,
   FX_GADGET_EFFECTS,
   FX_IMPACT_EFFECTS,
+  FX_MUZZLE,
   FX_SPRITE_TABLE,
   type FxSpriteSpec,
+  impactFamilyOf,
 } from './sprites';
 export { ARCHETYPE_FX, type ArchetypeFx, fxForGadgetName, type GadgetFx, KIND_GADGET_ARCHETYPE };
 

@@ -14,6 +14,7 @@ import {
   type Layer,
   type LightSpec,
   MUZZLE,
+  muzzleFlashTint,
   type RGB,
   recipeOf,
   SURFACE_DEBRIS,
@@ -232,21 +233,239 @@ const _pos: Vec3 = [0, 0, 0];
 const _vel: Vec3 = [0, 0, 0];
 const _v0: Vec3 = [0, 0, 0];
 
+/** Birth state of one particle (event-relative time, position and initial velocity). */
+export interface Spawn {
+  t0: number;
+  life: number;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  /** Seed of the particle within its layer (sub-emitter particles: parent, event and index). */
+  seed: number;
+}
+
+/** Most events one parent particle fires for a sub-emitter (keeps periodic trails bounded). */
+export const MAX_CHILD_EVENTS = 16;
+/** Sub-emitter nesting the renderer follows (nitro: carrier → arc streak → trail smoke). */
+const MAX_CHILD_DEPTH = 3;
+
+const newSpawn = (): Spawn => ({ t0: 0, life: 0, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, seed: 0 });
+
+/**
+ * Direction, speed and offset of a particle of layer L from `rng` (after its delay and life draws), so the
+ * rng continues with the per-particle draw parameters (size, roll, frame).
+ */
+function spawnFrom(ev: FxEvent, L: Layer, rng: Rng, scale: number, out: Spawn): void {
+  direction(L, rng, ev.normal, _dir);
+  const speed = rng.range(L.speed[0], L.speed[1]) * Math.sqrt(scale);
+  out.vx = _dir[0] * speed;
+  out.vy = _dir[1] * speed;
+  out.vz = _dir[2] * speed;
+  const off = rng.range(L.offset[0], L.offset[1]) * scale;
+  if (off > 0) {
+    rng.sphere(_off);
+    if (L.dir === 'ring' || L.dir === 'up') _off[2] = Math.abs(_off[2]) * 0.2;
+  } else _off[0] = _off[1] = _off[2] = 0;
+  let lx = 0;
+  let ly = 0;
+  let lz = 0;
+  if (L.lift) {
+    const n = L.dir === 'normal' ? (ev.normal ?? UP) : UP;
+    lx = n[0] * L.lift * scale;
+    ly = n[1] * L.lift * scale;
+    lz = n[2] * L.lift * scale;
+  }
+  out.x = ev.pos[0] + _off[0] * off + lx;
+  out.y = ev.pos[1] + _off[1] * off + ly;
+  out.z = ev.pos[2] + _off[2] * off + lz;
+}
+
+/** Root particle i of a burst layer: delay, life, then `spawnFrom` from the particle's rng. */
+function rootSpawn(ev: FxEvent, li: number, L: Layer, i: number, scale: number, out: Spawn): Rng {
+  const rng = new Rng(ev.id, li, i);
+  out.t0 = rng.range(L.delay[0], L.delay[1]);
+  out.life = rng.range(L.life[0], L.life[1]);
+  out.seed = i;
+  spawnFrom(ev, L, rng, scale, out);
+  return rng;
+}
+
+/** Event times (s after the parent's birth) at which a parent particle of `life` s fires link `c`. */
+export function childEventTimes(c: NonNullable<Layer['parent']>, life: number): number[] {
+  if (c.type === 1) return [life];
+  if (!(c.interval > 0)) return [0];
+  const step = Math.max(c.interval, life / MAX_CHILD_EVENTS);
+  const out: number[] = [];
+  for (let k = 0; k < MAX_CHILD_EVENTS && k * step < life; k++) out.push(k * step);
+  return out;
+}
+
+/**
+ * Birth states of every particle of layer `li` (root burst layers: their count; sub-emitters: `count`
+ * per parent particle and event), in a stable order. Closed form like the rest: a sub-emitter particle
+ * starts where its parent is at the event time, along the parent's direction (`inherit`, velocity mode 7)
+ * or in its own cone around it.
+ */
+export function layerSpawns(
+  ev: FxEvent,
+  layers: readonly Layer[],
+  li: number,
+  scale: number,
+  density: number,
+  depth = 0,
+): Spawn[] {
+  const L = layers[li];
+  const out: Spawn[] = [];
+  const c = L?.parent;
+  if (!L || L.emit === 'loop') return out;
+  if (!c) {
+    const count = Math.max(L.count > 1 ? 1 : 0, Math.round(L.count * density));
+    for (let i = 0; i < count; i++) {
+      const s = newSpawn();
+      rootSpawn(ev, li, L, i, scale, s);
+      out.push(s);
+    }
+    return out;
+  }
+  const P = layers[c.layer];
+  if (!P || depth >= MAX_CHILD_DEPTH || c.layer === li) return out;
+  const parents = layerSpawns(ev, layers, c.layer, scale, density, depth + 1);
+  const vs = Math.sqrt(scale);
+  const axis: Vec3 = [0, 0, 1];
+  for (const p of parents) {
+    const times = childEventTimes(c, p.life);
+    for (let e = 0; e < times.length; e++) {
+      const te = times[e];
+      _v0[0] = p.vx;
+      _v0[1] = p.vy;
+      _v0[2] = p.vz;
+      ballistic(_v0, P.drag, P.accel, te, _pos, _vel);
+      const vl = Math.hypot(_vel[0], _vel[1], _vel[2]);
+      if (vl > 1e-4) {
+        axis[0] = _vel[0] / vl;
+        axis[1] = _vel[1] / vl;
+        axis[2] = _vel[2] / vl;
+      } else {
+        axis[0] = axis[1] = 0;
+        axis[2] = 1;
+      }
+      const px = p.x + _pos[0];
+      const py = p.y + _pos[1];
+      const pz = p.z + _pos[2];
+      for (let k = 0; k < c.count; k++) {
+        const seed = (p.seed * MAX_CHILD_EVENTS + e) * 64 + k;
+        const rng = new Rng(ev.id, li, seed, 31);
+        const s = newSpawn();
+        s.seed = seed;
+        s.t0 = p.t0 + te;
+        s.life = rng.range(L.life[0], L.life[1]);
+        if (c.inherit) {
+          _dir[0] = axis[0];
+          _dir[1] = axis[1];
+          _dir[2] = axis[2];
+        } else direction(L, rng, axis, _dir);
+        const speed = rng.range(L.speed[0], L.speed[1]) * vs;
+        s.vx = _dir[0] * speed;
+        s.vy = _dir[1] * speed;
+        s.vz = _dir[2] * speed;
+        s.x = px;
+        s.y = py;
+        s.z = pz;
+        out.push(s);
+      }
+    }
+  }
+  return out;
+}
+
+/** Draw one particle of layer L born as `s`, at age τ (`rng`: the particle's, after its spawn draws). */
+function drawParticle(
+  L: Layer,
+  rng: Rng,
+  s: Spawn,
+  tau: number,
+  scale: number,
+  ground: number,
+  sun: number,
+  key: string | undefined,
+  color0: RGB,
+  color1: RGB,
+  env2: number,
+  sink: Sink,
+): number {
+  const u = tau / s.life;
+  const lut = L.lut;
+  const a = L.alpha * lifeAlpha(L, u) * env2 * (lut ? sample4(lut, u, 0) : 1);
+  if (a <= 0.002) return 0;
+  _v0[0] = s.vx;
+  _v0[1] = s.vy;
+  _v0[2] = s.vz;
+  ballistic(_v0, L.drag, L.accel, tau, _pos, _vel);
+  const s0 = rng.range(L.size[0], L.size[1]) * scale;
+  let w: number;
+  let h: number;
+  if (L.sizeCurve) {
+    // decoded: absolute size over age (or life), one random draw per particle for both axes
+    const sr = rng.next();
+    const su = L.sizeSpan ? tau / L.sizeSpan : u;
+    w = (sample4(L.sizeCurve, su, 0) + sr * sample4(L.sizeCurve, su, 1)) * scale;
+    h = (sample4(L.sizeCurve, su, 2) + sr * sample4(L.sizeCurve, su, 3)) * scale;
+  } else {
+    w = s0 * (1 + (L.grow - 1) * (1 - (1 - u) * (1 - u)));
+    h = w * (L.aspect ?? 1);
+  }
+  let z = s.z + _pos[2];
+  if (z < ground + h * 0.3) z = ground + h * 0.3;
+  const ls = L.lutScale ?? 1;
+  const col: [number, number, number] = lut
+    ? [sample4(lut, u, 1) * ls, sample4(lut, u, 2) * ls, sample4(lut, u, 3) * ls]
+    : lerp3(color0, color1, u);
+  const rot = rng.next() * TAU + rng.range(-L.spin, L.spin) * tau;
+  const p = _p;
+  p.x = s.x + _pos[0];
+  p.y = s.y + _pos[1];
+  p.z = z;
+  p.w = w;
+  p.h = h;
+  p.rot = rot;
+  p.r = col[0];
+  p.g = col[1];
+  p.b = col[2];
+  p.a = a;
+  const r = rng.next();
+  applySprite(p, L.tiles[0] + Math.floor(r * (L.tiles[1] - L.tiles[0] + 1)), key, sheetU(L, key, u, tau), r);
+  p.add = L.add;
+  p.lit = L.lit;
+  p.sun = sun;
+  if (L.stretch > 0) {
+    p.sx = _vel[0] * L.stretch;
+    p.sy = _vel[1] * L.stretch;
+    p.sz = _vel[2] * L.stretch;
+  } else p.sx = p.sy = p.sz = 0;
+  return sink.push(p) ? 1 : -1;
+}
+
+const _spawn = newSpawn();
+
 function emitLayer(
   ev: FxEvent,
   li: number,
-  L: Layer,
+  layers: readonly Layer[],
   age: number,
   scale: number,
   env: EmitEnv,
   sink: Sink,
 ): number {
+  const L = layers[li];
+  // carriers (no sheet) only move the sub-emitters they spawn
+  if (L.hidden) return 0;
   if (L.surfaces && !(ev.surface && L.surfaces.includes(ev.surface))) return 0;
-  const count = Math.max(L.count > 1 ? 1 : 0, Math.round(L.count * env.density));
   let pushed = 0;
   const ground = L.floor ? env.ground(ev) : Number.NEGATIVE_INFINITY;
   const sun = L.lit > 0 ? env.sunVis(ev) : 0;
-  const vs = Math.sqrt(scale);
   let color0 = L.color0;
   let color1 = L.color1;
   let key = L.key;
@@ -260,14 +479,25 @@ function emitLayer(
       key = sprites().impactKey(ev.surface, 'debris') ?? key;
     }
   }
+  if (L.parent) {
+    for (const s of layerSpawns(ev, layers, li, scale, env.density)) {
+      const tau = age - s.t0;
+      if (tau < 0 || tau > s.life) continue;
+      const rng = new Rng(ev.id, li, s.seed, 37);
+      const n = drawParticle(L, rng, s, tau, scale, ground, sun, key, color0, color1, 1, sink);
+      if (n < 0) return -1;
+      pushed += n;
+    }
+    return pushed;
+  }
+  const count = Math.max(L.count > 1 ? 1 : 0, Math.round(L.count * env.density));
   for (let i = 0; i < count; i++) {
     let rng: Rng;
     let tau: number;
-    let life: number;
     let env2 = 1;
     if (L.emit === 'loop') {
       const r0 = new Rng(ev.id, li, i, 7);
-      life = r0.range(L.life[0], L.life[1]);
+      const life = r0.range(L.life[0], L.life[1]);
       const phase = r0.next() * life;
       const c = Math.floor((age + phase) / life);
       tau = age + phase - c * life;
@@ -276,89 +506,18 @@ function emitLayer(
       env2 = spanEnvelope(emitAt, ev.span);
       if (env2 <= 0.001) continue;
       rng = new Rng(ev.id, li, i, c + 11);
+      _spawn.t0 = emitAt;
+      _spawn.life = life;
+      _spawn.seed = i;
+      spawnFrom(ev, L, rng, scale, _spawn);
     } else {
-      rng = new Rng(ev.id, li, i);
-      const delay = rng.range(L.delay[0], L.delay[1]);
-      life = rng.range(L.life[0], L.life[1]);
-      tau = age - delay;
-      if (tau < 0 || tau > life) {
-        rng.next();
-        continue;
-      }
+      rng = rootSpawn(ev, li, L, i, scale, _spawn);
+      tau = age - _spawn.t0;
+      if (tau < 0 || tau > _spawn.life) continue;
     }
-    const u = tau / life;
-    const lut = L.lut;
-    const a = L.alpha * lifeAlpha(L, u) * env2 * (lut ? sample4(lut, u, 0) : 1);
-    if (a <= 0.002) continue;
-    direction(L, rng, ev.normal, _dir);
-    const speed = rng.range(L.speed[0], L.speed[1]) * vs;
-    _v0[0] = _dir[0] * speed;
-    _v0[1] = _dir[1] * speed;
-    _v0[2] = _dir[2] * speed;
-    const off = rng.range(L.offset[0], L.offset[1]) * scale;
-    if (off > 0) {
-      rng.sphere(_off);
-      if (L.dir === 'ring' || L.dir === 'up') _off[2] = Math.abs(_off[2]) * 0.2;
-    } else _off[0] = _off[1] = _off[2] = 0;
-    ballistic(_v0, L.drag, L.accel, tau, _pos, _vel);
-    const s0 = rng.range(L.size[0], L.size[1]) * scale;
-    let w: number;
-    let h: number;
-    if (L.sizeCurve) {
-      // decoded: absolute size over age (or life), one random draw per particle for both axes
-      const sr = rng.next();
-      const su = L.sizeSpan ? tau / L.sizeSpan : u;
-      w = (sample4(L.sizeCurve, su, 0) + sr * sample4(L.sizeCurve, su, 1)) * scale;
-      h = (sample4(L.sizeCurve, su, 2) + sr * sample4(L.sizeCurve, su, 3)) * scale;
-    } else {
-      w = s0 * (1 + (L.grow - 1) * (1 - (1 - u) * (1 - u)));
-      h = w * (L.aspect ?? 1);
-    }
-    let lx = 0;
-    let ly = 0;
-    let lz = 0;
-    if (L.lift) {
-      const n = L.dir === 'normal' ? (ev.normal ?? UP) : UP;
-      lx = n[0] * L.lift * scale;
-      ly = n[1] * L.lift * scale;
-      lz = n[2] * L.lift * scale;
-    }
-    let z = ev.pos[2] + _off[2] * off + _pos[2] + lz;
-    if (z < ground + h * 0.3) z = ground + h * 0.3;
-    const ls = L.lutScale ?? 1;
-    const col: [number, number, number] = lut
-      ? [sample4(lut, u, 1) * ls, sample4(lut, u, 2) * ls, sample4(lut, u, 3) * ls]
-      : lerp3(color0, color1, u);
-    const rot = rng.next() * TAU + rng.range(-L.spin, L.spin) * tau;
-    const p = _p;
-    p.x = ev.pos[0] + _off[0] * off + _pos[0] + lx;
-    p.y = ev.pos[1] + _off[1] * off + _pos[1] + ly;
-    p.z = z;
-    p.w = w;
-    p.h = h;
-    p.rot = rot;
-    p.r = col[0];
-    p.g = col[1];
-    p.b = col[2];
-    p.a = a;
-    const r = rng.next();
-    applySprite(
-      p,
-      L.tiles[0] + Math.floor(r * (L.tiles[1] - L.tiles[0] + 1)),
-      key,
-      sheetU(L, key, u, tau),
-      r,
-    );
-    p.add = L.add;
-    p.lit = L.lit;
-    p.sun = sun;
-    if (L.stretch > 0) {
-      p.sx = _vel[0] * L.stretch;
-      p.sy = _vel[1] * L.stretch;
-      p.sz = _vel[2] * L.stretch;
-    } else p.sx = p.sy = p.sz = 0;
-    if (!sink.push(p)) return -1;
-    pushed++;
+    const n = drawParticle(L, rng, _spawn, tau, scale, ground, sun, key, color0, color1, env2, sink);
+    if (n < 0) return -1;
+    pushed += n;
   }
   return pushed;
 }
@@ -442,7 +601,7 @@ export function emitEvent(ev: FxEvent, age: number, env: EmitEnv, sink: Sink): n
     n += c;
   }
   for (let li = 0; li < r.layers.length; li++) {
-    const c = emitLayer(ev, li, r.layers[li], age, r.scale, env, sink);
+    const c = emitLayer(ev, li, r.layers, age, r.scale, env, sink);
     if (c < 0) return -1;
     n += c;
   }
@@ -476,8 +635,23 @@ export function flicker(t: number, seed: number): number {
 }
 
 /** Light intensity (candela-like, three's physically based units) of an event at age. */
+/** Piecewise-linear value of a keyed curve at x (held at the ends). */
+export function keyed(c: { t: readonly number[]; v: readonly number[] }, x: number): number {
+  const n = Math.min(c.t.length, c.v.length);
+  if (!n) return 0;
+  if (x <= c.t[0]) return c.v[0];
+  for (let i = 1; i < n; i++)
+    if (x <= c.t[i]) {
+      const span = c.t[i] - c.t[i - 1];
+      const w = span > 0 ? (x - c.t[i - 1]) / span : 1;
+      return c.v[i - 1] + (c.v[i] - c.v[i - 1]) * w;
+    }
+  return c.v[n - 1];
+}
+
 export function lightIntensity(spec: LightSpec, ev: Pick<FxEvent, 'id' | 'span'>, age: number): number {
   if (age < 0) return 0;
+  if (spec.curve) return age > spec.dur ? 0 : spec.peak * Math.max(0, keyed(spec.curve, age));
   if (spec.decay <= 0) {
     // looping (fire / thermite): for the emission span, flickering
     if (age > ev.span + 0.6) return 0;
@@ -574,8 +748,31 @@ export interface MuzzlePose {
 }
 
 /** Muzzle flash particles for one fired round at `age` (core star + 2 petals along the barrel). */
-export function emitMuzzleFlash(m: MuzzlePose, age: number, seed: number, sink: Sink): number {
+let meshFlash = true;
+
+/** Test A/B (unit 52): draw the game's flash mesh (default) or unit 42's procedural flash. */
+export function setMeshMuzzleFlash(on: boolean): void {
+  meshFlash = on;
+}
+
+/** The muzzle flash is the game's mesh (the library has its sheets and the A/B switch is on). */
+export function meshMuzzleFlash(): boolean {
+  return meshFlash && sprites().has('fx.muzzleStar');
+}
+
+/**
+ * The muzzle flash of one round at `age` s. `eye` (replay frame) is the camera: the game's flash mesh has
+ * planes across and along the barrel, whose visible share depends on the view (unit 52).
+ */
+export function emitMuzzleFlash(
+  m: MuzzlePose,
+  age: number,
+  seed: number,
+  sink: Sink,
+  eye?: Readonly<Vec3>,
+): number {
   if (age < 0 || age > MUZZLE.flash) return 0;
+  if (meshMuzzleFlash()) return emitMeshFlash(m, age, seed, sink, eye);
   const k = 1 - age / MUZZLE.flash;
   const rng = new Rng(seed, 3);
   const s = rng.range(0.75, 1.25) * (0.6 + 0.4 * k);
@@ -614,6 +811,90 @@ export function emitMuzzleFlash(m: MuzzlePose, age: number, seed: number, sink: 
     p.a = k;
     applySprite(p, 9, undefined, -1, 0);
     p.rot = 0;
+    if (!sink.push(p)) return -1;
+    n++;
+  }
+  return n;
+}
+
+/**
+ * How much of the flash mesh's planes the camera at `eye` sees: `across` for the star plane across the
+ * barrel (|cos| of the view to the barrel: full from the front, edge-on from the side), `along` for the
+ * crossed flame planes along it (the sine). Without a camera, both are 1.
+ */
+export function flashView(m: MuzzlePose, eye?: Readonly<Vec3>): { across: number; along: number } {
+  if (!eye) return { across: 1, along: 1 };
+  const dx = m.pos[0] - eye[0];
+  const dy = m.pos[1] - eye[1];
+  const dz = m.pos[2] - eye[2];
+  const d = Math.hypot(dx, dy, dz);
+  const f = Math.hypot(m.fwd[0], m.fwd[1], m.fwd[2]);
+  if (d < 1e-6 || f < 1e-6) return { across: 1, along: 1 };
+  const c = Math.min(1, Math.abs((dx * m.fwd[0] + dy * m.fwd[1] + dz * m.fwd[2]) / (d * f)));
+  return { across: c, along: Math.sqrt(1 - c * c) };
+}
+
+/**
+ * The game's muzzle-flash mesh (unit 52; mesh 141709239999, texture 141709239972) drawn as particles, all
+ * from one of the sheet's 8 variant rows:
+ *  - its two crossed side planes (0.70 m along the barrel, 0.48 m wide, from the muzzle) as one
+ *    barrel-aligned streak (edge-on from the front by itself);
+ *  - its crossed small flame planes (≈ 0.35 m, centred 0.09 m out) and its front star plane (0.59 m, 0.03 m
+ *    out, across the barrel) as camera-facing sprites whose opacity follows the share of the plane the
+ *    camera sees (`flashView`), so the star shows from the front and the small flames from the side;
+ *  - the pale sheet (mean RGB 0.90, 0.84, 0.67) is tinted with the flash material's emission
+ *    (`muzzleFlashTint`: emissive colour × intensity × opacity), or without a decoded material with unit 42's
+ *    `MUZZLE.core` (small flames, star) and `MUZZLE.petal` (side flames). The fade is unit 42's: the side
+ *    flames by the remaining fraction of the flash, the small flames and star by 0.35 + that fraction.
+ */
+function emitMeshFlash(m: MuzzlePose, age: number, seed: number, sink: Sink, eye?: Readonly<Vec3>): number {
+  const rng = new Rng(seed, 3);
+  const row = rng.next();
+  const k = 1 - age / MUZZLE.flash;
+  const view = flashView(m, eye);
+  const p = _p;
+  const flash = muzzleFlashTint();
+  const tint = (c: readonly number[]) => {
+    p.r = c[0];
+    p.g = c[1];
+    p.b = c[2];
+  };
+  p.a = k;
+  p.add = 1;
+  p.lit = 0;
+  p.sun = 0;
+  const at = (d: number) => {
+    p.x = m.pos[0] + m.fwd[0] * d;
+    p.y = m.pos[1] + m.fwd[1] * d;
+    p.z = m.pos[2] + m.fwd[2] * d;
+  };
+  // side flames: base at the muzzle, along the barrel
+  const len = MUZZLE.mesh.side[0];
+  at(len / 2);
+  p.w = MUZZLE.mesh.side[1];
+  p.h = 0.001;
+  p.sx = m.fwd[0] * len;
+  p.sy = m.fwd[1] * len;
+  p.sz = m.fwd[2] * len;
+  p.rot = 0;
+  applySprite(p, 9, 'fx.muzzleSide', -1, row);
+  tint(flash.side);
+  if (!sink.push(p)) return -1;
+  p.sx = p.sy = p.sz = 0;
+  // small flames (along the barrel) and the front star (across it)
+  let n = 1;
+  for (const [key, size, d, seen] of [
+    ['fx.muzzleMid', MUZZLE.mesh.mid, MUZZLE.mesh.midAt, view.along],
+    ['fx.muzzleStar', MUZZLE.mesh.star, MUZZLE.mesh.starAt, view.across],
+  ] as const) {
+    const rot = rng.next() * TAU;
+    if (seen < 0.02) continue;
+    at(d);
+    p.w = p.h = size;
+    p.rot = rot;
+    applySprite(p, 8, key, -1, row);
+    tint(flash.core);
+    p.a = seen * Math.min(1, 0.35 + k);
     if (!sink.push(p)) return -1;
     n++;
   }

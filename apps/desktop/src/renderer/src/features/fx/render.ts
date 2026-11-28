@@ -18,7 +18,8 @@ import type { Particle, Sink } from './emit';
 export const STRIDE = 20;
 export const LIGHTS = 4;
 
-const VS = /* glsl */ `
+/** Particle vertex shader (exported for the winding test). */
+export const PARTICLE_VS = /* glsl */ `
 #include <common>
 #include <fog_pars_vertex>
 #include <clipping_planes_pars_vertex>
@@ -28,6 +29,7 @@ attribute vec4 a2; // rgba
 attribute vec4 a3; // streak xyz (replay frame), lit
 attribute vec4 a4; // sun visibility, second cell (flipbook), blend towards it
 uniform float uGrid;
+uniform float uRows;
 uniform float uShow;
 uniform vec3 uSky;
 uniform vec3 uGround;
@@ -50,7 +52,9 @@ void main() {
   vec2 nrm;
   if ( sl > 1e-5 ) {
     vec2 ax = sv.xy / sl;
-    vec2 ay = vec2( -ax.y, ax.x );
+    // (ay, ax) must keep the quad's winding (det +1): the material culls back faces, and the other
+    // perpendicular (-ax.y, ax.x) turned every streak into a back face (unit 52: streaks never drew)
+    vec2 ay = vec2( ax.y, -ax.x );
     off = ax * c.y * 0.5 * ( a1.y + sl ) + ay * c.x * 0.5 * a1.x;
     nrm = c;
   } else {
@@ -83,8 +87,9 @@ void main() {
   vCol = col;
   vAdd = a1.w;
   vec2 uv = mix( vec2( 0.012 ), vec2( 0.988 ), c * 0.5 + 0.5 );
-  vUv = ( vec2( mod( a1.z, uGrid ), floor( a1.z / uGrid ) ) + uv ) / uGrid;
-  vUv2 = ( vec2( mod( a4.y, uGrid ), floor( a4.y / uGrid ) ) + uv ) / uGrid;
+  vec2 cells = vec2( uGrid, uRows );
+  vUv = ( vec2( mod( a1.z, uGrid ), floor( a1.z / uGrid ) ) + uv ) / cells;
+  vUv2 = ( vec2( mod( a4.y, uGrid ), floor( a4.y / uGrid ) ) + uv ) / cells;
   vBlend = a4.z;
   gl_Position = projectionMatrix * mvPosition;
   if ( uShow < 0.5 ) gl_Position = vec4( 2.0, 2.0, 2.0, 1.0 ); // other cameras (minimap): clipped
@@ -198,7 +203,7 @@ export class ParticleBatch implements Sink {
   private readonly atlas: AtlasBuilder;
   private tex: THREE.DataTexture;
   /** Game sprite atlas waiting for the procedural tiles (cells 0–15) before it replaces the texture. */
-  private pending: { data: Uint8Array; px: number; grid: number } | null = null;
+  private pending: { data: Uint8Array; px: number; grid: number; rows: number } | null = null;
   /** Cells per atlas side of the texture in use (4 procedural, 16 with the game sprites). */
   grid = ATLAS_GRID;
   count = 0;
@@ -232,13 +237,14 @@ export class ParticleBatch implements Sink {
     this.tex.colorSpace = THREE.NoColorSpace;
     this.material = new THREE.ShaderMaterial({
       name: 'fx-particles',
-      vertexShader: VS,
+      vertexShader: PARTICLE_VS,
       fragmentShader: FS,
       uniforms: THREE.UniformsUtils.merge([
         THREE.UniformsLib.fog,
         {
           uAtlas: { value: null },
           uGrid: { value: ATLAS_GRID },
+          uRows: { value: ATLAS_GRID },
           uShow: { value: 1 },
           uSky: { value: new THREE.Color(1.2, 1.25, 1.35) },
           uGround: { value: new THREE.Color(0.8, 0.75, 0.7) },
@@ -279,10 +285,11 @@ export class ParticleBatch implements Sink {
   buildAtlas(budgetMs = 6): boolean {
     if (this.atlas.step(budgetMs)) this.tex.needsUpdate = true;
     if (!this.pending || !this.atlas.done) return false;
-    const { data, px, grid } = this.pending;
+    const { data, px, grid, rows } = this.pending;
     this.pending = null;
     mergeProcedural(this.atlas.data, data, grid);
-    const tex = new THREE.DataTexture(data, px, px, THREE.RGBAFormat);
+    // unit 52: the library atlas may be taller than wide (grid columns × rows cells)
+    const tex = new THREE.DataTexture(data, px, (px / grid) * rows, THREE.RGBAFormat);
     tex.generateMipmaps = true;
     tex.minFilter = THREE.LinearMipmapLinearFilter;
     tex.magFilter = THREE.LinearFilter;
@@ -293,12 +300,13 @@ export class ParticleBatch implements Sink {
     this.grid = grid;
     this.material.uniforms.uAtlas.value = tex;
     this.material.uniforms.uGrid.value = grid;
+    this.material.uniforms.uRows.value = rows;
     return true;
   }
 
-  /** Queue the game sprite atlas (RGBA8, rows bottom-up, `grid` × `grid` cells; cells 0–15 free). */
-  queueLibraryAtlas(data: Uint8Array, px: number, grid: number): void {
-    this.pending = { data, px, grid };
+  /** Queue the game sprite atlas (RGBA8, rows bottom-up, `grid` columns × `rows` cells; cells 0–15 free). */
+  queueLibraryAtlas(data: Uint8Array, px: number, grid: number, rows = grid): void {
+    this.pending = { data, px, grid, rows };
   }
 
   /** A library atlas is queued but not in use yet. */
@@ -320,6 +328,13 @@ export class ParticleBatch implements Sink {
     let h = 0x811c9dc5;
     for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 0x01000193) >>> 0;
     return `${this.count}:${h.toString(16)}`;
+  }
+
+  /** Test (unit 52): copies of the staged particle records of this frame (STRIDE floats each). */
+  records(): number[][] {
+    const out: number[][] = [];
+    for (let i = 0; i < this.count; i++) out.push([...this.staging.subarray(i * STRIDE, (i + 1) * STRIDE)]);
+    return out;
   }
 
   begin(): void {
