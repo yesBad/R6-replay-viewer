@@ -355,6 +355,25 @@
         "docs/research/characters.md"
       ]
     },
+    "55": {
+      "slug": "optics",
+      "paths": [
+        "packages/forge/src/attachment/**",
+        "packages/forge/src/character/{index,glb}.ts",
+        "packages/forge/src/assetVersions.ts",
+        "packages/forge/src/cli.ts",
+        "packages/forge/src/index.ts",
+        "apps/desktop/src/main/assets/{attach*,executors,service,index,mock,cache}.ts",
+        "apps/desktop/src/renderer/src/features/optics/**",
+        "apps/desktop/src/renderer/src/features/characters/{character,assets,proxy,viewmodel,index}.ts",
+        "apps/desktop/src/renderer/src/features/hud/**",
+        "apps/desktop/src/renderer/src/features/camera/fov.ts",
+        "packages/rec-parser/src/channels/loadout/**",
+        "packages/shared/src/contracts/attachments.ts",
+        "apps/desktop/e2e/55-*.ts",
+        "docs/research/attachments.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]

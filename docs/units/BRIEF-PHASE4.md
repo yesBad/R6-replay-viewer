@@ -77,6 +77,7 @@ Engine systems `features/destruction` (unit 35) and `features/decals` (unit 41) 
 | 52  | fx-complete        | The rest of the game's effects: per-emitter blend and lighting modes, sub-emitters, fx lights, muzzle flashes, debris, smoke/gas motion, flash pop, atlas capacity, real-round coverage of grenades (base `phase4-fx2`) |
 | 53  | lighting-reference | Calibrate exposure and the tone curve against in-engine game frames (hub videos), sky panorama for sky and reflections, low-sun shadow coverage, outer terrain, low preset, lamp shadows (base `phase4-light2`)         |
 | 54  | viewmodel-anim     | First-person weapon and arms animations from the game (idle, bob, sprint, ADS, recoil, reload, melee, gadget), plus the blend-tree speed mapping, aim mapping and third-person reload (base `phase4-vm`)                |
+| 55  | optics             | The game's weapon attachments from the replay loadout: real sight models, lenses and reticles, magnified scopes, barrels and grips, ADS sight line and scoped HUD, first and third person (base `phase4-optics`)        |
 
 Owned paths are in `ownership.json` (units 32–41). Several units share a file on purpose (for example
 `mapscene/builder.ts` for 34, 38 and 41; `engine/mapSystem.ts` for 32 and 35; `data/**` for 32 and 36):
