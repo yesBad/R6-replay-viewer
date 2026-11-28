@@ -16,9 +16,10 @@ import { validateMapScene } from './validate';
 
 /**
  * Bump when the output changes for identical input (2: D3D-convention UVs, material render state;
- * 3: helper volumes dropped; 4: per-mesh openEdges).
+ * 3: helper volumes dropped; 4: per-mesh openEdges; 5: `breakables` + hidden `fragment` groups, breakables
+ * instanced across objects (unit 34)).
  */
-export const MAPSCENE_BUILD_VERSION = 4;
+export const MAPSCENE_BUILD_VERSION = 5;
 export const CACHE_FILE = 'cache.json';
 
 export interface ForgeStamp extends ForgeStat {

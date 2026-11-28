@@ -11,13 +11,16 @@ import type { ForgeStat, MapSceneSource } from './types';
  * Version of what units 09–11 produce for the same forges. Part of the MapScene cache key: bump it
  * (or have those units export a version to fold in here) whenever their decoders change output.
  */
-export const FORGE_SOURCE_VERSION = 'forge-2'; // 2: code-0 textures decoded as BGRA8 (core texture follow-up)
+// 2: code-0 textures decoded as BGRA8 (core texture follow-up); 3: placements with breakable pieces and
+// group evidence (MAP_PLACEMENTS_VERSION 3, unit 34)
+export const FORGE_SOURCE_VERSION = 'forge-3';
 
 export function forgeSource(forge: Forge): MapSceneSource {
   const stats = new Map<string, ForgeStat | undefined>();
   return {
     version: FORGE_SOURCE_VERSION,
-    placements: (worldId) => readMapPlacements(forge, worldId),
+    // pieces become hidden `fragment: true` groups (MapBreakable.fragments)
+    placements: (worldId) => readMapPlacements(forge, worldId, { fragments: true }),
     mesh: (uid) => decodeMesh(forge, uid),
     material: (uid) => readMaterial(forge, uid),
     texture: (uid, tierCap) => readTextureMap(forge, uid, tierCap),

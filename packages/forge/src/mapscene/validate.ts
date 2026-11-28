@@ -12,6 +12,7 @@ import {
   type VertexAttribute,
   type VertexFormat,
 } from '@r6/shared';
+import { validateBreakables } from './breakables';
 import { FORMAT_INFO, type SceneFiles, safeUri } from './files';
 import { TEXTURE_KEYS } from './materials';
 import { boxContains } from './math';
@@ -397,6 +398,9 @@ export function validateMapScene(
       });
     }
   }
+
+  // breakables + fragment groups (unit 34; scenes built before phase 4 have neither)
+  validateBreakables(m, err, warn);
 
   // floors
   for (const f of m.floors ?? []) {

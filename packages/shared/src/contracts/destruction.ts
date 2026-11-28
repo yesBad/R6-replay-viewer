@@ -79,6 +79,27 @@ declare module './replay' {
 
 export type BreakableKind = 'wall' | 'floor' | 'hatch' | 'barricade' | 'window' | 'glass' | 'prop' | 'other';
 
+/**
+ * A runtime-cut surface: a slab of `thickness` metres around the plane through `center` with unit
+ * `normal`, `size[0]` metres along `u` and `size[1]` along `normal × u` (unit 34, additive). For vertical
+ * surfaces `u` is horizontal, so `size` is (width, height).
+ */
+export interface MapBreakableSurface {
+  center: Vec3;
+  normal: Vec3;
+  size: [number, number];
+  thickness: number;
+  /** In-plane axis of `size[0]` (unit length). */
+  u?: Vec3;
+  /**
+   * Index of the pre-fractured piece (into the `fragments` pairs order) whose slab realises this surface
+   * (e.g. a hatch's boards); absent = the surface is part of the intact visual.
+   */
+  piece?: number;
+  /** Vertices of the authored outline (4 = rectangle; more = shaped outline, e.g. floors around stairs). */
+  outlineVertices?: number;
+}
+
 /** One breakable object of a map (a world entity with a breakable group or visual list). */
 export interface MapBreakable {
   /** Index in `MapSceneManifest.breakables`. */
@@ -104,7 +125,17 @@ export interface MapBreakable {
    * Procedural surfaces: the surface's mid-plane. `normal` is unit length; `size` is the extent along the
    * surface (width, height) and `thickness` across it, all in metres.
    */
-  surface?: { center: Vec3; normal: Vec3; size: [number, number]; thickness: number };
+  surface?: MapBreakableSurface;
+  /**
+   * Every runtime-cut surface of the object, `surface` first (unit 34, additive; present when there is
+   * more than one, e.g. both boards of a hatch or both faces of a combined soft wall).
+   */
+  surfaces?: MapBreakableSurface[];
+  /**
+   * Impact profiles of the object (forge resources 0x2FDE1A62: impact sound, particles, bullet-hole decal
+   * types and materials), for sound (unit 40) and decals (unit 41). Unit 34, additive.
+   */
+  surfaceTypes?: U64[];
 }
 
 declare module './mapscene' {

@@ -13,6 +13,15 @@ import { buildPlacements, type ReadPlacementsOptions } from './placements';
 import { forgeWorldSource } from './source';
 
 export {
+  type BreakableGroupEvidence,
+  type BreakableSurfaceInfo,
+  GROUP_CLASS,
+  groupComponents,
+  KIND_SURFACE_TYPE,
+  parseBreakableGroup,
+  parseGroupSurfaces,
+} from './breakables';
+export {
   type BreakableInfo,
   buildPlacements,
   type CollectedEntities,

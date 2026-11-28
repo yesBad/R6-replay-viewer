@@ -23,7 +23,7 @@ import { cachedFiles, filesFromDir } from './files';
 import { createSyntheticSource, SYNTHETIC_FLOORS, SYNTHETIC_WORLD_ID } from './fixture';
 import { exportMapSceneGlb } from './glb';
 import { buildMapSceneDetailed } from './index';
-import { writeScenePreviews } from './preview';
+import { writeBreakablePreviews, writeScenePreviews } from './preview';
 import type { MapSceneBuildOptions, MapSceneBuildReport } from './types';
 import { validateMapScene } from './validate';
 
@@ -45,6 +45,16 @@ function printReport(r: MapSceneBuildReport): void {
   console.log(
     `  materials ${r.materials} (unresolved ${r.unresolvedMaterials}) textures ${r.textures} (unresolved ${r.unresolvedTextures}, dropped ${r.droppedTextures}, trimmed ${r.trimmedTextures}, truncated ${r.truncatedMipChains}) | tris dropped: degenerate ${r.degenerateTriangles} out-of-range ${r.outOfRangeTriangles} | forges ${r.forges.length}`,
   );
+  const b = r.breakables;
+  if (b)
+    console.log(
+      `  breakables ${b.objects} (${Object.entries(b.byKind)
+        .filter(([, n]) => n)
+        .map(([k, n]) => `${k} ${n}`)
+        .join(
+          ', ',
+        )}) | procedural ${b.procedural} with pieces ${b.withPieces} (${b.fragmentInstances} piece instances) | surfaces authored ${b.authoredSurfaces} derived ${b.derivedSurfaces} on pieces ${b.surfacesOnPieces} | dropped ${b.dropped}`,
+    );
   for (const w of r.warnings.slice(0, 10)) console.log(`  ! ${w}`);
 }
 
@@ -100,7 +110,7 @@ export async function run(args: string[], ctx: CliContext): Promise<number> {
   if (target === 'mock') worldId = MOCK_WORLD_ID;
   else if (target === 'synthetic') {
     worldId = SYNTHETIC_WORLD_ID;
-    opts.source = createSyntheticSource();
+    opts.source = createSyntheticSource({ breakables: true });
     opts.floors = SYNTHETIC_FLOORS;
   } else if (/^\d+$/.test(target)) worldId = target;
   else {
@@ -164,6 +174,9 @@ export async function run(args: string[], ctx: CliContext): Promise<number> {
     }
     if (!noPreview && m.placements.length) {
       for (const f of writeScenePreviews(m, files, path.join(out, worldId))) console.log(`  preview → ${f}`);
+      if (m.breakables?.length)
+        for (const f of writeBreakablePreviews(m, files, path.join(out, worldId)))
+          console.log(`  preview → ${f}`);
     }
     return v.ok ? 0 : 1;
   } catch (e) {

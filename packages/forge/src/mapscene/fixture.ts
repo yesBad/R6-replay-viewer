@@ -7,6 +7,8 @@
  */
 import type { FloorInfo } from '@r6/shared';
 import type { DecodedMesh, MapPlacements, MaterialDef, PlacementInstance, TextureData } from '../contracts';
+import type { BreakableSurfaceInfo } from '../world/breakables';
+import type { BreakableInfo } from '../world/placements';
 import { mipByteLength } from './textures';
 import type { ForgeStat, MapSceneSource } from './types';
 
@@ -28,6 +30,26 @@ export const MESH = {
   degenerate: 0x1007n,
   noNormals: 0x1008n,
 } as const;
+
+/** Meshes of the `breakables: true` source: real-size meshes under unscaled entity matrices, like the game. */
+export const BMESH = {
+  drywall: 0x1010n,
+  studFrame: 0x1011n,
+  stud: 0x1012n,
+  floorTop: 0x1013n,
+  hatchFrame: 0x1014n,
+  hatchBoardTop: 0x1015n,
+  hatchBoardBottom: 0x1016n,
+  hatchBit: 0x1017n,
+  pane: 0x1018n,
+  crateBit: 0x1019n,
+  bottle: 0x101an,
+  shard: 0x101bn,
+  smallBox: 0x101cn,
+} as const;
+
+/** Impact profile (0x2FDE1A62) uids of the synthetic breakables. */
+export const SURFACE_TYPE = { drywall: 0x4001n, glass: 0x4002n, wood: 0x4003n } as const;
 
 export const MAT = {
   concrete: 0x2001n,
@@ -88,11 +110,14 @@ interface BoxOpts {
   uvScale?: number;
   /** 'lods' = LOD0 all faces, LOD1 faces 0/2/4, LOD2 face 4; 'twoSlots' = sides slot 0 (2 islands), caps slot 1. */
   layout?: 'single' | 'lods' | 'twoSlots';
+  /** Box centre in mesh space (default origin), like pre-fractured pieces placed by the entity matrix. */
+  offset?: [number, number, number];
 }
 
 function boxMesh(uid: bigint, o: BoxOpts): DecodedMesh {
   const [hx, hy, hz] = o.size.map((s) => s / 2);
   const h = [hx, hy, hz];
+  const off = o.offset ?? [0, 0, 0];
   const positions = new Float32Array(24 * 3);
   const normals = new Float32Array(24 * 3);
   const tangents = new Float32Array(24 * 4);
@@ -109,7 +134,7 @@ function boxMesh(uid: bigint, o: BoxOpts): DecodedMesh {
     corners.forEach(([su, sv], ci) => {
       const vi = fi * 4 + ci;
       for (let a = 0; a < 3; a++) {
-        positions[vi * 3 + a] = (f.n[a] + f.u[a] * su + f.v[a] * sv) * h[a];
+        positions[vi * 3 + a] = (f.n[a] + f.u[a] * su + f.v[a] * sv) * h[a] + off[a];
         normals[vi * 3 + a] = f.n[a];
         tangents[vi * 4 + a] = f.u[a];
       }
@@ -158,7 +183,7 @@ function boxMesh(uid: bigint, o: BoxOpts): DecodedMesh {
     colors: o.colors ? colors : undefined,
     indices: Uint32Array.from(indices),
     lods,
-    bounds: { min: [-hx, -hy, -hz], max: [hx, hy, hz] },
+    bounds: { min: [off[0] - hx, off[1] - hy, off[2] - hz], max: [off[0] + hx, off[1] + hy, off[2] + hz] },
   };
 }
 
@@ -295,6 +320,52 @@ export interface SyntheticOptions {
   empty?: boolean;
   /** Delay every mesh decode by N ms (cancellation tests). */
   meshDelayMs?: number;
+  /**
+   * Phase-4 source (unit 34): a `breakables` table with pre-fractured pieces (`fragment` instances),
+   * authored surfaces and impact profiles — soft wall, stud frame, floor, hatch, window, crates, a glass
+   * bottle, a pieceless prop and one object whose mesh is missing. Without it the source is legacy (no
+   * table; the builder derives objects from `breakableGroup`).
+   */
+  breakables?: boolean;
+}
+
+/** Breakable keys (`breakableGroup` / `breakables` index) of the `breakables: true` source. */
+export const BREAKABLE = {
+  softWall: 0,
+  legacyA: 1,
+  legacyB: 2,
+  studs: 3,
+  floor: 4,
+  hatch: 5,
+  window: 6,
+  crateA: 7,
+  crateB: 8,
+  bottle: 9,
+  pieceless: 10,
+  missing: 11,
+} as const;
+
+/** A surface frame (u, v, n columns + origin, entity-local) as `world/breakables.ts` decodes it. */
+function surfaceInfo(
+  u: [number, number, number],
+  v: [number, number, number],
+  origin: [number, number, number],
+  bounds2d: [number, number, number, number],
+  vertices = 4,
+): BreakableSurfaceInfo {
+  const n: [number, number, number] = [
+    u[1] * v[2] - u[2] * v[1],
+    u[2] * v[0] - u[0] * v[2],
+    u[0] * v[1] - u[1] * v[0],
+  ];
+  return {
+    frame: [...u, 0, ...v, 0, ...n, 0, ...origin, 1],
+    bounds2d,
+    vertices,
+    triangles: vertices - 2,
+    halfThickness: 0.01,
+    group: 0x7000n,
+  };
 }
 
 export function createSyntheticSource(opts: SyntheticOptions = {}): SyntheticSource {
@@ -306,6 +377,22 @@ export function createSyntheticSource(opts: SyntheticOptions = {}): SyntheticSou
     [MESH.hill, hillMesh(MESH.hill)],
     [MESH.degenerate, degenerateMesh(MESH.degenerate)],
     [MESH.noNormals, boxMesh(MESH.noNormals, { size: [1, 1, 1], normals: false })],
+    [BMESH.drywall, boxMesh(BMESH.drywall, { size: [4, 0.02, 3] })],
+    [BMESH.studFrame, boxMesh(BMESH.studFrame, { size: [2, 0.17, 3] })],
+    [BMESH.stud, boxMesh(BMESH.stud, { size: [0.1, 0.17, 3] })],
+    [BMESH.floorTop, boxMesh(BMESH.floorTop, { size: [6, 4, 0.02] })],
+    [BMESH.hatchFrame, boxMesh(BMESH.hatchFrame, { size: [2.18, 2.18, 0.44] })],
+    [BMESH.hatchBoardTop, boxMesh(BMESH.hatchBoardTop, { size: [1.97, 1.97, 0.02], offset: [0, 0, 0.2] })],
+    [
+      BMESH.hatchBoardBottom,
+      boxMesh(BMESH.hatchBoardBottom, { size: [1.97, 1.97, 0.02], offset: [0, 0, -0.2] }),
+    ],
+    [BMESH.hatchBit, boxMesh(BMESH.hatchBit, { size: [0.3, 0.3, 0.1], offset: [0.9, 0.9, 0] })],
+    [BMESH.pane, boxMesh(BMESH.pane, { size: [1.4, 0.02, 1.1] })],
+    [BMESH.crateBit, boxMesh(BMESH.crateBit, { size: [0.4, 0.4, 0.4] })],
+    [BMESH.bottle, boxMesh(BMESH.bottle, { size: [0.08, 0.08, 0.25] })],
+    [BMESH.shard, boxMesh(BMESH.shard, { size: [0.04, 0.04, 0.1] })],
+    [BMESH.smallBox, boxMesh(BMESH.smallBox, { size: [0.3, 0.3, 0.3] })],
   ]);
   const materials = new Map<bigint, SyntheticMaterialDef>([
     [
@@ -405,9 +492,11 @@ export function createSyntheticSource(opts: SyntheticOptions = {}): SyntheticSou
     materialUids: bigint[],
     kind: PlacementInstance['kind'] = 'static',
     breakableGroup?: number,
-  ) => {
+  ): number => {
     I.push({ entityUid: entity++, matrix, meshUid, materialUids, kind, breakableGroup });
+    return I.length - 1;
   };
+  const B: BreakableInfo[] = [];
   if (!opts.empty) {
     // slabs (merged, concrete)
     for (const z of [-0.15, 3.35, 6.85]) add(MESH.box, trs([0, 0, z], [24, 16, 0.3]), [MAT.concrete]);
@@ -421,9 +510,125 @@ export function createSyntheticSource(opts: SyntheticOptions = {}): SyntheticSou
     // two-slot interior wall (split into a brick and a concrete chunk)
     add(MESH.wall2, trs([5, 3, 1.6]), [MAT.brick, MAT.concrete]);
     // breakable walls: group 1 (two pieces), group 2 (one piece)
-    add(MESH.box, trs([-6, -4, 1.6], [0.3, 6, 3.2]), [MAT.brick], 'breakable', 1);
-    add(MESH.box, trs([-6, 4, 1.6], [0.3, 6, 3.2]), [MAT.brick], 'breakable', 1);
-    add(MESH.box, trs([6, -4, 1.6], [0.3, 6, 3.2]), [MAT.brick], 'breakable', 2);
+    const legacyA = [
+      add(MESH.box, trs([-6, -4, 1.6], [0.3, 6, 3.2]), [MAT.brick], 'breakable', 1),
+      add(MESH.box, trs([-6, 4, 1.6], [0.3, 6, 3.2]), [MAT.brick], 'breakable', 1),
+    ];
+    const legacyB = add(MESH.box, trs([6, -4, 1.6], [0.3, 6, 3.2]), [MAT.brick], 'breakable', 2);
+    if (opts.breakables) {
+      const piece = (i: number) => Object.assign(I[i], { fragment: true });
+      /** One entity: intact visuals + pieces under the entity matrix (unscaled, like the game). */
+      const object = (
+        key: number,
+        at: [number, number, number],
+        intact: [bigint, bigint[]][],
+        pieces: [bigint, bigint[]][],
+        extra: Partial<BreakableInfo> = {},
+        yaw = 0,
+      ) => {
+        const m = trs(at, [1, 1, 1], yaw);
+        const uid = entity;
+        const idx = intact.map(([mesh, mats]) => add(mesh, m, mats, 'breakable', key));
+        const frag = pieces.map(([mesh, mats]) => piece(add(mesh, m, mats, 'breakable', key)));
+        for (const i of idx) I[i].entityUid = uid;
+        for (const p of frag) p.entityUid = uid;
+        B[key] = {
+          entityUid: uid,
+          groupUids: [0x7000n + BigInt(key)],
+          intact: idx,
+          fragments: frag.map((p) => I.indexOf(p)),
+          ...extra,
+        };
+      };
+      // soft wall face: a 4 × 3 m drywall sheet cut at runtime (no pieces)
+      object(BREAKABLE.softWall, [2, -2, 1.5], [[BMESH.drywall, [MAT.brick]]], [], {
+        surfaces: [surfaceInfo([1, 0, 0], [0, 0, 1], [0, 0, 0], [-2, -1.5, 2, 1.5])],
+        surfaceTypes: [SURFACE_TYPE.drywall],
+      });
+      // the legacy breakable walls, now with a table entry (pieceless; surface from the visual); every
+      // visual of an object belongs to its one entity
+      I[legacyA[1]].entityUid = I[legacyA[0]].entityUid;
+      B[BREAKABLE.legacyA] = {
+        entityUid: I[legacyA[0]].entityUid,
+        groupUids: [0x7101n],
+        intact: legacyA,
+        fragments: [],
+      };
+      B[BREAKABLE.legacyB] = {
+        entityUid: I[legacyB].entityUid,
+        groupUids: [0x7102n],
+        intact: [legacyB],
+        fragments: [],
+      };
+      // stud frame behind the drywall: three pre-fractured studs
+      object(
+        BREAKABLE.studs,
+        [2, -2.2, 1.5],
+        [[BMESH.studFrame, [MAT.crate]]],
+        [0, 1, 2].map(() => [BMESH.stud, [MAT.crate]] as [bigint, bigint[]]),
+        { surfaceTypes: [SURFACE_TYPE.wood] },
+      );
+      // floor top on the 2F slab: shaped outline (8 vertices)
+      object(BREAKABLE.floor, [-4, -3, 3.51], [[BMESH.floorTop, [MAT.concrete]]], [], {
+        surfaces: [surfaceInfo([1, 0, 0], [0, 1, 0], [0, 0, 0], [-3, -2, 3, 2], 8)],
+      });
+      // hatch: frame + two 1.97 m boards (pieces, authored surfaces) + one bit
+      object(
+        BREAKABLE.hatch,
+        [4, 3, 3.35],
+        [[BMESH.hatchFrame, [MAT.crate]]],
+        [
+          [BMESH.hatchBoardTop, [MAT.crate]],
+          [BMESH.hatchBoardBottom, [MAT.crate]],
+          [BMESH.hatchBit, [MAT.crate]],
+        ],
+        {
+          surfaces: [
+            surfaceInfo([1, 0, 0], [0, 1, 0], [0, 0, 0.2], [-0.985, -0.985, 0.985, 0.985]),
+            surfaceInfo([1, 0, 0], [0, -1, 0], [0, 0, -0.2], [-0.985, -0.985, 0.985, 0.985]),
+          ],
+          surfaceTypes: [SURFACE_TYPE.wood],
+        },
+      );
+      // window: glass pane (yawed 90°) with its pane as the only piece
+      object(
+        BREAKABLE.window,
+        [-11.5, 3, 1.5],
+        [[BMESH.pane, [MAT.glass]]],
+        [[BMESH.pane, [MAT.glass]]],
+        {
+          surfaces: [surfaceInfo([1, 0, 0], [0, 0, 1], [0, 0, 0], [-0.7, -0.55, 0.7, 0.55])],
+          surfaceTypes: [SURFACE_TYPE.glass],
+        },
+        Math.PI / 2,
+      );
+      // two crates sharing piece meshes (one fragment group spans both objects)
+      for (const [key, x] of [
+        [BREAKABLE.crateA, -9],
+        [BREAKABLE.crateB, -7],
+      ] as const)
+        object(
+          key,
+          [x, 5, 0.4],
+          [[MESH.crate, [MAT.crate]]],
+          [0, 1, 2, 3].map(() => [BMESH.crateBit, [MAT.crate]] as [bigint, bigint[]]),
+          { surfaceTypes: [SURFACE_TYPE.wood] },
+        );
+      // glass bottle with two shards
+      object(
+        BREAKABLE.bottle,
+        [-9, 6.5, 0.2],
+        [[BMESH.bottle, [MAT.glass]]],
+        [
+          [BMESH.shard, [MAT.glass]],
+          [BMESH.shard, [MAT.glass]],
+        ],
+      );
+      // small pieceless prop
+      object(BREAKABLE.pieceless, [-7, 6.5, 0.15], [[BMESH.smallBox, [MAT.crate]]], []);
+      // breakable whose only visual cannot be decoded → dropped from the table
+      object(BREAKABLE.missing, [-5, 6.5, 0.15], [[MESH.missing, [MAT.crate]]], []);
+    }
     // crates: 8 × 5 grid on 1F
     for (let i = 0; i < 8; i++)
       for (let j = 0; j < 5; j++)
@@ -476,7 +681,7 @@ export function createSyntheticSource(opts: SyntheticOptions = {}): SyntheticSou
     [FORGES.textures, { size: 3000, mtimeMs: 1_700_000_000_000 }],
   ]);
   const forgeOfUid = (uid: bigint): string | undefined => {
-    if ((Object.values(MESH) as bigint[]).includes(uid)) return FORGES.mesh;
+    if (([...Object.values(MESH), ...Object.values(BMESH)] as bigint[]).includes(uid)) return FORGES.mesh;
     if ((Object.values(MAT) as bigint[]).includes(uid)) return FORGES.map;
     if ((Object.values(TEX) as bigint[]).includes(uid)) return FORGES.textures;
     return undefined;
@@ -497,7 +702,13 @@ export function createSyntheticSource(opts: SyntheticOptions = {}): SyntheticSou
         forges: [FORGES.map],
         instances: I,
         bounds: { min: [-12, -8, -0.3], max: [12, 8, 7] },
-        stats: { entities: I.length, placed: I.length, unresolved: 0, breakableGroups: 2 },
+        stats: {
+          entities: I.length,
+          placed: I.length,
+          unresolved: 0,
+          breakableGroups: opts.breakables ? B.length : 2,
+        },
+        ...(opts.breakables ? { breakables: B } : {}),
       };
     },
     async mesh(uid) {
