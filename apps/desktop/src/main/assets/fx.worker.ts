@@ -6,9 +6,8 @@
  * The forge index is opened read-only (`refresh: false`; the service only builds when it is fresh) and the
  * Forge is closed after each build, so the worker holds no file handles between builds.
  */
-import { openForge } from '@r6/forge';
 // TODO(coordinator): import from '@r6/forge' once its index exports the fx library
-import { forgeFxSource, writeFxLibraryDir } from '../../../../../packages/forge/src/fx/library';
+import { forgeFxSource, openForge, writeFxLibraryDir } from '@r6/forge';
 import { serveWorker } from '../workers/serve';
 import type { FxBuildEnv } from './fx';
 

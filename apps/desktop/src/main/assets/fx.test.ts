@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { FX_LIBRARY_VERSION } from '@r6/forge';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { FX_LIBRARY_VERSION } from '../../../../../packages/forge/src/fx/library';
 import { createFxLibrary, type FxLibraryDeps, FxLibraryService, fxLibraryState } from './fx';
 
 const dirs: string[] = [];

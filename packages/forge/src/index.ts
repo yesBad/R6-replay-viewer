@@ -19,7 +19,31 @@ export * from './core/walker';
 export * from './decal';
 export { runUiJob } from './extract';
 export { extractFonts } from './fonts';
-export { archetypeParents, type GadgetFx, gadgetFxTable, type ResolvedGadgetFx, resolveGadgetFx } from './fx';
+export {
+  archetypeParents,
+  buildFxLibrary,
+  type EffectLut,
+  type EffectTextureRef,
+  effectLuts,
+  effectTextureRefs,
+  FX_GADGET_EFFECTS,
+  FX_IMPACT_EFFECTS,
+  FX_LIBRARY_FILE,
+  FX_LIBRARY_VERSION,
+  FX_SPRITE_TABLE,
+  type FxBuildOptions,
+  type FxBuildSource,
+  type FxSpriteSpec,
+  forgeFxSource,
+  type GadgetFx,
+  gadgetFxTable,
+  KIND_EFFECT,
+  type ResolvedGadgetFx,
+  readEffectInfo,
+  readFxLibrary,
+  resolveGadgetFx,
+  writeFxLibraryDir,
+} from './fx';
 export {
   buildGadget,
   buildGadgets,

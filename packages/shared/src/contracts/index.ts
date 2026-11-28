@@ -5,6 +5,7 @@ export * from './character';
 export * from './common';
 export * from './decals';
 export * from './destruction';
+export * from './fx';
 export * from './gadget';
 export * from './hotkeys';
 export * from './ipc';

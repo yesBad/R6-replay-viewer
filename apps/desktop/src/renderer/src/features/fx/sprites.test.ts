@@ -1,6 +1,5 @@
-import type { Vec3 } from '@r6/shared';
+import type { FxLibrary, FxLibrarySprite, Vec3 } from '@r6/shared';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { FxLibrary, FxLibrarySprite } from '../../../../../../../packages/shared/src/contracts/fx';
 import { ATLAS_GRID, ATLAS_PX, mergeProcedural, TILE_PX } from './atlas';
 import { PRIORITY, type Surface } from './catalog';
 import { emitEvent, FLAT_ENV, type Particle, type Sink } from './emit';

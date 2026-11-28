@@ -22,6 +22,7 @@ import {
 export { type EffectLut, type EffectTextureRef, effectLuts, effectTextureRefs, KIND_EFFECT } from './effect';
 export {
   buildFxLibrary,
+  FX_LIBRARY_FILE,
   FX_LIBRARY_VERSION,
   type FxBuildOptions,
   type FxBuildSource,

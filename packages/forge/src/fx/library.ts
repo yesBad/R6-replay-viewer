@@ -7,7 +7,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { FxEffectInfo, FxLibrary, FxLibrarySprite } from '../../../shared/src/contracts/fx';
+import type { FxEffectInfo, FxLibrary, FxLibrarySprite } from '@r6/shared';
 import type { TextureData } from '../contracts';
 import type { Forge } from '../core/forge';
 import { decodeTextureData, mipForSize, readTextureMap } from '../material';

@@ -9,12 +9,7 @@
  * variant sprites pick one cell per particle from its random draw. Pure functions of the inputs, so
  * seeking stays exact.
  */
-import type {
-  FxLibrary,
-  FxLibrarySprite,
-  FxSpriteKey,
-  FxSpriteRgb,
-} from '../../../../../../../packages/shared/src/contracts/fx';
+import type { FxLibrary, FxLibrarySprite, FxSpriteKey, FxSpriteRgb } from '@r6/shared';
 import type { Surface } from './catalog';
 
 /** Logical tile (unit 42's atlas order) → sprite role. */

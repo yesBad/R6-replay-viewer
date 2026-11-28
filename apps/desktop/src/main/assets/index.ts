@@ -17,6 +17,8 @@ import createAnimWorker from './anim.worker?nodeWorker';
 import { DecalLibraryService, installFingerprint } from './decals';
 import createDecalWorker from './decals.worker?nodeWorker';
 import { mockExecutor, workerExecutor } from './executors';
+import { createFxLibrary } from './fx';
+import createFxWorker from './fx.worker?nodeWorker';
 import { workerOodleBackend } from './oodle';
 import createOodleWorker from './oodle.worker?nodeWorker';
 import { AssetService } from './service';
@@ -83,9 +85,23 @@ export function registerAssets(ctx: MainContext): void {
     build: (env) => animWorker.call('build', [env]),
     log: (msg) => ctx.log('assets', msg),
   });
+  // unit 44: particle sprite library (own cache dir `fx/`, built in its own worker after a map scene is ensured)
+  const fxWorker = new WorkerClient('fx', (options) => {
+    const w = createFxWorker(options);
+    w.unref();
+    return w;
+  });
+  const fxLib = createFxLibrary({
+    mock: ctx.mock,
+    cacheDir: () => ctx.paths.cacheDir(),
+    service,
+    build: (env) => fxWorker.call('build', [env]),
+    log: (msg) => ctx.log('assets', msg),
+  });
   const ensureMapScene = async (worldId: string) => {
     const ref = await service.ensureMapScene(worldId);
     void decals.ensure();
+    void fxLib.ensure();
     return ref;
   };
 
@@ -116,5 +132,6 @@ export function registerAssets(ctx: MainContext): void {
   service.start();
   void anims.ensure(); // under R6_MOCK this writes the mock library at once
   if (!ctx.e2e) setTimeout(() => void decals.ensure(), 5000).unref();
+  if (!ctx.e2e) setTimeout(() => void fxLib.ensure(), 5000).unref();
   if (!ctx.e2e) setTimeout(() => void anims.ensure(), 6000).unref();
 }

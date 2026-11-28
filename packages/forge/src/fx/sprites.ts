@@ -15,7 +15,7 @@
  * (docs/research/fx.md has the contact sheets' descriptions). `grid` is only given where the detector
  * needs help; otherwise `detectGrid` finds it.
  */
-import type { FxSpriteKey, FxSpriteMode, FxSpriteRgb } from '../../../shared/src/contracts/fx';
+import type { FxSpriteKey, FxSpriteMode, FxSpriteRgb } from '@r6/shared';
 
 export interface FxSpriteSpec {
   key: FxSpriteKey;

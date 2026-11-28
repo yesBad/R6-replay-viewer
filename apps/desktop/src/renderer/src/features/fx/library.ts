@@ -3,9 +3,10 @@
  * the main process: apps/desktop/src/main/assets/fx.ts). Missing or malformed → null, and the fx system
  * keeps unit 42's procedural atlas.
  */
-import { cacheUrl } from '@r6/shared';
+
 // TODO(coordinator): import from '@r6/shared' once contracts/index.ts exports contracts/fx
-import type { FxLibrary } from '../../../../../../../packages/shared/src/contracts/fx';
+import type { FxLibrary } from '@r6/shared';
+import { cacheUrl } from '@r6/shared';
 
 export type FetchBytes = (url: string, signal?: AbortSignal) => Promise<ArrayBuffer | null>;
 
