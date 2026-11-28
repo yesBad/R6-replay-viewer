@@ -67,7 +67,13 @@ test('real-data screenshots', async () => {
           (window.__r6test?.isReady('map') ?? false),
       )
       .catch(() => false);
-    await page.screenshot({ path: path.join(out, `load-${String(i).padStart(2, '0')}.png`) });
+    // a screenshot waits for a frame: its duration shows main-thread / GPU stalls during the load
+    const s0 = Date.now();
+    await page.screenshot({
+      path: path.join(out, `load-${String(i).padStart(2, '0')}.png`),
+      timeout: 180_000,
+    });
+    log(`load-${String(i).padStart(2, '0')} at ${s0 - t0} ms, frame wait ${Date.now() - s0} ms`);
     if (!ready) await page.waitForTimeout(1500);
   }
   log(`map ready: ${ready} after ${Date.now() - t0} ms`);
@@ -81,6 +87,22 @@ test('real-data screenshots', async () => {
     );
   log(`characters ready: ${chars} after ${Date.now() - t0} ms`);
   await page.waitForTimeout(3000);
+  // shader programs: their number drives the "Compiling shaders" part of the load
+  const programs = (await page.evaluate(() => window.__r6test?.call('engine.programs'))) as
+    | { name: string; cacheKey: string; usedTimes: number }[]
+    | undefined;
+  const phases = await page.evaluate(() => {
+    const m = window.__r6test?.call('engine.map') as { phases?: Record<string, number> } | null | undefined;
+    const l = window.__r6test?.call('engine.lighting') as { lighting?: { timings?: unknown } } | undefined;
+    return { map: m?.phases, lighting: l?.lighting?.timings };
+  });
+  log(`load phases: ${JSON.stringify(phases)}`);
+  if (programs) {
+    const byName = new Map<string, number>();
+    for (const p of programs) byName.set(p.name, (byName.get(p.name) ?? 0) + 1);
+    log(`programs: ${programs.length} ${JSON.stringify(Object.fromEntries(byName))}`);
+    fs.writeFileSync(path.join(out, 'programs.json'), JSON.stringify(programs, null, 1));
+  }
 
   const follow = process.env.R6_SHOTS_FOLLOW;
   const views = (process.env.R6_SHOTS_VIEWS ?? 'fpv,follow3p,overhead').split(',');

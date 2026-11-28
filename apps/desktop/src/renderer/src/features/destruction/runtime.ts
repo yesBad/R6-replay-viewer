@@ -351,6 +351,11 @@ export class DestructionRuntime {
     this.visChanged = true; // shadow casters changed material
   }
 
+  /** Chunk meshes drawn with a destruction variant this round (to pre-compile after `bindRound`). */
+  variantMeshes(): THREE.Mesh[] {
+    return this.map.chunks.filter((c) => !c.pieces && c.rt.mesh.material !== c.base).map((c) => c.rt.mesh);
+  }
+
   /** Map breakable of kind `barricade` containing a position (smallest wins), or -1. */
   private mapBarricadeAt(pos: Vec3): number {
     let best = -1;

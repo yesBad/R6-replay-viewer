@@ -22,6 +22,7 @@
  * `clipping_planes_fragment`, optionally `beginnormal_vertex` / `color_fragment`).
  */
 import * as THREE from 'three';
+import { MATERIAL_SAMPLER_BUDGET, trimMapSamplers } from '../engine/map/materials';
 import type { PieceMotion } from './debris';
 import type { Tile } from './holes';
 
@@ -176,6 +177,32 @@ export const FRAGMENT_COLOR = /* glsl */ `
 		diffuseColor.rgb *= 1.0 - 0.45 * r6DInside;
 	}
 `;
+
+/**
+ * Stand-ins for compiling chunk materials before their first draw (`renderer.compileAsync`, which links in
+ * parallel; a first draw compiles each program on its own and blocks): one mesh per distinct material and
+ * program-relevant mesh shape (instancing, instance colours, shadow receiving, attributes), sharing the
+ * chunk's geometry. Nothing is uploaded by a compile.
+ */
+export function compileProxies(meshes: readonly THREE.Mesh[]): THREE.Group {
+  const group = new THREE.Group();
+  const seen = new Set<string>();
+  for (const m of meshes) {
+    const inst = (m as THREE.InstancedMesh).isInstancedMesh === true;
+    const colors = inst ? (m as THREE.InstancedMesh).instanceColor : null;
+    const attrs = Object.keys(m.geometry.attributes).sort().join(',');
+    for (const mat of Array.isArray(m.material) ? m.material : [m.material]) {
+      const key = `${mat.uuid}|${inst}|${!!colors}|${m.receiveShadow}|${attrs}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const p = inst ? new THREE.InstancedMesh(m.geometry, mat, 1) : new THREE.Mesh(m.geometry, mat);
+      if (colors) (p as THREE.InstancedMesh).instanceColor = colors;
+      p.receiveShadow = m.receiveShadow;
+      group.add(p);
+    }
+  }
+  return group;
+}
 
 export interface PatchShader {
   vertexShader: string;
@@ -480,6 +507,8 @@ export class DestructionGpu {
     mat.userData = { ...base.userData, destruction: mode };
     mat.name = `${base.name}+destr${key}`;
     if (mode === 'solid') defines.R6D_NO_HOLES = '';
+    // the hole atlas is one more fragment sampler: a map material already at its budget gives up an extra
+    else trimMapSamplers(mat, MATERIAL_SAMPLER_BUDGET - 1);
     if (frontOnly) {
       mat.side = THREE.DoubleSide;
       mat.shadowSide = base.shadowSide ?? THREE.BackSide;

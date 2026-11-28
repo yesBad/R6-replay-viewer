@@ -6,7 +6,7 @@ import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { pieceMotion, pieceSeed } from './debris';
 import { HoleAtlas, surfaceFrame } from './holes';
-import { DestructionGpu, ELEM_MODE, OBJ_TEXELS, patchDestructionShader } from './shader';
+import { compileProxies, DestructionGpu, ELEM_MODE, OBJ_TEXELS, patchDestructionShader } from './shader';
 
 const lib = (name: 'standard' | 'physical' | 'depth' | 'basic' | 'lambert') => ({
   vertexShader: THREE.ShaderLib[name].vertexShader,
@@ -108,6 +108,30 @@ describe('DestructionGpu state records', () => {
   });
 });
 
+describe('compileProxies', () => {
+  it('one stand-in per material and program-relevant mesh shape, sharing the geometry', () => {
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 1, 0, 0, 0, 1, 0], 3));
+    const a = new THREE.MeshStandardMaterial();
+    const b = new THREE.MeshStandardMaterial();
+    const inst = new THREE.InstancedMesh(geom, a, 4);
+    const shadowed = new THREE.Mesh(geom, a);
+    shadowed.receiveShadow = true;
+    const g = compileProxies([
+      new THREE.Mesh(geom, a),
+      new THREE.Mesh(geom, a),
+      new THREE.Mesh(geom, b),
+      inst,
+      shadowed,
+    ]);
+    expect(g.children).toHaveLength(4);
+    const p = g.children as THREE.Mesh[];
+    expect(p.every((m) => m.geometry === geom)).toBe(true);
+    expect(p.filter((m) => (m as THREE.InstancedMesh).isInstancedMesh)).toHaveLength(1);
+    expect(p.filter((m) => m.receiveShadow)).toHaveLength(1);
+  });
+});
+
 describe('DestructionGpu.variant', () => {
   it('holes variant: base defines and patching kept; procedural front-faced surfaces become double-sided', () => {
     const gpu = new DestructionGpu(1, 1);
@@ -143,6 +167,22 @@ describe('DestructionGpu.variant', () => {
     );
     const holeBlock = fs.fragmentShader.slice(fs.fragmentShader.indexOf('#ifndef R6D_NO_HOLES'));
     expect(holeBlock.indexOf('discard')).toBeLessThan(holeBlock.indexOf('#endif'));
+
+    // a map material at its sampler budget gives up one extra in the hole variant (the atlas), not when solid
+    const full = new THREE.MeshStandardMaterial({ name: 'full' });
+    full.defines = { R6_DETAIL: '', R6_HEIGHT_A_MAP: '' };
+    full.userData.r6Samplers = {
+      units: 9,
+      keep: { heightA: true, heightB: false, emissiveMask: false, detailNormal: false, detail: true },
+      sharedHeight: false,
+    };
+    expect(gpu.variant(full, 'holes').defines).toEqual({ R6_HEIGHT_A_MAP: '' });
+    expect(gpu.variant(full, 'solid').defines).toEqual({
+      R6_DETAIL: '',
+      R6_HEIGHT_A_MAP: '',
+      R6D_NO_HOLES: '',
+    });
+    expect(full.defines).toEqual({ R6_DETAIL: '', R6_HEIGHT_A_MAP: '' });
 
     const depthH = gpu.depthMaterial('holes');
     expect(depthH.defines).toMatchObject({ R6D_DEPTH: '' });

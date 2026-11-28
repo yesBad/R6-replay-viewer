@@ -215,16 +215,64 @@ const uvVec = (t: MapUvTransform | undefined) =>
 /**
  * Fragment texture units a map material may use itself. WebGL2 guarantees 16 per fragment shader (and this
  * is what ANGLE / D3D11 gives); the rest is kept for what other systems add to every map material: the sky
- * environment map and the sun shadow map (three), the GI irradiance / probe / volume / distance textures
- * (unit 38's lighting hook) and the hole atlas (unit 35's destruction variant).
+ * environment map, the sun shadow map and the DFG lookup table every standard material samples (three
+ * r18x), and the GI irradiance / probe / volume / distance textures (unit 38's lighting hook). The hole
+ * variant of a breakable surface (unit 35) needs one more for its hole atlas: `trimMapSamplers`.
  */
 export const MATERIAL_SAMPLER_BUDGET = 16 - 7;
+
+/** Optional sampler features in the order they are given up (least visible first), with their defines. */
+const SAMPLER_DROP_ORDER = [
+  ['detail', ['R6_DETAIL']],
+  ['detailNormal', ['R6_DETAIL_NORMAL']],
+  ['emissiveMask', ['R6_EMISSIVE_MASK']],
+  ['heightB', ['R6_HEIGHT_B_MAP']],
+  ['heightA', ['R6_HEIGHT_A_MAP', 'R6_HEIGHT_B_SHARED']],
+] as const;
+
+/** What a built map material samples itself (`material.userData.r6Samplers`). */
+export interface MapSamplerUse {
+  units: number;
+  keep: Record<(typeof SAMPLER_DROP_ORDER)[number][0], boolean>;
+  sharedHeight: boolean;
+}
+
+/**
+ * Fit a map material (or a clone of one: pass the clone's own `defines` object) into `maxUnits` samplers by
+ * removing optional features' defines in SAMPLER_DROP_ORDER. Their uniforms stay but are no longer read.
+ * Returns the features given up. A material without `userData.r6Samplers` is left as it is.
+ */
+export function trimMapSamplers(
+  mat: THREE.Material & { defines?: Record<string, unknown> },
+  maxUnits: number,
+): string[] {
+  const use = mat.userData.r6Samplers as MapSamplerUse | undefined;
+  if (!use || use.units <= maxUnits || !mat.defines) return [];
+  const keep = { ...use.keep };
+  let units = use.units;
+  const out: string[] = [];
+  for (const [k, defs] of SAMPLER_DROP_ORDER) {
+    if (units <= maxUnits) break;
+    // a shared layer-B height costs no unit of its own
+    if (!keep[k] || (k === 'heightB' && use.sharedHeight)) continue;
+    for (const d of defs) delete mat.defines[d];
+    keep[k] = false;
+    units--;
+    out.push(k);
+  }
+  mat.userData.r6Samplers = {
+    units,
+    keep,
+    sharedHeight: use.sharedHeight && keep.heightA,
+  } satisfies MapSamplerUse;
+  return out;
+}
 
 /**
  * Optional texture features a material keeps within MATERIAL_SAMPLER_BUDGET. The required ones (albedo,
  * normal, spec, emissive, tint mask, the layer-2 albedo / normal / spec) always stay; over budget, the least
  * visible extras go first: colour detail, detail normal, emissive mask, then the layer height maps (the
- * blend falls back to the albedo alpha or a neutral height).
+ * blend falls back to the albedo alpha or a neutral height). Both layers on the same height map share one.
  */
 export function materialSamplerPlan(m: MapMaterial, opts: Pick<MaterialBuildOptions, 'texture'>) {
   const x = materialExtras(m);
@@ -249,14 +297,22 @@ export function materialSamplerPlan(m: MapMaterial, opts: Pick<MaterialBuildOpti
     detailNormal: !!normalMap && !!opts.texture(x.detailNormal),
     detail: !!map && !!opts.texture(x.detail),
   };
+  // both layers blending on the same height texture read it through one sampler
+  const sharedHeight = want.heightA && want.heightB && x.height === l2?.height;
   const keep = { heightA: false, heightB: false, emissiveMask: false, detailNormal: false, detail: false };
   for (const k of ['heightA', 'heightB', 'emissiveMask', 'detailNormal', 'detail'] as const) {
-    if (!want[k] || units >= MATERIAL_SAMPLER_BUDGET) continue;
+    if (!want[k]) continue;
+    if (k === 'heightB' && sharedHeight) {
+      keep.heightB = keep.heightA;
+      continue;
+    }
+    if (units >= MATERIAL_SAMPLER_BUDGET) continue;
     keep[k] = true;
     units++;
   }
   return {
     keep,
+    sharedHeight: sharedHeight && keep.heightB,
     units,
     dropped: (Object.keys(want) as (keyof typeof want)[]).filter((k) => want[k] && !keep[k]),
   };
@@ -272,7 +328,8 @@ export function buildMapMaterial(m: MapMaterial, opts: MaterialBuildOptions): TH
   const map = opts.texture(m.albedo);
   const normalMap = opts.texture(m.normal);
   const specMap = opts.texture(m.spec);
-  const plan = materialSamplerPlan(m, opts).keep;
+  const samplers = materialSamplerPlan(m, opts);
+  const plan = samplers.keep;
   const detailMap = map && plan.detail ? opts.texture(x.detail) : null;
   const [r, g, b, a] = m.color ?? [1, 1, 1, 1];
   const mat = new THREE.MeshStandardMaterial({
@@ -322,7 +379,8 @@ export function buildMapMaterial(m: MapMaterial, opts: MaterialBuildOptions): TH
       defines.R6_HEIGHT_A_MAP = '';
       extra.r6HeightA = { value: heightA };
     }
-    if (heightB) {
+    if (heightB && heightA && samplers.sharedHeight) defines.R6_HEIGHT_B_SHARED = '';
+    else if (heightB) {
       defines.R6_HEIGHT_B_MAP = '';
       extra.r6HeightB = { value: heightB };
     }
@@ -376,6 +434,11 @@ export function buildMapMaterial(m: MapMaterial, opts: MaterialBuildOptions): TH
   }
   mat.name = `mat${m.id}${m.hint ? `:${m.hint}` : ''}`;
   mat.userData.mapMaterialId = m.id;
+  mat.userData.r6Samplers = {
+    units: samplers.units,
+    keep: { ...plan },
+    sharedHeight: samplers.sharedHeight,
+  } satisfies MapSamplerUse;
   applyMapShaderPatch(mat, opts.aoStrength ?? 1, detailMap, extra);
   return mat;
 }

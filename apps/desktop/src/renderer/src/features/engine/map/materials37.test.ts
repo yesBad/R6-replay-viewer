@@ -9,6 +9,7 @@ import {
   materialKey,
   materialSamplerPlan,
   materialTextureIds,
+  trimMapSamplers,
 } from './materials';
 import {
   AMBIENT_SPECULAR_CHUNK,
@@ -205,6 +206,48 @@ describe('buildMapMaterial (unit 37 features)', () => {
     expect(mat.defines?.R6_DETAIL).toBeUndefined();
     // the ordinary layered material fits with all its extras
     expect(materialSamplerPlan(layered, { texture: all }).dropped).toEqual([]);
+  });
+
+  it('both layers on one height map share its sampler', () => {
+    const shared = { ...layered, heightInAlpha: false, height: 8 } as MapMaterial; // layer2.height is 8 too
+    const plan = materialSamplerPlan(shared, { texture: all });
+    expect(plan.sharedHeight).toBe(true);
+    expect(plan.keep).toMatchObject({ heightA: true, heightB: true, detailNormal: true });
+    expect(plan.units).toBe(9); // 7 required + one height + detail normal
+    const mat = buildMapMaterial(shared, { texture: all, msaa: false });
+    expect(r6(mat)).toEqual(expect.arrayContaining(['R6_HEIGHT_A_MAP', 'R6_HEIGHT_B_SHARED']));
+    expect(mat.defines?.R6_HEIGHT_B_MAP).toBeUndefined();
+    const shader = {
+      vertexShader: THREE.ShaderLib.standard.vertexShader,
+      fragmentShader: THREE.ShaderLib.standard.fragmentShader,
+      uniforms: {} as Record<string, THREE.IUniform>,
+    };
+    mat.onBeforeCompile(shader as never, {} as THREE.WebGLRenderer);
+    expect(shader.uniforms.r6HeightA).toBeDefined();
+    expect(shader.uniforms.r6HeightB).toBeUndefined();
+    expect(shader.fragmentShader).toContain('texture2D( r6HeightA, vR6UvB )');
+  });
+
+  it('trimMapSamplers gives up the least visible extras of a clone (hole variant: one unit for the atlas)', () => {
+    const mat = buildMapMaterial(layered, { texture: all, msaa: false });
+    expect(mat.userData.r6Samplers).toMatchObject({ units: 9 });
+    const clone = mat.clone();
+    clone.defines = { ...mat.defines };
+    clone.userData = { ...mat.userData };
+    expect(trimMapSamplers(clone, MATERIAL_SAMPLER_BUDGET - 1)).toEqual(['detailNormal']);
+    expect(clone.defines.R6_DETAIL_NORMAL).toBeUndefined();
+    expect(clone.defines.R6_HEIGHT_B_MAP).toBe('');
+    expect(mat.defines?.R6_DETAIL_NORMAL).toBe(''); // the base keeps it
+    expect(clone.userData.r6Samplers.units).toBe(8);
+    expect(trimMapSamplers(clone, 8)).toEqual([]);
+    // a shared layer-B height frees nothing: the next one is the height itself (both layers go neutral)
+    const shared = buildMapMaterial({ ...layered, height: 8, detailNormal: undefined } as MapMaterial, {
+      texture: all,
+      msaa: false,
+    });
+    expect(shared.userData.r6Samplers).toMatchObject({ units: 8, sharedHeight: true });
+    expect(trimMapSamplers(shared, 7)).toEqual(['heightA']);
+    expect(r6(shared).filter((d) => d.startsWith('R6_HEIGHT'))).toEqual([]);
   });
 
   it('falls back gracefully: missing textures switch features off, neutral stand-ins fill layer-2 gaps', () => {

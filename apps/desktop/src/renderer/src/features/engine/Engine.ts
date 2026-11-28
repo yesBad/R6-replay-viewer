@@ -95,6 +95,28 @@ export interface BenchResult {
   triangles: number;
 }
 
+/**
+ * three warns "Trying to use N texture units while this GPU supports only 16" on every draw of a program
+ * whose samplers, vertex stage included, pass the fragment-stage limit. Destruction hole variants read two
+ * state textures in the vertex stage, so a full map material reaches 17–18 units; a unit index below
+ * MAX_COMBINED_TEXTURE_IMAGE_UNITS is valid and the programs link and draw (a fragment stage over 16 still
+ * fails to link, which three reports as an error). Only those spurious warnings are dropped.
+ */
+let combinedUnits = -1;
+function filterTextureUnitWarnings(renderer: THREE.WebGLRenderer): void {
+  const gl = renderer.getContext();
+  const installed = combinedUnits >= 0;
+  combinedUnits = Number(gl.getParameter(gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS)) || 0;
+  if (installed) return;
+  const prev = THREE.getConsoleFunction();
+  THREE.setConsoleFunction((type, message, ...params) => {
+    const n = /Trying to use (\d+) texture units/.exec(message);
+    if (type === 'warn' && n && Number(n[1]) <= combinedUnits) return;
+    if (prev) prev(type, message, ...params);
+    else console[type](message, ...params);
+  });
+}
+
 function lookQuat(eye: Readonly<Vec3>, target: Readonly<Vec3>): Quat {
   const fx = target[0] - eye[0];
   const fy = target[1] - eye[1];
@@ -129,6 +151,8 @@ export class Engine {
   private dprQuery: { mq: MediaQueryList; onChange: () => void } | null = null;
   private appliedQuality = '';
   private appliedShadows: boolean | null = null;
+  /** 1×1 linear target: compiles programs for linear targets when the post chain is off. */
+  private linearKey: THREE.WebGLRenderTarget | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     registerAllSystems();
@@ -145,6 +169,7 @@ export class Engine {
     renderer.toneMappingExposure = 1.05;
     renderer.info.autoReset = false;
     renderer.shadowMap.autoUpdate = false;
+    filterTextureUnitWarnings(renderer);
     const scene = new THREE.Scene();
     const world = new THREE.Group();
     world.name = 'world';
@@ -154,11 +179,33 @@ export class Engine {
     this.lighting = new LightingRig(scene, renderer);
     setLightingRig(scene, this.lighting);
     this.post = new PostPipeline(renderer);
-    // lighting hook before the first compile of anything the systems pre-compile (the map)
+    // lighting hook before the first compile of anything the systems pre-compile (the map). Programs are
+    // keyed on the target's output colour space and tone mapping and on the number of clipping planes, so
+    // they are built for how the scene is really drawn: into the post chain's HDR target without clipping
+    // (main view), and into a linear target with one plane (tactical minimap, overhead floor clip). A
+    // canvas-only compile was thrown away and every map program compiled again, one by one and blocking,
+    // on the first frames (real Outback: stalls of 34–42 s). compileAsync builds the programs before it
+    // first awaits, so the target and planes only have to be set around the calls.
     const compileAsync = renderer.compileAsync.bind(renderer);
+    const clipKey = [new THREE.Plane(new THREE.Vector3(0, 0, -1), 0)];
     renderer.compileAsync = (obj, cam, target) => {
       hookTree(obj);
-      return compileAsync(obj, cam, target);
+      const prev = renderer.getRenderTarget();
+      const prevClip = renderer.clippingPlanes;
+      try {
+        const main = this.post.sceneTarget();
+        renderer.setRenderTarget(main);
+        renderer.clippingPlanes = [];
+        const plain = compileAsync(obj, cam, target);
+        this.linearKey ??= new THREE.WebGLRenderTarget(1, 1);
+        renderer.setRenderTarget(main ?? this.linearKey);
+        renderer.clippingPlanes = clipKey;
+        const clipped = compileAsync(obj, cam, target);
+        return Promise.all([plain, clipped]).then(() => obj);
+      } finally {
+        renderer.clippingPlanes = prevClip;
+        renderer.setRenderTarget(prev);
+      }
     };
 
     const camera = new THREE.PerspectiveCamera(settings.camera.fovDeg, 16 / 9, 0.05, 2500);
@@ -263,6 +310,13 @@ export class Engine {
         this.tune(p)) as unknown as () => unknown),
       registerTestHook('engine.pick', ((x: number, y: number) =>
         this.pick(x, y)) as unknown as () => unknown),
+      // compiled programs (name, cache key, users): what the shader compile time at map load is spent on
+      registerTestHook('engine.programs', () =>
+        (this.ctx.renderer.info.programs ?? []).map((p) => {
+          const q = p as unknown as { name: string; cacheKey: string; usedTimes: number };
+          return { name: q.name, cacheKey: q.cacheKey, usedTimes: q.usedTimes };
+        }),
+      ),
     );
 
     this.syncSystems();
@@ -709,6 +763,7 @@ export class Engine {
     this.listeners.clear();
     this.lighting.dispose();
     this.post.dispose();
+    this.linearKey?.dispose();
     setLightingRig(this.ctx.scene, null);
     this.ctx.renderer.dispose();
     readyMarked = false;

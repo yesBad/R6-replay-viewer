@@ -299,6 +299,14 @@ export class PostPipeline {
   }
 
   /**
+   * The target `render` draws the scene into (null = the canvas). three keys programs on it (linear output
+   * and no tone mapping into the HDR target), so pre-compiles must use it too.
+   */
+  sceneTarget(): THREE.WebGLRenderTarget | null {
+    return this.enabled && this.hdr ? this.hdr : null;
+  }
+
+  /**
    * Render the scene through the chain (or directly when disabled). `tag` is returned with the exposure
    * reading of this frame (the lighting rig passes its light scale).
    */

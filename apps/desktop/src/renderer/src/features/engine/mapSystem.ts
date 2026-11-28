@@ -85,6 +85,8 @@ export function register(): void {
   let showBreakables = true;
   let override: SceneSource | null = null;
   let loading: Promise<void> | null = null;
+  /** First frames after a map is shown: their durations go to the map's `phases` (load stalls). */
+  let firstFrames: { left: number; last: number } | null = null;
   /** Quality parameters baked into the loaded scene (textures, anisotropy, AO); a change reloads it. */
   let loadedQuality = '';
   const loadQualityKey = (ctx: EngineContext) => {
@@ -154,8 +156,13 @@ export function register(): void {
     try {
       const cam = ctx.activeCamera ?? ctx.camera;
       res.root.updateMatrixWorld(true);
-      if (typeof ctx.renderer.compileAsync === 'function')
-        await ctx.renderer.compileAsync(res.root, cam, ctx.scene);
+      if (typeof ctx.renderer.compileAsync === 'function') {
+        const t0 = performance.now();
+        const done = ctx.renderer.compileAsync(res.root, cam, ctx.scene);
+        res.stats.phases.compile = Math.round(performance.now() - t0);
+        await done;
+        res.stats.phases.compileWait = Math.round(performance.now() - t0) - res.stats.phases.compile;
+      }
     } catch {
       /* compile on first draw instead */
     }
@@ -171,6 +178,9 @@ export function register(): void {
     const rig = getLightingRig(ctx.scene);
     if (rig) rig.fitShadow(res.coreBounds);
     ctx.map = { manifest: src.manifest, baseUrl: src.baseUrl, root: res.root };
+    firstFrames = { left: 8, last: performance.now() };
+    res.stats.phases.programsAtShow = ctx.renderer.info.programs?.length ?? 0;
+    res.stats.phases.texturesAtShow = ctx.renderer.info.memory.textures;
     ctx.emit('map', ctx.map);
   };
 
@@ -245,6 +255,15 @@ export function register(): void {
             rig.shadowPending = false;
           }
           return;
+        }
+        if (firstFrames && firstFrames.left > 0) {
+          const now = performance.now();
+          const ph = current.stats.phases;
+          ph[`frame${8 - firstFrames.left}`] = Math.round(now - firstFrames.last);
+          ph[`programs${8 - firstFrames.left}`] = ctx.renderer.info.programs?.length ?? 0;
+          ph[`textures${8 - firstFrames.left}`] = ctx.renderer.info.memory.textures;
+          firstFrames.last = now;
+          firstFrames.left--;
         }
         const q = qualityOf(ctx.settings);
         const all = !!rig?.shadowPending && ctx.renderer.shadowMap.enabled;

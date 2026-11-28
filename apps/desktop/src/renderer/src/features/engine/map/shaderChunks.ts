@@ -24,7 +24,7 @@
  */
 import type * as THREE from 'three';
 
-export const R6_SHADER_VERSION = 'r6map-5';
+export const R6_SHADER_VERSION = 'r6map-6';
 
 /** The feature defines a map material may set (bounded: at most 2^8 combinations, a few dozen in practice). */
 export const R6_DEFINES = [
@@ -38,6 +38,7 @@ export const R6_DEFINES = [
   'R6_EMISSIVE_MASK',
   'R6_HEIGHT_A_MAP',
   'R6_HEIGHT_B_MAP',
+  'R6_HEIGHT_B_SHARED',
 ] as const;
 export type R6Define = (typeof R6_DEFINES)[number];
 
@@ -216,7 +217,8 @@ export const LAYER_CHUNK = /* glsl */ `
 		#ifdef R6_TINT
 		r6B.rgb *= r6Tint2;
 		#endif
-		// heights: a role-5 map, else the albedo alpha (r6HeightAlpha = 1), else neutral (no sampler spent)
+		// heights: a role-5 map (one sampler when both layers use the same one), else the albedo alpha
+		// (r6HeightAlpha = 1), else neutral (no sampler spent)
 		#ifdef R6_HEIGHT_A_MAP
 		float r6HA = texture2D( r6HeightA, vR6Uv ).r;
 		#else
@@ -224,6 +226,8 @@ export const LAYER_CHUNK = /* glsl */ `
 		#endif
 		#ifdef R6_HEIGHT_B_MAP
 		float r6HB = texture2D( r6HeightB, vR6UvB ).r;
+		#elif defined( R6_HEIGHT_B_SHARED ) && defined( R6_HEIGHT_A_MAP )
+		float r6HB = texture2D( r6HeightA, vR6UvB ).r;
 		#else
 		float r6HB = mix( 0.502, r6B.a, r6HeightAlpha.y );
 		#endif

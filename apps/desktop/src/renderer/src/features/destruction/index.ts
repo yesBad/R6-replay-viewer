@@ -21,7 +21,7 @@ import { BarricadeHoles, barricadeHoleEvents } from './barricadeHoles';
 import { BarricadeLayer, type RayFn, setBarricadeModelProvider } from './barricades';
 import { realBarricadeProvider } from './realBarricades';
 import { DestructionRuntime, type SubjectSummary } from './runtime';
-import { ELEM_MODE } from './shader';
+import { compileProxies, ELEM_MODE } from './shader';
 
 export {
   type BarricadeFrame,
@@ -120,6 +120,7 @@ export function register(): void {
         runtime.bindRound(ctx.round, stressExtra);
         layer?.bind(runtime.barricades);
         bholes?.bind(barricadeHoleEvents(ctx.round, new Set(runtime.barricades.map((b) => b.entityId))));
+        precompile(ctx, runtime);
         seeked = true;
       }
       runtime.update(ctx.time, ctx.renderer);
@@ -143,6 +144,18 @@ export function register(): void {
       seeked = false;
     },
   });
+
+  /**
+   * The round's destruction variants are new programs: link them in parallel now (compileAsync) instead of
+   * one by one, blocking, on their first draw (real Outback R02: 71 programs).
+   */
+  function precompile(ctx: EngineContext, rt: DestructionRuntime) {
+    const meshes = rt.variantMeshes();
+    if (!meshes.length || typeof ctx.renderer.compileAsync !== 'function') return;
+    ctx.renderer
+      .compileAsync(compileProxies(meshes), ctx.activeCamera ?? ctx.camera, ctx.scene)
+      .catch(() => {});
+  }
 
   function summary(ctx: EngineContext) {
     if (!runtime) return { t: ctx.time, loaded: false };
