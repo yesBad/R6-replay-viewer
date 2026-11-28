@@ -18,7 +18,7 @@ import {
   volumeSpacing,
 } from './gi';
 import { parseLightEntity } from './lights';
-import { estimateSky } from './sky';
+import { estimateSky, probeSummary } from './sky';
 import { LIGHTING_BIN, LIGHTING_VERSION } from './version';
 
 export interface LightingBuild {
@@ -111,6 +111,10 @@ export function extractLighting(
         probes: { ...put(b.probes), format: 'rgba16f', width: nx, height: ny * nz },
         params: v.params,
         stats: st,
+      });
+      const entry = gi[gi.length - 1];
+      Object.assign(entry, {
+        summary: { ...put(probeSummary(b.irradiance, entry)), format: 'rgba16f', texelsPerProbe: 3 },
       });
     } catch (e) {
       notes.push(`gi volume ${link.volume} (blob ${link.blob}): ${(e as Error).message}`);

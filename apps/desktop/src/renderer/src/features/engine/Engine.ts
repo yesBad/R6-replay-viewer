@@ -4,10 +4,16 @@
  *
  * Per frame: t = playbackClock.getTime() → snapshot = getSceneAt(round, t) → systems.update (by order)
  * → active camera controller.update → (test camera override) → 'frame' event (map culling / LOD)
- * → lighting follow → render. renderer.info is reset once per frame, so stats cover every pass.
+ * → lighting (adaptation, light pool, GI transforms) → render through the post chain (unit 38:
+ * HDR target, SSAO, bloom, ACES, grade) or straight to the canvas on the low preset.
+ * renderer.info is reset once per frame, so stats cover every pass.
+ *
+ * Lighting hook (unit 38): `renderer.compileAsync(root, …)` first applies `hookTree(root)`, so every
+ * standard material the map system pre-compiles is built once with the GI / light-pool patch.
  *
  * Test hooks (window.__r6test.hooks): `engine` (stats), `engine.setCamera(pose|null)`,
- * `engine.bench({ frames })` (synchronous, GPU-synced frame timing).
+ * `engine.bench({ frames })` (synchronous, GPU-synced frame timing), `engine.lighting` (lighting +
+ * post stats), `engine.tune(params)` (look-dev overrides, see LightingRig.setTune / PostPipeline.setTune).
  */
 import {
   type CameraMode,
@@ -22,7 +28,7 @@ import {
   WORLD_ROOT_SCALE,
 } from '@r6/shared';
 import * as THREE from 'three';
-import { getSettings, useSettingsStore } from '../../data';
+import { getSettings, updateSettings, useSettingsStore } from '../../data';
 import type { EngineStats } from '../../test/r6test';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { getSceneAt } from '../playback/scene';
@@ -36,7 +42,9 @@ import {
   type EngineSystem,
   type RaycastHit,
 } from './context';
-import { LightingRig, setLightingRig } from './lighting';
+import { LightingRig, type LightingStats, setLightingRig } from './lighting';
+import { hookTree } from './lightingShader';
+import { PostPipeline, type PostStats } from './post/PostPipeline';
 import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
 import { registerAllSystems } from './systems';
@@ -72,6 +80,8 @@ export interface EngineStatsExt extends EngineStats {
   cull?: unknown;
   raycastReady?: boolean;
   ghost?: boolean;
+  lighting?: LightingStats;
+  post?: PostStats;
 }
 
 export interface BenchResult {
@@ -98,6 +108,7 @@ function lookQuat(eye: Readonly<Vec3>, target: Readonly<Vec3>): Quat {
 export class Engine {
   readonly ctx: EngineContext;
   readonly lighting: LightingRig;
+  readonly post: PostPipeline;
   private raf = 0;
   private disposed = false;
   private lastWall = 0;
@@ -142,6 +153,13 @@ export class Engine {
     scene.add(world);
     this.lighting = new LightingRig(scene, renderer);
     setLightingRig(scene, this.lighting);
+    this.post = new PostPipeline(renderer);
+    // lighting hook before the first compile of anything the systems pre-compile (the map)
+    const compileAsync = renderer.compileAsync.bind(renderer);
+    renderer.compileAsync = (obj, cam, target) => {
+      hookTree(obj);
+      return compileAsync(obj, cam, target);
+    };
 
     const camera = new THREE.PerspectiveCamera(settings.camera.fovDeg, 16 / 9, 0.05, 2500);
     camera.position.set(0, 30, 30);
@@ -192,6 +210,7 @@ export class Engine {
       on: (ev, cb) => this.on(ev, cb),
       emit: (ev, payload) => this.emit(ev, payload),
     };
+    this.lighting.attach(this.ctx);
     this.applySettings(settings);
 
     this.resizeObs = new ResizeObserver(() => this.resize());
@@ -232,6 +251,16 @@ export class Engine {
       registerTestHook('engine.bench', ((o?: { frames?: number }) =>
         this.bench(o?.frames)) as unknown as () => unknown),
       registerTestHook('engine.resetFps', () => this.resetFps()),
+      registerTestHook('engine.lighting', () => ({
+        lighting: this.lighting.stats(),
+        post: this.post.stats(),
+      })),
+      registerTestHook('engine.setQuality', ((q: Settings['render']['quality']) =>
+        updateSettings({ render: { quality: q } }).then(
+          () => this.stats().quality,
+        )) as unknown as () => unknown),
+      registerTestHook('engine.tune', ((p: Record<string, number>) =>
+        this.tune(p)) as unknown as () => unknown),
       registerTestHook('engine.pick', ((x: number, y: number) =>
         this.pick(x, y)) as unknown as () => unknown),
     );
@@ -281,7 +310,11 @@ export class Engine {
     const sh = shadowsOn(s);
     if (s.render?.quality !== this.appliedQuality) {
       this.appliedQuality = s.render?.quality ?? 'high';
+      this.lighting.setQuality(q);
+      this.post.configure(q.post);
+      this.ctx.renderer.toneMappingExposure = 1;
       if (this.resizeObs) this.resize();
+      this.syncPostSize();
     }
     if (sh !== this.appliedShadows || (sh && this.lighting.sun.shadow.mapSize.x !== q.shadowMapSize)) {
       this.appliedShadows = sh;
@@ -350,7 +383,20 @@ export class Engine {
     this.ctx.size = { width: w, height: h, dpr };
     this.ctx.camera.aspect = w / h;
     this.ctx.camera.updateProjectionMatrix();
+    this.syncPostSize();
     this.emit('resize', { width: w, height: h });
+  }
+
+  private syncPostSize() {
+    const v = this.ctx.renderer.getDrawingBufferSize(new THREE.Vector2());
+    this.post.setSize(v.x, v.y);
+  }
+
+  /** Look-dev overrides (e2e / tuning): see LightingRig.setTune and PostPipeline.setTune. */
+  tune(p: Record<string, number>): { lighting: LightingStats; post: PostStats } {
+    this.lighting.setTune(p);
+    this.post.setTune(p);
+    return { lighting: this.lighting.stats(), post: this.post.stats() };
   }
 
   /** devicePixelRatio changes (window moved to another monitor) don't fire ResizeObserver. */
@@ -549,9 +595,11 @@ export class Engine {
     }
     if (this.override) this.applyOverride(now);
     this.emit('frame', { t: ctx.time, dt: ctx.dt });
-    this.lighting.update(ctx.activeCamera);
+    this.lighting.update(ctx.activeCamera, ctx.dt, this.post.enabled ? this.post.meter() : null);
     ctx.renderer.info.reset();
-    if (!this.contextLost) ctx.renderer.render(ctx.scene, ctx.activeCamera);
+    if (this.post.enabled) this.post.exposure = this.lighting.exposure;
+    else ctx.renderer.toneMappingExposure = this.lighting.exposure;
+    if (!this.contextLost) this.post.render(ctx.scene, ctx.activeCamera, this.lighting.adapt);
     if (sync && !this.contextLost) {
       const gl = ctx.renderer.getContext();
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
@@ -638,6 +686,8 @@ export class Engine {
       cull: (ud.culler as { stats?: unknown } | undefined)?.stats,
       raycastReady: (ud.raycaster as { ready?: boolean } | undefined)?.ready,
       ghost: !!this.ctx.scene.userData.ghost,
+      lighting: this.lighting.stats(),
+      post: this.post.stats(),
     };
   }
 
@@ -658,6 +708,7 @@ export class Engine {
     this.activeSystems = [];
     this.listeners.clear();
     this.lighting.dispose();
+    this.post.dispose();
     setLightingRig(this.ctx.scene, null);
     this.ctx.renderer.dispose();
     readyMarked = false;

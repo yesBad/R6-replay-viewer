@@ -5,7 +5,7 @@
  * walls). The azimuth is the circular mean of (irradiance − min) around the horizon.
  */
 import type { MapGiVolume, MapSkyEstimate } from '@r6/shared';
-import { decodeBc6hBlock, halfToFloat } from './bc6h';
+import { decodeBc6hBlock, floatToHalf, halfToFloat } from './bc6h';
 
 const lum = (c: number[]) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 
@@ -32,6 +32,11 @@ export class IrradianceReader {
     private vol: MapGiVolume,
   ) {
     this.wb = vol.irradiance.width / 4;
+  }
+
+  /** Drop decoded blocks (bounded memory on long sweeps). */
+  clear(): void {
+    this.blocks.clear();
   }
 
   /** Stored (gamma-encoded) RGB of atlas texel (x, y). */
@@ -117,4 +122,37 @@ export function estimateSky(bin: Uint8Array, volumes: MapGiVolume[]): MapSkyEsti
     down: mean([0, 0, -1]).map(r6) as [number, number, number],
     volume: vol.uid,
   };
+}
+
+const HORIZONTAL = [
+  [1, 0, 0],
+  [-1, 0, 0],
+  [0, 1, 0],
+  [0, -1, 0],
+];
+
+/**
+ * Per-probe summary (MapGiVolume.summary): RGBA16F x 3 per probe = E(+Z), E(-Z), mean horizontal E
+ * (replay-frame directions, GI units). `irradiance` is the BC6H section of this volume alone.
+ */
+export function probeSummary(irradiance: Uint8Array, vol: MapGiVolume): Uint8Array {
+  const r = new IrradianceReader(irradiance, { ...vol, irradiance: { ...vol.irradiance, byteOffset: 0 } });
+  const n = vol.counts[0] * vol.counts[1] * vol.counts[2];
+  const out = new Uint16Array(n * 12);
+  const put = (o: number, c: number[]) => {
+    for (let k = 0; k < 3; k++) out[o + k] = floatToHalf(c[k]);
+    out[o + 3] = floatToHalf(1);
+  };
+  for (let p = 0; p < n; p++) {
+    if (p % 512 === 0) r.clear();
+    put(p * 12, r.irradiance(p, [0, 0, 1]));
+    put(p * 12 + 4, r.irradiance(p, [0, 0, -1]));
+    const side = [0, 0, 0];
+    for (const d of HORIZONTAL) {
+      const e = r.irradiance(p, d);
+      for (let k = 0; k < 3; k++) side[k] += e[k] / 4;
+    }
+    put(p * 12 + 8, side);
+  }
+  return new Uint8Array(out.buffer);
 }

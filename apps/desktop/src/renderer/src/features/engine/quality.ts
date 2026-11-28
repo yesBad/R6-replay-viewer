@@ -1,6 +1,16 @@
 /** Render quality presets (Settings.render.quality). */
 import type { Settings } from '@r6/shared';
 
+export interface PostPreset {
+  /** HDR target + post chain; false = direct render with renderer tone mapping (cheapest). */
+  enabled: boolean;
+  /** MSAA samples of the HDR target (0 = none). */
+  msaa: number;
+  bloom: boolean;
+  /** Screen-space AO: 0 = off, 0.5 = half resolution, 1 = full resolution. */
+  ssao: 0 | 0.5 | 1;
+}
+
 export interface QualityPreset {
   /** Device-pixel-ratio cap. */
   dpr: number;
@@ -13,20 +23,69 @@ export interface QualityPreset {
   maxTextureSize?: number;
   /** AO approximation strength. */
   ao: number;
+  /** Baked GI: 0 = off, 1 = irradiance only, 2 = with probe visibility (no light leaks). */
+  gi: 0 | 1 | 2;
+  /** Probe distance atlas texels (2 only): 8 = resampled (¼ memory), 16 = native. */
+  giDistTexels: 8 | 16;
+  /** Local light pool size (nearest N map lights per frame). */
+  lights: number;
+  post: PostPreset;
 }
 
 export const QUALITY: Record<Settings['render']['quality'], QualityPreset> = {
-  low: { dpr: 1, shadowMapSize: 0, anisotropy: 2, lodBias: 0.6, maxTextureSize: 512, ao: 0.6 },
-  medium: { dpr: 1, shadowMapSize: 2048, anisotropy: 4, lodBias: 0.85, maxTextureSize: 1024, ao: 0.8 },
-  high: { dpr: 1.5, shadowMapSize: 4096, anisotropy: 8, lodBias: 1, maxTextureSize: 2048, ao: 1 },
-  ultra: { dpr: 2, shadowMapSize: 4096, anisotropy: 16, lodBias: 1.5, ao: 1 },
+  low: {
+    dpr: 1,
+    shadowMapSize: 0,
+    anisotropy: 2,
+    lodBias: 0.6,
+    maxTextureSize: 512,
+    ao: 0.6,
+    gi: 1,
+    giDistTexels: 8,
+    lights: 4,
+    post: { enabled: false, msaa: 0, bloom: false, ssao: 0 },
+  },
+  medium: {
+    dpr: 1,
+    shadowMapSize: 2048,
+    anisotropy: 4,
+    lodBias: 0.85,
+    maxTextureSize: 1024,
+    ao: 0.8,
+    gi: 2,
+    giDistTexels: 8,
+    lights: 8,
+    post: { enabled: true, msaa: 4, bloom: true, ssao: 0 },
+  },
+  high: {
+    dpr: 1.5,
+    shadowMapSize: 4096,
+    anisotropy: 8,
+    lodBias: 1,
+    maxTextureSize: 2048,
+    ao: 1,
+    gi: 2,
+    giDistTexels: 8,
+    lights: 16,
+    post: { enabled: true, msaa: 4, bloom: true, ssao: 0.5 },
+  },
+  ultra: {
+    dpr: 2,
+    shadowMapSize: 4096,
+    anisotropy: 16,
+    lodBias: 1.5,
+    ao: 1,
+    gi: 2,
+    giDistTexels: 16,
+    lights: 24,
+    post: { enabled: true, msaa: 4, bloom: true, ssao: 1 },
+  },
 };
 
 export function qualityOf(s: Settings): QualityPreset {
   return QUALITY[s.render?.quality] ?? QUALITY.high;
 }
 
-/** Shadows are on when the setting allows and the preset has a shadow map. */
 export function shadowsOn(s: Settings): boolean {
   return !!s.render?.shadows && qualityOf(s).shadowMapSize > 0;
 }

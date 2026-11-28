@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decodeBc6hBlock, halfToFloat } from './bc6h';
+import { decodeBc6hBlock, floatToHalf, halfToFloat } from './bc6h';
 import { extractLighting } from './extract';
 import {
   GI_BLOB_KIND,
@@ -170,6 +170,10 @@ describe('BC6H', () => {
     expect(halfToFloat(0xc000)).toBe(-2);
     expect(halfToFloat(0x0001)).toBeCloseTo(5.96e-8, 9);
     expect(halfToFloat(0x7c00)).toBe(Number.POSITIVE_INFINITY);
+    for (const v of [0, 1, -2, 0.5, 1.5146, 1e-3, 1e-6, 65504, 2.75])
+      expect(Math.abs(halfToFloat(floatToHalf(v)) - v)).toBeLessThanOrEqual(Math.abs(v) * 1e-3 + 1e-7);
+    expect(floatToHalf(1)).toBe(0x3c00);
+    expect(floatToHalf(1e6)).toBe(0x7c00);
   });
 });
 
@@ -298,6 +302,7 @@ describe('extractLighting', () => {
       frame: 'replay-zup',
     });
     expect(L.lights).toHaveLength(1);
+    expect(L.notes?.filter((n) => n.startsWith('gi volume'))).toEqual([]);
     expect(L.gi).toHaveLength(1);
     const g = L.gi[0];
     expect(g).toMatchObject({
@@ -328,9 +333,15 @@ describe('extractLighting', () => {
       byteOffset: 4352,
       byteLength: 32,
     });
+    expect(g.summary).toMatchObject({
+      format: 'rgba16f',
+      texelsPerProbe: 3,
+      byteOffset: 4384,
+      byteLength: 96,
+    });
     expect(g.stats).toEqual({ active: 4, inactive: 0 });
-    expect(L.buffers).toEqual([{ uri: LIGHTING_BIN, byteLength: 4384 }]);
-    expect(b.files[0].chunks.reduce((s, c) => s + c.length, 0)).toBe(4384);
+    expect(L.buffers).toEqual([{ uri: LIGHTING_BIN, byteLength: 4480 }]);
+    expect(b.files[0].chunks.reduce((s, c) => s + c.length, 0)).toBe(4480);
     expect(b.forges).toEqual(['map.forge', 'map_bnk_gidata.forge']);
     expect(L.notes?.some((n) => /single-probe/.test(n))).toBe(true);
     expect(L.sky?.volume).toBe('500');

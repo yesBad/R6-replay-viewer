@@ -104,6 +104,11 @@ export interface MapGiVolume {
     distanceExponent?: number;
     hysteresis?: number;
   };
+  /**
+   * Per-probe irradiance summary for CPU use (exposure, ambient of objects without GI): RGBA16F, 3 texels
+   * per probe in probe order: E(+Z), E(−Z), mean E of the four horizontal directions (rgb; GI units).
+   */
+  summary?: MapLightingView & { format: 'rgba16f'; texelsPerProbe: 3 };
   /** Rough active-probe stats for reports. */
   stats?: { active: number; inactive: number };
 }

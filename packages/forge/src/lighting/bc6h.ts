@@ -557,3 +557,22 @@ export function decodeBc6hBlocks(src: Uint8Array, at: number, count: number, sig
 }
 
 export type { Bits };
+
+/** IEEE half (round to nearest even; clamps to ±65504, flushes tiny values to 0). */
+export function floatToHalf(v: number): number {
+  if (Number.isNaN(v)) return 0x7e00;
+  const s = v < 0 || Object.is(v, -0) ? 0x8000 : 0;
+  const a = Math.abs(v);
+  if (a >= 65520) return s | 0x7c00;
+  if (a < 2 ** -24) return s;
+  if (a < 2 ** -14) return s | Math.round(a / 2 ** -24);
+  let e = Math.floor(Math.log2(a));
+  let m = a / 2 ** e - 1;
+  let mi = Math.round(m * 1024);
+  if (mi === 1024) {
+    mi = 0;
+    e++;
+  }
+  m = mi;
+  return s | ((e + 15) << 10) | m;
+}
