@@ -51,7 +51,15 @@ export interface AnimClipInfo {
    * first = 0. Melee clips: phases[1] is the impact (hit test) moment.
    */
   phases: number[];
+  /**
+   * Unit 54: gameplay events keyed in the clip (curve 0xFFFFFFA0): time (s) and event id. Reload clips key
+   * 54525971 when the ammo refills (`ANIM_EVENT_AMMO`), the moment the replay's reload event records.
+   */
+  events?: { t: number; id: number }[];
 }
+
+/** Unit 54: event id of a reload clip's ammo refill. */
+export const ANIM_EVENT_AMMO = 54525971;
 
 export interface AnimMeleeClip {
   kind: AnimMeleeKind;
@@ -154,6 +162,71 @@ export interface AnimDeathParams {
   backward: number;
 }
 
+/**
+ * Unit 54: the skeleton the first-person clips are authored on (the game's combined first / third-person
+ * animation skeleton). The camera bone hangs off the root and carries the FP weapon socket; the arms
+ * hang off the body chain (Hips → Spine2), so a clip poses the arms relative to the camera through the
+ * body. Bones are parents first; `t` (3 per bone) / `q` (4 per bone, x y z w) are the bind-local
+ * transforms (parent frame), the frames the clips' local keys are in.
+ */
+export interface AnimFpSkeleton {
+  /** Forge uid of the skeleton record (decimal U64). */
+  uid: U64;
+  hash: number[];
+  parent: number[];
+  t: number[];
+  q: number[];
+}
+
+/** Unit 54: generic first-person clips (the game's FP machines; per-weapon clips are in `FpAnimAsset`). */
+export type AnimFpClipKind =
+  | 'fireHip'
+  | 'fireAds'
+  | 'nav'
+  | 'idle'
+  | 'sprint'
+  | 'draw'
+  | 'throw'
+  | 'reload'
+  | 'tactical';
+
+export interface AnimFpLibrary {
+  skeleton: AnimFpSkeleton;
+  /** Bone hashes: the view camera, the first-person weapon socket and the third-person weapon socket. */
+  bones: { camera: number; weapon: number; weapon3p: number };
+  /** Indices into `AnimLibrary.clips` (absent = not found in this build). */
+  clips: Partial<Record<AnimFpClipKind, number>>;
+  /** The first-person melee machine's clips (posture `stand`). */
+  melee: AnimMeleeClip[];
+  /** PawnSpeed_Speed (m/s) at which the FP nav machine enters Sprint_Start. */
+  sprintSpeed?: number;
+}
+
+/** Unit 54: per-weapon first-person animation of a character (`characters/<hero>/fpanim.json`). */
+export const FP_ANIM_FILE = 'fpanim.json';
+/** Per-weapon clip roles: the clips a weapon's animation set substitutes for the FP machines' placeholders. */
+export type FpWeaponRole = 'hip' | 'ads' | 'reload' | 'tactical' | 'fireHip' | 'fireAds' | 'draw';
+
+export interface FpWeaponAnims {
+  itemUid: U64;
+  slot?: number;
+  /** Forge uid of the weapon's animation set (kind 0x4E940857). */
+  set?: U64;
+  /** Indices into `FpAnimAsset.clips`. */
+  clips: Partial<Record<FpWeaponRole, number>>;
+}
+
+export interface FpAnimAsset {
+  format: 'r6-fpanim';
+  /** Builder version; a reader treats another value as stale. */
+  version: number;
+  builtAt: string;
+  /** Packed clip file next to the manifest (layout: `decodeAnimClip`). */
+  bin: string;
+  clips: AnimClipInfo[];
+  weapons: FpWeaponAnims[];
+}
+
 export interface AnimLibrary {
   format: 'r6-anims';
   /** Builder version; a reader treats another value as stale. */
@@ -176,6 +249,8 @@ export interface AnimLibrary {
   deaths?: AnimDeathClip[];
   /** Unit 51: the death machine's speed / direction thresholds (version 3). */
   deathParams?: AnimDeathParams;
+  /** Unit 54: first-person skeleton and generic FP clips (version 4). */
+  fp?: AnimFpLibrary;
   /**
    * Unit 49: the skeleton the locomotion speeds were measured on, by its bind Hips height (m). A skeleton
    * plays the clips with root height and speeds scaled by its own bind Hips height / this.

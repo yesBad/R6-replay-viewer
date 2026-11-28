@@ -17,6 +17,7 @@
  * `characters.mockMelee` adds local mock melee events to a mock round (until unit 35's mock has them).
  */
 import {
+  type AnimClipData,
   type PlayerSnapshot,
   type RoundData,
   sampleStep,
@@ -38,6 +39,19 @@ import { CharacterView, disposeCapsuleGeometry, disposeSharedWeaponResources, sh
 import { DeviceProxies } from './devices';
 import { type DriveResult, type DriveState, drivePlayer, newDriveState, weaponIndex } from './drive';
 import { type AimEntry, AimIndicators, KILL_LINE_S, type KillLine, KillLines, NameTag } from './effects';
+import {
+  animFpHook,
+  type FpFrame,
+  fpAnims,
+  fpRig,
+  fpStats,
+  overrideWeight,
+  reloadClipAt,
+  reloadLayer,
+  solveFp,
+  sprintAt,
+  THROW_LEAD,
+} from './fpanim';
 import {
   createTeamMaterials,
   disposeTeamMaterials,
@@ -151,6 +165,8 @@ class CharacterSystem {
       registerTestHook('characters.animReload', () => animLibrary.load()),
       // unit 49: clip locomotion on / off (A/B shots) and its cost counters
       registerTestHook('characters.animLoco', animLocoHook),
+      // unit 54: first-person clips on / off (A/B shots) and their cost / layer counters
+      registerTestHook('characters.animFp', animFpHook),
       // unit 51: death / DBNO / revive clips on / off (A/B shots) and the death clips chosen
       registerTestHook('characters.animActions', (on?: boolean) => ({
         ...animActionsHook(on),
@@ -380,6 +396,17 @@ class CharacterSystem {
             pose = meleeLayer(view.skeleton, pose, play, input.aimYaw);
             this.animClips++;
           }
+          // unit 54: the weapon's reload clip on the arms
+          if (view.tier === 2 && p.alive && !p.dbno && !play) {
+            const r = this.reload3p(p, d, t);
+            if (r) {
+              const before = pose;
+              const r0 = performance.now();
+              pose = reloadLayer(view.skeleton, pose, r.data, r.u, r.w);
+              fpStats.reload3pMs += performance.now() - r0;
+              if (pose !== before) fpStats.reload3p++;
+            }
+          }
           view.applyPose(pose, d.pos, d.yaw);
           const fl = p.alive && pose.weapon && shots ? flashAt(shots, t) : null;
           if (fl && pose.weapon) {
@@ -495,6 +522,10 @@ class CharacterSystem {
     const ctx = this.ctx;
     const fp = this.fp;
     const v = ctx.view;
+    // unit 54: the arms play the throw clip empty-handed (the replay switches to the gadget only at the
+    // release, so the weapon is still "held" during the wind-up), and a held gadget shows them meanwhile
+    const held = !!fp && fp.d.weapon.kind !== 'none';
+    const throwing = !!fp && this.gadgetThrow(fp.p.index, ctx.time);
     // fpv, or device mode while the player is not on a device (the camera sits in the pawn eye)
     if (
       (ctx.cameraMode !== 'fpv' && ctx.cameraMode !== 'device') ||
@@ -504,7 +535,7 @@ class CharacterSystem {
       v.playerIndex !== fp.p.index ||
       !fp.p.alive ||
       !fp.p.present ||
-      fp.d.weapon.kind === 'none' ||
+      (!held && !throwing) ||
       !this.timeline
     ) {
       this.viewmodel.hide();
@@ -513,7 +544,14 @@ class CharacterSystem {
     const p = fp.p;
     const hero = p.operator.heroName;
     this.viewmodel.configure(hero ? this.loaded.get(hero) : undefined, this.team[p.teamIndex].color);
-    this.viewmodel.setWeapon(fp.d.weapon.kind, fp.d.weapon.slot, fp.d.weapon.itemUid);
+    if (held) this.viewmodel.setWeapon(fp.d.weapon.kind, fp.d.weapon.slot, fp.d.weapon.itemUid);
+    const shotsFp = this.timeline.players[p.index]?.shots;
+    // unit 54: the game's FP clips on the fparms GLB when the held weapon has its clip set
+    if (this.fpClipFrame(hero, shotsFp, !held || throwing)) return;
+    if (!held) {
+      this.viewmodel.hide();
+      return;
+    }
     const pose = solveViewmodel(
       this.viewmodel.skeleton,
       fp.d.input.weapon,
@@ -522,6 +560,140 @@ class CharacterSystem {
     );
     const shots = this.timeline.players[p.index]?.shots;
     this.viewmodel.update(ctx.activeCamera, pose, shots ? flashAt(shots, ctx.time) : null);
+  }
+
+  /** Unit 54: the generic throw clip is playing for player i at t (release THROW_LEAD s into it). */
+  private gadgetThrow(i: number, t: number): boolean {
+    const th = this.timeline?.players[i]?.throws;
+    const ci = animLibrary.lib?.fp?.clips.throw;
+    const info = ci !== undefined ? animLibrary.lib?.clips[ci] : undefined;
+    if (!fpStats.enabled || !th?.length || !info) return false;
+    for (let k = th.length - 1; k >= 0; k--) {
+      const u = t - th[k] + THROW_LEAD;
+      if (u >= 0) return u <= info.duration;
+    }
+    return false;
+  }
+
+  /**
+   * Unit 54: pose the viewmodel from the game's FP clips; false → the procedural viewmodel. `noWeapon`: the
+   * arms only (a held gadget, or a throw clip), with no weapon mesh, muzzle flash or draw.
+   */
+  private fpClipFrame(hero: string | undefined, shots: Float64Array | undefined, noWeapon = false): boolean {
+    const fp = this.fp;
+    const tl = this.timeline;
+    const round = this.ctx.round;
+    const lib = animLibrary.lib?.fp;
+    const why = (reason: string) => {
+      fpStats.procedural++;
+      fpStats.reason = reason;
+      return false;
+    };
+    if (!fpStats.enabled) return why('off');
+    if (!fp || !tl || !round || !hero) return why('no player');
+    if (!lib) return why(animLibrary.ready ? 'library without fp' : 'no library');
+    if (!this.viewmodel.armsGlb) return why('no fparms');
+    const rig = fpRig(lib);
+    if (!rig) return why('fp skeleton');
+    fpAnims.poll(hero);
+    const t = this.ctx.time;
+    const pt = tl.players[fp.p.index];
+    // gadget throw: release within THROW_LEAD ahead, up to 2 s after
+    let throwFor: number | undefined;
+    const th = pt?.throws;
+    if (th?.length)
+      for (let i = th.length - 1; i >= 0; i--)
+        if (th[i] <= t + THROW_LEAD) {
+          if (t - th[i] < 2) throwFor = t - th[i];
+          break;
+        }
+    // a held gadget has no weapon set: during a throw the arms start from the primary's base pose
+    const w =
+      fpAnims.weapon(hero, fp.d.weapon.itemUid, fp.d.weapon.slot) ??
+      (throwFor !== undefined ? fpAnims.weapon(hero, undefined, 2) : undefined);
+    if (!w) return why(`weapon clips (${fpAnims.state(hero)})`);
+    const t0 = performance.now();
+    const frame: FpFrame = {
+      t,
+      ads: fp.d.input.weapon.ads,
+      speed: fp.d.input.speed,
+      gait: fp.d.input.gait,
+      sprint: sprintAt(round, fp.p.index, t, lib.sprintSpeed ?? 4.5),
+      shots,
+      reloads: pt?.reloads,
+      sightHeight: this.viewmodel.sightHeight,
+    };
+    // no draw clip on a switch to a gadget, nor under a throw
+    const sw = noWeapon ? undefined : pt?.switches;
+    if (sw?.length)
+      for (let i = sw.length - 1; i >= 0; i--)
+        if (sw[i].t <= t) {
+          if (t - sw[i].t < 3) frame.drawFor = t - sw[i].t;
+          break;
+        }
+    if (throwFor !== undefined) frame.throwFor = throwFor;
+    if (pt?.melees.length) frame.melee = this.fpMelee(lib, pt.melees, pt.meleeHit, t);
+    const pose = solveFp(rig, lib, animLibrary, w, frame);
+    fpStats.solveMs += performance.now() - t0;
+    fpStats.joints = this.viewmodel.updateJoints(
+      this.ctx.activeCamera,
+      { index: rig.index, q: pose.world.q, p: pose.world.p },
+      noWeapon ? null : pose.weapon,
+      shots && !noWeapon ? flashAt(shots, t) : null,
+    );
+    fpStats.frames++;
+    fpStats.layers = pose.layers;
+    fpStats.weapon = fp.d.weapon.itemUid;
+    fpStats.ms += performance.now() - t0;
+    return true;
+  }
+
+  /** Unit 54: the third-person reload clip at t (the hero's weapon clip, else the generic reload). */
+  private reload3p(
+    p: PlayerSnapshot,
+    d: DriveResult,
+    t: number,
+  ): { data: AnimClipData; u: number; w: number } | null {
+    const pt = this.timeline?.players[p.index];
+    if (!fpStats.enabled || !pt?.reloads.length) return null;
+    // the FP section (absent in mock mode) and a loaded character, else no fpanim.json request
+    const lib = animLibrary.lib?.fp;
+    if (!lib) return null;
+    const hero = p.operator.heroName;
+    const own = !!hero && this.loaded.has(hero);
+    if (own) fpAnims.poll(hero);
+    const w = own ? fpAnims.weapon(hero, d.weapon.itemUid, d.weapon.slot) : undefined;
+    const r = reloadClipAt(pt.reloads, t, (tac) => {
+      const own = tac ? (w?.tactical ?? w?.reload) : (w?.reload ?? w?.tactical);
+      if (own) return own;
+      const gi = tac ? (lib.clips.tactical ?? lib.clips.reload) : (lib.clips.reload ?? lib.clips.tactical);
+      const data = gi !== undefined ? animLibrary.clip(gi) : undefined;
+      const info = gi !== undefined ? animLibrary.lib?.clips[gi] : undefined;
+      return data && info ? { info, data } : undefined;
+    });
+    return r ? { data: r.clip.data, u: r.u, w: overrideWeight(r.clip.data, r.u, 0.15, 0.2) } : null;
+  }
+
+  /** Unit 54: the FP knife clip of the melee swing at t (impact phase on the event). */
+  private fpMelee(
+    lib: NonNullable<NonNullable<typeof animLibrary.lib>['fp']>,
+    melees: Float64Array,
+    hit: Int8Array,
+    t: number,
+  ): FpFrame['melee'] {
+    const pick = (outcome: 'hit' | 'miss') => {
+      const e = lib.melee.find((m) => m.kind === 'knife' && m.outcome === outcome);
+      const data = e ? animLibrary.clip(e.clip) : undefined;
+      const info = e ? animLibrary.lib?.clips[e.clip] : undefined;
+      return data && info ? { data, impact: info.phases[1] ?? Math.min(0.25, data.duration / 3) } : undefined;
+    };
+    const ref = pick('hit') ?? pick('miss');
+    if (!ref) return null;
+    const at = meleeClipAt(melees, t, ref.impact, ref.data.duration);
+    if (!at) return null;
+    const c = (hit[at.index] === 0 ? pick('miss') : pick('hit')) ?? ref;
+    const u = t - (melees[at.index] - c.impact);
+    return u >= 0 && u <= c.data.duration ? { clip: c.data, t: u } : null;
   }
 
   private hideAll() {

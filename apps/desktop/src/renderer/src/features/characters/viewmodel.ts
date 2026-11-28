@@ -12,7 +12,14 @@
  */
 import * as THREE from 'three';
 import type { LoadedCharacter } from './assets';
-import { createFlashSprite, pickWeapon, SkinnedRig, showFlash, WeaponHolder } from './character';
+import {
+  createFlashSprite,
+  type JointPose,
+  pickWeapon,
+  SkinnedRig,
+  showFlash,
+  WeaponHolder,
+} from './character';
 import { asViewmodelMaterial, RENDER_ORDER } from './materials';
 import { FP_VISIBLE, type RigPose, type WeaponKind } from './rig';
 import { type RigSkeleton, resolveSkeleton } from './skeleton';
@@ -120,8 +127,36 @@ export class Viewmodel {
     this.flashIntensity = 0;
   }
 
+  /** Unit 54: the arms are the fparms GLB (the game's FP clips can pose its joints). */
+  get armsGlb(): boolean {
+    return !!this.rig && !!this.character?.fpArms;
+  }
+
   /** Attach to the camera (call after the camera controller ran) and apply the pose. */
   update(camera: THREE.Camera, pose: RigPose, flash: { intensity: number; index: number } | null): void {
+    const s = this.attach(camera);
+    this.rig?.apply(pose.deltas, (d) => !FP_SET.has(d), pose.chest);
+    this.placeWeapon(pose.weapon, s, flash);
+  }
+
+  /**
+   * Unit 54: attach to the camera and pose the arms from the game's FP clips (`fpanim.ts`): joint
+   * transforms relative to the clip camera bone = the view frame. Returns the arm joints matched.
+   */
+  updateJoints(
+    camera: THREE.Camera,
+    joints: JointPose,
+    weapon: RigPose['weapon'],
+    flash: { intensity: number; index: number } | null,
+  ): number {
+    const s = this.attach(camera);
+    const n = this.rig?.applyJoints(joints) ?? 0;
+    this.placeWeapon(weapon, s, flash);
+    return n;
+  }
+
+  /** Camera frame + depth compression; returns the compression factor. */
+  private attach(camera: THREE.Camera): number {
     this.visible = true;
     this.root.visible = true;
     camera.updateMatrixWorld();
@@ -138,9 +173,11 @@ export class Viewmodel {
     this.root.matrixWorldNeedsUpdate = true;
     this.scaled.matrix.makeScale(1, s, 1);
     this.scaled.matrixWorldNeedsUpdate = true;
-    this.rig?.apply(pose.deltas, (d) => !FP_SET.has(d), pose.chest);
-    this.weapon.place(pose.weapon);
-    const w = pose.weapon;
+    return s;
+  }
+
+  private placeWeapon(w: RigPose['weapon'], s: number, flash: { intensity: number; index: number } | null) {
+    this.weapon.place(w);
     if (w && flash && flash.intensity > 0) {
       const m = this.weapon.muzzle(w);
       // muzzle in the depth-compressed frame → unscaled camera frame

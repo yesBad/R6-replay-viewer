@@ -1,0 +1,305 @@
+/**
+ * First-person animation data (unit 54): the FP skeleton, the generic clips of the game's FP machines
+ * and the per-weapon animation sets.
+ *
+ * One skeleton carries both views. The camera bone b_A9CEFD4A hangs off the root (Root → b_22E53C03) and
+ * holds the FP weapon socket b_DF9A0D3A (through b_88A408A0); the arms hang off the body chain
+ * (Hips → Spine2), and the third-person weapon socket b_02325860 hangs off Spine2. The FP clips pose
+ * the body so that the arms sit in front of the camera, and the right hand stays rigidly on the weapon
+ * socket. The weapon model's frame (+Y barrel, +Z up) is the socket frame.
+ *
+ * Weapon-specific clips: the FP machines reference placeholder clips; a weapon's animation set (kind
+ * 0x4E940857, "Weapons_ReplaceIDBased", all 1011 of them in datapc64.forge) lists `from → to` pairs that
+ * substitute the weapon's own clips. Entry layout:
+ *   02 00 CF C0 23 71 05 78 00 0A <u64 from> 00 0A <u64 to> <f32 0.2> 00
+ * The weapon item's appearance record (kind 0x7FE5F877, the u64 at item payload +8) references exactly
+ * the `to` clips of its set, so the set of a weapon is the one whose `to` side the appearance holds.
+ */
+import type { AnimFpClipKind, AnimMeleeKind, AnimMeleeOutcome, FpWeaponRole } from '@r6/shared';
+import { forEachSubOfForge, kindOf, readSub } from '../character/forgeRead';
+import { parseSkeleton, type SkeletonNode } from '../character/records';
+import type { Forge } from '../core/forge';
+import { machineVariables, stateNames } from './actions';
+import { KIND_ANIM_CLIP } from './clip';
+import { namedClipRefs } from './graph';
+import { meleeStateOf } from './library';
+
+export const KIND_ANIM_SET = 0x4e940857;
+const KIND_APPEARANCE = 0x7fe5f877;
+
+/** The animation skeleton of the FP clips (Thermite's FP arms bind to the same bones). */
+export const FP_SKELETON = 0x5bab946dn;
+export const FP_BONES = { camera: 0xa9cefd4a, weapon: 0xdf9a0d3a, weapon3p: 0x02325860 } as const;
+
+/** The FP machines (datapc64.forge) the generic clips are read from. */
+export const FP_NAV_MACHINE = 0x3465067c3en;
+export const FP_FIRE_MACHINE = 0x3465067c44n;
+export const FP_EQUIP_MACHINE = 0x3465067c3fn;
+export const FP_MELEE_MACHINE = 0x4ce9c05f8bn;
+export const FP_THROW_MACHINE = 0x3a46030d56n;
+export const FP_RELOAD_MACHINE = 0x4ce9c05f8cn;
+
+/**
+ * Generic FP clips by role: the machine and state that play them (state = first name after the clip
+ * reference; names follow their clips in the graph). Measured on the FP skeleton (docs/research/
+ * animation.md § first person):
+ *   fireHip   ShootA, 1.5 s: weapon 27 mm back at the kick, back to rest by 0.5 s
+ *   fireAds   ShootA (sight on the camera axis), 1.067 s, 17 mm
+ *   nav       Normal_Nav, 1.0 s cycle: the weapon sways ±22 mm sideways and dips 11 mm twice (two steps)
+ *   idle      Idle, 8.5 s: breathing, 4 mm
+ *   sprint    Regular Sprint_Start / Sprint, 9.8 s: high ready (barrel 66° up), then carried across the
+ *             chest in the right hand
+ *   draw      FP_Nav_Default_Draw, 1.133 s: the weapon rises from below the view
+ *   throw     Throw / High, 0.6 s
+ *   reload    Reload (3.2 s) and tactical Reload_Tactical (2.6 s): the placeholders the weapon sets
+ *             replace, played when a weapon has no set
+ */
+export const FP_GENERIC: readonly { role: AnimFpClipKind; uid: bigint; machine: bigint; state: string }[] = [
+  { role: 'fireHip', uid: 0x5b9464cen, machine: FP_FIRE_MACHINE, state: 'ShootA' },
+  { role: 'fireAds', uid: 0xbbe535ecn, machine: FP_FIRE_MACHINE, state: 'ShootA' },
+  { role: 'nav', uid: 0x2d32c5f66bn, machine: FP_NAV_MACHINE, state: 'Normal_Nav' },
+  { role: 'idle', uid: 0x2d42721893n, machine: FP_NAV_MACHINE, state: 'Idle' },
+  { role: 'sprint', uid: 0x59213952d5n, machine: FP_NAV_MACHINE, state: 'Sprint_Start' },
+  { role: 'draw', uid: 0x94a44ddbn, machine: FP_EQUIP_MACHINE, state: 'FP_Nav_Default_Draw' },
+  { role: 'throw', uid: 0x7624ebn, machine: FP_THROW_MACHINE, state: 'High' },
+  { role: 'reload', uid: 0x5b946b93n, machine: FP_RELOAD_MACHINE, state: 'Reload' },
+  { role: 'tactical', uid: 0x5b94678bn, machine: FP_RELOAD_MACHINE, state: 'Reload_Tactical' },
+];
+
+/**
+ * Placeholders the weapon sets replace → role. `hip` replaces Default_PlacementShoulder (machine
+ * 0x30ACF40876: the weapon at the shoulder, 9.6 cm right of the view axis); `ads` replaces FP_Stand_Base
+ * (machine 0x38359F0347: the sight line on the camera axis), so the game's base pose is the aimed one and
+ * the placement layer moves it to the hip.
+ */
+export const FP_WEAPON_ROLES: ReadonlyMap<bigint, FpWeaponRole> = new Map<bigint, FpWeaponRole>([
+  [0x6a128f4cn, 'hip'],
+  [0x6c327547n, 'ads'],
+  [0x5b946b93n, 'reload'],
+  [0x5b94678bn, 'tactical'],
+  [0x5b9464cen, 'fireHip'],
+  [0xbbe535ecn, 'fireAds'],
+  [0x94a44ddbn, 'draw'],
+]);
+
+/** `from → to` clip pairs of an animation set payload. */
+export function parseAnimSet(p: Uint8Array): [bigint, bigint][] {
+  const d = new DataView(p.buffer, p.byteOffset, p.byteLength);
+  const out: [bigint, bigint][] = [];
+  for (let o = 0; o + 28 <= p.length; o++) {
+    if (p[o] !== 0x02 || p[o + 1] !== 0x00 || d.getUint32(o + 2, true) !== 0x7123c0cf) continue;
+    if (p[o + 9] !== 0x0a || p[o + 19] !== 0x0a) continue;
+    out.push([d.getBigUint64(o + 10, true), d.getBigUint64(o + 20, true)]);
+    o += 27;
+  }
+  return out;
+}
+
+export interface AnimSetIndex {
+  sets: Map<bigint, [bigint, bigint][]>;
+  /** `to` clip → sets that substitute it. */
+  byTo: Map<bigint, bigint[]>;
+}
+
+const setCache = new WeakMap<Forge, AnimSetIndex>();
+
+/** Every animation set of the install (datapc64.forge; ~0.3 s, cached per Forge). */
+export function animSetIndex(forge: Forge): AnimSetIndex {
+  let idx = setCache.get(forge);
+  if (idx) return idx;
+  const sets = new Map<bigint, [bigint, bigint][]>();
+  const byTo = new Map<bigint, bigint[]>();
+  forEachSubOfForge(forge, 'datapc64.forge', (s) => {
+    if (s.kind !== KIND_ANIM_SET || sets.has(s.uid)) return;
+    const pairs = parseAnimSet(s.payload);
+    sets.set(s.uid, pairs);
+    for (const [, to] of pairs) {
+      const l = byTo.get(to);
+      if (l) l.push(s.uid);
+      else byTo.set(to, [s.uid]);
+    }
+  });
+  idx = { sets, byTo };
+  setCache.set(forge, idx);
+  return idx;
+}
+
+/** Clip references of a record payload (u64 uids whose kind is an animation clip). */
+export function clipRefsOf(p: Uint8Array, isClip: (uid: bigint) => boolean): bigint[] {
+  const d = new DataView(p.buffer, p.byteOffset, p.byteLength);
+  const out: bigint[] = [];
+  const seen = new Set<bigint>();
+  for (let o = 0; o + 8 <= p.length; o++) {
+    const v = d.getBigUint64(o, true);
+    if (v < 0x100000n || v > 0xffffffffffn || seen.has(v) || !isClip(v)) continue;
+    seen.add(v);
+    out.push(v);
+  }
+  return out;
+}
+
+/** The set whose `to` side best covers a clip list (most shared clips; ties: the smaller set). */
+export function pickAnimSet(
+  clips: readonly bigint[],
+  idx: Pick<AnimSetIndex, 'sets' | 'byTo'>,
+): { uid: bigint; pairs: [bigint, bigint][]; shared: number } | undefined {
+  const score = new Map<bigint, number>();
+  for (const c of clips) for (const s of idx.byTo.get(c) ?? []) score.set(s, (score.get(s) ?? 0) + 1);
+  let best: { uid: bigint; pairs: [bigint, bigint][]; shared: number } | undefined;
+  for (const [uid, n] of score) {
+    const pairs = idx.sets.get(uid) ?? [];
+    if (
+      !best ||
+      n > best.shared ||
+      (n === best.shared && pairs.length < best.pairs.length) ||
+      (n === best.shared && pairs.length === best.pairs.length && uid < best.uid)
+    )
+      best = { uid, pairs, shared: n };
+  }
+  return best && best.shared >= 2 ? best : undefined;
+}
+
+/** Role → weapon clip of a set (the first pair per role). */
+export function weaponRoles(pairs: readonly [bigint, bigint][]): Partial<Record<FpWeaponRole, bigint>> {
+  const out: Partial<Record<FpWeaponRole, bigint>> = {};
+  for (const [from, to] of pairs) {
+    const r = FP_WEAPON_ROLES.get(from);
+    if (r && out[r] === undefined) out[r] = to;
+  }
+  return out;
+}
+
+/** Weapon item → its animation set and role clips (undefined: no appearance / no set). */
+export function weaponAnimSet(
+  forge: Forge,
+  itemUid: bigint,
+): { set: bigint; roles: Partial<Record<FpWeaponRole, bigint>> } | undefined {
+  const item = readSub(forge, itemUid);
+  if (!item || item.payload.length < 16) return undefined;
+  const app = new DataView(
+    item.payload.buffer,
+    item.payload.byteOffset,
+    item.payload.byteLength,
+  ).getBigUint64(8, true);
+  const ar = kindOf(forge, app) === KIND_APPEARANCE ? readSub(forge, app) : undefined;
+  if (!ar) return undefined;
+  const clips = clipRefsOf(ar.payload, (u) => kindOf(forge, u) === KIND_ANIM_CLIP);
+  const set = pickAnimSet(clips, animSetIndex(forge));
+  return set ? { set: set.uid, roles: weaponRoles(set.pairs) } : undefined;
+}
+
+/**
+ * PawnSpeed_Speed threshold of the FP nav machine's Sprint_Start conditions (4.5 m/s in the current
+ * build; every sprint variant repeats it). Undefined when the variable or conditions are missing.
+ */
+export function fpSprintSpeed(p: Uint8Array): number | undefined {
+  const v = machineVariables(p).get('PawnSpeed_Speed');
+  if (v === undefined) return undefined;
+  const names = stateNames(p);
+  const d = new DataView(p.buffer, p.byteOffset, p.byteLength);
+  const vals: number[] = [];
+  for (let o = 0; o + 28 <= p.length; o++) {
+    if (p[o] !== 0x6a || p[o + 1] !== 0x4e || p[o + 2] !== 0x2d || p[o + 3] !== 0xb8) continue;
+    if (p[o + 4] !== 0x03 || p[o + 5] !== 0x60 || p[o + 6] !== 0 || p[o + 7] !== 0x10) continue;
+    if (d.getUint32(o + 16, true) !== v >>> 0) continue;
+    const next = names.find((n) => n.at > o);
+    if (next && /Sprint/.test(next.name)) vals.push(d.getFloat32(o + 8, true));
+  }
+  const ok = vals.filter((x) => Number.isFinite(x) && x > 0.5 && x < 15);
+  if (!ok.length) return undefined;
+  // the most common value (the variants share one gate)
+  const count = new Map<number, number>();
+  for (const x of ok) count.set(x, (count.get(x) ?? 0) + 1);
+  const best = [...count].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0][0];
+  return Math.round(best * 1000) / 1000;
+}
+
+/**
+ * Clip → owning state of a graph record: the first state name after the reference (a state's clips come
+ * before its name). `namedClipRefs` only names a reference its name directly follows; the FP melee
+ * machine lists several clips per state, so its Knife_Start clip has no direct name.
+ */
+export function clipOwners(
+  p: Uint8Array,
+  isClip: (uid: bigint) => boolean,
+): { clip: bigint; state: string }[] {
+  const names = stateNames(p);
+  const out: { clip: bigint; state: string }[] = [];
+  let k = 0;
+  for (const r of namedClipRefs(p, isClip)) {
+    while (k < names.length && names[k].at <= r.at) k++;
+    if (k < names.length) out.push({ clip: r.clip, state: names[k].name });
+  }
+  return out;
+}
+
+/** First-person melee clips: one per (move, outcome), first occurrence, best-ranked state. */
+export function fpMeleeClips(
+  p: Uint8Array,
+  isClip: (uid: bigint) => boolean,
+): { kind: AnimMeleeKind; outcome: AnimMeleeOutcome; clip: bigint; state: string }[] {
+  const best = new Map<
+    string,
+    { kind: AnimMeleeKind; outcome: AnimMeleeOutcome; clip: bigint; state: string; rank: number }
+  >();
+  for (const o of clipOwners(p, isClip)) {
+    const st = meleeStateOf(o.state);
+    if (!st) continue;
+    const key = `${st.kind}.${st.outcome}`;
+    const prev = best.get(key);
+    if (!prev || st.rank < prev.rank)
+      best.set(key, { kind: st.kind, outcome: st.outcome, clip: o.clip, state: o.state, rank: st.rank });
+  }
+  return [...best.values()].map(({ rank: _r, ...x }) => x);
+}
+
+export interface FpSkeletonData {
+  uid: bigint;
+  hash: number[];
+  parent: number[];
+  t: number[];
+  q: number[];
+}
+
+/** Skeleton record → bones parents first with bind-local transforms (undefined without the camera bone). */
+export function fpSkeletonFrom(uid: bigint, payload: Uint8Array): FpSkeletonData | undefined {
+  const k = parseSkeleton(payload);
+  if (!k?.nodes.length) return undefined;
+  const at = new Map<bigint, number>();
+  k.nodes.forEach((n, i) => {
+    at.set(n.uid, i);
+  });
+  const order: number[] = [];
+  const done = new Set<number>();
+  const visiting = new Set<number>();
+  const visit = (i: number) => {
+    if (done.has(i) || visiting.has(i)) return;
+    visiting.add(i);
+    const pu = k.nodes[i].parentUid;
+    const pi = pu !== undefined ? at.get(pu) : undefined;
+    if (pi !== undefined) visit(pi);
+    done.add(i);
+    order.push(i);
+  };
+  for (let i = 0; i < k.nodes.length; i++) visit(i);
+  const pos = new Map<number, number>();
+  order.forEach((i, j) => {
+    pos.set(i, j);
+  });
+  const nodes: SkeletonNode[] = order.map((i) => k.nodes[i]);
+  const hash = nodes.map((n) => n.hash >>> 0);
+  if (!hash.includes(FP_BONES.camera) || !hash.includes(FP_BONES.weapon)) return undefined;
+  const parent = order.map((i) => {
+    const pu = k.nodes[i].parentUid;
+    const pi = pu !== undefined ? at.get(pu) : undefined;
+    return pi !== undefined ? (pos.get(pi) ?? -1) : -1;
+  });
+  const r = (x: number) => Math.round(x * 1e6) / 1e6;
+  return {
+    uid,
+    hash,
+    parent,
+    t: nodes.flatMap((n) => n.localPos.map(r)),
+    q: nodes.flatMap((n) => n.localRot.map(r)),
+  };
+}

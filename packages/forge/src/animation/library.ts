@@ -19,6 +19,7 @@ import type {
   AnimActionClip,
   AnimClipInfo,
   AnimDeathClip,
+  AnimFpLibrary,
   AnimLibrary,
   AnimLocoClip,
   AnimMeleeClip,
@@ -46,7 +47,25 @@ import {
   REVIVE_NAMES,
   stateGroups,
 } from './actions';
-import { type AnimClip, CLIP_TICK_RATE, type ClipTrack, clipPhases, KIND_ANIM_CLIP, parseClip } from './clip';
+import {
+  type AnimClip,
+  CLIP_TICK_RATE,
+  type ClipTrack,
+  clipEvents,
+  clipPhases,
+  KIND_ANIM_CLIP,
+  parseClip,
+} from './clip';
+import {
+  FP_BONES,
+  FP_GENERIC,
+  FP_MELEE_MACHINE,
+  FP_NAV_MACHINE,
+  FP_SKELETON,
+  fpMeleeClips,
+  fpSkeletonFrom,
+  fpSprintSpeed,
+} from './fp';
 import { hasStateNames, KIND_STATE_MACHINE, type NamedClipRef, namedClipRefs } from './graph';
 import { ACTION_TABLE, LOCO_MACHINE, LOCO_TABLE, measureLocoClip } from './locomotion';
 import { clipPose, type PoseRig, poseRigFromNodes } from './sheet';
@@ -56,8 +75,9 @@ import { clipPose, type PoseRig, poseRigFromNodes } from './sheet';
  * 2 (unit 49): locomotion cycles, death clips and the reference skeleton.
  * 3 (unit 51): the death machine's clips and thresholds (`deaths`, `deathParams`), DBNO entry / idle /
  * crawl and revive actions.
+ * 4 (unit 54): first person (`fp`): the FP skeleton, the generic FP clips and the FP melee clips.
  */
-export const ANIM_LIBRARY_VERSION = 3;
+export const ANIM_LIBRARY_VERSION = 4;
 
 /**
  * Hit zones the replay can't tell apart (it records only `headshot`): their clips are not packed, so the
@@ -312,7 +332,7 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
       const bytes = packClip(c);
       ci = clips.length;
       index.set(uid, ci);
-      clips.push({
+      const info: AnimClipInfo = {
         uid: uid.toString(),
         name,
         duration: c.duration,
@@ -320,7 +340,11 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
         length: bytes.length,
         tracks: c.tracks.length,
         phases: clipPhases(c).map((x) => x.tick / CLIP_TICK_RATE),
-      });
+      };
+      // unit 54: FP clips carry their event keys (reload ammo refill)
+      const ev = name.startsWith('fp_') ? clipEvents(c) : [];
+      if (ev.length) info.events = ev.map((e) => ({ t: e.tick / CLIP_TICK_RATE, id: e.id }));
+      clips.push(info);
       parts.push(bytes);
       offset += bytes.length; // packed clips are 4-byte multiples
     }
@@ -417,6 +441,9 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
     dbnoActions++;
   }
   opts.progress?.('deaths', 1, 1);
+
+  // unit 54: first person (skeleton, generic FP clips, FP melee)
+  const fp = buildFpSection(src, add, isClip);
   const bin = new Uint8Array(offset);
   let o = 0;
   for (const p of parts) {
@@ -451,6 +478,10 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
     },
   };
   if (params) library.deathParams = params;
+  if (fp) {
+    library.fp = fp;
+    library.stats = { ...library.stats, fpClips: Object.keys(fp.clips).length, fpMelee: fp.melee.length };
+  }
   if (refHips !== undefined) library.reference = { hips: round3(refHips) };
   if (src.gameBuild) library.gameBuild = src.gameBuild;
   if (opts.fingerprint) library.fingerprint = opts.fingerprint;
@@ -458,6 +489,41 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
 }
 
 const round3 = (x: number) => Math.round(x * 1000) / 1000;
+
+/** Unit 54: the FP part of the library (undefined when the FP skeleton is missing). */
+function buildFpSection(
+  src: AnimBuildSource,
+  add: (uid: bigint, name: string) => number | undefined,
+  isClip: (uid: bigint) => boolean,
+): AnimFpLibrary | undefined {
+  const sr = src.read(FP_SKELETON);
+  const sk = sr ? fpSkeletonFrom(FP_SKELETON, sr.payload) : undefined;
+  if (!sk) return undefined;
+  const clips: AnimFpLibrary['clips'] = {};
+  for (const g of FP_GENERIC) {
+    if (!isClip(g.uid)) continue;
+    const ci = add(g.uid, `fp_${g.role}`);
+    if (ci !== undefined) clips[g.role] = ci;
+  }
+  const melee: AnimMeleeClip[] = [];
+  const mm = src.read(FP_MELEE_MACHINE);
+  if (mm?.kind === KIND_STATE_MACHINE) {
+    for (const p of fpMeleeClips(mm.payload, isClip)) {
+      const ci = add(p.clip, `fp_${p.state}`);
+      if (ci !== undefined) melee.push({ kind: p.kind, posture: 'stand', outcome: p.outcome, clip: ci });
+    }
+  }
+  const out: AnimFpLibrary = {
+    skeleton: { uid: sk.uid.toString(), hash: sk.hash, parent: sk.parent, t: sk.t, q: sk.q },
+    bones: { ...FP_BONES },
+    clips,
+    melee,
+  };
+  const nav = src.read(FP_NAV_MACHINE);
+  const sprint = nav?.kind === KIND_STATE_MACHINE ? fpSprintSpeed(nav.payload) : undefined;
+  if (sprint !== undefined) out.sprintSpeed = sprint;
+  return out;
+}
 
 function rmQuiet(p: string) {
   try {
