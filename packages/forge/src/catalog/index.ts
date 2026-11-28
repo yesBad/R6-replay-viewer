@@ -23,7 +23,7 @@ import {
   resolveGuiImage,
 } from './gui';
 import { ICON_KEYS, type KnownIconsFile, type KnownImageRef } from './known';
-import knownIconsJson from './known-icons.json';
+import knownIconsJson from './known-icons.json' with { type: 'json' };
 import {
   fitSize,
   type ImageClass,
