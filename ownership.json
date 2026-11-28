@@ -317,6 +317,18 @@
         "docs/research/animation.md"
       ]
     },
+    "52": {
+      "slug": "fx-complete",
+      "paths": [
+        "packages/forge/src/fx/**",
+        "apps/desktop/src/renderer/src/features/fx/**",
+        "apps/desktop/src/main/assets/fx*.ts",
+        "packages/shared/src/contracts/fx.ts",
+        "apps/desktop/e2e/52-*.ts",
+        "apps/desktop/e2e/{42,44,50}-*.ts",
+        "docs/research/fx.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
