@@ -242,6 +242,18 @@
         "docs/research/fx.md"
       ]
     },
+    "45": {
+      "slug": "animations",
+      "paths": [
+        "packages/forge/src/animation/**",
+        "packages/forge/src/character/**",
+        "apps/desktop/src/renderer/src/features/characters/**",
+        "apps/desktop/src/main/assets/anim*.ts",
+        "packages/shared/src/contracts/animation.ts",
+        "docs/research/characters.md",
+        "docs/research/animation.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
