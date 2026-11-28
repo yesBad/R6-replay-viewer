@@ -161,26 +161,27 @@ Nine follow-up branches, each built in its own worktree from `abf8723` and merge
 
 ## Phase 4: the game's look, destruction, melee and the loading screen
 
-Goal: the replay should look like the game's own Match Replay, walls, hatches and barricades should break and take holes, melee should show, and opening a replay should show a loading screen instead of an empty scene. Fourteen units (32–45) were built in their own worktrees from tag `phase4` (units 43–45 from `phase4-melee`, `phase4-fxtex` and `phase4-anim`), checked with `check-owned`, and merged with `--no-ff`. Brief: `docs/units/BRIEF-PHASE4.md`.
+Goal: the replay should look like the game's own Match Replay, walls, hatches and barricades should break and take holes, melee should show, and opening a replay should show a loading screen instead of an empty scene. Fifteen units (32–46) were built in their own worktrees from tag `phase4` (units 43–46 from `phase4-melee`, `phase4-fxtex`, `phase4-anim` and `phase4-frame`), checked with `check-owned`, and merged with `--no-ff`. Brief: `docs/units/BRIEF-PHASE4.md`.
 
 ### Merge log
 
-| #   | Unit               | Result                                                                                                                                                              |
-| --- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 39  | characters-look    | merged; layered character materials and skins; procedural melee swing that strikes at the event time                                                                |
-| 33  | destruction-rec    | merged; destruction events (holes with radius, breaks, barricades, impact points and normals) and melee kills decoded from the replay                               |
-| 36  | gadget-models      | merged; the game's device models (barricades, drones, cameras, …) built per asset uid; barricades drawn after the coordinator added their rotation (round cache v4) |
-| 41  | decals             | merged; the game's bullet and blood decals; round cache v5 (decal tangents)                                                                                         |
-| 34  | destruction-map    | merged; breakables table in the MapScene (surfaces, pre-fractured pieces, groups); MapScene v5                                                                      |
-| 40  | destruction-sound  | merged; destruction and melee sounds in the sound map                                                                                                               |
-| 37  | map-materials      | merged; layered materials with vertex-painted blend, tints, spec packing, emissive masks; per-instance tints as material variants                                   |
-| 42  | fx                 | merged; smoke, gas, fire, flash, impact and muzzle effects driven by devices and destruction                                                                        |
-| 32  | loading            | merged; loading screen with per-stage progress (replay data, map scene, map textures, operators, renderer, sound) and an overall bar                                |
-| 35  | destruction-render | merged; destruction on the GPU: holes cut through procedural surfaces (atlas, ragged splintered rim, wall thickness), pieces that break, fly and land, seek-exact   |
-| 43  | melee-complete     | merged; one melee event per swing with its source (`destruction` / `kill`); round cache v6. Misses and non-lethal player hits are not in the replay                 |
-| 38  | lighting           | merged; the map's GI bake (irradiance probes, volumes), its lamps, sun, sky and fog; metered exposure                                                               |
-| 45  | animations         | merged; the game's animation clips decoded; third-person melee plays the knife clips (impact at 0.233 s of 1 s)                                                     |
-| 44  | fx-textures        | merged; the game's particle sprite sheets and colour tables replace unit 42's procedural sprites                                                                    |
+| #   | Unit               | Result                                                                                                                                                                       |
+| --- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 39  | characters-look    | merged; layered character materials and skins; procedural melee swing that strikes at the event time                                                                         |
+| 33  | destruction-rec    | merged; destruction events (holes with radius, breaks, barricades, impact points and normals) and melee kills decoded from the replay                                        |
+| 36  | gadget-models      | merged; the game's device models (barricades, drones, cameras, …) built per asset uid; barricades drawn after the coordinator added their rotation (round cache v4)          |
+| 41  | decals             | merged; the game's bullet and blood decals; round cache v5 (decal tangents)                                                                                                  |
+| 34  | destruction-map    | merged; breakables table in the MapScene (surfaces, pre-fractured pieces, groups); MapScene v5                                                                               |
+| 40  | destruction-sound  | merged; destruction and melee sounds in the sound map                                                                                                                        |
+| 37  | map-materials      | merged; layered materials with vertex-painted blend, tints, spec packing, emissive masks; per-instance tints as material variants                                            |
+| 42  | fx                 | merged; smoke, gas, fire, flash, impact and muzzle effects driven by devices and destruction                                                                                 |
+| 32  | loading            | merged; loading screen with per-stage progress (replay data, map scene, map textures, operators, renderer, sound) and an overall bar                                         |
+| 35  | destruction-render | merged; destruction on the GPU: holes cut through procedural surfaces (atlas, ragged splintered rim, wall thickness), pieces that break, fly and land, seek-exact            |
+| 43  | melee-complete     | merged; one melee event per swing with its source (`destruction` / `kill`); round cache v6. Misses and non-lethal player hits are not in the replay                          |
+| 38  | lighting           | merged; the map's GI bake (irradiance probes, volumes), its lamps, sun, sky and fog; metered exposure                                                                        |
+| 45  | animations         | merged; the game's animation clips decoded; third-person melee plays the knife clips (impact at 0.233 s of 1 s)                                                              |
+| 44  | fx-textures        | merged; the game's particle sprite sheets and colour tables replace unit 42's procedural sprites                                                                             |
+| 46  | frame-cost         | merged; the stress scene holds 60 fps on high again: instancing variants, a minimap frustum cull, the minimap's floor cut as its near plane, clipped programs compiled ahead |
 
 ### Coordinator fixes
 
@@ -219,13 +220,17 @@ Goal: the replay should look like the game's own Match Replay, walls, hatches an
 
 ### Real-data check (merged main)
 
-`e2e/real-shots.spec.ts` on Outback R02 (`R6_REAL=1`, a copy of the asset cache), all 14 units merged:
+`e2e/real-shots.spec.ts` on Outback R02 (`R6_REAL=1`, a copy of the asset cache), all 15 units merged:
 
-- **Loading screen:** from the first frame, the map art, round, teams and a stage list with live progress (replay data 0.4 s, map scene from the cache 2.0 s, map textures counted 413 / 1,609, 9 operators, renderer, sound) and an overall bar. The scene fades in only when the map, the round and the renderer are ready. With a warm asset cache the map is ready after 45 s: 16.6 s fetching buffers, 3.9 s of textures, 8.3 s compiling programs in parallel, and a 4.3 s first frame.
+- **Loading screen:** from the first frame, the map art, round, teams and a stage list with live progress (replay data 0.4 s, map scene from the cache 2.0 s, map textures counted 413 / 1,609, 9 operators, renderer, sound) and an overall bar. The scene fades in only when the map, the round and the renderer are ready. With a warm asset cache the map is ready after 41 s: 8.8 s fetching buffers, 5.0 s of textures, 3.0 s merging, 8.6 s compiling programs in parallel, and a 6.1 s first frame. Before the compile fix it was 96–109 s.
 - **Destruction:** 533 events, of which 5 are unresolved (wall reinforcements, which the destructible data does not cover). 39 resolve by position. By 1:49, 31 surfaces have holes, 11 are partly broken and 11 broken. The black cabinet breach shows its ragged hole and the shotgun rotation opens through the wall. Barricades take 20 and 22 bullet holes before they break into planks that fall to the floor. The nitro cell blows the hatch: pieces fly and land, with the game's dust sprites.
 - **Melee:** both swings in this round (0:16, player 0) hit reinforcements, so no hole opens. Unit 45's real-data e2e shows the third-person model playing the game's knife stab into a barricade at the impact time. Unit 40's sound map has `melee.hit` per material (12).
 - **Lighting and materials:** layered, tinted and vertex-painted walls; the party room is lit by its own coloured lamps over the GI bake.
 - **Shaders:** no shader errors after the fragment texture unit fix (see above).
+
+### Frame cost (unit 46)
+
+After the lighting merge the stress scene (`24-engine`, ~20k instances, ~11M triangles, high preset) fell to 26.5 fps. The cost was three's per-draw CPU path, not shading: materials shared by instanced and plain meshes re-derived their program at every switch (about 1,000 times a frame), and the minimap drew the scene again 15 times a second with a clipping plane, which flipped every material to its clipped program and back. On merged main: aerial 64.8 fps (12.65 ms synced), street 68.5 (12.06 ms), inside 90.9 (9.43 ms); `24-engine` and `27-tactical` pass. On real Outback, first and third person gain 23–38 % (16–23 fps, was 12–19) and overhead 5–9 %. Settled screenshots match the base within 0.3 levels on average, apart from speckles along the minimap's floor cut. Report: `docs/units/46-frame-cost.md`.
 
 ### Open items
 
@@ -236,4 +241,6 @@ Goal: the replay should look like the game's own Match Replay, walls, hatches an
 - Reinforcements and reinforcement breaches are not in the destructible data (unit 33). Pieces cast no shadows and do not collide (unit 35).
 - Eyes (the class-16 shader) and character detail normals are not decoded; team outlines still show on enemies (unit 39).
 - The 16-sampler budget costs heavily layered breakable walls one optional texture (detail or detail normal, else a height map) in their hole variant only.
-- Map load with a warm cache spends 16.6 s fetching the scene buffers; that step predates phase 4 and was not looked at. Programs for the overhead view at the low preset (post chain off: canvas with a clipping plane) are not pre-compiled.
+- Real maps run at 16–27 fps at 1600×900 on high (Outback R02). What is left per frame is three's per-draw uniform upload (about 1,200–3,500 draws, each re-uploading the light-pool arrays) and the minimap at 33–39 ms per render (unit 46).
+- The minimap's floor cut by the near plane leaves isolated speckles along cut walls (unit 46).
+- Map load with a warm cache spends 9–17 s fetching the scene buffers; that step predates phase 4 and was not looked at. Programs for the overhead view at the low preset (post chain off: canvas with a clipping plane) are not pre-compiled.
