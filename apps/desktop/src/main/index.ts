@@ -1,17 +1,18 @@
 /**
  * Electron main entry (coordinator-owned). Boot order:
- *   userData isolation → switches → privileged schemes → ready → context → domains → protocols → window.
+ *   userData isolation → switches → privileged schemes → single-instance lock (a second launch hands
+ *   its argv over and exits) → ready → context → domains → protocols → window.
  * Domain modules: app (here), settings/install/library (unit 18), assets (19), sound (14).
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { IPC_CHANNEL_PATTERN, type IpcDomain, type IpcHandlers } from '@r6/shared';
+import { IPC_CHANNEL_PATTERN, type IpcDomain, type IpcHandlers, type RoundRef } from '@r6/shared';
 import { app, BrowserWindow, ipcMain } from 'electron';
 import { registerApp } from './app';
 import { registerAssets } from './assets';
 import type { MainContext, MainServices } from './context';
 import { registerInstall } from './install';
-import { readLaunchOptions, selftestPath } from './launch';
+import { readLaunchOptions, replayFromArgv, replayFromPath, selftestPath } from './launch';
 import { registerLibrary } from './library';
 import { registerProtocolHandlers, registerSchemesAsPrivileged } from './protocol';
 import { registerSettings } from './settings';
@@ -37,9 +38,66 @@ if (process.env.R6_SWGL === '1') {
 }
 registerSchemesAsPrivileged();
 
-if (!launch.e2e && !app.requestSingleInstanceLock()) app.quit();
+/** What a second launch hands the running instance (`requestSingleInstanceLock` additionalData). */
+interface OpenRequest {
+  argv: string[];
+  cwd: string;
+}
+
+function isOpenRequest(x: unknown): x is OpenRequest {
+  const r = x as Partial<OpenRequest> | null | undefined;
+  return (
+    !!r && Array.isArray(r.argv) && r.argv.every((a) => typeof a === 'string') && typeof r.cwd === 'string'
+  );
+}
 
 let mainWindow: BrowserWindow | null = null;
+/** Set once the domains are registered (whenReady); opens before that only update `launch`. */
+let ctx: MainContext | null = null;
+
+function showWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  if (!mainWindow.isVisible()) mainWindow.show();
+  mainWindow.focus();
+}
+
+/**
+ * Open a replay the OS handed us after start-up (second instance, macOS open-file). Two delivery paths
+ * so no open is lost however early it arrives:
+ *   pull — it becomes the launch round, so a renderer that has not yet fetched app:getLaunchOptions
+ *          (window still loading, or main not ready: registerLibrary then prefetches it) opens it;
+ *   push — `app:openReplay`, for a renderer that already has its launch options. The renderer
+ *          subscribes in the same effect pass that requests them, so any event sent after main answered
+ *          that request is received (and then wins over the launch round it got).
+ * Like a launch round from argv, it stays the launch round, so a renderer reload reopens it.
+ */
+function openReplay(file: string, via: string): void {
+  const ref: RoundRef = { file };
+  launch.round = ref;
+  const c = ctx;
+  if (!c) return;
+  c.log('app', `open replay (${via}): ${file}`);
+  // start parsing now (same as the launch round in registerLibrary); the player's getRound joins it
+  if (!c.mock && !file.startsWith('mock://'))
+    void c
+      .use('library')
+      .getRound(ref)
+      .catch((e) => c.log('library', `open replay failed: ${String(e)}`));
+  showWindow();
+  c.emit('app:openReplay', ref);
+}
+
+function replayFromRequest(req: OpenRequest): string | undefined {
+  return replayFromArgv(req.argv, { cwd: req.cwd, defaultApp: !!process.defaultApp });
+}
+
+// Single instance (off under e2e so tests can run apps side by side): a second launch — e.g. double-
+// clicking a .rec while the app runs — hands its argv + cwd over as additionalData and exits at once.
+const request: OpenRequest = { argv: process.argv, cwd: process.cwd() };
+const primary = launch.e2e || app.requestSingleInstanceLock(request);
+if (!primary) app.exit(0);
+else boot();
 
 function createContext(): MainContext {
   const userData = app.getPath('userData');
@@ -142,33 +200,48 @@ async function runSelftest(win: BrowserWindow, out: string): Promise<void> {
   app.exit(ok ? 0 : 1);
 }
 
-app.whenReady().then(() => {
-  const ctx = createContext();
-  registerSettings(ctx);
-  registerInstall(ctx);
-  registerApp(ctx);
-  registerLibrary(ctx);
-  registerAssets(ctx);
-  registerSound(ctx);
-  registerProtocolHandlers(ctx);
-  mainWindow = createWindow(ctx);
-  if (selftest) void runSelftest(mainWindow, selftest);
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) mainWindow = createWindow(ctx);
+function boot(): void {
+  // macOS: Finder opens arrive as `open-file`, possibly before ready (then the file is the launch round).
+  app.on('will-finish-launching', () => {
+    app.on('open-file', (e, file) => {
+      const replay = replayFromPath(file, { cwd: process.cwd() });
+      if (!replay) return;
+      e.preventDefault();
+      openReplay(replay, 'open-file');
+    });
   });
-  app.on('before-quit', () => {
-    void ctx.workers.parse.terminate();
-    void ctx.workers.extract.terminate();
+
+  app.whenReady().then(() => {
+    const c = createContext();
+    registerSettings(c);
+    registerInstall(c);
+    registerApp(c);
+    registerLibrary(c);
+    registerAssets(c);
+    registerSound(c);
+    registerProtocolHandlers(c);
+    mainWindow = createWindow(c);
+    ctx = c;
+    if (selftest) void runSelftest(mainWindow, selftest);
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) mainWindow = createWindow(c);
+    });
+    app.on('before-quit', () => {
+      void c.workers.parse.terminate();
+      void c.workers.extract.terminate();
+    });
   });
-});
 
-app.on('second-instance', () => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
-  }
-});
+  // Electron warns that `argv` order is not guaranteed (and Chromium may add switches): prefer the
+  // second instance's own argv + cwd from additionalData.
+  app.on('second-instance', (_e, argv, workingDirectory, additionalData) => {
+    const req = isOpenRequest(additionalData) ? additionalData : { argv, cwd: workingDirectory };
+    const replay = replayFromRequest(req);
+    if (replay) openReplay(replay, 'second-instance');
+    else showWindow();
+  });
 
-app.on('window-all-closed', () => {
-  app.quit();
-});
+  app.on('window-all-closed', () => {
+    app.quit();
+  });
+}

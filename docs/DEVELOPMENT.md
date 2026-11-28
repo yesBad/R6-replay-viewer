@@ -79,6 +79,8 @@ bun run --cwd packages/forge cli texture <uid> out.png
 | `R6_SWGL=1`           | Software GL (SwiftShader) for machines or CI runners without a usable GPU.                                                                            |
 | `--r6-selftest=<png>` | Command-line flag: opens the mock player, waits until the engine, map and HUD are ready, saves a screenshot to `<png>` and exits 0 (or 1 on timeout). |
 
+**Opening a replay from the OS.** A positional `.rec` path or match folder in argv acts like `R6_OPEN_REPLAY` (which wins when both are set): `R6ReplayViewer.exe C:\…\R01.rec`, or `electron . C:\…\R01.rec` in dev. Switches and, in dev, the app path are skipped, and relative paths resolve against the working directory. This is what double-clicking a `.rec` runs once the NSIS installer has registered the association; the portable build has none. If the app is already running, the new process passes its argv and cwd to the running one through the single-instance lock and exits. Main then focuses the window, starts the parse, and sends `app:openReplay`. The same file also becomes `app:getLaunchOptions().round`, so a renderer that is still loading opens it too. On macOS, `open-file` does the same thing. Under `R6_E2E=1` there is no lock: `31-open-replay.spec.ts` emits `second-instance` itself.
+
 Dev runs use `userData` = `%APPDATA%\@r6\desktop`. Packaged builds use `%APPDATA%\R6 Replay Viewer` (set through `extraMetadata.productName`).
 
 ### Tests and CLIs (`packages/shared/src/node/testEnv.ts`)
