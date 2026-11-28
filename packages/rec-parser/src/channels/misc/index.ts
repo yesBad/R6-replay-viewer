@@ -43,7 +43,20 @@ export function parseDecals(data: Uint8Array, t: number, out: MiscObject[]): voi
       t,
       pos,
       entityId: u64s(dv, o),
-      data: { type: hex32(type), k, size: r3(f(76)), nx: r3(f(44)), ny: r3(f(48)), nz: r3(f(52)) },
+      data: {
+        type: hex32(type),
+        k,
+        size: r3(f(76)),
+        nx: r3(f(44)),
+        ny: r3(f(48)),
+        nz: r3(f(52)),
+        // tangent (decal U axis, scaled by the stretch) and UV scale: elongated blood along the shot (unit 41)
+        bx: r3(f(56)),
+        by: r3(f(60)),
+        bz: r3(f(64)),
+        cu: r3(f(68)),
+        cv: r3(f(72)),
+      },
     });
   }
 }

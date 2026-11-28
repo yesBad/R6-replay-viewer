@@ -6,8 +6,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { DECAL_LIBRARY_VERSION } from '@r6/forge';
 import type { DecalLibrary, MapTexture, MapTextureMip } from '@r6/shared';
-import { DECAL_LIBRARY_VERSION } from '../../../../../packages/forge/src/decal/library';
 
 export const MOCK_DECAL_DEFS = {
   concrete: 0x024d7f5f4an.toString(),

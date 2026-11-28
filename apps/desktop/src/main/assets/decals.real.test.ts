@@ -7,11 +7,10 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { openForge } from '@r6/forge';
+import { forgeDecalSource, openForge, writeDecalLibraryDir } from '@r6/forge';
 import { parseRound } from '@r6/rec-parser';
 import { corpus, corpusRounds, scratchDir, testEnv } from '@r6/shared/node';
 import { describe, expect, it } from 'vitest';
-import { forgeDecalSource, writeDecalLibraryDir } from '../../../../../packages/forge/src/decal/library';
 import { planDecalMaterial } from '../../renderer/src/features/decals/material';
 import { buildDecalModel } from '../../renderer/src/features/decals/model';
 

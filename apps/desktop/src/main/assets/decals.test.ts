@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DECAL_LIBRARY_VERSION } from '@r6/forge';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DECAL_LIBRARY_VERSION } from '../../../../../packages/forge/src/decal/library';
 import { type DecalLibraryDeps, DecalLibraryService, decalLibraryState, readLibraryHeader } from './decals';
 import { MOCK_DECAL_DEFS, writeMockDecalLibrary } from './decalsMock';
 

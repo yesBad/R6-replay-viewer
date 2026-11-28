@@ -10,8 +10,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { DECAL_LIBRARY_FILE, DECAL_LIBRARY_VERSION } from '@r6/forge';
 import type { DecalLibrary } from '@r6/shared';
-import { DECAL_LIBRARY_FILE, DECAL_LIBRARY_VERSION } from '../../../../../packages/forge/src/decal/library';
 import { fingerprintOf, listForgeStats } from './cache';
 import { writeMockDecalLibrary } from './decalsMock';
 import type { JobEnv } from './executors';

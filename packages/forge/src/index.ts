@@ -15,6 +15,7 @@ export * from './core/preview';
 export * from './core/reader';
 export * from './core/texture';
 export * from './core/walker';
+export * from './decal';
 export { runUiJob } from './extract';
 export { extractFonts } from './fonts';
 export {

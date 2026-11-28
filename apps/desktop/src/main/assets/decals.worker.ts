@@ -5,8 +5,7 @@
  * The forge index is opened read-only (`refresh: false`; the service only builds when it is fresh) and the
  * Forge is closed after each build, so the worker holds no file handles between builds.
  */
-import { openForge } from '@r6/forge';
-import { forgeDecalSource, writeDecalLibraryDir } from '../../../../../packages/forge/src/decal/library';
+import { forgeDecalSource, openForge, writeDecalLibraryDir } from '@r6/forge';
 import { serveWorker } from '../workers/serve';
 import type { DecalBuildEnv } from './decals';
 
