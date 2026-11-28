@@ -10,12 +10,13 @@
  *   ui/mapart/<worldId>.png              map art / thumbnails
  *   mapscene/<worldId>/manifest.json     MapSceneManifest (+ geometry.bin, instances.bin, textures/*.bin)
  *   characters/<heroName>/manifest.json  CharacterAsset (+ *.glb)
- *   sound/…                              sound index / soundmap (served by r6snd://)
+ *   gadgets/<assetUid>/manifest.json     GadgetAsset (+ model.glb) — additive, unit 36 (gadget.ts)
+ *   sound/…                            sound index / soundmap (served by r6snd://)
  *   index/forge-index.bin                persistent forge index
  */
 import type { U64 } from './common';
 
-export type AssetKind = 'ui' | 'mapscene' | 'characters' | 'sound' | 'index';
+export type AssetKind = 'ui' | 'mapscene' | 'characters' | 'sound' | 'index' | 'gadgets';
 
 export type IconKey =
   | 'headshot'
@@ -67,7 +68,8 @@ export interface AssetManifest {
   mapArt: Record<U64, ImageEntry>;
 }
 
-export type JobKind = 'index' | 'ui' | 'mapScene' | 'characters' | 'sound';
+/** `gadgets` (additive, unit 36): key = comma-separated spawn resource uids (decimal). */
+export type JobKind = 'index' | 'ui' | 'mapScene' | 'characters' | 'sound' | 'gadgets';
 
 export type JobPhase = 'queued' | 'running' | 'done' | 'error' | 'cancelled';
 

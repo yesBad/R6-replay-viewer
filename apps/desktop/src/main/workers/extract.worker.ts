@@ -4,7 +4,7 @@
  *   runJob(req: JobRequest, opts: ExtractWorkerOptions) → job result; posts ExtractionProgress-like progress
  */
 
-import { type Forge, openForge, runJob } from '@r6/forge';
+import { buildGadgets, type Forge, type JobContext, openForge, runJob } from '@r6/forge';
 import type { JobRequest } from '@r6/shared';
 import { serveWorker } from './serve';
 
@@ -40,7 +40,7 @@ serveWorker({
     const o = opts as ExtractWorkerOptions;
     const r = req as JobRequest;
     const f = await getForge(o, progress);
-    return runJob(r, {
+    const ctx: JobContext = {
       forge: f,
       cacheDir: o.cacheDir,
       jobId: o.jobId,
@@ -50,6 +50,12 @@ serveWorker({
       textureTier: o.textureTier,
       progress: (p) => progress(p),
       log: (msg) => progress({ phase: 'log', done: 0, total: 0, message: msg }),
-    });
+    };
+    // unit 36: gadget models (key = comma-separated spawn resource uids); core/jobs.ts is frozen
+    if (r.kind === 'gadgets') {
+      const assets = await buildGadgets(ctx, (r.key ?? '').split(',').filter(Boolean));
+      return { gadgets: assets.length, models: assets.filter((a) => a.model).length };
+    }
+    return runJob(r, ctx);
   },
 });

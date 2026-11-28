@@ -6,6 +6,7 @@
 import type { JobKind } from '@r6/shared';
 import { CHARACTER_BUILD_VERSION } from './character';
 import { OPERATOR_CACHE_VERSION } from './extract';
+import { GADGET_BUILD_VERSION } from './gadget/build';
 import { MAPSCENE_BUILD_VERSION } from './mapscene/cache';
 import { FORGE_SOURCE_VERSION } from './mapscene/source';
 import { MEDIA_INDEX_REVISION } from './sound/media';
@@ -25,6 +26,8 @@ export function assetCodeVersion(kind: JobKind): string | undefined {
       return `ms${MAPSCENE_BUILD_VERSION}.${FORGE_SOURCE_VERSION}`;
     case 'characters':
       return `ch${CHARACTER_BUILD_VERSION}`;
+    case 'gadgets':
+      return `gd${GADGET_BUILD_VERSION}`;
     case 'sound':
       return `media${MEDIA_INDEX_REVISION}`;
     default:

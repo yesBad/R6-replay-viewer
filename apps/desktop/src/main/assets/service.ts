@@ -4,7 +4,8 @@
  *  - Oodle: discovery (sizes/versions + static PE check), validation by loading, effective DLL for jobs
  *  - forge index: `<cache>/index/forge-index.bin`, freshness from its header vs the install's forges,
  *    (re)built by an `index` job in the extract worker; dev runs may seed it from R6_FORGE_INDEX
- *  - jobs: ui, mapScene per worldId, characters per heroName list, sound (media index + soundmap) —
+ *  - jobs: ui, mapScene per worldId, characters per heroName list, gadgets per spawn resource uid list
+ *    (unit 36), sound (media index + soundmap) —
  *    queued (priority, dedupe, index dependency), progress → `assets:progress`, cancel, errors, retry
  *  - on-demand: ensureMapScene / ensureCharacters / getSoundMap / getManifest wait for (or trigger) the
  *    build and return null when the asset can't be produced
@@ -22,6 +23,8 @@ import {
   createMockSoundMap,
   type DeepPartial,
   type ExtractionProgress,
+  type GadgetRef,
+  gadgetUrl,
   type IpcEventMap,
   type JobKind,
   type JobRequest,
@@ -68,7 +71,7 @@ import {
   type JobRunnerOptions,
   type RunnableJob,
 } from './jobRunner';
-import { writeMockCharacter, writeMockMapScene } from './mock';
+import { writeMockCharacter, writeMockGadget, writeMockMapScene } from './mock';
 import type { OodleBackend, OodleProbe } from './oodle';
 
 export const PRIORITY = { demand: 20, user: 10, warmup: 0 } as const;
@@ -76,11 +79,34 @@ export const PRIORITY = { demand: 20, user: 10, warmup: 0 } as const;
  * On-demand order between kinds (the queue never preempts a running job): the map a viewer is waiting
  * for first, then the round's characters, the sound map, and UI art (fonts/icons) last.
  */
-const DEMAND_BOOST: Record<JobKind, number> = { mapScene: 4, characters: 3, sound: 2, ui: 1, index: 0 };
+const DEMAND_BOOST: Record<JobKind, number> = {
+  mapScene: 4,
+  characters: 3,
+  gadgets: 2.5,
+  sound: 2,
+  ui: 1,
+  index: 0,
+};
 const demand = (kind: JobKind) => PRIORITY.demand + DEMAND_BOOST[kind];
 const OODLE_RETRY_MS = 30_000;
 
-const JOB_KINDS: ReadonlySet<JobKind> = new Set(['index', 'ui', 'mapScene', 'characters', 'sound']);
+const JOB_KINDS: ReadonlySet<JobKind> = new Set([
+  'index',
+  'ui',
+  'mapScene',
+  'characters',
+  'gadgets',
+  'sound',
+]);
+/** Kinds whose job key is a comma-separated list of asset keys (one output dir + stamp each). */
+const MULTI_KEY: ReadonlySet<JobKind> = new Set(['characters', 'gadgets']);
+
+/** Spawn resource uids as cache keys: canonical decimal (no leading zeros), never '0' (map objects). */
+function gadgetKeys(list: readonly unknown[]): string[] {
+  const out = new Set<string>();
+  for (const u of list) if (isU64(u) && /[1-9]/.test(u)) out.add(BigInt(u).toString());
+  return [...out];
+}
 
 export interface AssetServiceDeps {
   mock: boolean;
@@ -217,7 +243,7 @@ export class AssetService {
   private async freshness(kind: JobKind): Promise<Freshness> {
     if (this.d.mock) return {};
     const stats = await this.forgeStats();
-    const tiered = kind === 'mapScene' || kind === 'characters';
+    const tiered = kind === 'mapScene' || kind === 'characters' || kind === 'gadgets';
     return {
       fingerprint: stats?.fingerprint,
       textureTier: tiered ? this.d.settings.get().assets.textureTier : undefined,
@@ -399,6 +425,16 @@ export class AssetService {
         throw new Error('characters job needs key = comma-separated heroName ids');
       return { kind: 'characters', key: heroes.sort().join(','), force };
     }
+    if (req.kind === 'gadgets') {
+      const raw = String(req.key ?? '')
+        .split(',')
+        .map((u) => u.trim())
+        .filter(Boolean);
+      const uids = gadgetKeys(raw);
+      if (!uids.length || !raw.every((u) => isU64(u) && /[1-9]/.test(u)))
+        throw new Error('gadgets job needs key = comma-separated spawn resource uids');
+      return { kind: 'gadgets', key: uids.sort().join(','), force };
+    }
     return { kind: req.kind, force };
   }
 
@@ -460,11 +496,11 @@ export class AssetService {
         await this.d.executor.reset();
         live();
       }
-    } else if (req.kind === 'characters') {
+    } else if (MULTI_KEY.has(req.kind)) {
       const heroes = (req.key ?? '').split(',').filter(Boolean);
       const todo = req.force
         ? heroes
-        : heroes.filter((h) => assetState(cacheDir, 'characters', h, want) !== 'fresh');
+        : heroes.filter((h) => assetState(cacheDir, req.kind, h, want) !== 'fresh');
       if (!todo.length) {
         onProgress({ phase: 'cached', done: 1, total: 1 });
         return { cached: true };
@@ -476,12 +512,11 @@ export class AssetService {
     }
 
     // outputs of this job: (key, dir, main file, main file's mtime before the run)
-    const keys: (string | undefined)[] =
-      effective.kind === 'characters'
-        ? (effective.key ?? '').split(',')
-        : effective.kind === 'index'
-          ? []
-          : [effective.key];
+    const keys: (string | undefined)[] = MULTI_KEY.has(effective.kind)
+      ? (effective.key ?? '').split(',')
+      : effective.kind === 'index'
+        ? []
+        : [effective.key];
     const outputs = keys.map((key) => {
       const main = assetMainFile(cacheDir, effective.kind, key);
       return { key, dir: assetDir(cacheDir, effective.kind, key), main, before: mtimeOf(main) };
@@ -512,12 +547,12 @@ export class AssetService {
     try {
       const result = await this.d.executor.run({ ...run, req: effective }, env, onProgress);
       live();
-      if (stampWritten() < outputs.length && effective.kind !== 'characters')
+      if (stampWritten() < outputs.length && !MULTI_KEY.has(effective.kind))
         throw new Error(`${effective.kind} job finished without writing its output`);
       return result;
     } catch (e) {
       // heroes completed before a failure are kept (never after a cancel: the dir may be being cleared)
-      if (effective.kind === 'characters' && !signal.aborted && !(e instanceof JobCancelledError))
+      if (MULTI_KEY.has(effective.kind) && !signal.aborted && !(e instanceof JobCancelledError))
         stampWritten();
       throw e;
     }
@@ -632,6 +667,57 @@ export class AssetService {
       await Promise.allSettled(waits);
     }
     for (const h of heroes) out[h] = exists(assetMainFile(cacheDir, 'characters', h)) ? ref(h) : null;
+    return out;
+  }
+
+  /**
+   * Gadget models (unit 36) for spawn resource uids (`DeviceTrack.assetUid`, misc barricade `assetUid`),
+   * mirroring ensureCharacters: one gadgets job for the missing uids, waiting for active jobs that cover
+   * them. null = no manifest (can't extract, failed); a manifest may itself say `error` (no model).
+   */
+  async ensureGadgets(assetUids: string[]): Promise<Record<string, GadgetRef | null>> {
+    const out: Record<string, GadgetRef | null> = {};
+    const list: unknown[] = Array.isArray(assetUids) ? assetUids : [];
+    const uids = gadgetKeys(list);
+    for (const u of list) if (typeof u === 'string' && (!isU64(u) || !/[1-9]/.test(u))) out[u] = null;
+    const cacheDir = this.cacheDir();
+    const ref = (u: string): GadgetRef => ({ assetUid: u, manifestUrl: gadgetUrl(u) });
+    if (this.d.mock) {
+      for (const u of uids) {
+        writeMockGadget(cacheDir, u);
+        out[u] = ref(u);
+      }
+      this.sizes.dirty = true;
+      return out;
+    }
+    const want = await this.freshness('gadgets');
+    const missing = uids.filter((u) => assetState(cacheDir, 'gadgets', u, want) !== 'fresh');
+    if (missing.length) {
+      const waits: Promise<unknown>[] = [];
+      const covered = new Set<string>();
+      for (const j of this.runner.active()) {
+        if (j.kind !== 'gadgets') continue;
+        const inJob = (j.key ?? '').split(',');
+        if (!missing.some((u) => inJob.includes(u))) continue;
+        for (const u of inJob) covered.add(u);
+        waits.push(this.runner.submit(j.req, { priority: demand('gadgets') }).promise);
+      }
+      const todo = missing.filter((u) => !covered.has(u) && !this.inCooldown('gadgets', u));
+      if (todo.length && this.d.settings.get().assets.autoExtract && (await this.canExtract()).ok) {
+        const h = await this.submit({ kind: 'gadgets', key: todo.sort().join(',') }, demand('gadgets'));
+        waits.push(
+          h.promise.catch((e) => {
+            if (e instanceof JobCancelledError) return;
+            for (const u of todo)
+              if (!exists(assetMainFile(cacheDir, 'gadgets', u)))
+                this.failures.set(this.failureKey('gadgets', u), Date.now());
+            throw e;
+          }),
+        );
+      }
+      await Promise.allSettled(waits);
+    }
+    for (const u of uids) out[u] = exists(assetMainFile(cacheDir, 'gadgets', u)) ? ref(u) : null;
     return out;
   }
 
@@ -751,6 +837,7 @@ export class AssetService {
     const wantSound = await this.freshness('sound');
     const wantMap = await this.freshness('mapScene');
     const wantChars = await this.freshness('characters');
+    const wantGadgets = await this.freshness('gadgets');
     // mock ui jobs write nothing to the cache: like the index, their state is the job's own
     const uiJob = latest('ui');
     const ui =
@@ -786,6 +873,21 @@ export class AssetService {
       characters[h] = this.combine(assetState(cacheDir, 'characters', h, wantChars), heroJob.get(h));
     }
 
+    // gadgets (unit 36): like characters, one job covers several uids
+    const gadgets: Record<string, JobState> = {};
+    const gadgetJob = new Map<string, JobRecord>();
+    for (const j of jobs) {
+      if (j.kind !== 'gadgets') continue;
+      for (const u of (j.key ?? '').split(',')) {
+        const prev = gadgetJob.get(u);
+        if (!prev || j.createdAt >= prev.createdAt) gadgetJob.set(u, j);
+      }
+    }
+    for (const u of new Set([...listKeys(cacheDir, 'gadgets'), ...gadgetJob.keys()])) {
+      if (!isU64(u)) continue;
+      gadgets[u] = this.combine(assetState(cacheDir, 'gadgets', u, wantGadgets), gadgetJob.get(u));
+    }
+
     const sizes = await this.cacheSizes().catch(() => undefined);
     const cacheBytes = sizes ? Object.values(sizes).reduce((a, b) => a + b, 0) : undefined;
     return {
@@ -803,6 +905,7 @@ export class AssetService {
       sound,
       mapScenes,
       characters,
+      gadgets,
       cacheDir,
       cacheBytes,
       cacheByKind: sizes,
