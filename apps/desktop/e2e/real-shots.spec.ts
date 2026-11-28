@@ -175,7 +175,10 @@ test('real-data screenshots', async () => {
         `at ${name} t=${t} eye=${eye.map((v) => v.toFixed(2)).join(',')} destruction=${JSON.stringify(summary)}`,
       );
     }
-    await page.evaluate(() => (window.__r6test?.hooks['engine.setCamera'] as (p: unknown) => unknown)(null));
+    await page.evaluate(() => {
+      const set = window.__r6test?.hooks['engine.setCamera'] as ((p: unknown) => unknown) | undefined;
+      return set?.(null);
+    });
   }
   log(`shots in ${out}`);
   await app.close();
