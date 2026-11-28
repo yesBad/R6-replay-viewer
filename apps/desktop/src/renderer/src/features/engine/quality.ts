@@ -23,7 +23,7 @@ export interface QualityPreset {
   maxTextureSize?: number;
   /** AO approximation strength. */
   ao: number;
-  /** Baked GI: 0 = off, 1 = irradiance only, 2 = with probe visibility (no light leaks). */
+  /** Baked GI: 0 = off, 1 = irradiance only (leaks through walls), 2 = with probe visibility. */
   gi: 0 | 1 | 2;
   /** Probe distance atlas texels (2 only): 8 = resampled (¼ memory), 16 = native. */
   giDistTexels: 8 | 16;
@@ -40,7 +40,9 @@ export const QUALITY: Record<Settings['render']['quality'], QualityPreset> = {
     lodBias: 0.6,
     maxTextureSize: 512,
     ao: 0.6,
-    gi: 1,
+    // visibility stays on: without it the 1 m interior probes next to exterior walls leak sky light that
+    // is ~400× the interior level, which interior exposure turns white
+    gi: 2,
     giDistTexels: 8,
     lights: 4,
     post: { enabled: false, msaa: 0, bloom: false, ssao: 0 },

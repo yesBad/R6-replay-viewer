@@ -156,4 +156,34 @@ export class LightPool {
     u.r6LightCount.value = count;
     this.stats.active = count;
   }
+
+  /**
+   * Lamp illuminance around `cam` (replay frame, lux-like: cd / m²) for the unmetered exposure estimate:
+   * every light whose range and clip box hold the camera, at the distance of the surfaces it lights
+   * (at least 2 m), with the shader's range window. Lamps are not in the GI, so the probes alone miss them.
+   */
+  lampIlluminance(cam: Readonly<Vec3>): number {
+    let e = 0;
+    for (const l of this.lights) {
+      const dx = l.pos.x - cam[0];
+      const dy = l.pos.y - cam[1];
+      const dz = l.pos.z - cam[2];
+      const d2 = dx * dx + dy * dy + dz * dz;
+      const r2 = l.range * l.range;
+      if (d2 >= r2) continue;
+      const pad = 0.5;
+      if (
+        cam[0] < l.min.x - pad ||
+        cam[1] < l.min.y - pad ||
+        cam[2] < l.min.z - pad ||
+        cam[0] > l.max.x + pad ||
+        cam[1] > l.max.y + pad ||
+        cam[2] > l.max.z + pad
+      )
+        continue;
+      const w = 1 - (d2 / r2) ** 2;
+      e += (l.intensity * w * w) / Math.max(4, d2);
+    }
+    return e;
+  }
 }

@@ -115,7 +115,7 @@ vec2 r6ProbeUV( ivec2 tile, vec2 oct, float texels, vec2 atlasSize ) {
 }
 
 // One volume: irradiance towards n (and r, the reflection vector), RTXGI-style.
-void r6SampleVolume( int v, vec3 pos, vec3 n, vec3 r, vec3 V, out vec3 irrN, out vec3 irrR, out float blend ) {
+void r6SampleVolume( int v, vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out vec3 irrN, out vec3 irrR, out float blend ) {
 	vec4 t0 = texelFetch( r6GiVol, ivec2( 0, v ), 0 ); // origin.xyz, gamma
 	vec4 t1 = texelFetch( r6GiVol, ivec2( 1, v ), 0 ); // replay→local row 0, spacing.x
 	vec4 t2 = texelFetch( r6GiVol, ivec2( 2, v ), 0 ); // row 1, spacing.y
@@ -178,18 +178,18 @@ void r6SampleVolume( int v, vec3 pos, vec3 n, vec3 r, vec3 V, out vec3 irrN, out
 		weight *= max( 0.001, tri.x * tri.y * tri.z );
 		float gh = t0.w * 0.5;
 		sumN += weight * pow( textureLod( r6GiIrr, r6ProbeUV( tile, octN, r6GiTexels.x, r6GiAtlas.xy ), 0.0 ).rgb, vec3( gh ) );
-		sumR += weight * pow( textureLod( r6GiIrr, r6ProbeUV( tile, octR, r6GiTexels.x, r6GiAtlas.xy ), 0.0 ).rgb, vec3( gh ) );
+		if ( wantR ) sumR += weight * pow( textureLod( r6GiIrr, r6ProbeUV( tile, octR, r6GiTexels.x, r6GiAtlas.xy ), 0.0 ).rgb, vec3( gh ) );
 		wsum += weight;
 	}
 	if ( wsum <= 0.0 ) { blend = 0.0; return; }
 	irrN = sumN / wsum;
-	irrR = sumR / wsum;
+	irrR = wantR ? sumR / wsum : irrN; // rough surfaces: the reflection lobe is about as wide as the normal's
 	irrN = irrN * irrN * 6.283185307;
 	irrR = irrR * irrR * 6.283185307;
 }
 
 // All volumes (finest first): at most two are sampled per fragment.
-float r6SampleGI( vec3 pos, vec3 n, vec3 r, vec3 V, out vec3 irrN, out vec3 irrR ) {
+float r6SampleGI( vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out vec3 irrN, out vec3 irrR ) {
 	irrN = vec3( 0.0 );
 	irrR = vec3( 0.0 );
 	float remaining = 1.0;
@@ -197,7 +197,7 @@ float r6SampleGI( vec3 pos, vec3 n, vec3 r, vec3 V, out vec3 irrN, out vec3 irrR
 	for ( int v = 0; v < ${MAX_GI_VOLUMES}; v ++ ) {
 		if ( v >= r6GiCount || remaining < 0.01 || sampled >= 2 ) break;
 		vec3 en; vec3 er; float b;
-		r6SampleVolume( v, pos, n, r, V, en, er, b );
+		r6SampleVolume( v, pos, n, r, V, wantR, en, er, b );
 		if ( b <= 0.0 ) continue;
 		sampled ++;
 		irrN += remaining * b * en;
@@ -232,7 +232,12 @@ const BODY = /* glsl */ `
 		vec3 r6V = normalize( r6Rot * geometryViewDir );
 		vec3 r6R = reflect( -r6V, r6N );
 		vec3 r6En; vec3 r6Er;
-		float r6W = r6SampleGI( r6Pos, r6N, r6R, r6V, r6En, r6Er );
+		#if defined( RE_IndirectSpecular )
+			bool r6WantR = material.roughness < 0.6; // half the probe fetches on rough surfaces
+		#else
+			bool r6WantR = false;
+		#endif
+		float r6W = r6SampleGI( r6Pos, r6N, r6R, r6V, r6WantR, r6En, r6Er );
 		#if defined( RE_IndirectDiffuse ) && defined( RE_IndirectSpecular )
 			// GI replaces three's ambient / hemisphere and the sky env map's diffuse inside volumes; it
 			// goes through the IBL path so diffuse and specular share one energy-conserving split

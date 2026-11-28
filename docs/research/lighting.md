@@ -8,12 +8,12 @@ and `engine/post/`.
 
 Summary:
 
-| Data | Status |
-|---|---|
-| Local lights (point, spot) | **decoded**: position, direction, colour, lumens, range, cone, source radius, clip box |
-| Baked GI (DDGI probe volumes, blob `0xDA9D16FF`) | **decoded**: irradiance, visibility (distance), probe offsets / states, grid placement |
-| Sun, sky, fog, exposure, colour grading | **not found** in the map forges; the renderer estimates the sun and sky from the GI |
-| Reflection probes | **not identified**; reflections come from the GI inside volumes and a sky env map outside |
+| Data                                             | Status                                                                                    |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| Local lights (point, spot)                       | **decoded**: position, direction, colour, lumens, range, cone, source radius, clip box    |
+| Baked GI (DDGI probe volumes, blob `0xDA9D16FF`) | **decoded**: irradiance, visibility (distance), probe offsets / states, grid placement    |
+| Sun, sky, fog, exposure, colour grading          | **not found** in the map forges; the renderer estimates the sun and sky from the GI       |
+| Reflection probes                                | **not identified**; reflections come from the GI inside volumes and a sky env map outside |
 
 ## Frames and conventions
 
@@ -28,17 +28,17 @@ Inline components inside an entity payload start with a marker
 
 Entities with the light component **`0x0D6DBCA9`**. Offsets are relative to the component data start:
 
-| Offset | Type | Meaning |
-|---|---|---|
-| +89 | u8 | type: 3 = point, 2 = spot |
-| +93 | u8 | mode 0..2 (unknown: shadow / mobility?) — kept as `raw.mode` |
-| +97, +101, +105 | f32 | colour, linear RGB (max component ≈ 1; warm 2700–3000 K whites dominate) |
-| +109 | f32 | 0 / 1 flag (unknown) — `raw.flag` |
-| +113 | f32 | **luminous power, lumens**: 120 / 240 / 450 / 800 / 1600 / 3000 bulb ratings; 4π·2ⁿ values for lights authored in candela |
-| +123 | f32 | 25..354, a distance (fade / draw distance?) — `raw.fade` |
-| +256 | f32 | source (emitter) radius, m |
-| +260 | f32 | attenuation range, m (median 5 m) |
-| +264, +268 | f32 | spot inner / outer half-angles, rad |
+| Offset          | Type | Meaning                                                                                                                   |
+| --------------- | ---- | ------------------------------------------------------------------------------------------------------------------------- |
+| +89             | u8   | type: 3 = point, 2 = spot                                                                                                 |
+| +93             | u8   | mode 0..2 (unknown: shadow / mobility?) — kept as `raw.mode`                                                              |
+| +97, +101, +105 | f32  | colour, linear RGB (max component ≈ 1; warm 2700–3000 K whites dominate)                                                  |
+| +109            | f32  | 0 / 1 flag (unknown) — `raw.flag`                                                                                         |
+| +113            | f32  | **luminous power, lumens**: 120 / 240 / 450 / 800 / 1600 / 3000 bulb ratings; 4π·2ⁿ values for lights authored in candela |
+| +123            | f32  | 25..354, a distance (fade / draw distance?) — `raw.fade`                                                                  |
+| +256            | f32  | source (emitter) radius, m                                                                                                |
+| +260            | f32  | attenuation range, m (median 5 m)                                                                                         |
+| +264, +268      | f32  | spot inner / outer half-angles, rad                                                                                       |
 
 - A spot points along the entity's local **+Y** (`m[4..6]`).
 - The **last AABB component `0x6B2336E6`** after the light component is an artist **clip box**
@@ -47,15 +47,15 @@ Entities with the light component **`0x0D6DBCA9`**. Offsets are relative to the 
 - Lights above **20,000 lm** (typically 137,325 lm, about 70–90 per map) are GI-bake helpers (window and
   sky fills): their light is already in the probes and they are marked `bakeOnly`.
 
-| Map | Realtime lights | Point / spot | Bake-only | GI volumes | Spacings (m) | Probes (active) | GI data |
-|---|---|---|---|---|---|---|---|
-| Outback | 227 | 208 / 19 | 69 | 10 | 1, 4 | 54,924 (48,289) | 60 MB |
-| Villa | 572 | 38 / 534 | 87 | 9 | 1, 4 | 103,772 (86,080) | 114 MB |
-| Clubhouse | 484 | 68 / 416 | 80 | 13 | 0.35, 1, 4 | 61,614 (51,194) | 68 MB |
-| Border | 474 | 135 / 339 | 83 | 17 | 1, 4 | 65,066 (58,201) | 71 MB |
-| Oregon | 301 | 212 / 89 | 72 | 8 | 1, 4 | 38,462 (31,786) | 42 MB |
-| Chalet | 423 | 24 / 399 | 66 | 21 | 1, 4 | 131,302 (117,801) | 144 MB |
-| Kafe | 540 | 149 / 391 | 63 | 8 | 1, 4 | 52,802 (45,809) | 58 MB |
+| Map       | Realtime lights | Point / spot | Bake-only | GI volumes | Spacings (m) | Probes (active)   | GI data |
+| --------- | --------------- | ------------ | --------- | ---------- | ------------ | ----------------- | ------- |
+| Outback   | 227             | 208 / 19     | 69        | 10         | 1, 4         | 54,924 (48,289)   | 60 MB   |
+| Villa     | 572             | 38 / 534     | 87        | 9          | 1, 4         | 103,772 (86,080)  | 114 MB  |
+| Clubhouse | 484             | 68 / 416     | 80        | 13         | 0.35, 1, 4   | 61,614 (51,194)   | 68 MB   |
+| Border    | 474             | 135 / 339    | 83        | 17         | 1, 4         | 65,066 (58,201)   | 71 MB   |
+| Oregon    | 301             | 212 / 89     | 72        | 8          | 1, 4         | 38,462 (31,786)   | 42 MB   |
+| Chalet    | 423             | 24 / 399     | 66        | 21         | 1, 4         | 131,302 (117,801) | 144 MB  |
+| Kafe      | 540             | 149 / 391    | 63        | 8          | 1, 4         | 52,802 (45,809)   | 58 MB   |
 
 Extraction takes 0.3–0.8 s per map (lights + GI + sky estimate), plus 1–2 s for the CPU probe summaries.
 
@@ -75,12 +75,12 @@ volume.
 followed (+6) by the probe spacing (3 × f32). Bake parameters follow, relative to the tag:
 
 | Offset from tag | Parameter (RTXGI meaning, best guess) | Typical value |
-|---|---|---|
-| +31 | normal bias | 0.025 |
-| +35 | view bias | — |
-| +44 | hysteresis | 0.9 |
-| +56 | distance exponent | 50 |
-| +60 | irradiance gamma | 5 |
+| --------------- | ------------------------------------- | ------------- |
+| +31             | normal bias                           | 0.025         |
+| +35             | view bias                             | —             |
+| +44             | hysteresis                            | 0.9           |
+| +56             | distance exponent                     | 50            |
+| +60             | irradiance gamma                      | 5             |
 
 The entity's AABB (`0x6B2336E6`) is the grid extent in the entity's local frame:
 
@@ -157,7 +157,9 @@ Finding the game's reflection captures is open work.
   `lighting: MapLightingRef` (`packages/shared/src/contracts/lighting.ts`).
 - **GPU**:
   - the irradiance atlases stay BC6H (`EXT_texture_compression_bptc`, uploaded as-is);
-  - the distance atlases are resampled from 16² to 8² per probe on medium and high;
+  - the distance atlases are resampled from 16² to 8² per probe on low, medium and high (native 16² on
+    ultra). Every preset keeps the visibility test: without it the exterior probes leak sky light
+    through walls;
   - all volumes are packed into one atlas set and sampled per fragment with the RTXGI weights;
   - the shader patch goes in after three's `lights_fragment_maps` (`lightingShader.ts`).
 - **Lamps**: the nearest / strongest N per frame (`lightingPool.ts`).
@@ -170,6 +172,8 @@ Finding the game's reflection captures is open work.
   rig adapts partially:
   - EV = EV_ext + 0.82 · (EV_scene − EV_ext), key 0.2;
   - interiors stay darker than the open map, as in the game;
+  - without the post chain (low) the scene level is estimated from the probes plus the lamps around
+    the camera, with the lamp weight 0.33 fitted against the meter (1.0 stop RMS);
   - the result is folded into the light intensities, so unlit markers and outlines are not exposed.
   - Overhead / orthographic views use the exterior level plus an ambient floor (30 % of the open-air
     irradiance) so floors under the clipped storeys stay readable.

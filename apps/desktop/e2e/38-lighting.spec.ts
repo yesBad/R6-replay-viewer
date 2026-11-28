@@ -171,7 +171,27 @@ test('real map lighting screenshots + stats', async () => {
     };
     const tunes = JSON.parse(process.env.R6_38_TUNES ?? '[{}]') as Record<string, unknown>[];
     for (const q of qualities) {
-      if (!BASELINE) await hook(page, 'engine.setQuality', q);
+      if (!BASELINE) {
+        await hook(page, 'engine.setQuality', q);
+        // a preset change can reload the map (and with it the lighting): wait until both are back and stay
+        // loaded for three consecutive seconds, so benches never measure a half-loaded scene
+        const tq = Date.now();
+        let settled = 0;
+        await page.waitForTimeout(3000);
+        for (let i = 0; i < 300 && settled < 3; i++) {
+          const st = (await stats(page).catch(() => ({}))) as { lighting?: { loaded?: boolean } };
+          const ok = await page
+            .evaluate(
+              () =>
+                !!document.querySelector('[data-testid="player-screen"][data-ready="true"]') &&
+                (window.__r6test?.isReady('map') ?? false),
+            )
+            .catch(() => false);
+          settled = ok && st.lighting?.loaded ? settled + 1 : 0;
+          await page.waitForTimeout(1000);
+        }
+        log(`quality ${q}: settled ${settled >= 3} after ${Date.now() - tq} ms`);
+      }
       await page.waitForTimeout(2500);
       for (const tune of tunes) {
         const { name: tuneName, ...params } = tune;

@@ -195,6 +195,11 @@ export interface LightingStats {
   adapt: number;
   /** Adaptation driven by the post chain's exposure meter (else GI-probe estimate). */
   metered: boolean;
+  /**
+   * Scene luminance (GI units) behind the adaptation: `meter` (post chain), and the unmetered estimate
+   * `estimate` = `gi` (probes + sun) + `lamps` (realtime lights around the camera).
+   */
+  exposureL?: { meter?: number; estimate?: number; gi?: number; lamps?: number };
   lampScale: number;
   pool: PoolStats;
   camera?: { inside: boolean; up?: number };
@@ -238,6 +243,7 @@ export class LightingRig {
   private envRT: THREE.WebGLRenderTarget | null = null;
   private envDirty = true;
   private metered = false;
+  private expo: { meter?: number; estimate?: number; gi?: number; lamps?: number } = {};
   private tmpM = new THREE.Matrix4();
   private tmpV = new THREE.Vector3();
 
@@ -498,7 +504,9 @@ export class LightingRig {
     const s = this.sunSky;
     const probe = this.state?.sample(camReplay) ?? null;
     const fresh = meter && performance.now() - meter.at < 500 && meter.tag > 0 ? meter : null;
-    const target = this.adaptTarget(probe, ortho, fresh);
+    const lampE =
+      probe && !ortho && world ? this.pool.lampIlluminance(camReplay) * this.lampScale * this.tune.lamps : 0;
+    const target = this.adaptTarget(probe, ortho, fresh, lampE);
     this.metered = !!fresh && !ortho;
     const lt = Math.log(target);
     if (!this.adaptInit) {
@@ -514,7 +522,14 @@ export class LightingRig {
     this.exposure = 2 ** tn.ev;
     // sources
     this.sun.color.copy(s.sunColor);
-    this.sun.intensity = s.sunE * a * tn.sun;
+    // without a sun shadow map (low preset, shadows off) nothing stops the sun indoors, where it would
+    // land at interior exposure: fade it by how open the sky is above the camera (GI probes)
+    let sunVis = 1;
+    if (!this.sun.castShadow && probe && !ortho) {
+      const skyUpL = Math.max(1e-6, lum([s.skyUp.r, s.skyUp.g, s.skyUp.b]));
+      sunVis = THREE.MathUtils.smoothstep(lum(probe.up) / skyUpL, 0.05, 0.5);
+    }
+    this.sun.intensity = s.sunE * a * tn.sun * sunVis;
     const amb = probe ?? {
       up: [s.skyUp.r, s.skyUp.g, s.skyUp.b],
       down: [s.skyDown.r, s.skyDown.g, s.skyDown.b],
@@ -617,20 +632,32 @@ export class LightingRig {
   }
 
   /** Lights scale (exposure folded in): mid-grey for the metered (or estimated) scene luminance. */
-  private adaptTarget(probe: ProbeSummary | null, ortho: boolean, meter: MeterReading | null): number {
+  private adaptTarget(
+    probe: ProbeSummary | null,
+    ortho: boolean,
+    meter: MeterReading | null,
+    lampE: number,
+  ): number {
     const s = this.sunSky;
     const ext = this.exteriorL;
+    this.expo = {};
     if (s.source === 'default') return 1;
     let L = ext;
-    if (meter && !ortho) {
-      // rendered luminance / light scale = scene luminance in GI units
-      L = meter.luminance / meter.tag;
-    } else if (probe && !ortho) {
+    if (probe && !ortho) {
+      // estimate: GI ambient + sun through the opening above + the lamps around the camera
       const skyUpL = Math.max(1e-6, lum([s.skyUp.r, s.skyUp.g, s.skyUp.b]));
       const open = Math.max(0, Math.min(1, lum(probe.up) / skyUpL));
       const amb = (lum(probe.up) + lum(probe.down) + 2 * lum(probe.side)) / 4;
       const sunH = s.sunE * Math.max(0.05, Math.sin(s.elevation));
-      L = (0.25 / Math.PI) * (amb + sunH * 0.6 * open * open);
+      const gi = (0.25 / Math.PI) * (amb + sunH * 0.6 * open * open);
+      const lamps = (0.25 / Math.PI) * LAMP_EST_K * lampE;
+      L = gi + lamps;
+      this.expo = { estimate: L, gi, lamps };
+    }
+    if (meter && !ortho) {
+      // rendered luminance / light scale = scene luminance in GI units
+      L = meter.luminance / meter.tag;
+      this.expo.meter = L;
     }
     // partial adaptation: interiors stay darker than the open map (as in the game)
     const t = this.tune;
@@ -662,6 +689,9 @@ export class LightingRig {
       },
       adapt: Math.round(this.adapt * 1000) / 1000,
       metered: this.metered,
+      exposureL: Object.fromEntries(
+        Object.entries(this.expo).map(([k, v]) => [k, Number((v as number).toPrecision(4))]),
+      ),
       lampScale: this.lampScale,
       pool: this.pool.stats,
       camera: this.cam,
@@ -684,6 +714,12 @@ export class LightingRig {
     this.pmrem?.dispose();
   }
 }
+
+/**
+ * Weight of the lamp illuminance around the camera in the unmetered (low preset) exposure estimate,
+ * fitted against the post chain's meter on real maps (docs/units/38-lighting.md).
+ */
+const LAMP_EST_K = 0.33;
 
 /**
  * Lamp scale (GI units per lux): the forge gives lumens, the GI is in its own units and lamps are not
