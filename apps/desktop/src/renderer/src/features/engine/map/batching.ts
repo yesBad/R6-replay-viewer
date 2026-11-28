@@ -38,6 +38,12 @@ export interface PlacementInfo {
   materials: number[];
   /** Manifest culling cell id, when given. */
   cell?: number;
+  /** Per-instance breakable element id (-1 = ordinary geometry); see batchingBreakables.ts. */
+  elems?: Int32Array;
+  /** Pre-fractured pieces: merged into their own (hidden until broken) piece chunks, never instanced. */
+  fragment?: boolean;
+  /** Holds a procedural (hole-cut) breakable: always merged (holes are cut in the merged shader path). */
+  procedural?: boolean;
 }
 
 export interface PlanOptions {
@@ -67,6 +73,8 @@ export const DEFAULT_PLAN: PlanOptions = {
 export interface BatchPlan {
   instanced: PlacementInfo[];
   merged: PlacementInfo[];
+  /** Fragment placements (piece chunks). */
+  pieces: PlacementInfo[];
   instancedDraws: number;
   duplicateTris: number;
 }
@@ -79,11 +87,21 @@ function drawsOf(p: PlacementInfo): number {
 
 export function planBatches(placements: PlacementInfo[], opts: PlanOptions = DEFAULT_PLAN): BatchPlan {
   const merged: PlacementInfo[] = [];
+  const pieces: PlacementInfo[] = [];
   let candidates: PlacementInfo[] = [];
   let duplicateTris = 0;
   for (const p of placements) {
     if (!p.mesh.lods[0]?.submeshes.length || p.count <= 0) continue;
     const tris = p.mesh.lod0Tris;
+    if (p.fragment) {
+      pieces.push(p);
+      continue;
+    }
+    if (p.procedural) {
+      merged.push(p);
+      duplicateTris += (p.count - 1) * tris;
+      continue;
+    }
     if (p.count === 1) {
       if (tris >= opts.directTris || p.mesh.lods.length > 1) candidates.push(p);
       else merged.push(p);
@@ -109,7 +127,7 @@ export function planBatches(placements: PlacementInfo[], opts: PlanOptions = DEF
     merged.push(...demoted);
     candidates = candidates.filter((p) => !demoted.has(p));
   }
-  return { instanced: candidates, merged, instancedDraws: draws, duplicateTris };
+  return { instanced: candidates, merged, pieces, instancedDraws: draws, duplicateTris };
 }
 
 // ── instance bounds ──
@@ -164,7 +182,10 @@ export interface Chunking {
   cellSize: number;
   draws: number;
   /** Chunk key → items. `cell` is the manifest cell id (manifest mode) or a grid index (0 = unsplit). */
-  groups: Map<string, { material: number; category: Category; cell: number; items: MergeItem[] }>;
+  groups: Map<
+    string,
+    { material: number; category: Category; cell: number; items: MergeItem[]; procedural?: boolean }
+  >;
 }
 
 /**
@@ -189,7 +210,8 @@ export function chooseChunking(merged: PlacementInfo[], drawBudget: number): Chu
       }
     }
   }
-  const keyOf = (it: MergeItem, cell: number) => `${it.material}|${it.p.category}|${cell}`;
+  const keyOf = (it: MergeItem, cell: number) =>
+    `${it.material}|${it.p.category}${it.p.procedural ? 'P' : ''}|${cell}`;
   let mode: Chunking['mode'] = 'grid';
   let size = CELL_SIZES[CELL_SIZES.length - 1];
   let draws = 0;
@@ -212,7 +234,7 @@ export function chooseChunking(merged: PlacementInfo[], drawBudget: number): Chu
       if (keys.size <= drawBudget) break;
     }
     if (!Number.isFinite(size) && draws < drawBudget) {
-      const baseOf = (it: MergeItem) => `${it.material}|${it.p.category}`;
+      const baseOf = (it: MergeItem) => `${it.material}|${it.p.category}${it.p.procedural ? 'P' : ''}`;
       const tris = new Map<string, number>();
       const cellsOf = new Map<string, Set<number>>();
       for (const { item, x, y } of items) {
@@ -248,6 +270,7 @@ export function chooseChunking(merged: PlacementInfo[], drawBudget: number): Chu
     let g = groups.get(key);
     if (!g) {
       g = { material: item.material, category: item.p.category, cell, items: [] };
+      if (item.p.procedural) g.procedural = true;
       groups.set(key, g);
     }
     g.items.push(item);
@@ -277,6 +300,10 @@ export interface MergedChunkData {
   max: [number, number, number];
   tris: number;
   placements: number[];
+  /** Per-vertex breakable element id + 1 (0 = ordinary geometry), when the chunk holds breakables. */
+  elems?: Uint16Array | Float32Array;
+  /** Element ids in the chunk (ascending, unique). */
+  elemIds?: number[];
 }
 
 /** Vertex cap per merged part (keeps single buffers reasonable). */
@@ -321,6 +348,11 @@ export function mergeItems(
   const min: [number, number, number] = [Infinity, Infinity, Infinity];
   const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
   const placements = new Set<number>();
+  let maxElem = -1;
+  for (const it of items) maxElem = Math.max(maxElem, it.p.elems?.[it.inst] ?? -1);
+  const anyElem = maxElem >= 0;
+  const elems = anyElem ? (maxElem + 1 > 65535 ? new Float32Array(nv) : new Uint16Array(nv)) : undefined;
+  const elemIds = anyElem ? new Set<number>() : undefined;
   let vb = 0;
   let ib = 0;
   const nm = new Float64Array(9);
@@ -388,6 +420,13 @@ export function mergeItems(
         uvs[o * 2 + 1] = d.uv[v * 2 + 1];
       }
     }
+    if (elems && elemIds) {
+      const e = it.p.elems?.[it.inst] ?? -1;
+      if (e >= 0) {
+        elems.fill(e + 1, vb, vb + maxV - minV + 1);
+        elemIds.add(e);
+      }
+    }
     const base = vb - minV;
     const src = d.index;
     const end = it.sub.start + it.sub.count;
@@ -413,5 +452,6 @@ export function mergeItems(
     max,
     tris: ni / 3,
     placements: [...placements],
+    ...(elems && elemIds ? { elems, elemIds: [...elemIds].sort((a, b) => a - b) } : {}),
   };
 }

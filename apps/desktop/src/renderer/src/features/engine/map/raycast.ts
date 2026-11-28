@@ -6,6 +6,10 @@
  *  - BLAS: one `three-mesh-bvh` MeshBVH per unique mesh over its LOD0 triangles (blend-only submeshes
  *    excluded), built lazily on first use or in idle slices (`prebuild`).
  * A hit transforms the ray into mesh space, so 23k instances cost one tree per *unique* mesh.
+ *
+ * Destruction (unit 35): items of breakable objects carry their element id. With an `elementFilter` set,
+ * hidden elements (broken / removed objects) are skipped, and on porous elements (surfaces with holes)
+ * every hit along the ray is tested and the ones inside a hole are passed through.
  */
 import * as THREE from 'three';
 import { CENTER, MeshBVH } from 'three-mesh-bvh';
@@ -18,6 +22,22 @@ export interface RayItem {
   /** Column-major 4×4 at `matrices[offset..offset+16)`. */
   matrices: Float32Array;
   offset: number;
+  /** Breakable element id (see batchingBreakables.ts). */
+  elem?: number;
+}
+
+/** Destruction view of the breakables, consulted per ray. */
+export interface RayElementFilter {
+  /** Element not drawn right now (broken, removed, not yet spawned). */
+  hidden(elem: number): boolean;
+  /** Element has openings (holes): `open` is asked for each hit point on it. */
+  porous(elem: number): boolean;
+  open(elem: number, point: [number, number, number]): boolean;
+}
+
+export interface RayOptions {
+  /** Ignore every breakable element (static-map queries, e.g. the floor under debris). */
+  skipElements?: boolean;
 }
 
 export interface RayHit {
@@ -43,6 +63,8 @@ export class MapRaycaster {
   private pending: Set<number>;
   private inv = new Map<number, THREE.Matrix4>();
   disabled = new Set<number>();
+  /** Destruction state (null = every element solid). */
+  elementFilter: RayElementFilter | null = null;
   /** Triangles currently covered by built BLASes. */
   builtTris = 0;
 
@@ -162,7 +184,7 @@ export class MapRaycaster {
    * Nearest hit along `dir` (need not be normalised) within `far` metres, replay frame.
    * Both faces count (camera collision must see walls from either side).
    */
-  raycast(origin: ArrayLike<number>, dir: ArrayLike<number>, far: number): RayHit | null {
+  raycast(origin: ArrayLike<number>, dir: ArrayLike<number>, far: number, opts?: RayOptions): RayHit | null {
     const n = this.nodeA.length;
     if (!n) return null;
     const len = Math.hypot(dir[0], dir[1], dir[2]);
@@ -204,6 +226,9 @@ export class MapRaycaster {
     if (slab(0) < 0) return null;
     const ray = new THREE.Ray();
     const p = new THREE.Vector3();
+    const filter = this.elementFilter;
+    const skipElements = !!opts?.skipElements;
+    const pt: [number, number, number] = [0, 0, 0];
     while (stack.length) {
       const node = stack.pop() as number;
       if (slab(node) < 0) continue;
@@ -214,16 +239,42 @@ export class MapRaycaster {
           const i = this.order[k];
           const it = this.items[i];
           if (this.disabled.has(it.placement)) continue;
+          const e = it.elem;
+          const isElem = e !== undefined && e >= 0;
+          if (isElem && (skipElements || filter?.hidden(e))) continue;
           const bvh = this.getBlas(it.mesh);
           if (!bvh) continue;
           const inv = this.inverse(i);
           ray.origin.set(ox, oy, oz).applyMatrix4(inv);
           ray.direction.set(dx, dy, dz).transformDirection(inv);
-          const h = bvh.raycastFirst(ray, THREE.DoubleSide);
-          if (!h) continue;
-          // back to world for a frame-independent distance
-          p.copy(h.point).applyMatrix4(_m.fromArray(it.matrices, it.offset));
-          const d = Math.hypot(p.x - ox, p.y - oy, p.z - oz);
+          let d = Number.POSITIVE_INFINITY;
+          if (isElem && filter?.porous(e)) {
+            _m.fromArray(it.matrices, it.offset);
+            // every crossing, nearest first; skip the ones inside a hole
+            const hits = bvh.raycast(ray, THREE.DoubleSide);
+            const ds = hits.map((h) => {
+              const q = h.point.clone().applyMatrix4(_m);
+              return { q, d: Math.hypot(q.x - ox, q.y - oy, q.z - oz) };
+            });
+            ds.sort((a, b) => a.d - b.d);
+            for (const c of ds) {
+              if (c.d >= best) break;
+              pt[0] = c.q.x;
+              pt[1] = c.q.y;
+              pt[2] = c.q.z;
+              if (filter.open(e, pt)) continue;
+              p.copy(c.q);
+              d = c.d;
+              break;
+            }
+            if (!Number.isFinite(d)) continue;
+          } else {
+            const h = bvh.raycastFirst(ray, THREE.DoubleSide);
+            if (!h) continue;
+            // back to world for a frame-independent distance
+            p.copy(h.point).applyMatrix4(_m.fromArray(it.matrices, it.offset));
+            d = Math.hypot(p.x - ox, p.y - oy, p.z - oz);
+          }
           if (d < best) {
             best = d;
             hit = { distance: d, point: [p.x, p.y, p.z], placement: it.placement, mesh: it.mesh };

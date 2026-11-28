@@ -27,3 +27,28 @@ export const MOCK_SITES = {
 };
 /** A defender security camera mounted on the 1F wall. */
 export const MOCK_CAMERA = { pos: [14.5, 9.5, 2.6] as [number, number, number], yaw: (3 * Math.PI) / 4 };
+
+/**
+ * Breakables of the mock map (unit 35), shared by createMockMapScene (`breakables` table) and
+ * createMockRound (`destruction` / `melee` events, misc barricades). Map entity uids are decimal U64.
+ */
+export const MOCK_BREAKABLES = {
+  /** 1F soft wall at x = 0, y ∈ [4, 9.7], z ∈ [0, 3.1] (0.3 m thick): bullet, shotgun, melee, breach holes. */
+  softWall: { uid: '9100001', center: [0, 6.85, 1.55] as [number, number, number] },
+  /** 2F soft floor panel x ∈ [−13, −8], y ∈ [−9, −4] around the hatch (top z = 3.4). */
+  floor: { uid: '9100002', center: [-10.5, -6.5, 3.25] as [number, number, number] },
+  /** 2F hatch x ∈ [−11, −10], y ∈ [−7, −6] (0.1 m thick, top z = 3.4). */
+  hatch: { uid: '9100003', center: [-10.5, -6.5, 3.35] as [number, number, number] },
+  /** Map barricade (in the map scene, with 6 pre-fractured planks) in the 1F west door y ∈ [7, 9]. */
+  barricade: { uid: '9100004', center: [-14.85, 8, 1.1] as [number, number, number] },
+  /** 2F cabinet north of the y = 2 wall with 12 pre-fractured pieces. */
+  cabinet: { uid: '9100005', center: [13.2, 2.65, 4.0] as [number, number, number] },
+} as const;
+
+/** Replay-entity barricades (misc `barricade`): A sits in the map barricade, B only exists in the replay. */
+export const MOCK_BARRICADE_ENTITIES = {
+  /** Matches MOCK_BREAKABLES.barricade by position (west door y ∈ [7, 9]); broken by melee at 64 s. */
+  A: { entityId: '4027338752', pos: [-14.85, 8, 0] as [number, number, number], despawn: 64 },
+  /** Not in the map (placeholder / provider model) in the west door y ∈ [−1, 1]; broken at 50.6 s. */
+  B: { entityId: '4027338753', pos: [-14.85, 0, 0] as [number, number, number], despawn: 50.6 },
+} as const;

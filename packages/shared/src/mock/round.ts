@@ -7,10 +7,14 @@
  *  - shots (bursts at ~80 ms cadence before each kill + suppressive fire) with magazine + reloads
  *  - view quaternions (yaw/pitch/lean roll), zoom (ADS before kills), stance (crouch/prone), speed,
  *    foot IK gait cycle, 2 drones (prep), a security camera, a frag grenade + explosion
+ *  - destruction (unit 35, layout.ts MOCK_BREAKABLES): soft-wall bullet / shotgun / melee / breach holes
+ *    56–66 s, hatch blown 90 s, floor melee holes 92 s, barricade B (replay entity) meleed and broken
+ *    50–50.6 s, map barricade A broken 64 s, cabinet blown into pieces by the frag at 143 s; melee swings
  *  - KNOWN GEOMETRY: player 0 walks along +X while facing +X from t=45 to t=55 (x −35 → −5, y 0, z 0)
  * The `seed` only jitters small details (pitch noise); event timing is fixed.
  */
 import type { TeamIndex, Vec3 } from '../contracts/common';
+import type { DestructionEvent, MeleeEvent } from '../contracts/destruction';
 import type {
   ClockTrack,
   DeviceTrack,
@@ -19,6 +23,7 @@ import type {
   IkTrack,
   KillEvent,
   Loadout,
+  MiscObject,
   PlayerInfo,
   PlayerTrack,
   RoundData,
@@ -28,7 +33,14 @@ import type {
 } from '../contracts/replay';
 import { quatFromYawPitch } from '../math/quat';
 import { mulberry32 } from '../util';
-import { MOCK_CAMERA, MOCK_MAP_KEY, MOCK_SITES, MOCK_WORLD_ID } from './layout';
+import {
+  MOCK_BARRICADE_ENTITIES,
+  MOCK_BREAKABLES,
+  MOCK_CAMERA,
+  MOCK_MAP_KEY,
+  MOCK_SITES,
+  MOCK_WORLD_ID,
+} from './layout';
 
 type Key = [t: number, x: number, y: number, z: number];
 
@@ -411,6 +423,7 @@ export function createMockRound(seedOrOpts: number | MockRoundOptions = 1): Roun
     { kind: 'roundEnd', t: 203, winnerTeam: 1, reason: 'defuse' },
     { kind: 'phase', t: 205, phase: 'end' },
   );
+  events.push(...mockDestruction());
   events.sort((a, b) => a.t - b.t);
 
   // ── player tracks ──
@@ -646,7 +659,7 @@ export function createMockRound(seedOrOpts: number | MockRoundOptions = 1): Roun
     weapons,
     health,
     loadouts,
-    misc: [],
+    misc: mockBarricadeMisc(),
     scoreboard: players.map((p) => ({
       playerIndex: p.index,
       score: 0,
@@ -655,4 +668,122 @@ export function createMockRound(seedOrOpts: number | MockRoundOptions = 1): Roun
     })),
     diagnostics: { warnings: ['mock round'], decoders: {} },
   };
+}
+
+// ── destruction (unit 35) ──
+
+/** Misc `barricade` items (unit 04 shape): map default barricades as replay entities. */
+function mockBarricadeMisc(): MiscObject[] {
+  return Object.values(MOCK_BARRICADE_ENTITIES).map((b, i) => ({
+    kind: 'barricade',
+    t: 0,
+    pos: [...b.pos] as Vec3,
+    entityId: b.entityId,
+    assetUid: String(700000000001 + i),
+    data: { despawn: b.despawn },
+  }));
+}
+
+/** Scripted destruction and melee events against MOCK_BREAKABLES / MOCK_BARRICADE_ENTITIES. */
+function mockDestruction(): (DestructionEvent | MeleeEvent)[] {
+  const B = MOCK_BREAKABLES;
+  const out: (DestructionEvent | MeleeEvent)[] = [];
+  const hole = (
+    t: number,
+    target: string,
+    pos: Vec3,
+    radius: number,
+    cause: DestructionEvent['cause'],
+    player: number,
+    dir: Vec3 = [1, 0, 0],
+  ) => out.push({ kind: 'destruction', t, action: 'hole', target, pos, radius, cause, player, dir });
+  const wall = B.softWall.uid;
+  // bullets through the soft wall (player 1, from the west)
+  const bullets: [number, number][] = [
+    [6.0, 1.45],
+    [6.12, 1.38],
+    [5.9, 1.52],
+    [6.25, 1.5],
+    [6.05, 1.3],
+    [5.82, 1.4],
+  ];
+  bullets.forEach(([y, z], k) => {
+    hole(56 + k * 0.08, wall, [0, y, z], 0.022 + (k % 3) * 0.004, 'bullet', 1);
+  });
+  // a shotgun blast (9 pellets)
+  for (let k = 0; k < 9; k++) {
+    const a = k * 2.4;
+    const d = 0.03 + 0.019 * k;
+    hole(58, wall, [0, 7.6 + d * Math.cos(a), 1.2 + d * Math.sin(a)], 0.045, 'shotgun', 1);
+  }
+  // a rotation hole: three melee hits (player 5)
+  const meleeHits: [number, Vec3][] = [
+    [60, [0, 8.75, 1.0]],
+    [60.7, [0, 8.75, 1.38]],
+    [61.4, [0, 9.05, 1.18]],
+  ];
+  for (const [t, pos] of meleeHits) {
+    out.push({ kind: 'melee', t, player: 5, target: wall, pos, hit: true });
+    hole(t, wall, pos, 0.24, 'melee', 5, [-1, 0, 0]);
+  }
+  out.push({ kind: 'melee', t: 59.2, player: 5, hit: false });
+  // a breach charge (player 2)
+  hole(66, wall, [0, 5.3, 1.1], 0.75, 'breach', 2);
+  // hatch blown open (covers it) and floor melee holes
+  hole(90, B.hatch.uid, [-10.5, -6.5, 3.35], 0.8, 'explosion', 3, [0, 0, -1]);
+  for (const [t, pos] of [
+    [92, [-12.1, -5.0, 3.4]],
+    [92.8, [-12.35, -5.3, 3.4]],
+  ] as [number, Vec3][]) {
+    out.push({ kind: 'melee', t, player: 9, target: B.floor.uid, pos, hit: true });
+    hole(t, B.floor.uid, pos, 0.25, 'melee', 9, [0, 0, -1]);
+  }
+  // barricade B (replay entity only): two melee hits, broken by the third
+  const bb = MOCK_BARRICADE_ENTITIES.B;
+  for (const t of [50, 50.3, 50.6]) {
+    const pos: Vec3 = [bb.pos[0], bb.pos[1], 1.2];
+    out.push({ kind: 'melee', t, player: 0, target: bb.entityId, pos, hit: true });
+    out.push({
+      kind: 'destruction',
+      t,
+      action: t < 50.6 ? 'damage' : 'break',
+      entityId: bb.entityId,
+      pos,
+      dir: [1, 0, 0],
+      cause: 'melee',
+      player: 0,
+    });
+  }
+  // barricade A (in the map scene, aliased by position): broken by melee, planks fall
+  const ba = MOCK_BARRICADE_ENTITIES.A;
+  out.push({
+    kind: 'melee',
+    t: ba.despawn,
+    player: 3,
+    target: ba.entityId,
+    pos: [ba.pos[0], ba.pos[1], 1.1],
+    hit: true,
+  });
+  out.push({
+    kind: 'destruction',
+    t: ba.despawn,
+    action: 'break',
+    entityId: ba.entityId,
+    pos: [ba.pos[0], ba.pos[1], 1.1],
+    dir: [1, 0, 0],
+    cause: 'melee',
+    player: 3,
+  });
+  // the frag grenade (143 s at [12, 2, 3.5]) blows the cabinet apart
+  out.push({
+    kind: 'destruction',
+    t: 143,
+    action: 'break',
+    target: B.cabinet.uid,
+    pos: [12, 2, 3.5],
+    radius: 3,
+    cause: 'explosion',
+    player: 4,
+  });
+  return out;
 }
