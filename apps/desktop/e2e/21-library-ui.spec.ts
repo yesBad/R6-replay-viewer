@@ -1,10 +1,14 @@
 /**
  * Unit 21 (library UI): mock library → filter → select a match → keyboard nav → open round 2 → player HUD.
+ * Real (R6_REAL=1): every replay world id's map art resolves across all of that map's world ids.
  */
 import { expect, test } from '@playwright/test';
+import { mapByKey, mapByWorldId } from '@r6/game-data';
+import type { AssetManifest, MatchSummary } from '@r6/shared';
 import { expectNoConsoleErrors, launchApp, shot, waitForFeature } from './helpers';
 
 const SLUG = '21-library-ui';
+const REAL = process.env.R6_REAL === '1';
 
 test('library: filter, select a match and open round 2 in the player', async () => {
   const app = await launchApp({ mock: true, screen: 'library' });
@@ -76,4 +80,65 @@ test('library: rescan keeps the list and the detail scrolls', async () => {
   } finally {
     await app.close();
   }
+});
+
+test.describe('real data', () => {
+  test.skip(!REAL, 'set R6_REAL=1');
+
+  test("real: library map art resolves across all of a map's world ids", async () => {
+    test.setTimeout(600_000);
+    const app = await launchApp({ mock: false, screen: 'library', timeoutMs: 120_000 });
+    const { page } = app;
+    try {
+      await waitForFeature(page, 'library', 120_000);
+      const list = (await page.evaluate(() => window.r6?.invoke('library:list'))) as MatchSummary[];
+      // builds the UI assets on a fresh cache (read-only on the game install)
+      const manifest = (await page.evaluate(() =>
+        window.r6?.invoke('assets:getManifest'),
+      )) as AssetManifest | null;
+      test.skip(!manifest, 'UI assets unavailable');
+      const art = manifest?.mapArt ?? {};
+
+      // one representative match per replay world id
+      const byWorld = new Map<string, MatchSummary>();
+      for (const m of list) if (!byWorld.has(m.worldId)) byWorld.set(m.worldId, m);
+      const rows = page.getByTestId('match-row');
+      const report: string[] = [];
+      let alternates = 0;
+      for (const [worldId, m] of byWorld) {
+        const ids = [
+          worldId,
+          ...(mapByWorldId(worldId)?.worldIds ?? []),
+          ...(mapByKey(m.mapKey)?.worldIds ?? []),
+        ];
+        const want = ids.find((id) => art[id]);
+        await page.getByTestId('filter-map').selectOption(m.mapKey || m.worldId);
+        await expect(rows.first()).toBeVisible();
+        const row = page.locator(`[data-testid="match-row"][data-match-id="${m.matchId}"]`);
+        if (!(await row.count())) {
+          report.push(`${m.mapName} ${worldId}: row not rendered, skipped`);
+          continue;
+        }
+        const el = row.getByTestId('map-art');
+        await expect(el).toHaveAttribute('data-art', want ? 'image' : 'glyph', { timeout: 30_000 });
+        if (want) await expect(el).toHaveAttribute('data-art-world', want);
+        if (want && want !== worldId && ++alternates === 1) {
+          await row.click();
+          await page.waitForTimeout(500);
+          await shot(page, SLUG, 'real-alternate-art');
+        }
+        const how = want ? (want === worldId ? 'art' : `art via ${want}`) : 'glyph';
+        report.push(`${m.mapName} ${worldId}: ${how}`);
+      }
+      console.log(
+        `[21] real map art (${list.length} matches, ${alternates} via alternate id):\n  ${report.join('\n  ')}`,
+      );
+      await page.getByTestId('filter-map').selectOption('');
+      await page.waitForTimeout(500);
+      await shot(page, SLUG, 'real-library');
+      expectNoConsoleErrors(app);
+    } finally {
+      await app.close();
+    }
+  });
 });
