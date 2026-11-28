@@ -3,6 +3,10 @@
  * optional smoke-cloud / blind parameters. Numbers are tuned by eye against the game's look (short white
  * muzzle stars, orange frag fireball with grey-brown smoke, a dense white smoke grenade cloud that fills a
  * room for ~10 s, yellow-green gas, white stun flash). They are art parameters, not replay data.
+ *
+ * Unit 50: when the game's fx library is loaded, the recipes of the effects whose emitters it decodes
+ * (decoded.ts) replace these per kind (`setDecodedRecipes`); `recipeOf` returns the decoded recipe
+ * then, and these estimates otherwise (no library, or kinds the library does not decode).
  */
 import type { FxKind, Surface } from './catalog';
 
@@ -68,6 +72,24 @@ export interface Layer {
   key?: string;
   /** Only emitted for impacts on these surfaces (e.g. sparks on metal). */
   surfaces?: readonly Surface[];
+  // ── unit 50: decoded game emitters (decoded.ts) ──
+  /** Colour over life, [A, R, G, B] × n samples over u ∈ [0, 1]: replaces color0/1 and the fades. */
+  lut?: Float32Array;
+  /** RGB scale on `lut` (the emitter's colour factor on additive layers). */
+  lutScale?: number;
+  /** Absolute size, [x base, x range, y base, y range] × n samples (m, × recipe scale), over life or `sizeSpan`. */
+  sizeCurve?: Float32Array;
+  /** `sizeCurve` spans particle age 0 … sizeSpan s (held after) instead of the life fraction. */
+  sizeSpan?: number;
+  /** Height / width of constant-size particles (default 1). */
+  aspect?: number;
+  /** Sheet frames: over life (default), at `fps` frames per s, or one random frame per particle. */
+  frame?: 'life' | 'fps' | 'random';
+  fps?: number;
+  /** Emitter offset along the up axis / the surface normal (m). */
+  lift?: number;
+  /** Provenance of a decoded layer: `<effect uid>/E<emitter>`. */
+  src?: string;
 }
 
 export interface CloudSpec {
@@ -120,7 +142,8 @@ export interface Recipe {
   scale: number;
 }
 
-const L = (p: Partial<Layer> & Pick<Layer, 'tiles' | 'count'>): Layer => ({
+/** A layer with defaults for everything not given. */
+export const L = (p: Partial<Layer> & Pick<Layer, 'tiles' | 'count'>): Layer => ({
   add: 0,
   lit: 1,
   emit: 'burst',
@@ -939,7 +962,28 @@ const RECIPES: Partial<Record<FxKind, Recipe>> = {
 
 const EMPTY: Recipe = { scale: 1, layers: [] };
 
-export function recipeOf(kind: FxKind): Recipe {
+/** Unit 50: decoded recipes by role (an fx kind, `impact.<surface>`); empty without the library. */
+let decoded: ReadonlyMap<string, Recipe> = new Map();
+
+export function setDecodedRecipes(m: ReadonlyMap<string, Recipe>): void {
+  decoded = m;
+}
+
+export function decodedRecipes(): ReadonlyMap<string, Recipe> {
+  return decoded;
+}
+
+/** The estimate (unit 42) recipe of a kind, ignoring decoded ones. */
+export function estimateOf(kind: FxKind): Recipe {
+  return RECIPES[kind] ?? EMPTY;
+}
+
+/** Recipe of a kind (impact puffs: of the hit surface): the decoded one when there is one. */
+export function recipeOf(kind: FxKind, surface?: Surface): Recipe {
+  if (decoded.size) {
+    const d = decoded.get(kind === 'impactPuff' ? `impact.${surface ?? 'dust'}` : kind);
+    if (d) return d;
+  }
   return RECIPES[kind] ?? EMPTY;
 }
 

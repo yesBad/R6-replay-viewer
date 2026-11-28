@@ -21,6 +21,15 @@ import {
 // unit 44: particle sprite library
 export { type EffectLut, type EffectTextureRef, effectLuts, effectTextureRefs, KIND_EFFECT } from './effect';
 export {
+  decodeEmitter,
+  effectEmitters,
+  FX_CURVE_SAMPLES,
+  FX_MODULE,
+  type FxGraph,
+  type FxModule,
+  parseEffectGraph,
+} from './emitters';
+export {
   buildFxLibrary,
   FX_LIBRARY_FILE,
   FX_LIBRARY_VERSION,
@@ -31,7 +40,14 @@ export {
   readFxLibrary,
   writeFxLibraryDir,
 } from './library';
-export { FX_GADGET_EFFECTS, FX_IMPACT_EFFECTS, FX_SPRITE_TABLE, type FxSpriteSpec } from './sprites';
+export {
+  FX_BLOOD_EFFECTS,
+  FX_DECODED_EFFECTS,
+  FX_GADGET_EFFECTS,
+  FX_IMPACT_EFFECTS,
+  FX_SPRITE_TABLE,
+  type FxSpriteSpec,
+} from './sprites';
 export { ARCHETYPE_FX, type ArchetypeFx, fxForGadgetName, type GadgetFx, KIND_GADGET_ARCHETYPE };
 
 export interface ResolvedGadgetFx extends ArchetypeFx {

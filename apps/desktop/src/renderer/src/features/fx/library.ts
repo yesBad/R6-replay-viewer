@@ -21,7 +21,7 @@ export const defaultFetchBytes: FetchBytes = async (url, signal) => {
 };
 
 /** Builder version this renderer understands (packages/forge/src/fx/library.ts FX_LIBRARY_VERSION). */
-export const FX_LIBRARY_READER_VERSION = 1;
+export const FX_LIBRARY_READER_VERSION = 2;
 
 /** r6asset URL of an fx library file (= contracts/fx.ts `fxLibraryUrl`). */
 export function fxUrl(file = 'library.json'): string {

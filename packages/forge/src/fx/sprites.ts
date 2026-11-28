@@ -31,6 +31,13 @@ export interface FxSpriteSpec {
   frames?: number;
   /** Rotate a quarter turn (horizontal streak sheets → the long axis along the cell's v). */
   rotate?: boolean;
+  /** Keep at most this many frames (default FX_MAX_FRAMES; unit 50 trims sheets to fit the atlas). */
+  max?: number;
+  /**
+   * Maps this sprite stands in for: decoded emitters that draw one of them get this sprite (unit 50; only
+   * where the emitter's own map holds no usable image).
+   */
+  stands?: bigint[];
   note: string;
 }
 
@@ -62,8 +69,45 @@ export const FX_IMPACT_EFFECTS = {
   dirt: 95547423630n,
 } as const;
 
+/**
+ * Player-hit effects (unit 50). Character entities (kind 3ADFCF6C, 28 in the base and on-demand forges)
+ * reference the blood-pool decal (k = 92) and the flesh surface response 1041175148 (2FDE1A62), whose
+ * response table 541451937 (37D814C2) holds only dark-red effects: slot 0 (the slot every bullet impact
+ * uses) → effect set 1480682965 → FX entity 1473888716 → **1473888717**; slot 1 → 1473888552, slots 2 / 4 →
+ * 68959184, slot 9 → 2811389683, slot 11 → 30685837137 (via 30685837110). They share the same six emitters
+ * (mist, two spray flipbooks, an unseen 1×1 emitter, two droplet emitters) with an [A, R, G, B] table of
+ * (1, 0.69, 0, 0) → (0, 0, 0, 0).
+ */
+export const FX_BLOOD_EFFECTS = {
+  hit: 1473888717n,
+  slot1: 1473888552n,
+  slot2: 68959184n,
+  slot9: 2811389683n,
+  slot11: 30685837137n,
+} as const;
+
+/**
+ * Effects whose emitters the library decodes for the renderer (unit 50), by role. Roles are the
+ * renderer's: an fx kind (`frag`, `smoke`, …), `impact.<surface>` or `blood`.
+ */
+export const FX_DECODED_EFFECTS: Readonly<Record<string, bigint>> = {
+  frag: FX_GADGET_EFFECTS.frag,
+  nitro: FX_GADGET_EFFECTS.nitro,
+  breach: FX_GADGET_EFFECTS.breach,
+  hardBreach: FX_GADGET_EFFECTS.hardBreach,
+  stun: FX_GADGET_EFFECTS.stun,
+  flashPop: FX_GADGET_EFFECTS.flashPop,
+  smoke: FX_GADGET_EFFECTS.smoke,
+  gas: FX_GADGET_EFFECTS.gas,
+  emp: FX_GADGET_EFFECTS.emp,
+  fire: FX_GADGET_EFFECTS.fire,
+  ...Object.fromEntries(Object.entries(FX_IMPACT_EFFECTS).map(([k, v]) => [`impact.${k}`, v])),
+  blood: FX_BLOOD_EFFECTS.hit,
+};
+
 const G = FX_GADGET_EFFECTS;
 const I = FX_IMPACT_EFFECTS;
+const B = FX_BLOOD_EFFECTS;
 
 export const FX_SPRITE_TABLE: readonly FxSpriteSpec[] = [
   // ── replacements for unit 42's procedural tiles ──
@@ -78,6 +122,7 @@ export const FX_SPRITE_TABLE: readonly FxSpriteSpec[] = [
   {
     key: 'cloud',
     map: 45416147883n,
+    max: 12,
     effect: G.smoke,
     mode: 'variants',
     rgb: 'grey',
@@ -254,6 +299,7 @@ export const FX_SPRITE_TABLE: readonly FxSpriteSpec[] = [
   {
     key: 'impact.water.dust',
     map: 3232340703n,
+    max: 8,
     effect: I.water,
     mode: 'flipbook',
     rgb: 'grey',
@@ -278,9 +324,122 @@ export const FX_SPRITE_TABLE: readonly FxSpriteSpec[] = [
   {
     key: 'impact.dirt.debris',
     map: 68959984n,
+    max: 8,
     effect: I.dirt,
     mode: 'variants',
     rgb: 'grey',
     note: 'dirt clods, 4×4',
+  },
+  // ── unit 50: the player-hit (blood) effect's sheets, white shapes tinted by its dark-red table ──
+  {
+    key: 'blood.mist',
+    max: 8,
+    map: 264603169577n,
+    effect: B.hit,
+    mode: 'flipbook',
+    rgb: 'grey',
+    note: 'blood mist puff, 8×4 flipbook (BC3), emitter 0 of the hit effect',
+  },
+  {
+    key: 'blood.spray',
+    max: 8,
+    map: 27470496796n,
+    effect: B.hit,
+    mode: 'flipbook',
+    rgb: 'white',
+    note: 'blood spray fan, 6×4 flipbook (BC3), emitter 1',
+  },
+  {
+    key: 'blood.burst',
+    max: 8,
+    map: 27470481622n,
+    effect: B.hit,
+    mode: 'flipbook',
+    rgb: 'white',
+    note: 'blood burst → threads, 6×4 flipbook (BC3), emitter 2',
+  },
+  {
+    key: 'blood.drops',
+    grid: [2, 2],
+    map: 991658654n,
+    stands: [263565666956n],
+    effect: B.slot9,
+    mode: 'variants',
+    rgb: 'color',
+    note: 'dark-red droplet clusters, 2×2 (BC1); from the slot-9 sibling effect, because the hit effect draws its droplet emitters with a near-empty map (263565666956, one lit pixel)',
+  },
+  // ── unit 50: sheets the decoded gadget emitters draw that unit 42 had no role for ──
+  {
+    key: 'fx.fireSmoke',
+    map: 13158906119n,
+    effect: G.frag,
+    mode: 'flipbook',
+    rgb: 'grey',
+    max: 8,
+    note: 'small fire burst → rising smoke column, 9×9 flipbook (BC3); frag, nitro, breach and EMP emitters',
+  },
+  {
+    key: 'fx.wisp',
+    map: 3192013401n,
+    effect: G.frag,
+    mode: 'flipbook',
+    rgb: 'grey',
+    max: 8,
+    note: 'thin streaky smoke, 4×4 (BC3); the frag slow white → grey smoke emitter',
+  },
+  {
+    key: 'fx.ball',
+    map: 835237263n,
+    effect: G.nitro,
+    mode: 'flipbook',
+    rgb: 'grey',
+    max: 8,
+    note: 'white fireball → dark smoke, 8×8 (BC3); the nitro main emitter',
+  },
+  {
+    key: 'fx.puff',
+    map: 3734775768n,
+    effect: G.nitro,
+    mode: 'flipbook',
+    rgb: 'grey',
+    max: 8,
+    note: 'dense smoke puff → wisps, 10×10 (BC3); the nitro smoke emitter',
+  },
+  {
+    key: 'fx.glitter',
+    map: 1453207145n,
+    effect: G.nitro,
+    mode: 'variants',
+    rgb: 'white',
+    max: 4,
+    note: 'sparse bright specks, 4×4 (BC3); the nitro spark emitter',
+  },
+  {
+    key: 'fx.soot',
+    map: 16953877336n,
+    effect: G.stun,
+    mode: 'flipbook',
+    rgb: 'grey',
+    max: 4,
+    note: 'smoke puffs, 4×4 (BC3); the stun grenade black puff emitter',
+  },
+  {
+    key: 'fx.flare',
+    map: 2225895920n,
+    effect: G.stun,
+    mode: 'variants',
+    rgb: 'color',
+    grid: [2, 2],
+    note: 'white-hot spark flares, 2×2 (shape in alpha); the stun flash and the EMP pop (the frag-family flare emitters carry no lifetime or colour, see decoded.ts)',
+  },
+  {
+    key: 'fx.arc',
+    map: 9472197961n,
+    effect: G.emp,
+    mode: 'flipbook',
+    rgb: 'color',
+    grid: [4, 4],
+    max: 8,
+    note: 'blue electric arcs, 4×4 played at 5 frames/s; the EMP arc emitter',
   },
 ];

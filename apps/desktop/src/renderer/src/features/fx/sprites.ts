@@ -37,6 +37,8 @@ export interface SpriteRef {
   count: number;
   flipbook: boolean;
   rgb: FxSpriteRgb;
+  /** Frames of the source sheet (before sub-sampling to `count`): fps-driven sheets step through these. */
+  frames: number;
 }
 
 /** Resolved cells of one particle. */
@@ -107,7 +109,13 @@ export class SpriteTable {
 }
 
 function refOf(s: FxLibrarySprite): SpriteRef {
-  return { cell: s.cell, count: Math.max(1, s.count), flipbook: s.mode === 'flipbook', rgb: s.rgb };
+  return {
+    cell: s.cell,
+    count: Math.max(1, s.count),
+    flipbook: s.mode === 'flipbook',
+    rgb: s.rgb,
+    frames: Math.max(1, s.sheetFrames ?? s.count),
+  };
 }
 
 /** The table every emitter uses (procedural until the library is loaded). */
