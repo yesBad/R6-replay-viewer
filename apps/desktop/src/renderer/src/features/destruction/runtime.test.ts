@@ -194,4 +194,22 @@ describe('DestructionRuntime (mock scene + mock round)', () => {
     }
     rt.bindRound(round);
   });
+
+  it('an event naming a uid the map does not list falls back to the breakable at its position', () => {
+    const wall = byUid(MOCK_BREAKABLES.softWall.uid);
+    const [x, y, z] = MOCK_BREAKABLES.softWall.center;
+    const r = createMockRound(1);
+    r.events = r.events.filter((e) => e.kind !== 'destruction' && e.kind !== 'melee');
+    r.events.push(
+      // runtime uid (not in the map index) at the wall: matched by position
+      { kind: 'destruction', t: 10, action: 'hole', target: '4418420999', pos: [x, y, z], radius: 0.3 },
+      // a replicated entity is never map geometry: stays unresolved
+      { kind: 'destruction', t: 11, action: 'hole', entityId: '0xfeed', pos: [x, y, z], radius: 0.3 },
+    );
+    rt.bindRound(r);
+    rt.update(20);
+    expect(rt.stats).toMatchObject({ byPosition: 1, unresolved: 1 });
+    expect(rt.subjectSummary(wall, 20).holes).toBe(1);
+    rt.bindRound(round);
+  });
 });

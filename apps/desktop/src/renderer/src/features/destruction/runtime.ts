@@ -316,7 +316,10 @@ export class DestructionRuntime {
       const o = this.map.index.byUid.get(String(d.entityId));
       if (o !== undefined) return o;
     }
-    if (d.pos && d.target === undefined && d.entityId === undefined) {
+    // no id at all, or an id the map does not list (real Outback: 24 runtime wall uids 4418420… that the
+    // forge does not hold; the map has the same wall under its authored uid): the breakable at the hit point.
+    // Not for replicated entities (deployed barricades, gadgets): those are not map geometry.
+    if (d.pos && d.entityId === undefined) {
       let best = -1;
       let bestV = Number.POSITIVE_INFINITY;
       for (const o of this.objects) {
