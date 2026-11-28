@@ -1,0 +1,131 @@
+# Phase 4 worker brief (units 32–41)
+
+This brief applies to every phase-4 unit, alongside the unit's own task. Read it fully, then read
+`docs/units/BRIEF.md` (the phase-1 brief): its toolchain, environment, safety, licence and style rules
+still apply unless this page says otherwise.
+
+## The user's goal (verbatim)
+
+> Graphics need to be identical. Barricades, melees and such need to work. Wall breaks need to work.
+> Holes. such. There should be a loading bar when its still decoding stuff or equilevant as currently
+> when you go to a replay it looks like... well nothingness because nothing has been loaded yet.
+
+"Identical" means identical to the in-game Match Replay of Rainbow Six Siege X. We rebuild everything from
+the user's own install, so aim for the game's look and behaviour as closely as the data allows, and
+measure how close you got. Never fake data (no invented destruction, no hand-painted textures standing
+in for game assets): when the replay or the forge does not say something, leave it out and report it.
+
+## Where things stand (baseline, commit tagged `phase4`)
+
+Screenshots of the current app on a real Outback round are in `%TEMP%\r6-e2e\phase4\baseline\`
+(`load-*.png` while loading, `t60-*.png` / `t120-*.png` per view). Read them. In short:
+
+- **Loading.** While the round parses and the map builds or loads, the viewport shows an empty sky with the
+  HUD, floating characters and aim lines. There is no progress indication at all.
+- **Map look.** Textured, but flat-lit and washed out; no map lights, no GI, no real sky. Several props show
+  what look like mask / detail / packed textures as colour (black-and-white patterns on the truss, the
+  table frames and crates). Walls show blotchy grey: the layered wall materials are not reproduced.
+- **Characters.** Grey: the textures they bind are flat 8×8 placeholders; their real look lives in material
+  layers that are not decoded yet. (A CSP bug that blocked GLB textures is fixed in `phase4`.)
+- **Destruction.** None. Breakables are always intact. The parser already finds map barricades (misc
+  `barricade`, with `data.despawn` when broken), bullet-impact decals whose target u64 is a breakable's
+  map entity uid (misc `impact`), and gadget placements (reinforcements, shields…) as `DeviceTrack`s
+  drawn as grey proxy boxes. Melee is not decoded. See `docs/units/04-devices-health.md` (Misc,
+  Unknowns: `D354FE63`, `3D6AEEF5`, decal `k`/type values) and `docs/units/09-map-world.md` (breakables:
+  intact visual lists, pre-fractured groups, 121–187 "pieceless" groups per map = runtime destruction).
+
+## Shared contracts (coordinator, in `phase4`)
+
+`packages/shared/src/contracts/destruction.ts` is where units 33, 34 and 35 meet:
+
+- `DestructionEvent` (`kind: 'destruction'`, actions `hole` / `break` / `damage` / `repair`, by map entity
+  uid `target` or replay `entityId`) and `MeleeEvent` (`kind: 'melee'`) are new `GameEventMap` kinds.
+  They go into `RoundData.events` like every other event.
+- `MapSceneManifest.breakables?: MapBreakable[]` and `MapPlacementGroup.fragment?`.
+
+The renderer folds events with `t <= now`, so seeking is exact. You may extend these additively (new
+optional fields or union members); report every change. If the real data does not fit the shape, add what
+you need and explain it in your report rather than bending the data.
+
+Engine systems `features/destruction` (unit 35) and `features/decals` (unit 41) are already registered in
+`engine/systems.ts` as empty stubs; fill in their `register()`.
+
+## Units
+
+| NN  | Slug               | One line                                                                                    |
+| --- | ------------------ | ------------------------------------------------------------------------------------------- |
+| 32  | loading            | Loading screen with real progress (parse, map build, map load, characters, sound)           |
+| 33  | destruction-rec    | Decode destruction (walls, floors, hatches, barricades, props, reinforcements) and melee    |
+| 34  | destruction-map    | MapScene breakables table: kinds, intact visuals, pre-fractured pieces, procedural surfaces |
+| 35  | destruction-render | Renderer: per-object breakables, holes cut in walls/floors, pieces, barricades, seek-exact  |
+| 36  | gadget-models      | Real models for barricades, reinforcements, shields, drones, cameras, grenades, defuser …   |
+| 37  | map-materials      | Map materials as in game: texture roles, packed channels, layered/blend materials, tints    |
+| 38  | lighting           | Map lights, sun/sky/fog, GI or probes if decodable, tone mapping and post like the game     |
+| 39  | characters-look    | Character materials (layers), and the melee swing on the procedural rig                     |
+| 40  | destruction-sound  | Sound cues for melee, barricade and wall breaks, explosions on surfaces, impacts            |
+| 41  | decals             | Bullet holes, impacts, blood and scorch decals with the game's decal textures               |
+
+Owned paths are in `ownership.json` (units 32–41). Several units share a file on purpose (for example
+`mapscene/builder.ts` for 34, 38 and 41; `engine/mapSystem.ts` for 32 and 35; `data/**` for 32 and 36):
+keep your edits there **small and self-contained** (a hook call, a new optional field) so the coordinator
+can merge them. Put real code in your own modules.
+
+## Setup, gates and report (differences from BRIEF.md)
+
+Your worktree starts from tag `phase4`. In the worktree root:
+
+```
+bun install --frozen-lockfile
+node scripts/guard.mjs
+```
+
+Gates before every commit:
+
+```
+bun run typecheck && bun run lint && R6_WORKER=1 bun run test
+bun run check-owned <NN> --base phase4
+```
+
+If you need the fixtures, they are at `D:\Git\R6ReplayViewer\.fixtures` (`R6_FIXTURES_DIR`,
+`R6_FORGE_INDEX`). Write outputs to `%TEMP%\r6-e2e\<NN>\`.
+
+### Real-data screenshots
+
+`apps/desktop/e2e/real-shots.spec.ts` (new in `phase4`) opens a real round and saves screenshots while it
+loads and at chosen times / views. Make your **own** copy of the seed cache first (several units run at
+once; never point two runs at the same cache folder):
+
+```
+xcopy /E /I /Q "%TEMP%\r6-e2e\phase4\seed-assets" "%TEMP%\r6-e2e\<NN>\assets"
+set R6_REAL=1
+set R6_SHOTS_ROUND=C:\Program Files (x86)\Steam\steamapps\common\Tom Clancy's Rainbow Six Siege\MatchReplay\Match-2026-11-26_20-04-49-3440\Match-2026-11-26_20-04-49-3440-R02.rec
+set R6_SHOTS_CACHE=%TEMP%\r6-e2e\<NN>\assets
+set R6_SHOTS_OUT=%TEMP%\r6-e2e\<NN>\shots
+set R6_SHOTS_TIMES=60,120
+set R6_SHOTS_VIEWS=fpv,follow3p,overhead,free
+bun run --cwd apps/desktop e2e real-shots.spec.ts
+```
+
+The seed cache holds the forge index, the Outback map scene (441825219764), characters, UI art and the
+sound index. Other maps build on first open (15–40 s). Corpus rounds for other maps are in
+`docs/research/test-corpus.json`. **Read your screenshots** and compare them with the baseline. When your
+work changes a cache format, bump that builder's version constant so stale caches rebuild.
+
+Visual references for "identical": the game ships aerial 3840×2160 renders of every map (map art, see
+`docs/units/08-gui-catalog.md`, extracted under `<cache>\ui\`), operator portraits and full-body renders
+(`<cache>\ui\operators\`), and hub videos (`<game>\videos\ui\*.webm`). Use them to judge colour,
+lighting and material response. You know Siege's look; say where you are guessing.
+
+### Report and commit
+
+Write `docs/units/<NN>-<slug>.md` (what you built, findings with numbers, e2e evidence with screenshot
+paths, contract changes, integration needs, known gaps). Commit everything on your branch (several
+commits are fine). Do not merge into `main`; the coordinator merges. End your final message with:
+`PR: none — local branch <your-branch-name> (worktree <path>), head <sha>`.
+
+## Working together
+
+Units run in parallel and cannot talk to each other. Code against the shared contracts and the existing
+APIs; when you need something another unit owns, use a mock or a local adapter in your own code and list
+the need under **Integration needs**. The coordinator integrates real outputs after merging and may send
+you follow-up work.

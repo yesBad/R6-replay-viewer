@@ -1,0 +1,96 @@
+/**
+ * Real-data screenshots (coordinator tool, R6_REAL=1). Opens one real round and saves screenshots of the
+ * loading phase and of chosen views at chosen times, so visual work can be checked against the game data.
+ *
+ *   R6_REAL=1 R6_SHOTS_ROUND=<.rec> [R6_SHOTS_CACHE=<asset cache dir>] [R6_SHOTS_OUT=<dir>]
+ *   [R6_SHOTS_TIMES=60,120] [R6_SHOTS_VIEWS=fpv,follow3p,overhead,free] [R6_SHOTS_FOLLOW=<player index>]
+ *   [R6_SHOTS_TIER=0..4] [R6_SHOTS_SIZE=1600x900]
+ *   bun run --cwd apps/desktop e2e real-shots.spec.ts
+ *
+ * R6_SHOTS_CACHE points the asset cache (forge index, map scenes, characters, sound) at an existing folder
+ * so a cached map loads in seconds; it is written to like any asset cache (stale entries are rebuilt).
+ * Default: a fresh temp cache (cold build). Output: R6_SHOTS_OUT or %TEMP%\r6-e2e\real-shots\<round>\:
+ * `load-NN.png` every 1.5 s until the map is ready, `t<time>-<view>.png`, and `console.txt`.
+ * `window.__r6shots` is not used; the spec only drives the e2e hooks (`playbackControl`).
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { expect, test } from '@playwright/test';
+import { launchApp } from './helpers';
+
+const REAL = process.env.R6_REAL === '1';
+const ROUND = process.env.R6_SHOTS_ROUND ?? '';
+
+test('real-data screenshots', async () => {
+  test.setTimeout(1_800_000);
+  test.skip(!REAL || !ROUND, 'set R6_REAL=1 and R6_SHOTS_ROUND');
+  const out =
+    process.env.R6_SHOTS_OUT ?? path.join(os.tmpdir(), 'r6-e2e', 'real-shots', path.basename(ROUND, '.rec'));
+  fs.mkdirSync(out, { recursive: true });
+  const log = (m: string) => fs.appendFileSync(path.join(out, 'console.txt'), `${m}\n`);
+  fs.writeFileSync(path.join(out, 'console.txt'), '');
+
+  // settings are written before launch through a pre-created userData folder
+  const ud = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-shots-'));
+  const settings: Record<string, unknown> = {
+    ui: { firstRunCompleted: true, showIntroVideo: false },
+    assets: {
+      textureTier: Number(process.env.R6_SHOTS_TIER ?? 2),
+      autoExtract: true,
+      ...(process.env.R6_SHOTS_CACHE ? { cacheDir: process.env.R6_SHOTS_CACHE } : {}),
+    },
+  };
+  fs.writeFileSync(path.join(ud, 'settings.json'), JSON.stringify({ schemaVersion: 1, settings }));
+
+  const app = await launchApp({
+    mock: false,
+    paused: true,
+    env: { R6_OPEN_REPLAY: ROUND, R6_USER_DATA_DIR: ud },
+    timeoutMs: 180_000,
+  });
+  const { page } = app;
+  page.on('console', (m) => log(`[${m.type()}] ${m.text()}`));
+  const [w, h] = (process.env.R6_SHOTS_SIZE ?? '1600x900').split('x').map(Number);
+  await page.setViewportSize({ width: w, height: h }).catch(() => {});
+
+  const t0 = Date.now();
+  let ready = false;
+  for (let i = 0; i < 400 && !ready; i++) {
+    // 'map' is also ready for the empty pre-round scene: require the round to be loaded first
+    ready = await page
+      .evaluate(
+        () =>
+          !!document.querySelector('[data-testid="player-screen"][data-ready="true"]') &&
+          (window.__r6test?.isReady('playback') ?? false) &&
+          (window.__r6test?.isReady('map') ?? false),
+      )
+      .catch(() => false);
+    await page.screenshot({ path: path.join(out, `load-${String(i).padStart(2, '0')}.png`) });
+    if (!ready) await page.waitForTimeout(1500);
+  }
+  log(`map ready: ${ready} after ${Date.now() - t0} ms`);
+  expect(ready).toBe(true);
+  await page.waitForTimeout(3000);
+
+  const follow = process.env.R6_SHOTS_FOLLOW;
+  const views = (process.env.R6_SHOTS_VIEWS ?? 'fpv,follow3p,overhead').split(',');
+  const times = (process.env.R6_SHOTS_TIMES ?? '60,120').split(',').map(Number);
+  for (const t of times) {
+    for (const v of views) {
+      await page.evaluate(
+        ([tt, vv, ff]) => {
+          const c = window.__r6test?.call('playbackControl') as Record<string, (...a: unknown[]) => void>;
+          c.seek(tt as number);
+          if (ff !== undefined && ff !== '') c.follow(Number(ff));
+          c.setCameraMode(vv as never);
+        },
+        [t, v, follow ?? ''] as const,
+      );
+      await page.waitForTimeout(2500);
+      await page.screenshot({ path: path.join(out, `t${t}-${v}.png`) });
+    }
+  }
+  log(`shots in ${out}`);
+  await app.close();
+});

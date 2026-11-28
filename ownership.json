@@ -27,8 +27,205 @@
     "apps/desktop/src/renderer/src/main.tsx"
   ],
   "units": {
-    "01": { "slug": "match-events", "paths": ["packages/rec-parser/src/channels/properties/**"] },
-    "02": { "slug": "weapons", "paths": ["packages/rec-parser/src/channels/weapons/**"] },
+    "10": {
+      "slug": "mesh",
+      "paths": ["packages/forge/src/mesh/**"]
+    },
+    "11": {
+      "slug": "materials",
+      "paths": ["packages/forge/src/material/**"]
+    },
+    "12": {
+      "slug": "mapscene",
+      "paths": ["packages/forge/src/mapscene/**"]
+    },
+    "13": {
+      "slug": "characters-models",
+      "paths": ["packages/forge/src/character/**"]
+    },
+    "14": {
+      "slug": "sound-media",
+      "paths": ["packages/forge/src/sound/media/**", "apps/desktop/src/main/sound/**"]
+    },
+    "15": {
+      "slug": "audio-codecs",
+      "paths": ["packages/forge/src/sound/codecs/**"]
+    },
+    "16": {
+      "slug": "wwise",
+      "paths": ["packages/forge/src/sound/wwise/**"]
+    },
+    "17": {
+      "slug": "soundmap",
+      "paths": ["packages/forge/src/sound/soundmap/**", "apps/desktop/src/renderer/src/features/soundlab/**"]
+    },
+    "18": {
+      "slug": "library-main",
+      "paths": ["apps/desktop/src/main/{install,library,settings}/**"]
+    },
+    "19": {
+      "slug": "asset-service",
+      "paths": ["apps/desktop/src/main/assets/**"]
+    },
+    "20": {
+      "slug": "design-system",
+      "paths": [
+        "apps/desktop/src/renderer/src/{theme,ui,shell}/**",
+        "apps/desktop/src/renderer/src/features/{settings,firstRun}/**",
+        "apps/desktop/src/renderer/src/index.css"
+      ]
+    },
+    "21": {
+      "slug": "library-ui",
+      "paths": ["apps/desktop/src/renderer/src/features/library/**"]
+    },
+    "22": {
+      "slug": "playback",
+      "paths": [
+        "apps/desktop/src/renderer/src/features/{playback,player}/**",
+        "apps/desktop/src/renderer/src/input/**"
+      ]
+    },
+    "23": {
+      "slug": "hud",
+      "paths": ["apps/desktop/src/renderer/src/features/{hud,scoreboard}/**"]
+    },
+    "24": {
+      "slug": "engine",
+      "paths": ["apps/desktop/src/renderer/src/features/engine/**"]
+    },
+    "25": {
+      "slug": "cameras",
+      "paths": ["apps/desktop/src/renderer/src/features/camera/**"]
+    },
+    "26": {
+      "slug": "characters",
+      "paths": ["apps/desktop/src/renderer/src/features/characters/**"]
+    },
+    "27": {
+      "slug": "tactical",
+      "paths": ["apps/desktop/src/renderer/src/features/tactical/**"]
+    },
+    "28": {
+      "slug": "sound-cues",
+      "paths": ["packages/shared/src/cues/**"]
+    },
+    "29": {
+      "slug": "audio-engine",
+      "paths": ["apps/desktop/src/renderer/src/features/audio/**"]
+    },
+    "30": {
+      "slug": "packaging",
+      "paths": [
+        "apps/desktop/electron-builder.yml",
+        "apps/desktop/build/**",
+        "scripts/release/**",
+        "README.md",
+        "THIRD_PARTY_NOTICES.md",
+        "docs/*.md"
+      ]
+    },
+    "32": {
+      "slug": "loading",
+      "paths": [
+        "apps/desktop/src/renderer/src/features/{player,loading}/**",
+        "apps/desktop/src/renderer/src/data/**",
+        "apps/desktop/src/main/{library,workers}/**",
+        "apps/desktop/src/renderer/src/features/engine/mapSystem.ts",
+        "apps/desktop/src/renderer/src/features/hud/**"
+      ]
+    },
+    "33": {
+      "slug": "destruction-rec",
+      "paths": [
+        "packages/rec-parser/src/channels/{destruction,misc,devices}/**",
+        "packages/rec-parser/src/{index,cli,contracts}.ts",
+        "packages/rec-parser/src/match/**",
+        "packages/rec-parser/src/serialize/**",
+        "packages/game-data/src/**",
+        "docs/research/rec-format.md"
+      ]
+    },
+    "34": {
+      "slug": "destruction-map",
+      "paths": [
+        "packages/forge/src/{world,mapscene}/**",
+        "packages/forge/src/assetVersions.ts",
+        "docs/research/map3d.md"
+      ]
+    },
+    "35": {
+      "slug": "destruction-render",
+      "paths": [
+        "apps/desktop/src/renderer/src/features/destruction/**",
+        "apps/desktop/src/renderer/src/features/engine/{mapLoader,mapLoader.test,mapSystem}.ts",
+        "apps/desktop/src/renderer/src/features/engine/map/{batching,culling,raycast,attributes}*.ts",
+        "packages/shared/src/mock/**"
+      ]
+    },
+    "36": {
+      "slug": "gadget-models",
+      "paths": [
+        "packages/forge/src/{gadget,extract}/**",
+        "packages/forge/src/{index,cli,assetVersions}.ts",
+        "apps/desktop/src/main/{assets,workers}/**",
+        "apps/desktop/src/renderer/src/features/characters/devices*.ts",
+        "apps/desktop/src/renderer/src/data/gadgets*.ts"
+      ]
+    },
+    "37": {
+      "slug": "map-materials",
+      "paths": [
+        "packages/forge/src/material/**",
+        "packages/forge/src/mapscene/{materials,textures}*.ts",
+        "apps/desktop/src/renderer/src/features/engine/map/{materials,shaderChunks,textures,bcDecode}*.ts",
+        "docs/research/map3d.md"
+      ]
+    },
+    "38": {
+      "slug": "lighting",
+      "paths": [
+        "packages/forge/src/lighting/**",
+        "packages/forge/src/mapscene/builder.ts",
+        "apps/desktop/src/renderer/src/features/engine/{lighting,Engine,quality,ghost}*.ts",
+        "apps/desktop/src/renderer/src/features/engine/post/**",
+        "apps/desktop/src/renderer/src/features/settings/**"
+      ]
+    },
+    "39": {
+      "slug": "characters-look",
+      "paths": [
+        "packages/forge/src/character/**",
+        "apps/desktop/src/renderer/src/features/characters/**",
+        "docs/research/characters.md"
+      ]
+    },
+    "40": {
+      "slug": "destruction-sound",
+      "paths": [
+        "packages/shared/src/cues/**",
+        "packages/forge/src/sound/soundmap/**",
+        "apps/desktop/src/renderer/src/features/audio/**",
+        "docs/research/sound.md"
+      ]
+    },
+    "41": {
+      "slug": "decals",
+      "paths": [
+        "apps/desktop/src/renderer/src/features/decals/**",
+        "packages/forge/src/decal/**",
+        "packages/forge/src/mapscene/builder.ts",
+        "apps/desktop/src/main/assets/**"
+      ]
+    },
+    "01": {
+      "slug": "match-events",
+      "paths": ["packages/rec-parser/src/channels/properties/**"]
+    },
+    "02": {
+      "slug": "weapons",
+      "paths": ["packages/rec-parser/src/channels/weapons/**"]
+    },
     "03": {
       "slug": "pawn-view",
       "paths": [
@@ -44,62 +241,22 @@
       "slug": "assembly-stats",
       "paths": ["packages/rec-parser/src/{match,serialize,cli}/**", "packages/shared/src/stats/**"]
     },
-    "06": { "slug": "game-data", "paths": ["packages/game-data/src/**"] },
-    "07": { "slug": "ui-art", "paths": ["packages/forge/src/{operator,fonts,extract}/**"] },
-    "08": { "slug": "gui-catalog", "paths": ["packages/forge/src/catalog/**"] },
+    "06": {
+      "slug": "game-data",
+      "paths": ["packages/game-data/src/**"]
+    },
+    "07": {
+      "slug": "ui-art",
+      "paths": ["packages/forge/src/{operator,fonts,extract}/**"]
+    },
+    "08": {
+      "slug": "gui-catalog",
+      "paths": ["packages/forge/src/catalog/**"]
+    },
     "09": {
       "slug": "map-world",
       "paths": ["packages/forge/src/world/**", "packages/shared/src/math/worldToThree.ts"]
-    },
-    "10": { "slug": "mesh", "paths": ["packages/forge/src/mesh/**"] },
-    "11": { "slug": "materials", "paths": ["packages/forge/src/material/**"] },
-    "12": { "slug": "mapscene", "paths": ["packages/forge/src/mapscene/**"] },
-    "13": { "slug": "characters-models", "paths": ["packages/forge/src/character/**"] },
-    "14": {
-      "slug": "sound-media",
-      "paths": ["packages/forge/src/sound/media/**", "apps/desktop/src/main/sound/**"]
-    },
-    "15": { "slug": "audio-codecs", "paths": ["packages/forge/src/sound/codecs/**"] },
-    "16": { "slug": "wwise", "paths": ["packages/forge/src/sound/wwise/**"] },
-    "17": {
-      "slug": "soundmap",
-      "paths": ["packages/forge/src/sound/soundmap/**", "apps/desktop/src/renderer/src/features/soundlab/**"]
-    },
-    "18": { "slug": "library-main", "paths": ["apps/desktop/src/main/{install,library,settings}/**"] },
-    "19": { "slug": "asset-service", "paths": ["apps/desktop/src/main/assets/**"] },
-    "20": {
-      "slug": "design-system",
-      "paths": [
-        "apps/desktop/src/renderer/src/{theme,ui,shell}/**",
-        "apps/desktop/src/renderer/src/features/{settings,firstRun}/**",
-        "apps/desktop/src/renderer/src/index.css"
-      ]
-    },
-    "21": { "slug": "library-ui", "paths": ["apps/desktop/src/renderer/src/features/library/**"] },
-    "22": {
-      "slug": "playback",
-      "paths": [
-        "apps/desktop/src/renderer/src/features/{playback,player}/**",
-        "apps/desktop/src/renderer/src/input/**"
-      ]
-    },
-    "23": { "slug": "hud", "paths": ["apps/desktop/src/renderer/src/features/{hud,scoreboard}/**"] },
-    "24": { "slug": "engine", "paths": ["apps/desktop/src/renderer/src/features/engine/**"] },
-    "25": { "slug": "cameras", "paths": ["apps/desktop/src/renderer/src/features/camera/**"] },
-    "26": { "slug": "characters", "paths": ["apps/desktop/src/renderer/src/features/characters/**"] },
-    "27": { "slug": "tactical", "paths": ["apps/desktop/src/renderer/src/features/tactical/**"] },
-    "28": { "slug": "sound-cues", "paths": ["packages/shared/src/cues/**"] },
-    "29": { "slug": "audio-engine", "paths": ["apps/desktop/src/renderer/src/features/audio/**"] },
-    "30": {
-      "slug": "packaging",
-      "paths": [
-        "apps/desktop/electron-builder.yml",
-        "apps/desktop/build/**",
-        "scripts/release/**",
-        "README.md",
-        "THIRD_PARTY_NOTICES.md",
-        "docs/*.md"
-      ]
     }
-  }
+  },
+  "phase4Base": "phase4"
 }
