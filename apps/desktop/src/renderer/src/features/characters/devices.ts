@@ -1,11 +1,45 @@
 /**
- * Drone / gadget proxies from `snapshot.devices` (gadget and drone meshes are not extracted yet, unit 13):
- * drone (body + spinning wheels + lens), Black Eye, security camera, generic gadget, projectile, unknown.
- * Accents use the owner's team colour (neutral amber when unowned). The device the followed player is
- * looking through (device camera mode) is hidden so it does not block the view.
+ * Devices (phase 4, unit 36): the game's own gadget models for `snapshot.devices` and the map barricades
+ * of `round.misc`, with procedural proxies only as the fallback (no model built yet, no spawn resource,
+ * mock mode).
+ *
+ *  - Models: every DeviceTrack names its spawn resource (`assetUid`, runtime field of the devices decoder);
+ *    `data/gadgets.ts` builds (`assets:ensureGadgets`) and loads the GLB, which is in the game model frame
+ *    with the entity root as pivot — it goes under the replay pose unchanged. Drone wheels spin from the
+ *    distance rolled (manifest `spin` nodes).
+ *  - Team: the game draws no coloured outline on gadgets, so ownership is a small team-coloured indicator
+ *    light on top of the model (none on reinforcements / barricades); proxies keep their accent parts.
+ *  - Map security cameras (assetUid 0) are map props the map scene already draws: no second copy.
+ *  - Barricades: `misc` kind `barricade` (entity id, pos, `data.despawn`, `data.qx..qw` when the replay
+ *    decoder provides the rotation). Intact until despawn or a `destruction` break event for the entity
+ *    (folded at the current time, so seeking is exact); `barricades` lets the destruction system (unit 35)
+ *    query them and hide / show one by entity id. Without a rotation a barricade is not drawn: its
+ *    orientation in the doorway is unknown (a flat-lying panel would be wrong).
+ * The device the followed player is looking through (device camera mode) is hidden so it does not block
+ * the view. Test hook: `__r6test.call('devices')`.
  */
-import type { DeviceKind, DeviceSnapshot, Vec3 } from '@r6/shared';
+import type {
+  DeviceKind,
+  DeviceSnapshot,
+  DeviceTrack,
+  GadgetCategory,
+  Quat,
+  RoundData,
+  U64,
+  Vec3,
+} from '@r6/shared';
 import * as THREE from 'three';
+import {
+  clearGadgetCache,
+  type GadgetModel,
+  gadgetInfo,
+  gadgetModel,
+  instantiateGadget,
+  loadGadgets,
+  readyGadgetModel,
+} from '../../data/gadgets';
+import { registerTestHook } from '../../test/r6test';
+import { playbackClock, usePlayback } from '../playback/store';
 import { RENDER_ORDER } from './materials';
 
 interface Shared {
@@ -20,6 +54,7 @@ interface Shared {
   gadget: THREE.BufferGeometry;
   grenade: THREE.BufferGeometry;
   unknown: THREE.BufferGeometry;
+  led: THREE.BufferGeometry;
 }
 
 let shared: Shared | null = null;
@@ -44,29 +79,16 @@ function getShared(): Shared {
     gadget: new THREE.BoxGeometry(0.12, 0.12, 0.08),
     grenade: new THREE.SphereGeometry(0.035, 12, 8),
     unknown: new THREE.OctahedronGeometry(0.05),
+    led: new THREE.SphereGeometry(0.009, 10, 6),
   };
   return shared;
 }
 
-interface Item {
-  kind: DeviceKind;
-  obj: THREE.Group;
-  accent: THREE.MeshStandardMaterial;
-  wheels: THREE.Mesh[];
-  last?: Vec3;
-  spin: number;
-  seen: boolean;
-}
-
-function build(kind: DeviceKind, accentColor: THREE.Color): Item {
+/** Proxy shapes of a device kind (the pre-phase-4 look), accent parts in `accent`. */
+function buildProxy(kind: DeviceKind, accent: THREE.Material): { obj: THREE.Group; wheels: THREE.Mesh[] } {
   const s = getShared();
-  const accent = new THREE.MeshStandardMaterial({
-    color: accentColor,
-    emissive: accentColor,
-    emissiveIntensity: 1.4,
-    roughness: 0.4,
-  });
   const obj = new THREE.Group();
+  obj.name = 'proxy';
   const wheels: THREE.Mesh[] = [];
   const add = (g: THREE.BufferGeometry, m: THREE.Material, at: Vec3 = [0, 0, 0]) => {
     const mesh = new THREE.Mesh(g, m);
@@ -103,16 +125,201 @@ function build(kind: DeviceKind, accentColor: THREE.Color): Item {
     default:
       add(s.unknown, accent);
   }
-  obj.name = `device-${kind}`;
-  return { kind, obj, accent, wheels, spin: 0, seen: true };
+  return { obj, wheels };
 }
+
+/** Categories without an ownership light (map-like objects). */
+const NO_ACCENT: ReadonlySet<GadgetCategory> = new Set(['reinforcement', 'barricade']);
+
+interface SpinNode {
+  node: THREE.Object3D;
+  base: THREE.Quaternion;
+  axis: THREE.Vector3;
+  radius: number;
+}
+
+/** A model instance under a posed group: spin nodes resolved, optional ownership light. */
+function attachModel(
+  obj: THREE.Group,
+  model: GadgetModel,
+  accent: THREE.Material | null,
+): { inst: THREE.Object3D; spins: SpinNode[] } {
+  const inst = instantiateGadget(model);
+  inst.name = 'model';
+  const spins: SpinNode[] = [];
+  for (const sp of model.asset.model.spin ?? []) {
+    const node =
+      inst.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(sp.node)) ?? inst.getObjectByName(sp.node);
+    if (!node) continue;
+    spins.push({
+      node,
+      base: node.quaternion.clone(),
+      axis: new THREE.Vector3(sp.axis[0], sp.axis[1], sp.axis[2]).normalize(),
+      radius: Math.max(0.01, sp.radius),
+    });
+  }
+  obj.add(inst);
+  const cat = model.asset.info.category;
+  if (accent && !NO_ACCENT.has(cat)) {
+    const b = model.asset.model.bounds;
+    const led = new THREE.Mesh(getShared().led, accent);
+    led.name = 'team-light';
+    led.position.set((b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2, b.max[2] + 0.004);
+    obj.add(led);
+  }
+  return { inst, spins };
+}
+
+interface Item {
+  kind: DeviceKind;
+  uid?: string;
+  obj: THREE.Group;
+  accent: THREE.MeshStandardMaterial;
+  proxy?: THREE.Group;
+  wheels: THREE.Mesh[];
+  model?: THREE.Object3D;
+  spins: SpinNode[];
+  /** Map prop already drawn by the map scene. */
+  mapProp: boolean;
+  last?: Vec3;
+  /** Signed distance rolled (m). */
+  rolled: number;
+  seen: boolean;
+}
+
+function newAccent(c: THREE.Color): THREE.MeshStandardMaterial {
+  return new THREE.MeshStandardMaterial({ color: c, emissive: c, emissiveIntensity: 1.4, roughness: 0.4 });
+}
+
+// ── barricades ──
+
+interface Barricade {
+  entityId: U64;
+  uid?: U64;
+  pos: Vec3;
+  q?: Quat;
+  despawn?: number;
+  /** `destruction` break / repair times of this entity, in time order. */
+  events: { t: number; broken: boolean }[];
+  obj: THREE.Group;
+  model?: THREE.Object3D;
+  /** Destruction system override: true hidden, false shown, undefined = follow the replay. */
+  override?: boolean;
+}
+
+/** Public view of a barricade for the destruction system (unit 35). */
+export interface BarricadeState {
+  entityId: U64;
+  assetUid?: U64;
+  /** Entity root, replay frame. */
+  pos: Vec3;
+  /** Rotation, when the replay decoder provides it (`misc.data.qx..qw`). */
+  q?: Quat;
+  /** Replay despawn / park time (the barricade is gone after it). */
+  despawn?: number;
+  /** Intact at time `t` by the replay alone (despawn + destruction break / repair events). */
+  intactAt(t: number): boolean;
+  /** Currently drawn (model loaded, oriented, intact, not hidden). */
+  visible: boolean;
+  /** The posed group in the world (replay frame), null until drawn. */
+  object: THREE.Object3D | null;
+}
+
+let active: DeviceProxies | null = null;
+
+/**
+ * Barricade access for the destruction system (unit 35): list / look up by replay entity id, and hide or
+ * show one (`setHidden(id, undefined)` returns it to the replay's own state).
+ */
+export const barricades = {
+  list(): BarricadeState[] {
+    return active ? active.barricadeStates() : [];
+  },
+  get(entityId: U64): BarricadeState | undefined {
+    return active?.barricadeStates().find((b) => b.entityId === entityId);
+  },
+  setHidden(entityId: U64, hidden: boolean | undefined): void {
+    active?.setBarricadeHidden(entityId, hidden);
+  },
+};
+
+function intactAt(b: Barricade, t: number): boolean {
+  if (b.despawn !== undefined && t >= b.despawn) return false;
+  let intact = true;
+  for (const e of b.events) {
+    if (e.t > t) break;
+    intact = !e.broken;
+  }
+  return intact;
+}
+
+function num(v: number | string | undefined): number | undefined {
+  const n = typeof v === 'string' ? Number(v) : v;
+  return typeof n === 'number' && Number.isFinite(n) ? n : undefined;
+}
+
+/** Barricades of a round from `misc` (pooled copies parked far below the map are skipped). */
+function roundBarricades(round: RoundData): Barricade[] {
+  const out: Barricade[] = [];
+  const seen = new Set<string>();
+  for (const m of round.misc ?? []) {
+    if (m.kind !== 'barricade' || !m.pos || !m.entityId || seen.has(m.entityId)) continue;
+    if (m.pos[2] < -50) continue;
+    seen.add(m.entityId);
+    const d = m.data ?? {};
+    const qx = num(d.qx);
+    const qy = num(d.qy);
+    const qz = num(d.qz);
+    const qw = num(d.qw);
+    const q: Quat | undefined =
+      qx !== undefined && qy !== undefined && qz !== undefined && qw !== undefined
+        ? [qx, qy, qz, qw]
+        : undefined;
+    const obj = new THREE.Group();
+    obj.name = `barricade-${m.entityId}`;
+    obj.visible = false;
+    obj.position.set(m.pos[0], m.pos[1], m.pos[2]);
+    if (q) obj.quaternion.set(q[0], q[1], q[2], q[3]).normalize();
+    out.push({
+      entityId: m.entityId,
+      uid: m.assetUid,
+      pos: m.pos,
+      q,
+      despawn: num(d.despawn),
+      events: [],
+      obj,
+    });
+  }
+  const byId = new Map(out.map((b) => [b.entityId, b]));
+  for (const e of round.events ?? []) {
+    if (e.kind !== 'destruction' || !e.entityId) continue;
+    const b = byId.get(e.entityId);
+    if (!b) continue;
+    if (e.action === 'break') b.events.push({ t: e.t, broken: true });
+    else if (e.action === 'repair') b.events.push({ t: e.t, broken: false });
+  }
+  for (const b of out) b.events.sort((x, y) => x.t - y.t);
+  return out;
+}
+
+type TrackInfo = { uid?: string; gadget?: string };
 
 export class DeviceProxies {
   readonly group = new THREE.Group();
   private items = new Map<string, Item>();
+  private round: RoundData | null = null;
+  private tracks = new Map<string, TrackInfo>();
+  private bars: Barricade[] = [];
+  private readonly barGroup = new THREE.Group();
+  private gen = 0;
+  private offHook: () => void;
 
   constructor() {
     this.group.name = 'devices';
+    this.barGroup.name = 'barricades';
+    this.group.add(this.barGroup);
+    active = this;
+    this.offHook = registerTestHook('devices', () => this.stats());
   }
 
   get count(): number {
@@ -121,39 +328,158 @@ export class DeviceProxies {
     return n;
   }
 
+  /** Per-round tables (device → spawn resource) and the round's barricades; models requested once. */
+  private syncRound(): void {
+    const round = usePlayback.getState().round;
+    if (round === this.round) return;
+    this.clearBarricades();
+    for (const id of [...this.items.keys()]) this.remove(id);
+    this.round = round;
+    this.tracks.clear();
+    const gen = ++this.gen;
+    if (!round) return;
+    for (const d of round.devices ?? []) {
+      const uid = (d as DeviceTrack & { assetUid?: U64 }).assetUid;
+      this.tracks.set(d.entityId, { uid: uid && uid !== '0' ? uid : undefined, gadget: d.gadget });
+    }
+    this.bars = roundBarricades(round);
+    for (const b of this.bars) this.barGroup.add(b.obj);
+    const uids = new Set<string>();
+    for (const t of this.tracks.values()) if (t.uid) uids.add(t.uid);
+    for (const b of this.bars) if (b.uid && b.q) uids.add(b.uid);
+    if (!uids.size) return;
+    void loadGadgets([...uids]).then((assets) => {
+      if (gen !== this.gen) return;
+      for (const [u, a] of Object.entries(assets)) if (a?.model) void gadgetModel(u);
+    });
+  }
+
   update(
     devices: readonly DeviceSnapshot[],
     colorOf: (owner: number | undefined) => THREE.Color,
     hideEntity: string | undefined,
   ): void {
+    this.syncRound();
     for (const it of this.items.values()) it.seen = false;
     for (const d of devices) {
       let it = this.items.get(d.entityId);
       if (!it || it.kind !== d.kind) {
         if (it) this.remove(d.entityId);
-        it = build(d.kind, colorOf(d.owner));
+        it = this.create(d, colorOf(d.owner));
         this.items.set(d.entityId, it);
         this.group.add(it.obj);
       }
       it.seen = true;
-      it.obj.visible = d.active && d.entityId !== hideEntity;
-      it.obj.position.set(d.pos[0], d.pos[1], d.pos[2]);
-      if (d.q) it.obj.quaternion.set(d.q[0], d.q[1], d.q[2], d.q[3]);
+      if (!it.model && it.uid) this.upgrade(it);
+      it.obj.visible = d.active && d.entityId !== hideEntity && !it.mapProp;
       const c = colorOf(d.owner);
       if (!it.accent.color.equals(c)) {
         it.accent.color.copy(c);
         it.accent.emissive.copy(c);
       }
-      if (it.wheels.length) {
-        if (it.last) {
-          const moved = Math.hypot(d.pos[0] - it.last[0], d.pos[1] - it.last[1]);
-          if (moved < 2) it.spin += moved / 0.062;
+      if (it.last) {
+        const dx = d.pos[0] - it.last[0];
+        const dy = d.pos[1] - it.last[1];
+        const moved = Math.hypot(dx, dy);
+        // forward = model +Y in the replay frame; a seek (big jump) does not spin
+        if (moved < 2 && moved > 1e-5) {
+          const fwd = new THREE.Vector3(0, 1, 0).applyQuaternion(it.obj.quaternion);
+          it.rolled += fwd.x * dx + fwd.y * dy >= 0 ? moved : -moved;
         }
+      }
+      it.obj.position.set(d.pos[0], d.pos[1], d.pos[2]);
+      if (d.q) it.obj.quaternion.set(d.q[0], d.q[1], d.q[2], d.q[3]);
+      if (it.wheels.length || it.spins.length) {
         it.last = [d.pos[0], d.pos[1], d.pos[2]];
-        for (const w of it.wheels) w.rotation.x = it.spin;
+        for (const w of it.wheels) w.rotation.x = it.rolled / 0.062;
+        for (const s of it.spins) {
+          s.node.quaternion.copy(s.base).multiply(TMP_Q.setFromAxisAngle(s.axis, it.rolled / s.radius));
+        }
       }
     }
     for (const [id, it] of this.items) if (!it.seen) this.remove(id);
+    this.updateBarricades();
+  }
+
+  private create(d: DeviceSnapshot, color: THREE.Color): Item {
+    const info = this.tracks.get(d.entityId);
+    const accent = newAccent(color);
+    const obj = new THREE.Group();
+    obj.name = `device-${d.kind}`;
+    const it: Item = {
+      kind: d.kind,
+      uid: info?.uid,
+      obj,
+      accent,
+      wheels: [],
+      spins: [],
+      mapProp: !info?.uid && info?.gadget === 'security_camera',
+      rolled: 0,
+      seen: true,
+    };
+    if (it.uid) this.upgrade(it);
+    if (!it.model) {
+      const p = buildProxy(d.kind, accent);
+      it.proxy = p.obj;
+      it.wheels = p.wheels;
+      obj.add(p.obj);
+    }
+    return it;
+  }
+
+  /** Swap the proxy for the real model once it has loaded. */
+  private upgrade(it: Item): void {
+    const m = it.uid ? readyGadgetModel(it.uid) : null;
+    if (!m) {
+      if (m === null) it.uid = undefined; // no model for this uid: proxy for good
+      return;
+    }
+    if (it.proxy) {
+      it.obj.remove(it.proxy);
+      it.proxy = undefined;
+      it.wheels = [];
+    }
+    const a = attachModel(it.obj, m, it.accent);
+    it.model = a.inst;
+    it.spins = a.spins;
+  }
+
+  private updateBarricades(): void {
+    if (!this.bars.length) return;
+    const t = playbackClock.getTime();
+    for (const b of this.bars) {
+      if (!b.model && b.q && b.uid) {
+        const m = readyGadgetModel(b.uid);
+        if (m) b.model = attachModel(b.obj, m, null).inst;
+      }
+      const replay = intactAt(b, t);
+      b.obj.visible = !!b.model && (b.override !== undefined ? !b.override : replay);
+    }
+  }
+
+  barricadeStates(): BarricadeState[] {
+    return this.bars.map((b) => ({
+      entityId: b.entityId,
+      assetUid: b.uid,
+      pos: b.pos,
+      q: b.q,
+      despawn: b.despawn,
+      intactAt: (t: number) => intactAt(b, t),
+      visible: b.obj.visible,
+      object: b.model ? b.obj : null,
+    }));
+  }
+
+  setBarricadeHidden(entityId: U64, hidden: boolean | undefined): void {
+    const b = this.bars.find((x) => x.entityId === entityId);
+    if (!b) return;
+    b.override = hidden;
+    b.obj.visible = !!b.model && (hidden !== undefined ? !hidden : intactAt(b, playbackClock.getTime()));
+  }
+
+  private clearBarricades(): void {
+    for (const b of this.bars) this.barGroup.remove(b.obj);
+    this.bars = [];
   }
 
   private remove(id: string) {
@@ -164,15 +490,85 @@ export class DeviceProxies {
     this.items.delete(id);
   }
 
+  private stats() {
+    let models = 0;
+    let proxies = 0;
+    let visible = 0;
+    for (const it of this.items.values()) {
+      if (it.model) models++;
+      else if (it.proxy) proxies++;
+      if (it.obj.visible) visible++;
+    }
+    const bars = this.bars;
+    return {
+      devices: this.items.size,
+      visible,
+      models,
+      proxies,
+      mapProps: [...this.items.values()].filter((it) => it.mapProp).length,
+      barricades: bars.length,
+      barricadesOriented: bars.filter((b) => b.q).length,
+      barricadesModel: bars.filter((b) => b.model).length,
+      barricadesVisible: bars.filter((b) => b.obj.visible).length,
+      /** Per device kind: [with a model, total]. */
+      kinds: kinds(this.items.values()),
+      /** Current devices / barricades (e2e camera targets). */
+      list: [...this.items].map(([id, it]) => ({
+        entityId: id,
+        kind: it.kind,
+        uid: it.uid,
+        name: it.uid ? gadgetInfo(it.uid)?.name : undefined,
+        model: !!it.model,
+        visible: it.obj.visible,
+        pos: it.obj.position.toArray(),
+        center: centerOf(it.obj, this.group),
+      })),
+      barricadeList: bars.map((b) => ({
+        entityId: b.entityId,
+        uid: b.uid,
+        model: !!b.model,
+        visible: b.obj.visible,
+        pos: b.pos,
+        oriented: !!b.q,
+        center: centerOf(b.obj, this.group),
+      })),
+    };
+  }
+
   clear(): void {
     for (const id of [...this.items.keys()]) this.remove(id);
+    this.clearBarricades();
+    this.round = null;
+    this.gen++;
   }
 
   dispose(): void {
     this.clear();
+    this.offHook();
+    if (active === this) active = null;
     if (shared) {
       for (const v of Object.values(shared)) (v as THREE.BufferGeometry | THREE.Material).dispose();
       shared = null;
     }
+    clearGadgetCache();
   }
+}
+
+const TMP_Q = new THREE.Quaternion();
+
+function kinds(items: Iterable<Item>): Record<string, [number, number]> {
+  const out: Record<string, [number, number]> = {};
+  for (const it of items) {
+    const k = out[it.kind] ?? [0, 0];
+    out[it.kind] = k;
+    if (it.model) k[0]++;
+    k[1]++;
+  }
+  return out;
+}
+
+/** Bounds centre of a drawn object in the replay frame (`frame` = the devices group); e2e camera targets. */
+function centerOf(o: THREE.Object3D, frame: THREE.Object3D): number[] | undefined {
+  const box = new THREE.Box3().setFromObject(o);
+  return box.isEmpty() ? undefined : frame.worldToLocal(box.getCenter(new THREE.Vector3())).toArray();
 }

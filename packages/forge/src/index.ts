@@ -18,6 +18,16 @@ export * from './core/walker';
 export { runUiJob } from './extract';
 export { extractFonts } from './fonts';
 export {
+  buildGadget,
+  buildGadgets,
+  GADGET_BUILD_VERSION,
+  type GadgetHints,
+  gadgetInfo,
+  gadgetKey,
+  lookupGadgetInfo,
+  resolveGadget,
+} from './gadget';
+export {
   assertValidMapScene,
   buildMapScene,
   buildMapSceneDetailed,

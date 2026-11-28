@@ -57,6 +57,7 @@ export function registerAssets(ctx: MainContext): void {
     'assets:cancelJob': (jobId) => service.cancelJob(jobId),
     'assets:ensureMapScene': (worldId) => service.ensureMapScene(worldId),
     'assets:ensureCharacters': (heroNames) => service.ensureCharacters(heroNames),
+    'assets:ensureGadgets': (assetUids) => service.ensureGadgets(assetUids),
     'assets:getSoundMap': () => service.getSoundMap(),
     'assets:clearCache': (what) => service.clearCache(what),
   });

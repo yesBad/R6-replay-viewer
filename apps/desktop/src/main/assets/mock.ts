@@ -4,7 +4,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { createMockCharacter, createMockMapScene, MOCK_WORLD_ID } from '@r6/shared';
+import { createMockCharacter, createMockMapScene, type GadgetAsset, MOCK_WORLD_ID } from '@r6/shared';
 import { MOCK_JOB_ID, writeStamp } from './cache';
 
 export function writeMockMapScene(cacheDir: string, force = false): void {
@@ -37,4 +37,23 @@ export function writeMockCharacter(cacheDir: string, heroName: string): void {
     jobId: MOCK_JOB_ID,
     builtAt: new Date().toISOString(),
   });
+}
+
+/**
+ * Mock gadget (unit 36): a manifest without a model — the mock round's devices have no real spawn
+ * resources, so the renderer keeps its proxy shapes.
+ */
+export function writeMockGadget(cacheDir: string, assetUid: string): void {
+  const dir = path.join(cacheDir, 'gadgets', assetUid);
+  fs.mkdirSync(dir, { recursive: true });
+  const asset: GadgetAsset = {
+    format: 'r6-gadget',
+    version: 1,
+    assetUid,
+    info: { assetUid, name: 'Device', category: 'unknown', source: 'kind' },
+    error: 'mock mode',
+    builtAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(asset));
+  writeStamp(dir, { v: 1, kind: 'gadgets', key: assetUid, jobId: MOCK_JOB_ID, builtAt: asset.builtAt });
 }

@@ -5,7 +5,7 @@
  *   index [--rebuild]             build/refresh the persistent index (R6_FORGE_INDEX)
  *   read <uid> [--refs]           resource kind/size/forge + hexdump (+ referenced uids)
  *   texture <uid> [out.png]       decode a texture resource to PNG
- *   ui | catalog | world | mesh | material | mapscene | character | sound-index | wem | wwise | soundmap
+ *   ui | catalog | world | mesh | material | mapscene | character | gadget | sound-index | wem | wwise | soundmap
  *                                 per-unit subcommands (units 07–17)
  */
 import path from 'node:path';
@@ -18,6 +18,7 @@ import { buildIndex, loadIndex, saveIndex } from './core/forgeIndex';
 import { findOodleCandidates, loadOodle } from './core/oodle';
 import { writePng } from './core/png';
 import { run as uiCli } from './extract/cli';
+import { run as gadgetCli } from './gadget/cli';
 import { run as mapsceneCli } from './mapscene/cli';
 import { run as materialCli } from './material/cli';
 import { run as meshCli } from './mesh/cli';
@@ -37,6 +38,7 @@ const UNIT_CMDS: Record<string, Cmd> = {
   material: materialCli,
   mapscene: mapsceneCli,
   character: characterCli,
+  gadget: gadgetCli,
   'sound-index': soundIndexCli,
   wem: wemCli,
   wwise: wwiseCli,

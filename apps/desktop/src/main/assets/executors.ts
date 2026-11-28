@@ -9,7 +9,7 @@ import { MOCK_WORLD_ID } from '@r6/shared';
 import type { WorkerClient } from '../workers/client';
 import type { ExtractWorkerOptions } from '../workers/extract.worker';
 import { JobCancelledError, type RunnableJob, type WorkerProgress } from './jobRunner';
-import { writeMockCharacter, writeMockMapScene } from './mock';
+import { writeMockCharacter, writeMockGadget, writeMockMapScene } from './mock';
 
 /** Everything the extract worker needs besides the request (resolved when the job starts). */
 export interface JobEnv {
@@ -53,19 +53,22 @@ export function mockExecutor(opts: { stepMs?: number; stepsPerPhase?: number } =
   return {
     run: async (job, env, onProgress) => {
       const { kind, key, force } = job.req;
-      const heroes = kind === 'characters' ? (key ?? '').split(',').filter(Boolean) : [];
-      const phases = kind === 'characters' ? heroes.map(() => 'characters') : (MOCK_PHASES[kind] ?? [kind]);
+      const heroes =
+        kind === 'characters' || kind === 'gadgets' ? (key ?? '').split(',').filter(Boolean) : [];
+      const phases = heroes.length ? heroes.map(() => kind) : (MOCK_PHASES[kind] ?? [kind]);
       const total = Math.max(1, phases.length * perPhase);
       for (let i = 0; i < total; i++) {
         if (job.signal.aborted) throw new JobCancelledError(job.jobId);
         const phase = phases[Math.floor(i / perPhase)] ?? kind;
-        const hero = kind === 'characters' ? heroes[Math.floor(i / perPhase)] : undefined;
+        const hero = heroes.length ? heroes[Math.floor(i / perPhase)] : undefined;
         onProgress({ phase, done: i, total, message: hero ?? `mock ${phase}` });
         await sleep(stepMs);
       }
       if (job.signal.aborted) throw new JobCancelledError(job.jobId);
       if (kind === 'mapScene') writeMockMapScene(env.cacheDir, !!force);
-      for (const h of heroes) writeMockCharacter(env.cacheDir, h);
+      for (const h of heroes)
+        if (kind === 'gadgets') writeMockGadget(env.cacheDir, h);
+        else writeMockCharacter(env.cacheDir, h);
       onProgress({ phase: 'done', done: total, total });
       if (kind === 'index') return { entries: 0 };
       if (kind === 'mapScene') return { worldId: MOCK_WORLD_ID };
