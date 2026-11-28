@@ -52,19 +52,21 @@ Engine systems `features/destruction` (unit 35) and `features/decals` (unit 41) 
 
 ## Units
 
-| NN  | Slug               | One line                                                                                        |
-| --- | ------------------ | ----------------------------------------------------------------------------------------------- |
-| 32  | loading            | Loading screen with real progress (parse, map build, map load, characters, sound)               |
-| 33  | destruction-rec    | Decode destruction (walls, floors, hatches, barricades, props, reinforcements) and melee        |
-| 34  | destruction-map    | MapScene breakables table: kinds, intact visuals, pre-fractured pieces, procedural surfaces     |
-| 35  | destruction-render | Renderer: per-object breakables, holes cut in walls/floors, pieces, barricades, seek-exact      |
-| 36  | gadget-models      | Real models for barricades, reinforcements, shields, drones, cameras, grenades, defuser …       |
-| 37  | map-materials      | Map materials as in game: texture roles, packed channels, layered/blend materials, tints        |
-| 38  | lighting           | Map lights, sun/sky/fog, GI or probes if decodable, tone mapping and post like the game         |
-| 39  | characters-look    | Character materials (layers), and the melee swing on the procedural rig                         |
-| 40  | destruction-sound  | Sound cues for melee, barricade and wall breaks, explosions on surfaces, impacts                |
-| 41  | decals             | Bullet holes, impacts, blood and scorch decals with the game's decal textures                   |
-| 42  | fx                 | Muzzle flashes, impact puffs, explosions, smoke, flash, gas and fire effects (base `phase4-fx`) |
+| NN  | Slug               | One line                                                                                                  |
+| --- | ------------------ | --------------------------------------------------------------------------------------------------------- |
+| 32  | loading            | Loading screen with real progress (parse, map build, map load, characters, sound)                         |
+| 33  | destruction-rec    | Decode destruction (walls, floors, hatches, barricades, props, reinforcements) and melee                  |
+| 34  | destruction-map    | MapScene breakables table: kinds, intact visuals, pre-fractured pieces, procedural surfaces               |
+| 35  | destruction-render | Renderer: per-object breakables, holes cut in walls/floors, pieces, barricades, seek-exact                |
+| 36  | gadget-models      | Real models for barricades, reinforcements, shields, drones, cameras, grenades, defuser …                 |
+| 37  | map-materials      | Map materials as in game: texture roles, packed channels, layered/blend materials, tints                  |
+| 38  | lighting           | Map lights, sun/sky/fog, GI or probes if decodable, tone mapping and post like the game                   |
+| 39  | characters-look    | Character materials (layers), and the melee swing on the procedural rig                                   |
+| 40  | destruction-sound  | Sound cues for melee, barricade and wall breaks, explosions on surfaces, impacts                          |
+| 41  | decals             | Bullet holes, impacts, blood and scorch decals with the game's decal textures                             |
+| 42  | fx                 | Muzzle flashes, impact puffs, explosions, smoke, flash, gas and fire effects (base `phase4-fx`)           |
+| 43  | melee-complete     | Every melee swing: misses and hits on players, not only kills and destructible hits (base `phase4-melee`) |
+| 44  | fx-textures        | The game's own particle textures and effect parameters for unit 42's fx (base `phase4-fxtex`)             |
 
 Owned paths are in `ownership.json` (units 32–41). Several units share a file on purpose (for example
 `mapscene/builder.ts` for 34, 38 and 41; `engine/mapSystem.ts` for 32 and 35; `data/**` for 32 and 36):

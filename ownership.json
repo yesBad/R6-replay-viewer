@@ -232,6 +232,16 @@
         "docs/research/rec-format.md"
       ]
     },
+    "44": {
+      "slug": "fx-textures",
+      "paths": [
+        "apps/desktop/src/renderer/src/features/fx/**",
+        "packages/forge/src/fx/**",
+        "apps/desktop/src/main/assets/fx*.ts",
+        "packages/shared/src/contracts/fx.ts",
+        "docs/research/fx.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
