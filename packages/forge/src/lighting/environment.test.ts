@@ -6,11 +6,14 @@ import {
   GRADING_COMPONENT,
   HAZE_COMPONENT,
   LUT_SELECTOR,
+  MATERIAL_KIND,
   POST_SETTINGS_KIND,
   parseEnvLinks,
   parsePostSettings,
   parseSkySettings,
   pickEnvLink,
+  readSkyPanorama,
+  SKY_DOME_COMPONENT,
   SKY_SETTINGS_KIND,
   SKY_SH_COMPONENT,
   sunDirectionFromCompass,
@@ -71,8 +74,8 @@ class Bytes {
 
 const SH = Array.from({ length: 27 }, (_, i) => (i + 1) / 1000);
 
-/** Sky settings as laid out in the forge (Outback's head values). */
-function skySettings(): Uint8Array {
+/** Sky settings as laid out in the forge (Outback's head values); `dome`: the dome material uid. */
+function skySettings(dome?: bigint): Uint8Array {
   const b = new Bytes().u32(SKY_SETTINGS_KIND).f32(37.1145, 50, 0.17, 0.1368, 0.098, 0.01, 0.5647, 0.0093);
   b.pad(48).f32(0.17, 0.1558, 0.1275, 1, 90, 5).pad(80);
   b.u16(0)
@@ -83,10 +86,25 @@ function skySettings(): Uint8Array {
   haze[29] = 1;
   haze[30] = 0.8196;
   haze[31] = 0.6118;
-  return b
-    .f32(...haze)
-    .zeros(8)
-    .done();
+  b.f32(...haze).zeros(8);
+  if (dome) b.u16(2).marker(SKY_DOME_COMPONENT).u64(48011595297n).u64(dome).zeros(16);
+  return b.done();
+}
+
+/** Texture payload (magic, size, data, trailer) of format code `code`. */
+function texturePayload(data: Uint8Array, w: number, h: number, code: number): Uint8Array {
+  const b = new Bytes()
+    .zeros(4)
+    .u32(TEXTURE_DATA_MAGIC)
+    .u32(data.length + 4)
+    .u32(7);
+  for (const x of data) b.u8(x);
+  return b.u32(w).u32(h).u32(1).u32(0).u32(0).u32(0).u32(1).u32(0).u32(code).u32(1).u32(0).u32(0).done();
+}
+
+/** Sky dome material (kind 0x505A2021): spec uid @142, rotation @162, intensity @166. */
+function domeMaterial(spec: bigint): Uint8Array {
+  return new Bytes().u32(MATERIAL_KIND).pad(142).u64(spec).pad(162).f32(17, 0.03, 0, -0.13).pad(1200).done();
 }
 
 function postSettings(spec: bigint | null): Uint8Array {
@@ -115,6 +133,9 @@ function lutTier(): Uint8Array {
   return b.u32(256).u32(16).u32(1).u32(0).u32(0).u32(0).u32(1).u32(0).u32(0).u32(1).u32(0).u32(0).done();
 }
 
+/** 16×8 BC6H panorama (8 blocks of 16 bytes, filled with the block index). */
+const PANO = Uint8Array.from({ length: 128 }, (_, i) => i >> 4);
+
 function resources(withLut: boolean) {
   return new Map<bigint, { kind: number; payload: Uint8Array; forge: string }>([
     [10n, { kind: SKY_SETTINGS_KIND, payload: skySettings(), forge: 'map.forge' }],
@@ -138,6 +159,26 @@ function resources(withLut: boolean) {
       },
     ],
     [22n, { kind: 0x1, payload: lutTier(), forge: 'textures.forge' }],
+    [14n, { kind: SKY_SETTINGS_KIND, payload: skySettings(30n), forge: 'map.forge' }],
+    [30n, { kind: MATERIAL_KIND, payload: domeMaterial(31n), forge: 'sky.forge' }],
+    [
+      31n,
+      {
+        kind: TEXTURE_SPEC_KIND,
+        payload: new Bytes().u32(TEXTURE_SPEC_KIND).pad(11).u64(32n).done(),
+        forge: 'sky.forge',
+      },
+    ],
+    [
+      32n,
+      {
+        kind: TEXTURE_MAP_KIND,
+        payload: new Bytes().u32(TEXTURE_MAP_KIND).pad(105).u64(33n).zeros(8).done(),
+        forge: 'sky.forge',
+      },
+    ],
+    // code 15 with fewer bytes than RGBA16F needs = one BC6H mip
+    [33n, { kind: 0x1, payload: texturePayload(PANO, 16, 8, 15), forge: 'textures.forge' }],
   ]);
 }
 
@@ -232,9 +273,49 @@ describe('environment settings', () => {
     expect(b.lighting.buffers).toEqual([{ uri: 'lighting-gi.bin', byteLength: 16384 }]);
     expect(b.files[0].chunks[0].subarray(0, 4)).toEqual(Uint8Array.of(0, 0, 0, 255));
     expect(b.lighting.notes?.some((n) => /no environment settings/.test(n))).toBe(false);
+    expect(env?.sky).toBeUndefined(); // no dome component
     // no settings → the old note, no environment
     const none = extractLighting('43', [], { read: () => undefined });
     expect(none.lighting.environment).toBeUndefined();
     expect(none.lighting.notes?.some((n) => /no environment settings/.test(n))).toBe(true);
+  });
+
+  it('reads the sky panorama of the dome material and writes it to its own file', () => {
+    const res = resources(true);
+    const forges = new Set<string>();
+    const p = readSkyPanorama({ read: (u) => res.get(u) }, skySettings(30n), forges);
+    expect(p?.sky).toMatchObject({
+      uid: '32',
+      material: '30',
+      rotationDeg: 17,
+      intensity: 0.03,
+      width: 16,
+      height: 8,
+    });
+    expect(p?.sky.raw?.[1]).toBeCloseTo(-0.13, 5);
+    expect(p?.bc6h).toEqual(PANO);
+    expect([...forges].sort()).toEqual(['sky.forge', 'textures.forge']);
+    expect(readSkyPanorama({ read: (u) => res.get(u) }, skySettings())).toBeUndefined();
+    const b = extractLighting(
+      '42',
+      [[2n, linkEntity(11n, 14n)]],
+      { read: (u) => res.get(u) },
+      { worldForge: 'map.forge' },
+    );
+    expect(b.lighting.buffers).toEqual([
+      { uri: 'lighting-gi.bin', byteLength: 16384 },
+      { uri: 'lighting-sky.bin', byteLength: 128 },
+    ]);
+    expect(b.lighting.environment?.sky?.data).toEqual({
+      buffer: 1,
+      byteOffset: 0,
+      byteLength: 128,
+      format: 'bc6h-uf16',
+      width: 16,
+      height: 8,
+    });
+    expect(b.files.map((f) => f.uri)).toEqual(['lighting-gi.bin', 'lighting-sky.bin']);
+    expect(b.files[1].chunks[0]).toEqual(PANO);
+    expect(b.forges).toContain('sky.forge');
   });
 });

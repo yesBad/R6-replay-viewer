@@ -12,6 +12,8 @@ export {
   parseSkySettings,
   pickEnvLink,
   readGradingLut,
+  readSkyPanorama,
+  SKY_DOME_COMPONENT,
   SKY_SETTINGS_KIND,
   sunDirectionFromCompass,
 } from './environment';
@@ -32,4 +34,4 @@ export {
 export { forgeLighting, type SceneLightingResult, writeSceneLighting } from './hook';
 export { BAKE_ONLY_LUMENS, collectLights, LIGHT_COMPONENT, LIGHT_FIELDS, parseLightEntity } from './lights';
 export { estimateSky, IrradianceReader, octEncode, probeSummary } from './sky';
-export { LIGHTING_BIN, LIGHTING_JSON, LIGHTING_VERSION } from './version';
+export { LIGHTING_BIN, LIGHTING_JSON, LIGHTING_SKY_BIN, LIGHTING_VERSION } from './version';

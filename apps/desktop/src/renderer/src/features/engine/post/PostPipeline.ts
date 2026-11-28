@@ -9,8 +9,9 @@
  * exposure and the curve live here. Disabled presets render straight to the canvas instead.
  */
 import * as THREE from 'three';
+import { registerTestHook } from '../../../test/r6test';
 import type { PostPreset } from '../quality';
-import { getPostLook, type HableParams, hable, hableScale } from './look';
+import { getPostLook, type HableParams, hable } from './look';
 import {
   BLOOM_PRE_FRAG,
   BLUR_FRAG,
@@ -19,6 +20,7 @@ import {
   FS_VERT,
   LUM_FRAG,
   METER_FRAG,
+  READBACK_FRAG,
   SSAO_FRAG,
   UP_FRAG,
 } from './shaders';
@@ -52,7 +54,16 @@ export interface MeterReading {
   luminance: number;
   tag: number;
   at: number;
+  /** Chain frame the reading was metered on. */
+  frame: number;
 }
+
+/**
+ * Chain frames a reading stays current (read-back ~2 frames late). Counted in frames, not time: at a
+ * low frame rate (a loaded GPU) a time limit dropped every reading and the rig fell back to its
+ * estimate between frames (unit 53).
+ */
+export const METER_MAX_AGE_FRAMES = 8;
 
 const METER_W = 64;
 const METER_H = 32;
@@ -95,7 +106,7 @@ export class PostPipeline {
    * decoded but off by default: without the game's exposure model (not decoded) the anchored curve
    * halves contrast and saturation against the map art (docs/units/47-lighting-match.md).
    */
-  dataTone = false;
+  dataTone = true;
   dataLut = true;
   private hableKey: HableParams | null = null;
   private hableS = 1;
@@ -128,9 +139,15 @@ export class PostPipeline {
   private meterRT: THREE.WebGLRenderTarget | null = null;
   private meterBuf = new Float32Array(4);
   private meterPending = false;
+  /** Frames rendered through the chain (meter age). */
+  private chainFrames = 0;
   private reading: MeterReading | null = null;
   private readonly black: THREE.DataTexture;
   private readonly white: THREE.DataTexture;
+  private readonly readMat: THREE.ShaderMaterial;
+  /** Light scale (`tag`) of the last frame drawn into the HDR target. */
+  private lastTag = 1;
+  private readonly unhook: () => void;
 
   constructor(private renderer: THREE.WebGLRenderer) {
     this.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
@@ -195,6 +212,49 @@ export class PostPipeline {
       useLut: { value: 0 },
       tLut: { value: this.black },
     });
+    this.readMat = pass(READBACK_FRAG, {
+      tColor: { value: null },
+      cell: { value: new THREE.Vector2() },
+      scale: { value: 1 },
+    });
+    this.unhook = registerTestHook('post.hdr', ((o?: { w?: number; h?: number }) =>
+      this.readHdr(o?.w, o?.h)) as unknown as () => unknown);
+  }
+
+  /**
+   * e2e (unit 53): the last HDR frame box-filtered to w × h and divided by its light scale, i.e. scene
+   * radiance in GI units before AO, bloom and the tone curve. Rows top-down, rgb interleaved. Null on the
+   * direct path.
+   */
+  readHdr(w = 160, h = 90): { w: number; h: number; tag: number; rgb: number[] } | null {
+    if (!this.enabled || !this.hdr) return null;
+    const t = new THREE.WebGLRenderTarget(w, h, {
+      type: THREE.FloatType,
+      depthBuffer: false,
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      generateMipmaps: false,
+    });
+    const u = this.readMat.uniforms;
+    u.tColor.value = this.hdr.texture;
+    u.cell.value.set(1 / w, 1 / h);
+    u.scale.value = 1 / Math.max(1e-12, this.lastTag);
+    const prev = this.renderer.getRenderTarget();
+    this.draw(this.readMat, t);
+    const buf = new Float32Array(w * h * 4);
+    this.renderer.readRenderTargetPixels(t, 0, 0, w, h, buf);
+    this.renderer.setRenderTarget(prev);
+    t.dispose();
+    const rgb: number[] = new Array(w * h * 3);
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        const i = ((h - 1 - y) * w + x) * 4;
+        const o = (y * w + x) * 3;
+        rgb[o] = buf[i];
+        rgb[o + 1] = buf[i + 1];
+        rgb[o + 2] = buf[i + 2];
+      }
+    return { w, h, tag: this.lastTag, rgb };
   }
 
   configure(p: PostPreset): void {
@@ -285,7 +345,8 @@ export class PostPipeline {
 
   /** Latest exposure-meter reading (null on the direct path or before the first read-back). */
   meter(): MeterReading | null {
-    return this.reading;
+    const m = this.reading;
+    return m && this.chainFrames - m.frame <= METER_MAX_AGE_FRAMES ? m : null;
   }
 
   private measure(color: THREE.Texture, tag: number) {
@@ -308,10 +369,11 @@ export class PostPipeline {
     if (!r.readRenderTargetPixelsAsync) return;
     this.meterPending = true;
     const rt = this.meterRT;
+    const frame = this.chainFrames;
     r.readRenderTargetPixelsAsync(rt, 0, 0, 1, 1, this.meterBuf)
       .then((b) => {
         if (rt === this.meterRT && Number.isFinite(b[0]) && b[1] > 0)
-          this.reading = { luminance: 2 ** b[0], tag, at: performance.now() };
+          this.reading = { luminance: 2 ** b[0], tag, at: performance.now(), frame };
       })
       .catch(() => undefined)
       .finally(() => {
@@ -345,6 +407,8 @@ export class PostPipeline {
       return;
     }
     const prevAutoClear = r.autoClear;
+    this.lastTag = tag;
+    this.chainFrames++;
     r.setRenderTarget(this.hdr);
     r.clear();
     r.render(scene, camera);
@@ -430,10 +494,8 @@ export class PostPipeline {
   private applyLook(c: Record<string, THREE.IUniform>) {
     const look = getPostLook(this.renderer);
     const h = this.dataTone ? (look?.hable ?? null) : null;
-    if (h !== this.hableKey) {
-      this.hableKey = h;
-      this.hableS = h ? hableScale(h) : 1;
-    }
+    this.hableKey = h;
+    this.hableS = h ? (look?.scale ?? 1) : 1;
     c.useHable.value = h ? 1 : 0;
     if (h) {
       c.hableA.value.set(h.a, h.b, h.c, h.d);
@@ -452,6 +514,8 @@ export class PostPipeline {
     if ('reset' in p) {
       Object.assign(this, { bloomStrength: 0.06, bloomThreshold: 1, aoStrength: 0.55, aoRadius: 0.6 });
       Object.assign(this.grade, { saturation: 1.04, contrast: 1.06, vignette: 0.18 });
+      this.dataTone = true;
+      this.dataLut = true;
     }
     const n = (k: string) => (typeof p[k] === 'number' && Number.isFinite(p[k]) ? p[k] : undefined);
     this.bloomStrength = n('bloom') ?? this.bloomStrength;
@@ -463,10 +527,6 @@ export class PostPipeline {
     this.grade.vignette = n('vignette') ?? this.grade.vignette;
     if (n('dataTone') !== undefined) this.dataTone = n('dataTone') !== 0;
     if (n('dataLut') !== undefined) this.dataLut = n('dataLut') !== 0;
-    if ('reset' in p) {
-      this.dataTone = false;
-      this.dataLut = true;
-    }
   }
 
   stats(): PostStats {
@@ -485,8 +545,10 @@ export class PostPipeline {
   }
 
   dispose(): void {
+    this.unhook();
     this.release();
     for (const m of [
+      this.readMat,
       this.ssaoMat,
       this.blurMat,
       this.preMat,

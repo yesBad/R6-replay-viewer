@@ -28,8 +28,11 @@ import { launchApp } from './helpers';
 const REAL = process.env.R6_REAL === '1';
 const ROUND = process.env.R6_47_ROUND ?? '';
 
-/** The shipped look: map sun, lamps, haze, LUT; ACES (the map's tone curve is `dataTone: 1`, off by default). */
-const DATA = { dataSun: 1, lampData: 1, dataHaze: 1, dataTone: 0, dataLut: 1, sun: 1 };
+/**
+ * The shipped look: map sun, lamps, haze, LUT, and the map's tone curve with the game exposure model
+ * (unit 53; `dataTone: 0` = unit 47's ACES + key model).
+ */
+const DATA = { dataSun: 1, lampData: 1, dataHaze: 1, dataTone: 1, dataLut: 1, sun: 1 };
 const LEGACY = { dataSun: 0, lampData: 0, dataHaze: 0, dataTone: 0, dataLut: 0, sun: 1 };
 /** `data` and `legacy`, or R6_47_VARIANTS: named overrides of `data` (ablations), `legacy` always last. */
 const VARIANTS: Record<string, Record<string, number>> = process.env.R6_47_VARIANTS

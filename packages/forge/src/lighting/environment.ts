@@ -9,12 +9,16 @@
  *     atmosphere (same red), unknown @24 @28 @32 @60 @64 @68;
  *     component 0xAA44A2BA: sky-ambient SH, 27 f32 (Unity packing SHAr/g/b, SHBr/g/b, SHC.rgb);
  *     component 0x3EDFDB99 (haze): 3 bytes, then f32s; the colour (8-bit picks / 255) is f32 #29..31.
+ *     component 0x49C8DC5F (sky dome, unit 53): u64 dome binding (shared sphere mesh), u64 material
+ *     (kind 0x505A2021): material @142 TextureMapSpec → TextureMap → tier: the BC6H sky panorama
+ *     (4096×2048, upper hemisphere); material f32 @162 = compass azimuth of the panorama centre (the sun
+ *     column), @166 = radiance multiplier.
  *   post settings (kind 0x06D0D040):
  *     component 0x2F050A23 (tone): u8, u32 operator (6 on PvP maps), f32 500, 1, then Hable A–F and W;
  *     component 0xDD20F8A5 (grading): u32 0x3B9A54D9, 8 bytes, u64 TextureMapSpec → TextureMap →
  *     tier: 256×16 BGRA8, a 16³ LUT (column r + 16·g, row b), absent on maps without grading.
  */
-import type { MapColorLut, MapEnvironment, MapSun, MapToneCurve, Vec3 } from '@r6/shared';
+import type { MapColorLut, MapEnvironment, MapSkyPanorama, MapSun, MapToneCurve, Vec3 } from '@r6/shared';
 import { parseTexturePayload, swapRedBlue } from '../core/texture';
 import { findComponent } from './lights';
 
@@ -28,6 +32,8 @@ export const GRADING_COMPONENT = 0xdd20f8a5;
 export const LUT_SELECTOR = 0x3b9a54d9;
 export const TEXTURE_SPEC_KIND = 0x87ce3d94;
 export const TEXTURE_MAP_KIND = 0x07ca0c90;
+export const SKY_DOME_COMPONENT = 0x49c8dc5f;
+export const MATERIAL_KIND = 0x505a2021;
 
 const dv = (b: Uint8Array) => new DataView(b.buffer, b.byteOffset, b.byteLength);
 const finite = (v: number) => Number.isFinite(v);
@@ -174,6 +180,60 @@ export interface EnvResourceReader {
   read(uid: bigint): { kind: number; payload: Uint8Array; forge: string } | undefined;
 }
 
+/** TextureMapSpec → TextureMap (uid @11) → first tier (uid @105) → texture; undefined if a link is missing. */
+function readSpecTexture(reader: EnvResourceReader, spec: bigint, forges?: Set<string>) {
+  const s = reader.read(spec);
+  if (!s || s.kind !== TEXTURE_SPEC_KIND || s.payload.length < 19) return undefined;
+  const mapUid = dv(s.payload).getBigUint64(11, true);
+  const m = reader.read(mapUid);
+  if (!m || m.kind !== TEXTURE_MAP_KIND || m.payload.length < 113) return undefined;
+  const tier = dv(m.payload).getBigUint64(105, true);
+  const t = tier ? reader.read(tier) : undefined;
+  const tex = t ? parseTexturePayload(t.payload) : undefined;
+  if (!t || !tex?.mips[0]) return undefined;
+  for (const r of [s, m, t]) forges?.add(r.forge);
+  return { mapUid, tex };
+}
+
+/**
+ * The sky panorama of a sky-settings payload (unit 53): dome component → material (u64 at +8) →
+ * TextureMapSpec @142 → BC6H texture; rotation and intensity from the material. Undefined when a link
+ * is missing or the texture is not a single BC6H mip.
+ */
+export function readSkyPanorama(
+  reader: EnvResourceReader,
+  skyPayload: Uint8Array,
+  forges?: Set<string>,
+): { sky: Omit<MapSkyPanorama, 'data'> & { width: number; height: number }; bc6h: Uint8Array } | undefined {
+  const c = findComponent(skyPayload, SKY_DOME_COMPONENT, 0);
+  if (c < 0 || c + 16 > skyPayload.length) return undefined;
+  const matUid = dv(skyPayload).getBigUint64(c + 8, true);
+  const mat = reader.read(matUid);
+  if (!mat || mat.kind !== MATERIAL_KIND || mat.payload.length < 178) return undefined;
+  const md = dv(mat.payload);
+  const rotation = md.getFloat32(162, true);
+  const intensity = md.getFloat32(166, true);
+  if (!finite(rotation) || !(intensity > 0 && intensity < 1e4)) return undefined;
+  const read = new Set<string>([mat.forge]);
+  const st = readSpecTexture(reader, md.getBigUint64(142, true), read);
+  const tex = st?.tex;
+  if (!st || !tex || tex.format !== 'bc6h' || tex.width < 8 || tex.height < 4) return undefined;
+  for (const f of read) forges?.add(f);
+  const mip = tex.mips[0];
+  return {
+    sky: {
+      uid: st.mapUid.toString(),
+      material: matUid.toString(),
+      rotationDeg: round(rotation, 1e4),
+      intensity: round(intensity, 1e7),
+      raw: [170, 174].map((o) => round(md.getFloat32(o, true))),
+      width: tex.width,
+      height: tex.height,
+    },
+    bc6h: tex.data.slice(mip.offset, mip.offset + mip.byteLength),
+  };
+}
+
 /**
  * The grading LUT behind a TextureMapSpec: spec (TextureMap uid @11) → TextureMap (first tier uid @105)
  * → 256×16 BGRA8 texture, returned as RGBA8. Undefined when any link is missing or the texture is not
@@ -184,25 +244,24 @@ export function readGradingLut(
   spec: bigint,
   forges?: Set<string>,
 ): { uid: bigint; rgba: Uint8Array } | undefined {
-  const s = reader.read(spec);
-  if (!s || s.kind !== TEXTURE_SPEC_KIND || s.payload.length < 19) return undefined;
-  const mapUid = dv(s.payload).getBigUint64(11, true);
-  const m = reader.read(mapUid);
-  if (!m || m.kind !== TEXTURE_MAP_KIND || m.payload.length < 113) return undefined;
-  const tier = dv(m.payload).getBigUint64(105, true);
-  const t = tier ? reader.read(tier) : undefined;
-  const tex = t ? parseTexturePayload(t.payload) : undefined;
-  if (!t || !tex || tex.format !== 'bgra8' || tex.width !== 256 || tex.height !== 16 || !tex.mips[0])
-    return undefined;
-  for (const r of [s, m, t]) forges?.add(r.forge);
+  const read = new Set<string>();
+  const st = readSpecTexture(reader, spec, read);
+  const tex = st?.tex;
+  if (!st || !tex || tex.format !== 'bgra8' || tex.width !== 256 || tex.height !== 16) return undefined;
+  for (const f of read) forges?.add(f);
   const mip = tex.mips[0];
-  return { uid: mapUid, rgba: swapRedBlue(tex.data.slice(mip.offset, mip.offset + mip.byteLength)) };
+  return { uid: st.mapUid, rgba: swapRedBlue(tex.data.slice(mip.offset, mip.offset + mip.byteLength)) };
 }
 
 export interface EnvironmentBuild {
-  environment: Omit<MapEnvironment, 'lut'> & { lut?: Omit<MapColorLut, 'data'> };
+  environment: Omit<MapEnvironment, 'lut' | 'sky'> & {
+    lut?: Omit<MapColorLut, 'data'>;
+    sky?: Omit<MapSkyPanorama, 'data'> & { width: number; height: number };
+  };
   /** RGBA8 LUT bytes (256×16) to place in the lighting binary. */
   lutBytes?: Uint8Array;
+  /** BC6H sky panorama blocks (their own file). */
+  skyBytes?: Uint8Array;
   notes: string[];
 }
 
@@ -238,9 +297,16 @@ export function extractEnvironment(
     postSettings: link.post.toString(),
   };
   let lutBytes: Uint8Array | undefined;
+  let skyBytes: Uint8Array | undefined;
   if (sky?.kind === SKY_SETTINGS_KIND) {
     forges?.add(sky.forge);
     Object.assign(environment, parseSkySettings(sky.payload));
+    const pano = readSkyPanorama(reader, sky.payload, forges);
+    if (pano) {
+      environment.sky = pano.sky;
+      skyBytes = pano.bc6h;
+    } else if (findComponent(sky.payload, SKY_DOME_COMPONENT, 0) >= 0)
+      notes.push(`sky panorama of ${link.sky}: unreadable`);
   } else notes.push(`sky settings ${link.sky}: unreadable`);
   if (post?.kind === POST_SETTINGS_KIND) {
     forges?.add(post.forge);
@@ -254,5 +320,5 @@ export function extractEnvironment(
       } else notes.push(`grading LUT ${p.lutSpec}: unreadable`);
     }
   } else notes.push(`post settings ${link.post}: unreadable`);
-  return { environment, lutBytes, notes };
+  return { environment, lutBytes, skyBytes, notes };
 }

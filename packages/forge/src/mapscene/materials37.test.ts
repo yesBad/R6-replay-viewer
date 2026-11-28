@@ -133,6 +133,21 @@ describe('toMapMaterial (unit 37 fields)', () => {
     expect(roles).toContainEqual(['mask', 4n]);
     for (const k of ['height', 'emissiveMask', 'detailNormal']) expect(TEXTURE_KEYS).toContain(k);
   });
+
+  it('header blend codes 4 and 10 blend an opaque card (unit 53); other codes and alpha modes stay', () => {
+    const card = (blendCode: number, alphaMode: MaterialDef['alphaMode'] = 'opaque') =>
+      toMapMaterial(
+        4,
+        4n,
+        { uid: 4n, color: [1, 1, 1, 1], alphaMode, albedo: 1n, blendCode } as MaterialDef,
+        tid,
+      ).alphaMode;
+    expect(card(4)).toBe('blend');
+    expect(card(10)).toBe('blend');
+    expect(card(6)).toBe('opaque');
+    expect(card(4, 'mask')).toBe('mask');
+    expect(MAP_MATERIAL_VERSION).toBeGreaterThanOrEqual(3);
+  });
 });
 
 describe('tint variants', () => {

@@ -6,7 +6,7 @@
  *
  * Also handles: breakables toggle, quality changes, static shadow refresh, context-restore reload.
  * Test hooks: `engine.map` (load stats), `engine.loadStress(opts)`, `engine.ghost()`, `engine.reloadMap()`,
- * `engine.raycast(origin, dir, far)`, `engine.shaderCheck()`.
+ * `engine.loadWorld(worldId | null)`, `engine.raycast(origin, dir, far)`, `engine.shaderCheck()`.
  */
 import type { MapSceneManifest } from '@r6/shared';
 import * as THREE from 'three';
@@ -302,6 +302,14 @@ export function register(): void {
           override = null;
           return load(ctx, true).then(() => current?.stats ?? null);
         }) as () => unknown),
+        // unit 53: show another world's map scene under the open round (reference views of maps without a
+        // replay, e.g. the game's own videos); null returns to the round's world
+        registerTestHook('engine.loadWorld', ((worldId: string | null) =>
+          (worldId ? loadMapScene(worldId) : Promise.resolve(null)).then(async (s) => {
+            override = s ? { manifest: s.manifest, baseUrl: s.baseUrl } : null;
+            await load(ctx, true);
+            return current?.stats ?? null;
+          })) as unknown as () => unknown),
         registerTestHook('engine.loadStress', ((o?: Record<string, number>) =>
           import('./testing/stressScene').then(async (m) => {
             const s = m.createStressMapScene(o);

@@ -7,14 +7,24 @@
  * (shelf packed). The irradiance atlas (BC6H, 8×8 texels per tile) uploads as one compressed texture
  * when EXT_texture_compression_bptc is available (GI is skipped otherwise). The distance atlas (RG16F)
  * is uploaded at 16×16 per tile or resampled to 8×8 (quality), the probe data (RGBA16F) at 1 texel.
+ * The sky panorama (lighting v3, unit 53: BC6H 4096×2048, its own file) is fetched alongside the GI
+ * binary and uploaded as one compressed texture (skipped without BPTC: the analytic sky stays).
  */
-import type { MapEnvironment, MapGiVolume, MapLight, MapLighting, MapSkyEstimate, Vec3 } from '@r6/shared';
+import type {
+  MapEnvironment,
+  MapGiVolume,
+  MapLight,
+  MapLighting,
+  MapSkyEstimate,
+  MapSkyPanorama,
+  Vec3,
+} from '@r6/shared';
 import * as THREE from 'three';
 import type { LoadedMap } from './context';
 import { MAX_GI_VOLUMES } from './lightingShader';
 
 export const LIGHTING_FORMAT = 'r6-lighting';
-export const SUPPORTED_LIGHTING_VERSION = 2;
+export const SUPPORTED_LIGHTING_VERSION = 3;
 
 export interface GiGpu {
   irr: THREE.CompressedTexture;
@@ -51,6 +61,8 @@ export interface MapLightingState {
   environment?: MapEnvironment;
   /** Grading LUT strip, RGBA8 256×16 (copied out of the binary). */
   lut?: Uint8Array;
+  /** Sky panorama on the GPU (BC6H, lat-long upper hemisphere) and its settings (lighting v3). */
+  skyPano?: { tex: THREE.CompressedTexture; pano: MapSkyPanorama };
   gpu: GiGpu | null;
   /** Why GI is not on the GPU (stats). */
   giSkipped?: string;
@@ -415,6 +427,8 @@ export interface LoadLightingOptions extends Omit<BuildGiOptions, 'maxTextureSiz
 interface LightingFiles {
   data: MapLighting;
   bin: Uint8Array;
+  /** Sky panorama blocks (null: none, or the fetch failed: the sky stays analytic). */
+  sky: Uint8Array | null;
 }
 
 async function fetchLightingFiles(
@@ -430,10 +444,22 @@ async function fetchLightingFiles(
   const data = (await (await get(uri)).json()) as MapLighting;
   if (data.format !== LIGHTING_FORMAT || data.version > SUPPORTED_LIGHTING_VERSION)
     throw new Error(`unsupported lighting ${data.format} v${data.version}`);
+  const pano = data.environment?.sky;
+  const skyBuf = pano ? data.buffers[pano.data.buffer] : undefined;
+  // in parallel with the GI binary (which is the larger file): the sky adds no load time
+  const skyP = skyBuf
+    ? get(skyBuf.uri)
+        .then(async (r) => new Uint8Array(await r.arrayBuffer()))
+        .catch((e) => {
+          if (signal?.aborted) throw e;
+          console.warn('[lighting] sky panorama unavailable', e);
+          return null;
+        })
+    : Promise.resolve(null);
   let bin = new Uint8Array(0);
-  if (data.buffers[0] && (data.gi.length || data.environment?.lut))
+  if (data.buffers[0] && pano?.data.buffer !== 0 && (data.gi.length || data.environment?.lut))
     bin = new Uint8Array(await (await get(data.buffers[0].uri)).arrayBuffer());
-  return { data, bin };
+  return { data, bin, sky: await skyP };
 }
 
 /** The one prefetch in flight (or done, not yet taken): scene url + lighting uri → files. */
@@ -482,6 +508,7 @@ export async function loadMapLighting(
   files ??= await fetchLightingFiles(map.baseUrl, ref.uri, o.signal);
   const data = files.data;
   let bin = files.bin;
+  let skyBytes = files.sky;
   files = null;
   o.signal?.throwIfAborted();
   mark('files');
@@ -512,6 +539,9 @@ export async function loadMapLighting(
     }
   }
   bin = new Uint8Array(0);
+  const pano = data.environment?.sky;
+  const skyTex = bptc && pano && skyBytes ? skyPanoramaTexture(pano, skyBytes) : null;
+  skyBytes = null;
   mark('gpu');
   return {
     data,
@@ -519,11 +549,41 @@ export async function loadMapLighting(
     sky: data.sky,
     environment: data.environment,
     lut,
+    skyPano: skyTex && pano ? { tex: skyTex, pano } : undefined,
     gpu,
     giSkipped,
     sample: (p) => sampleSummary(cpu, p),
     loadMs: Math.round(performance.now() - t0),
     timings,
-    dispose: () => gpu?.dispose(),
+    dispose: () => {
+      gpu?.dispose();
+      skyTex?.dispose();
+    },
   };
+}
+
+/**
+ * The sky panorama as a GPU texture: one BC6H mip (sampled without mips: the visible sky is magnified,
+ * 11 texels per degree), wrapping around in u, clamped in v (row 0 = horizon). Null when the view does
+ * not hold a whole `width × height` block image.
+ */
+export function skyPanoramaTexture(pano: MapSkyPanorama, bytes: Uint8Array): THREE.CompressedTexture | null {
+  const { width, height, byteOffset, byteLength } = pano.data;
+  const need = Math.ceil(width / 4) * Math.ceil(height / 4) * 16;
+  if (byteLength !== need || byteOffset + byteLength > bytes.length) return null;
+  const tex = new THREE.CompressedTexture(
+    [{ data: bytes.subarray(byteOffset, byteOffset + byteLength), width, height }],
+    width,
+    height,
+    THREE.RGB_BPTC_UNSIGNED_Format,
+  );
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.generateMipmaps = false;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.name = 'sky-panorama';
+  tex.needsUpdate = true;
+  return tex;
 }
