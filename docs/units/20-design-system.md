@@ -110,3 +110,11 @@ None. The unit uses the packages already present: motion, zustand, clsx and the 
 - Team swatch hex values other than blue, orange and yellow are close approximations of the game's swatches, not extracted values.
 - The intro and hub video never run in e2e or mock mode by design. Hub playback was verified with a real `core.gameDir` in the shell e2e, which is skipped when the install is absent.
 - The info panel on the right of Settings appears only at `xl` widths.
+
+## Follow-up: tintable extracted icons
+
+- `Icon` draws extracted icons listed as monochrome in `TINTED_ICONS` (`ui/index.tsx`) as a `<span role="img" data-icon>`. The span uses a `currentColor` background behind a luminance CSS mask of the PNG. Callers' colours (team, winner, `text-*`) now apply to the real art the same way they apply to the vector glyphs. A `tint={false}` prop, or a `false` entry for a full-colour icon, keeps the `<img>`.
+- All 23 extracted icons are greyscale: every pixel has zero saturation. `camera` and `drone` have grey inner detail, which the luminance mask keeps (an alpha mask would fill it solid). `roundLoss.*` shares `roundWin.*`'s art, so it is told apart only by its tint: the round strip uses the winner's team colour.
+- The scoreboard round-history pips now use `roundWin.*` (white on the winner's colour) instead of the vector stand-ins.
+- Masks load through the existing `r6asset:` CORS and CSP `img-src` setup with no console errors. `e2e/31-icon-tint.spec.ts` (`R6_REAL=1`) checks the tint, the mask URL and the inked pixel share in the round strip and the scoreboard.
+- A possible next step is to have forge record a per-icon `mono` flag on `ImageEntry` when it extracts, so that `TINTED_ICONS` no longer has to be kept by hand.

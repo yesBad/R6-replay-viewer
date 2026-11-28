@@ -4,7 +4,7 @@
  *                         with a middle band of scores, ATK/DEF sides and the round history.
  *   `<MatchScoreboard/>`  match-detail stats table for the library (MatchStats), one section per team.
  */
-import type { MatchDetail, OperatorRef, PlayerStats, RoundData, TeamIndex } from '@r6/shared';
+import type { IconKey, MatchDetail, OperatorRef, PlayerStats, RoundData, TeamIndex } from '@r6/shared';
 import { clsx } from 'clsx';
 import { memo, useEffect, useMemo } from 'react';
 import { useMatch } from '../../data';
@@ -158,10 +158,11 @@ function TeamTable({
   );
 }
 
-const PIP_GLYPH: Record<HistoryPip['reason'], GlyphKey | undefined> = {
-  elimination: 'target',
-  time: 'timer',
-  objective: 'objective',
+/** Round history pips use the game's round-outcome icons, drawn white on the winner's colour. */
+const PIP_ICON: Record<HistoryPip['reason'], IconKey | undefined> = {
+  elimination: 'roundWin.elimination',
+  time: 'roundWin.time',
+  objective: 'roundWin.objective',
   other: undefined,
 };
 
@@ -211,7 +212,7 @@ function Band({
               data-winner={p.winner}
               data-reason={p.reason}
             >
-              {PIP_GLYPH[p.reason] && <Glyph name={PIP_GLYPH[p.reason] as GlyphKey} size={16} />}
+              {PIP_ICON[p.reason] && <HudIcon name={PIP_ICON[p.reason] as IconKey} size={18} />}
             </div>
           ))}
         </div>

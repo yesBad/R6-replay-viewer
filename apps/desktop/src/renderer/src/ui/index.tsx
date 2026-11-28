@@ -6,7 +6,7 @@
  */
 import type { IconKey, OperatorRef, TeamIndex } from '@r6/shared';
 import { clsx } from 'clsx';
-import type { ButtonHTMLAttributes, ReactNode } from 'react';
+import { type ButtonHTMLAttributes, type CSSProperties, type ReactNode, useMemo } from 'react';
 import { useAssetManifest } from '../data';
 import { Glyph } from './glyphs';
 import { playUiSound, type UiSound } from './sound';
@@ -211,19 +211,88 @@ export function OperatorIcon({ operator, size = 40, team, dead, className }: Ope
 
 // ─────────────── Icon ───────────────
 
+/**
+ * Extracted icons whose art is monochrome (white / grey on transparent), so `Icon` draws them as a
+ * `currentColor`-filled CSS mask and callers can tint them like the vector glyphs. Every extracted
+ * icon today is greyscale (`roundLoss.*` even shares `roundWin.*`'s art and differs only by tint);
+ * `camera` and `drone` carry grey inner detail, which the luminance mask keeps. A full-colour icon
+ * added later maps to `false` and renders as a plain `<img>`.
+ */
+export const TINTED_ICONS: Readonly<Record<IconKey, boolean>> = {
+  headshot: true,
+  kill: true,
+  dbno: true,
+  death: true,
+  defuser: true,
+  defuserPlanted: true,
+  attack: true,
+  defense: true,
+  'roundWin.elimination': true,
+  'roundWin.time': true,
+  'roundWin.objective': true,
+  'roundLoss.elimination': true,
+  'roundLoss.time': true,
+  'roundLoss.objective': true,
+  drone: true,
+  camera: true,
+  gadget: true,
+  reinforce: true,
+  score: true,
+  assist: true,
+  ping: true,
+  teamkill: true,
+  suicide: true,
+};
+
+/** Inline style that paints `currentColor` through the icon image (luminance × alpha mask). */
+function maskStyle(url: string, size: number): CSSProperties {
+  // CSS string escaping (quotes, backslashes, line breaks) for the url("…") token.
+  const image = `url("${url.replace(/["\\]/g, '\\$&').replace(/[\n\r\f]/g, (c) => `\\${c.charCodeAt(0).toString(16)} `)}")`;
+  return {
+    width: size,
+    height: size,
+    backgroundColor: 'currentColor',
+    WebkitMaskImage: image,
+    maskImage: image,
+    maskMode: 'luminance',
+    WebkitMaskSize: 'contain',
+    maskSize: 'contain',
+    WebkitMaskRepeat: 'no-repeat',
+    maskRepeat: 'no-repeat',
+    WebkitMaskPosition: 'center',
+    maskPosition: 'center',
+  };
+}
+
 export function Icon({
   name,
   size = 18,
   className,
   title,
+  tint,
 }: {
   name: IconKey;
   size?: number;
   className?: string;
   title?: string;
+  /** Draw the extracted art in `currentColor` (default: per `TINTED_ICONS`). */
+  tint?: boolean;
 }) {
   const { data: manifest } = useAssetManifest();
   const img = manifest?.icons[name];
+  const url = img?.url;
+  const mask = useMemo(() => (url ? maskStyle(url, size) : undefined), [url, size]);
+  if (mask && (tint ?? TINTED_ICONS[name]))
+    return (
+      <span
+        role="img"
+        aria-label={title ?? name}
+        className={clsx('inline-block shrink-0', className)}
+        style={mask}
+        data-icon={name}
+        data-tint="true"
+      />
+    );
   if (img)
     return (
       <img

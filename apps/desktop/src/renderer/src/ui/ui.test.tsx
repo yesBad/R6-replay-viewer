@@ -1,4 +1,4 @@
-import type { IconKey } from '@r6/shared';
+import type { AssetManifest, IconKey } from '@r6/shared';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -25,6 +25,12 @@ import {
   toast,
   useToastStore,
 } from './index';
+
+const manifest = vi.hoisted(() => ({ current: null as AssetManifest | null }));
+vi.mock('../data', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../data')>()),
+  useAssetManifest: () => ({ data: manifest.current, error: undefined, loading: false }),
+}));
 
 afterEach(() => {
   cleanup();
@@ -174,6 +180,62 @@ describe('Icon / OperatorIcon fallbacks', () => {
     expect(el.dataset.dead).toBe('true');
     expect(el.className).toContain('grayscale');
     expect(el.querySelector('.bg-team-b')).toBeTruthy();
+  });
+});
+
+describe('Icon with extracted art', () => {
+  const withIcons = (...keys: IconKey[]): AssetManifest => ({
+    version: 1,
+    builtAt: '2026-01-01T00:00:00Z',
+    fonts: [],
+    operators: {},
+    mapArt: {},
+    icons: Object.fromEntries(
+      keys.map((k) => [k, { url: `r6asset://cache/ui/icons/${k}.png`, w: 72, h: 84 }]),
+    ),
+  });
+  afterEach(() => {
+    manifest.current = null;
+  });
+
+  it('masks monochrome icons so currentColor tints them (win vs loss)', () => {
+    manifest.current = withIcons('roundWin.time', 'roundLoss.time');
+    const { container } = render(
+      <>
+        <span style={{ color: 'rgb(0, 120, 255)' }}>
+          <Icon name="roundWin.time" size={30} />
+        </span>
+        <span style={{ color: 'rgb(255, 120, 0)' }}>
+          <Icon name="roundLoss.time" size={30} title="Lost on time" className="opacity-80" />
+        </span>
+      </>,
+    );
+    expect(container.querySelector('img')).toBeNull();
+    const win = container.querySelector('[data-icon="roundWin.time"]') as HTMLElement;
+    const loss = screen.getByRole('img', { name: 'Lost on time' });
+    expect(win.tagName).toBe('SPAN');
+    expect(win.getAttribute('aria-label')).toBe('roundWin.time');
+    expect(win.dataset.tint).toBe('true');
+    expect(loss.dataset.icon).toBe('roundLoss.time');
+    expect(loss.className).toContain('opacity-80');
+    const style = win.getAttribute('style') ?? '';
+    expect(style).toContain('background-color: currentcolor');
+    expect(style).toContain('mask-image: url("r6asset://cache/ui/icons/roundWin.time.png")');
+    expect(style).toContain('mask-size: contain');
+    expect(style).toContain('mask-repeat: no-repeat');
+    expect(style).toContain('width: 30px');
+    expect(style).toContain('height: 30px');
+    // currentColor resolves to each caller's colour.
+    expect(getComputedStyle(win).color).toBe('rgb(0, 120, 255)');
+    expect(getComputedStyle(loss).color).toBe('rgb(255, 120, 0)');
+  });
+
+  it('keeps <img> when tinting is off', () => {
+    manifest.current = withIcons('headshot');
+    const { container } = render(<Icon name="headshot" size={20} tint={false} />);
+    const img = container.querySelector('img');
+    expect(img?.getAttribute('src')).toBe('r6asset://cache/ui/icons/headshot.png');
+    expect(img?.getAttribute('data-icon')).toBe('headshot');
   });
 });
 
