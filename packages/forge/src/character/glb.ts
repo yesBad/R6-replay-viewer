@@ -23,6 +23,8 @@ export interface MaterialInput {
   /** PNG bytes. */
   baseColorPng?: Uint8Array;
   normalPng?: Uint8Array;
+  /** glTF ORM image (R occlusion, G roughness, B metal): occlusion + metallic-roughness texture. */
+  ormPng?: Uint8Array;
 }
 
 export interface LodGeometry {
@@ -261,6 +263,10 @@ function addMaterial(doc: Document, cache: DocCache, m: MaterialInput): Material
   else if (m.alphaMode === 'blend') mat.setAlphaMode('BLEND');
   if (m.baseColorPng) mat.setBaseColorTexture(texture(doc, cache, m.baseColorPng, `${m.name}_albedo`));
   if (m.normalPng) mat.setNormalTexture(texture(doc, cache, m.normalPng, `${m.name}_normal`));
+  if (m.ormPng) {
+    const orm = texture(doc, cache, m.ormPng, `${m.name}_orm`);
+    mat.setMetallicFactor(1).setRoughnessFactor(1).setMetallicRoughnessTexture(orm).setOcclusionTexture(orm);
+  }
   return mat;
 }
 

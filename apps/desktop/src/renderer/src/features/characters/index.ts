@@ -8,7 +8,9 @@
  *   First person (fpv): arms + weapon on the camera with bob, sway, recoil on shots, ADS, reload dip.
  *   Overlays: aim indicator rays (`hud.elements.aimIndicators`), muzzle flashes, kill lines, name tags
  *   (`hud.elements.nameTags`), drone / gadget proxies from `snapshot.devices`.
- * The followed player's own body is hidden in fpv. Test hook: `__r6test.call('characters')`.
+ *   Melee (unit 39): wind-up + thrust on the rig and the viewmodel, victim flinch (timeline `meleeAt`).
+ * The followed player's own body is hidden in fpv. Test hooks: `__r6test.call('characters')`;
+ * `characters.mockMelee` adds local mock melee events to a mock round (until unit 35's mock has them).
  */
 import {
   type PlayerSnapshot,
@@ -36,6 +38,7 @@ import {
   setTeamColor,
   type TeamMaterials,
 } from './materials';
+import { isMockRound, mockMeleeEvents } from './mockMelee';
 import { isBodyVisible, isSelfHidden, selectPoseKind, selectTier, stanceIndex, type Tier } from './pose';
 import { solveRig, solveViewmodel, staticInput } from './rig';
 import { resolveSkeleton } from './skeleton';
@@ -55,8 +58,11 @@ export interface CharactersStats {
   tiers: Tier[];
   visible: number;
   poses: string[];
-  viewmodel: { visible: boolean; flash: number; weapon: string };
+  viewmodel: { visible: boolean; flash: number; weapon: string; melee: number };
   flashes: number;
+  /** Drawn characters mid melee swing / flinching from a melee hit (unit 39). */
+  melees: number;
+  flinches: number;
   aimRays: number;
   killLines: number;
   devices: number;
@@ -89,6 +95,8 @@ class CharacterSystem {
   private offs: (() => void)[] = [];
   private readonly defaultSkeleton = resolveSkeleton();
   private flashes = 0;
+  private melees = 0;
+  private flinches = 0;
   private tagCount = 0;
 
   constructor(private readonly ctx: EngineContext) {
@@ -117,6 +125,7 @@ class CharacterSystem {
         }
       }),
       registerTestHook('characters', () => this.stats()),
+      registerTestHook('characters.mockMelee', () => this.injectMockMelee()),
     );
     this.loadFonts();
     this.setRound(ctx.round);
@@ -216,6 +225,16 @@ class CharacterSystem {
     });
   }
 
+  /** Test hook: local mock melee events merged into the timeline of a mock round (never a real one). */
+  private injectMockMelee() {
+    const round = this.ctx.round;
+    if (!round || !isMockRound(round)) return [];
+    const events = mockMeleeEvents(round);
+    this.timeline = buildTimeline({ ...round, events: [...round.events, ...events] });
+    this.seeked = true;
+    return events;
+  }
+
   // ── per frame ──
 
   update() {
@@ -248,6 +267,8 @@ class CharacterSystem {
     const aims: AimEntry[] = [];
     this.fp = null;
     this.flashes = 0;
+    this.melees = 0;
+    this.flinches = 0;
     this.tagCount = 0;
 
     for (const p of snap.players) {
@@ -283,6 +304,8 @@ class CharacterSystem {
           view.flash.visible = false;
         } else {
           view.setWeapon(d.weapon.kind, d.weapon.slot, d.weapon.itemUid);
+          if (view.tier === 2 && (d.input.weapon.melee ?? -1) >= 0) this.melees++;
+          if (view.tier === 2 && d.input.flinch) this.flinches++;
           const pose = solveRig(view.skeleton, view.tier === 1 ? staticInput(d.input) : d.input);
           view.applyPose(pose, d.pos, d.yaw);
           const fl = p.alive && pose.weapon && shots ? flashAt(shots, t) : null;
@@ -425,8 +448,11 @@ class CharacterSystem {
         visible: this.viewmodel.visible,
         flash: this.viewmodel.flashIntensity,
         weapon: this.fp?.d.weapon.kind ?? 'none',
+        melee: this.viewmodel.visible ? (this.fp?.d.input.weapon.melee ?? -1) : -1,
       },
       flashes: this.flashes,
+      melees: this.melees,
+      flinches: this.flinches,
       aimRays: this.aim?.visibleCount ?? 0,
       killLines: this.kills.count,
       devices: this.devices.count,

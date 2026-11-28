@@ -23,9 +23,10 @@ import {
 } from '@r6/shared';
 import type { DecodedMesh, JobContext } from '../contracts';
 import type { Forge } from '../core/forge';
-import { readMaterial, readTextureMap } from '../material';
+import { parseTextureSpec, readMaterial, readTextureMap } from '../material';
 import { decodeMesh } from '../mesh';
 import { boneHash, SOCKET_BONES } from './boneNames';
+import * as forgeRead from './forgeRead';
 import {
   bakeBindPose,
   buildRigidGlb,
@@ -35,7 +36,14 @@ import {
   type SkinnedPartMesh,
   skinWeights,
 } from './glb';
-import { type CharacterDeps, MaterialLoader } from './materials';
+import {
+  collectMaterialRemaps,
+  defaultWeaponSkin,
+  type MaterialLayers,
+  parseLegacyTint,
+  parseMaterialLayers,
+} from './layers';
+import { type CharacterDeps, type MaterialContext, MaterialLoader } from './materials';
 import { type PreviewGeometry, writeCharacterPreviews } from './preview';
 import { KIND } from './records';
 import {
@@ -51,12 +59,44 @@ import {
 import { bindPoseMatrices, buildRig, manifestBones, type Rig, rigInverseBinds } from './rig';
 
 export { boneHash, boneName, knownBoneName } from './boneNames';
+export {
+  bakeLayerTints,
+  bakeLegacyTint,
+  collectMaterialRemaps,
+  defaultWeaponSkin,
+  type LegacyTint,
+  type MaterialLayer,
+  type MaterialLayers,
+  type MaterialRemap,
+  parseLegacyTint,
+  parseMaterialLayers,
+  parseMaterialRemaps,
+  parseShaderParams,
+  parseSkin,
+  type WeaponSkin,
+} from './layers';
 export type { CharacterDeps } from './materials';
 export { collectModel, findOperatorRecords, operatorIndex, parseHeroName, resolveOperator } from './resolve';
 export { buildRig, manifestBones } from './rig';
 
 /** Bumped when the output format/logic changes (invalidates caches). */
-export const CHARACTER_BUILD_VERSION = 4; // 4: code-0 textures as BGRA8, strip-decoded large textures
+export const CHARACTER_BUILD_VERSION = 5; // 5: real layered materials (remap tables, default weapon skins), PBR bake
+
+/** Layer blocks of a layered material (undefined for other materials). */
+export function readMaterialLayers(forge: Forge, uid: bigint): MaterialLayers | undefined {
+  const s = forgeRead.readSub(forge, uid);
+  if (!s || s.kind !== KIND.material) return undefined;
+  const layers = parseMaterialLayers(s.payload);
+  if (layers) return layers;
+  const legacy = parseLegacyTint(s.payload);
+  return legacy ? { layers: [], masked: false, knownHashes: false, legacy } : undefined;
+}
+
+/** TextureMapSpec → its TextureMap uid. */
+export function specMap(forge: Forge, spec: bigint): bigint | undefined {
+  const s = forgeRead.readSub(forge, spec);
+  return s ? parseTextureSpec(s.payload)?.map : undefined;
+}
 
 export interface BuildCharacterOptions {
   /** Dependency overrides (tests inject a probe decoder); default = units 10/11 implementations. */
@@ -79,10 +119,33 @@ export interface CharacterBuildInfo {
   ms: number;
   parts: Record<
     string,
-    { bindings: number; decoded: number; failed: number; triangles: number; joints?: number; file?: string }
+    {
+      bindings: number;
+      decoded: number;
+      failed: number;
+      triangles: number;
+      joints?: number;
+      file?: string;
+      /** Distinct slot materials / those baked with a real albedo (unit 39). */
+      materials?: number;
+      realMaterials?: number;
+      /** Remap-table entries of the part's containers; default weapon skin uid. */
+      remaps?: number;
+      skin?: string;
+    }
   >;
   rig: { nodes: number; skeletons: number; orphanJoints: number };
-  materials: { materials: number; defined: number; textures: number };
+  materials: {
+    materials: number;
+    defined: number;
+    textures: number;
+    remapped?: number;
+    skinned?: number;
+    real?: number;
+    tinted?: number;
+    layered?: number;
+    layeredChanged?: number;
+  };
 }
 
 /** Cache key over the install's forge files (any game update invalidates the cache). */
@@ -182,6 +245,8 @@ export async function buildCharacter(
     decodeMesh: opts.deps?.decodeMesh ?? decodeMesh,
     readMaterial: opts.deps?.readMaterial ?? readMaterial,
     readTextureMap: opts.deps?.readTextureMap ?? readTextureMap,
+    readLayers: opts.deps?.readLayers ?? (async (f, uid) => readMaterialLayers(f, uid)),
+    resolveSpec: opts.deps?.resolveSpec ?? (async (f, spec) => specMap(f, spec)),
   };
   const checkAbort = () => {
     if (ctx.signal?.aborted) throw new Error('aborted');
@@ -270,7 +335,7 @@ export async function buildCharacter(
   };
 
   /** Decode, skin and bake a list of bindings onto `rig` (rigid parts are baked too). */
-  const preparePart = async (part: string, rig: Rig, bindings: ModelBinding[]) => {
+  const preparePart = async (part: string, rig: Rig, bindings: ModelBinding[], matCtx: MaterialContext) => {
     const decoded = await decodeAll(bindings);
     const meshes: SkinnedPartMesh[] = [];
     for (const [i, d] of decoded.entries()) {
@@ -289,12 +354,25 @@ export async function buildCharacter(
         skin,
         binding: d.binding,
         inverseBinds: rigInverseBinds(rig, d.binding),
-        materials: await materials.slots(d.binding.materialUids, `${part}_${i}`),
+        materials: await materials.slots(d.binding.materialUids, `${part}_${i}`, matCtx),
       });
     }
     const failed = decoded.filter((d) => d.failed).length;
     if (failed) complete = false;
-    info.parts[part] = { bindings: bindings.length, decoded: meshes.length, failed, triangles: 0 };
+    const slotMats = new Map<bigint, boolean>();
+    for (const m of meshes)
+      m.binding.materialUids.forEach((u, k) => {
+        slotMats.set(u, (slotMats.get(u) ?? false) || !!m.materials[k]?.baseColorPng);
+      });
+    info.parts[part] = {
+      bindings: bindings.length,
+      decoded: meshes.length,
+      failed,
+      triangles: 0,
+      materials: slotMats.size,
+      realMaterials: [...slotMats.values()].filter(Boolean).length,
+      remaps: matCtx.remap?.size,
+    };
     return meshes;
   };
 
@@ -303,9 +381,12 @@ export async function buildCharacter(
     part: string,
     rig: Rig,
     bindings: ModelBinding[],
+    model: ModelParts,
   ): Promise<CharacterPart | undefined> => {
     if (!bindings.length) return undefined;
-    const meshes = await preparePart(part, rig, bindings);
+    const meshes = await preparePart(part, rig, bindings, {
+      remap: collectMaterialRemaps(forge, model.containers).map,
+    });
     const stats = info.parts[part];
     stats.joints = bindings[0].bones.length;
     if (!meshes.length) return undefined;
@@ -324,10 +405,10 @@ export async function buildCharacter(
     return { url: characterUrl(hero, file), bones: bindings[0].bones.length, triangles: res.triangles };
   };
 
-  const bodyPart = await writeSkinned('body', rig3p, bodyBindings);
-  const headPart = await writeSkinned('head', rig3p, headBindings);
+  const bodyPart = await writeSkinned('body', rig3p, bodyBindings, body);
+  const headPart = await writeSkinned('head', rig3p, headBindings, head);
   const thirdPersonPreview = previewParts.slice();
-  const fpPart = rigFp ? await writeSkinned('fparms', rigFp, fpBindings) : undefined;
+  const fpPart = rigFp ? await writeSkinned('fparms', rigFp, fpBindings, fp) : undefined;
 
   const weapons: CharacterWeapon[] = [];
   for (const it of op.items) {
@@ -341,7 +422,13 @@ export async function buildCharacter(
     // weapon parts may be authored bone-local (magazines, sights): bake them into the model frame
     const rig = buildRig(bindings, uniqueSkeletons(model.skeletons));
     const part = `weapon_${it.slot}`;
-    const meshes = await preparePart(part, rig, bindings);
+    // weapon meshes bind one shared ID material: the look is the item's default skin (layers.ts)
+    const skin = defaultWeaponSkin(forge, it.itemUid);
+    const meshes = await preparePart(part, rig, bindings, {
+      remap: collectMaterialRemaps(forge, model.containers).map,
+      skin: skin?.materials,
+    });
+    if (skin) info.parts[part].skin = skin.skin.toString();
     if (!meshes.length) continue;
     const res = await buildRigidGlb(meshes, {
       heroName: hero,
@@ -393,7 +480,17 @@ export async function buildCharacter(
       : undefined;
 
   const m = materials.stats;
-  info.materials = { materials: m.materials, defined: m.defined, textures: m.textures };
+  info.materials = {
+    materials: m.materials,
+    defined: m.defined,
+    textures: m.textures,
+    remapped: m.remapped,
+    skinned: m.skinned,
+    real: m.real,
+    tinted: m.tinted,
+    layered: m.layered,
+    layeredChanged: m.layered ? Math.round((1000 * m.layeredChanged) / m.layered) / 1000 : 0,
+  };
   info.complete = complete && !!bodyMain;
   const asset: CharacterAsset = {
     format: 'r6-character',

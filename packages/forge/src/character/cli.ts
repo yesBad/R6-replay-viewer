@@ -4,12 +4,20 @@
  *       build CharacterAssets into `<out>/characters/<heroName>/` (+ preview_front/side.png)
  *   character list            operator records in datapc64.forge (name uid → record count)
  *   character inspect <heroName>   print the resolved chain (items, models, bindings, skeletons)
+ *   character look <heroName…>     build (cached) + textured GLB previews beside the game's full-body
+ *                                   render: look_<hero>.png (front | back | game art), look_<hero>_fp.png
+ *                                   (first-person body + weapons)
  * heroName = replay header `heroname` (decimal or 0x hex), e.g. 423855929 (Thermite).
  */
+import fs from 'node:fs';
 import path from 'node:path';
 import { hex } from '../core/bytes';
 import { type CliContext, takeFlag, takeOpt } from '../core/cliUtil';
+import { decodePng } from '../core/png';
+import { extractOperatorImage, heroImagesFromRecord } from '../operator';
+import { readSub } from './forgeRead';
 import { buildCharacter, collectModel, operatorIndex, resolveOperator } from './index';
+import { hstack, type LookImage, loadGlbPrims, lookPng, renderLook, resizeToHeight } from './lookPreview';
 
 export async function run(args: string[], ctx: CliContext): Promise<number> {
   const force = takeFlag(args, '--force');
@@ -60,7 +68,8 @@ export async function run(args: string[], ctx: CliContext): Promise<number> {
     }
     return 0;
   }
-  const heroes = [sub, ...rest];
+  const look = sub === 'look';
+  const heroes = look ? rest : [sub, ...rest];
   const out = ctx.out('13');
   let failed = 0;
   for (const h of heroes) {
@@ -78,8 +87,9 @@ export async function run(args: string[], ctx: CliContext): Promise<number> {
           log: (m) => console.log(m),
         },
         h,
-        { previews: !noPreview },
+        { previews: !noPreview && !look },
       );
+      if (look) await writeLook(forge, path.join(out, 'characters', asset.heroName), asset.heroName, out);
       const hips = asset.skeleton.bones.find((b) => b.name === 'Hips');
       console.log(
         `  → ${path.join(out, 'characters', asset.heroName)}: bones ${asset.skeleton.bones.length} (body joints ${asset.body?.bones ?? '-'}) Hips z ${hips?.bindPos?.[2].toFixed(3) ?? '-'} weapons ${asset.weapons.length} sockets ${Object.values(asset.sockets).join(',')}`,
@@ -90,4 +100,64 @@ export async function run(args: string[], ctx: CliContext): Promise<number> {
     }
   }
   return failed ? 1 : 0;
+}
+
+const LOOK_H = 900;
+
+/** Full-body game render (hero record image 1, 1040×1776) for a heroname, decoded. */
+async function fullBodyArt(
+  forge: Awaited<ReturnType<CliContext['forge']>>,
+  hero: string,
+  out: string,
+): Promise<LookImage | undefined> {
+  const rec = readSub(forge, BigInt(hero));
+  if (!rec) return undefined;
+  const imgs = heroImagesFromRecord(forge, BigInt(hero), rec.payload).images;
+  const full = imgs.find((i) => (i.w ?? 0) > 640 && (i.h ?? 0) > (i.w ?? 0));
+  if (!full) return undefined;
+  const res = await extractOperatorImage(forge, full.uid, path.join(out, 'art'));
+  const best = res.tiers[res.tiers.length - 1];
+  if (!best) return undefined;
+  return decodePng(fs.readFileSync(path.join(out, 'art', best.file)));
+}
+
+async function writeLook(
+  forge: Awaited<ReturnType<CliContext['forge']>>,
+  dir: string,
+  hero: string,
+  out: string,
+): Promise<void> {
+  const read = (f: string) => (fs.existsSync(path.join(dir, f)) ? [fs.readFileSync(path.join(dir, f))] : []);
+  const tp = await loadGlbPrims([...read('body.glb'), ...read('head.glb')].map((b) => new Uint8Array(b)));
+  const panels: LookImage[] = [renderLook(tp, 'front', LOOK_H), renderLook(tp, 'back', LOOK_H)];
+  const art = await fullBodyArt(forge, hero, out);
+  if (art) panels.push(resizeToHeight(art, LOOK_H));
+  const file = path.join(out, `look_${hero}.png`);
+  fs.writeFileSync(file, lookPng(hstack(panels)));
+  const fpPanels: LookImage[] = [];
+  const fp = await loadGlbPrims(read('fparms.glb').map((b) => new Uint8Array(b)));
+  if (fp.length) fpPanels.push(renderLook(fp, 'front', 600));
+  for (const w of fs
+    .readdirSync(dir)
+    .filter((f) => /^weapon_d+.glb$/.test(f))
+    .sort()) {
+    const wp = await loadGlbPrims(read(w).map((b) => new Uint8Array(b)));
+    if (wp.length) fpPanels.push(renderLook(wp, 'side', 300));
+  }
+  if (fpPanels.length) {
+    const h = Math.max(...fpPanels.map((p) => p.height));
+    fs.writeFileSync(
+      path.join(out, `look_${hero}_fp.png`),
+      lookPng(hstack(fpPanels.map((p) => (p.height === h ? p : padTo(p, h))))),
+    );
+  }
+  console.log(`  look → ${file}`);
+}
+
+function padTo(img: LookImage, height: number): LookImage {
+  const rgba = new Uint8Array(img.width * height * 4);
+  for (let i = 0; i < img.width * height; i++) rgba.set([30, 32, 36, 255], i * 4);
+  const y0 = Math.floor((height - img.height) / 2);
+  rgba.set(img.rgba, y0 * img.width * 4);
+  return { rgba, width: img.width, height };
 }

@@ -76,7 +76,7 @@ Vertex format (from reading R6-Extractor — reimplement, don't copy): CompiledM
 | Operator → model uids                             | Done (9/9)                                                                                                                                                                                                                                                             |
 | Mesh geometry, skin joints/weights, inverse binds | Feasible / done                                                                                                                                                                                                                                                        |
 | Bone hierarchy                                    | Partial (rebuild from names)                                                                                                                                                                                                                                           |
-| Textures                                          | Probably (same chain as maps)                                                                                                                                                                                                                                          |
+| Textures                                          | Done (unit 39): remap tables → real layered materials, default weapon skins; see §4                                                                                                                                                                                    |
 | 3P weapon mesh                                    | Feasible                                                                                                                                                                                                                                                               |
 | 1P arms + viewmodel                               | Probable                                                                                                                                                                                                                                                               |
 | Gadget/drone meshes                               | Likely same pipeline                                                                                                                                                                                                                                                   |
@@ -87,3 +87,43 @@ Character rendering tiers: T0 capsule (r 0.3 m, height by stance) + view arrow +
 Validation targets (unit 13): all 9 R01 operators found; Thermite body 103 joints, Hips z = 1.010 ± 0.005, Head 1.641, hands ±0.489; indices < vertex count; normals 1 ± 0.02; weights sum 1 ± 0.01; body height 1.7–1.9 m; weapon `0x5F5BD877ED` 0.5–1.0 m long; 10 operators < 60 s, cached.
 
 Licences: R6-Extractor GPL-3.0 (facts only), RainbowForge none (don't copy `Magic.cs`), replay-tool facts only, r6-dissect forks MIT, 3DHeat MIT, three-mesh-bvh MIT. Mixamo clips must not be bundled.
+
+## 4. Character materials (unit 39, Y11 install, measured on the 9 operators of the Outback round)
+
+Code: `packages/forge/src/character/layers.ts` (parsers), `materials.ts` (bakes). All offsets little-endian.
+
+- **ID materials.** Mesh bindings list _ID materials_: class 16 (cloth/gear) or 3 (skin), a saturated header
+  colour (magenta, pure green, blue: editor slot colours) and only 8×8 placeholder textures. Not looks.
+- **Remap table.** The appearance group's model containers (`0x590E73FB`) carry records
+  `{u32 0x73F86CAC, u64 idMaterial, u64 realMaterial, u32 node}`. The scan also hits non-material pairs
+  (`0x00160000 → 0xFBF8xxxx`), so both ends are checked to be materials (`0x505A2021`). Remaps to 0 are
+  for unused slots. One remap per ID material; all 15 Blitz operator records share one body.
+- **Real materials.** Role 0 albedo (BC3 1–2 k), role 1 normal (BC5), role 2 spec (BC1; read as R metal,
+  G gloss, B cavity/AO, not verified against the shader), role 7 RGB layer mask (class 16).
+- **Layer parameters (class 16).** Named shader params `{u32 nameHash, u32 tag (0 | 0x8C9802AD for
+  textures), u16 0, u8 type (0x0A f32, 0x0D 4 × f32 colour, 0x1C u64 TextureMapSpec), 5 × 0, value}`
+  (20 / 32 / 24 bytes). Three blocks: colour tint, layer albedo, tileU, tileV, 3 × f32 (0), detail normal,
+  normal tiling. Hashes: layer 1 `0xB89D11A6 / 0x5CC18D4A / 0x26B0A71D`, layer 2 `0xDA050C32 /
+  0x88579D79 / 0xD1B0685D`, layer 3 `0x5A5F42A7 / 0x9F0FCEAF / 0x515555D8`. Switch `0x7E59E3AB`:
+  1 = mask R/G/B select layers 1/2/3; 0 = layer 1 over the whole surface (then its albedo is the base
+  albedo, e.g. Ash). Tints are 8-bit picker values (0.5 / 0.502 = neutral); layer albedos are usually the
+  8×8 mid-grey placeholder.
+- **Our bake (a reading, not a decoded shader):** factor = w0 + Σ wᵢ · 2·tintᵢ · 2·layerAlbedoᵢ(uv·tile),
+  in display space. Tinted regions hold ~50 % grey detail and the results match the full-body art
+  (Thermite's black uniform and tan gloves, Ash's black vest).
+- **Legacy materials (class 15, launch-era operators: Blitz, Mute).** Length 1351, no named params. Two
+  colours at fixed offsets: A @170 and B @186 (f32 RGBA, alpha 1). Fixed editor colours at 254
+  (0.95, 0.15, 0.15, 1) and 270 (0.15, 0.95, 0.15, 1) serve as a layout check. Albedo alpha selects
+  between A and B. Mute's suit B = (0.25, 0.30, 0.36) navy matches his art. Bake: rgb × lerp(A, B, alpha), a
+  plain multiply. With ×2, Blitz (A = B = 0.5 everywhere) would stay light grey; his art is near-black.
+- **Weapon default skin.** Weapon item → first skin set `0x8AA20BD3` (payload order) that has skins →
+  skin `0x0D94BADC` with shop item u64 @84 = 0 and rarity (last u32) = 0 → appearance u64 @8 → class-19
+  materials with real textures (albedo alpha = metal mask, alpha-test reference 0, so drawn opaque).
+  Found for 15 of 17 weapons (none for Gridlock slot 3 or Mute slot 2). Weapons without one stay untextured.
+- **Eyes** (class 16, shader `0x557005948D`, 1447 bytes): albedo is an R/G/B mask atlas plus 4 colour
+  params. Not baked yet; the atlas reads green.
+- **Results** (`character look`, tier 1): real textured materials 136 / 138 slots. Ash 15/15,
+  Thermite 14/14, Gridlock 16/16, Blitz 16/16, Tubarão 19/19, Noor 17/17, Maestro 16/17, Ela 16/16,
+  Mute 7/8. Build 0.6–2.6 s per operator, ~20 MB of PNG each.
+- **Animations:** not investigated further in unit 39 (still type `0x47B2697D`; weapon appearances reference
+  many of them).

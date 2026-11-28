@@ -5,7 +5,8 @@
  *     gait from speed / stance; knees follow a forward pole
  *   - spine / neck / head: pitch from view pitch, twist from view-vs-body yaw, lean roll from the lean enum
  *   - arms: two-bone IK onto the weapon grip / foregrip; weapon placed in the aim frame (hip ↔ ADS,
- *     recoil, reload dip with a magazine hand path, lowered on switches)
+ *     recoil, reload dip with a magazine hand path, lowered on switches, melee swing)
+ *   - melee: wind-up → thrust across the body (weapon + upper-body twist), victim flinch away from the hit
  *   - crouch / prone blends, DBNO crawl, death "ragdoll-ish" fall about the feet
  *
  * Output: one model-space Delta per canonical bone (see math3.ts) + the weapon transform (grip origin,
@@ -43,7 +44,7 @@ import {
 } from './math3';
 import { deathCurves, gaitCycleLength } from './pose';
 import { B, CANON, type RigSkeleton } from './skeleton';
-import { reloadDip } from './timeline';
+import { meleeSwing, reloadDip } from './timeline';
 
 export type WeaponKind = 'rifle' | 'pistol' | 'none';
 
@@ -57,6 +58,8 @@ export interface WeaponState {
   reload: number;
   /** 0..1 lowered (weapon switch, using a device). */
   lower: number;
+  /** Melee swing progress 0..1 (timeline `meleeAt`), or −1 / undefined when not swinging. */
+  melee?: number;
 }
 
 export const NO_WEAPON: WeaponState = { kind: 'none', ads: 0, recoil: 0, reload: -1, lower: 0 };
@@ -85,6 +88,11 @@ export interface RigInput {
   /** Replay foot targets in the body frame (relative to the root, rotated by bodyQ⁻¹). */
   feet?: { l: Vec3; r: Vec3 } | null;
   weapon: WeaponState;
+  /**
+   * Melee hit taken: envelope 0..1 (timeline `flinchAt`) and the body-frame direction of the attacker
+   * (0 = in front, +π/2 = to the right). The upper body snaps away from it.
+   */
+  flinch?: { amount: number; dir: number } | null;
 }
 
 export interface RigPose {
@@ -254,15 +262,24 @@ export function holdWeapon(
 ): { q: Quat; p: Vec3 } {
   const pistol = w.kind === 'pistol';
   const s = f.scale;
-  const ads = clamp(w.ads, 0, 1) * (1 - clamp(w.lower, 0, 1));
+  const sw = meleeSwing(w.melee ?? -1);
+  const swing = Math.max(sw.windup, sw.strike);
+  const ads = clamp(w.ads, 0, 1) * (1 - clamp(w.lower, 0, 1)) * (1 - swing);
   const dip = w.reload >= 0 ? reloadDip(w.reload) : 0;
   const rec = clamp(w.recoil, 0, 1);
   const low = clamp(w.lower, 0, 1);
   const off = vlerp(f.hip, f.ads, ads);
-  off[0] += -0.04 * dip;
-  off[1] += -0.035 * rec - 0.05 * low;
-  off[2] += -0.11 * dip - 0.22 * low + 0.006 * rec;
-  const local = qmul(qmul(qz(0.04 * (1 - ads)), qx(0.12 * rec - 0.32 * dip - 0.9 * low)), qy(0.6 * dip));
+  // melee: drawn back and right, then thrust forward across to the left, canted onto its side
+  off[0] += -0.04 * dip + 0.05 * sw.windup - 0.15 * sw.strike;
+  off[1] += -0.035 * rec - 0.05 * low - 0.06 * sw.windup + 0.17 * sw.strike;
+  off[2] += -0.11 * dip - 0.22 * low + 0.006 * rec + 0.05 * sw.windup - 0.02 * sw.strike;
+  const local = qmul(
+    qmul(
+      qz(0.04 * (1 - ads) - 0.4 * sw.windup + 0.6 * sw.strike),
+      qx(0.12 * rec - 0.32 * dip - 0.9 * low + 0.2 * sw.windup - 0.15 * sw.strike),
+    ),
+    qy(0.6 * dip - 0.85 * sw.strike),
+  );
   const q = qmul(f.aimQ, local);
   const fwd = qrot(q, [0, 1, 0]);
   const L = sk.canon;
@@ -329,37 +346,56 @@ function solveUpright(sk: RigSkeleton, inp: RigInput, limp?: Limp): RigPose {
     lerp(0.03, 0.36, c) * s +
     moving * (0.035 + 0.02 * (0.5 + 0.5 * Math.cos(2 * g))) * s +
     (limp ? limp.crumple * 0.3 * s : 0);
+  const flinchHips = !limp && inp.flinch ? clamp(inp.flinch.amount, 0, 1) : 0;
   const hipsPos: Vec3 = [
-    C[B.Hips][0] + (0.016 * sg * moving + 0.05 * lean) * s,
-    C[B.Hips][1] - 0.07 * c * s,
+    C[B.Hips][0] +
+      (0.016 * sg * moving + 0.05 * lean - 0.035 * flinchHips * Math.sin(inp.flinch?.dir ?? 0)) * s,
+    C[B.Hips][1] - 0.07 * c * s - 0.035 * flinchHips * Math.cos(inp.flinch?.dir ?? 0) * s,
     C[B.Hips][2] - drop,
   ];
   const twist = -0.09 * sg * moving * my * (1 - 0.5 * c);
   D[B.Hips] = deltaAt(qmul(qz(twist), qy(-lean * 0.05)), hipsPos, C[B.Hips]);
 
-  // spine chain
+  // spine chain (+ melee twist: wind up to the right, strike to the left; flinch away from a hit)
+  const sw = meleeSwing(limp ? -1 : (inp.weapon.melee ?? -1));
+  const swingYaw = -0.3 * sw.windup + 0.42 * sw.strike;
+  const flBack = flinchHips * Math.cos(inp.flinch?.dir ?? 0);
+  const flSide = flinchHips * Math.sin(inp.flinch?.dir ?? 0);
   const pitch = clamp(inp.aimPitch, -1.3, 1.3);
   const yaw = clamp(inp.aimYaw, -1.3, 1.3);
-  const bend = 0.36 * c + 0.07 * moving * (1 - c) + (limp ? 0.45 * limp.crumple : 0);
-  const L = lean * LEAN_ANGLE;
+  const bend = 0.36 * c + 0.07 * moving * (1 - c) + (limp ? 0.45 * limp.crumple : 0) + 0.12 * sw.strike;
+  const L = lean * LEAN_ANGLE - 0.22 * flSide;
   const headLimp = limp ? -0.45 * limp.crumple : 0;
   const headRoll = limp ? 0.5 * limp.side * limp.splay : 0;
   D[B.Spine] = deltaChild(
     D[B.Hips],
     C[B.Spine],
-    qypr(yaw * 0.15 - twist * 0.5, -bend * 0.5 + pitch * 0.12, L * 0.3),
+    qypr(yaw * 0.15 - twist * 0.5 + swingYaw * 0.3, -bend * 0.5 + pitch * 0.12, L * 0.3),
   );
   D[B.Spine1] = deltaChild(
     D[B.Spine],
     C[B.Spine1],
-    qypr(yaw * 0.15 - twist * 0.5, -bend * 0.3 + pitch * 0.13, L * 0.35),
+    qypr(yaw * 0.15 - twist * 0.5 + swingYaw * 0.35, -bend * 0.3 + pitch * 0.13 + 0.1 * flBack, L * 0.35),
   );
-  D[B.Spine2] = deltaChild(D[B.Spine1], C[B.Spine2], qypr(yaw * 0.2, -bend * 0.2 + pitch * 0.2, L * 0.35));
-  D[B.Neck] = deltaChild(D[B.Spine2], C[B.Neck], qypr(yaw * 0.2, bend * 0.5 + pitch * 0.2, -L * 0.25));
+  D[B.Spine2] = deltaChild(
+    D[B.Spine1],
+    C[B.Spine2],
+    qypr(yaw * 0.2 + swingYaw * 0.35, -bend * 0.2 + pitch * 0.2 + 0.2 * flBack, L * 0.35),
+  );
+  // the head keeps looking where the view points through a swing (the twist is undone at the neck)
+  D[B.Neck] = deltaChild(
+    D[B.Spine2],
+    C[B.Neck],
+    qypr(yaw * 0.2 - swingYaw * 0.5, bend * 0.5 + pitch * 0.2, -L * 0.25),
+  );
   D[B.Head] = deltaChild(
     D[B.Neck],
     C[B.Head],
-    qypr(yaw * 0.3, bend * 0.5 + pitch * 0.35 + headLimp, -L * 0.15 + headRoll),
+    qypr(
+      yaw * 0.3 - swingYaw * 0.5,
+      bend * 0.5 + pitch * 0.35 + headLimp + 0.35 * flBack,
+      -L * 0.15 + headRoll,
+    ),
   );
   D[B.HeadTop_End] = deltaChild(D[B.Head], C[B.HeadTop_End]);
 
@@ -633,7 +669,8 @@ export function staticInput(inp: RigInput): RigInput {
     gait: 0,
     feet: null,
     deadFor: inp.deadFor !== undefined ? 10 : undefined,
-    weapon: { ...inp.weapon, ads: 0, recoil: 0, reload: -1, lower: 0 },
+    weapon: { ...inp.weapon, ads: 0, recoil: 0, reload: -1, lower: 0, melee: -1 },
+    flinch: null,
   };
 }
 
