@@ -6,13 +6,16 @@ Per-unit reports are in `docs/units/<NN>-<slug>.md`.
 
 ## Coordinator fixes
 
-| Commit                        | Fix                                                                                                                                                                                                                                                              |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Fix forge index sub-file wrap | Sub-file numbers were 16-bit, so assets with more than 65,535 sub-files (two in `datapc64.forge`) resolved to the wrong resource. The index now stores 32-bit sub numbers (format v2; v1 still loads) and `ForgeReader.read` verifies the uid. Found by unit 07. |
-| Worker brief format           | Biome formats Markdown; `docs/units/BRIEF.md` failed `bun run lint` for every unit.                                                                                                                                                                              |
-| Test helpers                  | Units 07 and 19 test helpers updated to 32-bit `entrySub`; unit 19 test expects index v2.                                                                                                                                                                        |
-| Asset hooks                   | `useAssetManifest` / `useSoundMap` re-fetch when a ui / sound job reports done (requested by units 19, 20).                                                                                                                                                      |
-| Package exports               | `@r6/rec-parser` re-exports all of `match` and `serialize` (cached parsing, `matchOutcome`); `@r6/forge` re-exports the MapScene validator, GLB export, `MapSceneEmptyError` and `mediaLookup`. Requested by units 05, 12, 14.                                   |
+| Commit                        | Fix                                                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Fix forge index sub-file wrap | Sub-file numbers were 16-bit, so assets with more than 65,535 sub-files (two in `datapc64.forge`) resolved to the wrong resource. The index now stores 32-bit sub numbers (format v2; v1 still loads) and `ForgeReader.read` verifies the uid. Found by unit 07.                                                                                        |
+| Worker brief format           | Biome formats Markdown; `docs/units/BRIEF.md` failed `bun run lint` for every unit.                                                                                                                                                                                                                                                                     |
+| Test helpers                  | Units 07 and 19 test helpers updated to 32-bit `entrySub`; unit 19 test expects index v2.                                                                                                                                                                                                                                                               |
+| Asset hooks                   | `useAssetManifest` / `useSoundMap` re-fetch when a ui / sound job reports done (requested by units 19, 20).                                                                                                                                                                                                                                             |
+| MapScene helper volumes       | Untextured closed volume meshes (shader classes 7 and 21, plus pure-red class 0 blocker walls) were placed as render geometry on every corpus map. They drew as boxes about 10 cm above the floors and blocked the line of sight at 34 real kills. They are now dropped (51–101 instances per map), and the MapScene build version is 3.                |
+| First-person lean             | Lean is `0` none / `1` left / `2` right; this was verified on real replays (sprinting is lean 0 in 91 % of samples, and the map line-of-sight sweep puts 1 on the left). Unit 25 now always applies it. The eye moves 0.20 m sideways and 5 cm down standing, and 0.13 m crouched, calibrated against the real maps (`scripts/accuracy/lean-sweep.ts`). |
+| e2e control hook              | `__r6test.call('playbackControl')` exposes the playback actions, the loaded round and `sceneAt(t)`, for the real-data first-person spec.                                                                                                                                                                                                                |
+| Package exports               | `@r6/rec-parser` re-exports all of `match` and `serialize` (cached parsing, `matchOutcome`); `@r6/forge` re-exports the MapScene validator, GLB export, `MapSceneEmptyError` and `mediaLookup`. Requested by units 05, 12, 14.                                                                                                                          |
 
 ## Contract changes (all additive)
 
@@ -68,6 +71,29 @@ Per-unit reports are in `docs/units/<NN>-<slug>.md`.
 | 19  | asset-service     | merged (test fixes)                                                                                                                                  |
 | 20  | design-system     | merged; coordinator added `InstallInfo.hubVideos` (install listing of `videos/ui/*.webm`)                                                            |
 | 23  | hud               | merged; HUD reserves 104 px (`CONTROL_BAR_PX`) for the control bar                                                                                   |
+| 09  | map-world         | merged                                                                                                                                               |
+| 22  | playback          | merged; control bar is 100 px                                                                                                                        |
+| 25  | cameras           | merged; lean mapping and offsets recalibrated on the real maps (see Coordinator fixes)                                                               |
+| 28  | sound-cues        | merged                                                                                                                                               |
+| 29  | audio-engine      | merged                                                                                                                                               |
+| 21  | library-ui        | merged                                                                                                                                               |
+| 27  | tactical          | merged                                                                                                                                               |
+| 04  | devices-health    | merged; 1,194 deaths / 336 DBNO / 23 revives over 171 rounds, no player returns from dead                                                            |
+| 24  | engine            | merged; 20k-instance stress scene at about 100 fps                                                                                                   |
+
+## First-person accuracy (real data)
+
+`scripts/accuracy/fpv-accuracy.ts --corpus <mapscene root>` ray-casts the real MapScenes (5 corpus maps, 30 rounds) with the viewer's own camera sampler (`--eye app`):
+
+| Check                                                   | Result          |
+| ------------------------------------------------------- | --------------- |
+| Feet on the map floor: median / p90 distance            | 0 / 2.8 cm      |
+| Feet within 5 cm / 15 cm of a floor                     | 93.4 % / 97.4 % |
+| Eye inside geometry                                     | 1.1 %           |
+| Kill aim from the rendered eye (209 kills): p50 / p75   | 1.70° / 3.28°   |
+| Kill line of sight clear (static geometry, opaque only) | 77 %            |
+
+The remaining blocked kills are mostly shots through walls and destructible surfaces, which the replay does not record as destroyed.
 
 ## Open integration items
 

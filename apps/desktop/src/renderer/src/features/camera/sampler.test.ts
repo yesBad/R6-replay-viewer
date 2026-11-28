@@ -16,6 +16,7 @@ import {
   CAMERA_TUNING,
   EYE_HEIGHT,
   eyeHeight,
+  LEAN_DROP,
   LEAN_OFFSET,
   LEAN_OFFSETS,
   leanKeys,
@@ -148,7 +149,7 @@ describe('ViewSampler — mock round', () => {
     return [Math.cos(yaw), Math.sin(yaw), 0];
   };
 
-  it('lean: calibrated sideways offsets along the view right vector (left −0.10, right +0.13)', () => {
+  it('lean: map-calibrated offsets along the view right vector (standing 0.20 m, 5 cm lower)', () => {
     // classic mapping (0 is the common value in the mock): value 1 = left, 2 = right
     const left = s.sample(0, 122, OPTS); // player 0, value 1, 120–125.5
     expect(left?.leanAmount).toBeCloseTo(-1, 3);
@@ -161,7 +162,10 @@ describe('ViewSampler — mock round', () => {
       LEAN_OFFSETS.right,
       3,
     );
-    expect(LEAN_OFFSET).toBeCloseTo(0.115, 6);
+    expect(LEAN_OFFSET).toBeCloseTo(0.2, 6);
+    // standing full lean also lowers the eye by LEAN_DROP[0]
+    expect(left?.leanOffset[2] ?? 0).toBeCloseTo(-LEAN_DROP[0], 3);
+    expect(left?.eye[2] ?? 0).toBeCloseTo((left?.feet[2] ?? 0) + (left?.eyeHeight ?? 0) - LEAN_DROP[0], 3);
     expect(s.sample(0, 118, OPTS)?.leanAmount).toBeCloseTo(0, 6);
     // the mock quaternion already carries a roll: kept, not doubled
     expect(rollOf(q)).toBeCloseTo(0.11, 2);
@@ -188,12 +192,12 @@ describe('ViewSampler — mock round', () => {
     expect(mid).toBeGreaterThan(-CAMERA_TUNING.leanRoll + 0.01);
   });
 
-  it('lean: only applied where the value clearly means left/right', () => {
+  it('lean: classic mapping by default (verified on real replays); auto/off still available', () => {
     const t = Float32Array.from({ length: 300 }, (_, i) => i / 28.6);
-    // real-data pattern (unit 03): 0 rare, 1/2 alternating with ADS → no lean at all in 'auto'
+    // 0 rare, 1/2 alternating: real leaning while aiming → applied by default, 'auto' hedges it away
     const adsLike = Uint8Array.from({ length: 300 }, (_, i) => (Math.floor(i / 40) % 2 ? 2 : 1));
-    expect(leanKeys(t, adsLike).active).toBe(false);
-    expect(leanKeys(t, adsLike, 'classic').active).toBe(true);
+    expect(leanKeys(t, adsLike).active).toBe(true);
+    expect(leanKeys(t, adsLike, 'auto').active).toBe(false);
     // classic data: neutral 0 with one real lean and one 1-sample blip
     const classic = new Uint8Array(300);
     classic.fill(2, 100, 160);

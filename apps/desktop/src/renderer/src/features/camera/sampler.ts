@@ -6,10 +6,11 @@
  * replay is known in advance, so the smoothing window is centred on t).
  *
  *   feet   centripetal Catmull-Rom through the position samples + hold rule + 3 m teleport cut
- *   eye    feet + up·h(stance, DBNO) (eased) + right·lean offset (eased, −0.10 m left / +0.13 m right),
- *          averaged over a centred binomial window of `settings.camera.eyeSmoothingMs`
+ *   eye    feet + up·h(stance, DBNO) (eased) + lean offset (eased; 0.20 m sideways and 5 cm down standing,
+ *          0.13 m crouched, none prone), averaged over a centred binomial window of
+ *          `settings.camera.eyeSmoothingMs`
  *   q      view quaternion, slerp + hold rule; the lean roll is NOT in the replay quaternion (unit 03),
- *          so it is synthesised from the lean value, only where that value clearly means left/right
+ *          so it is synthesised from the lean value (0 none, 1 left, 2 right)
  *   fov    vertical `settings.camera.fovDeg` × the ADS zoom factor (see fov.ts)
  *   dead   killcam-style hold: the eye drops to the floor and turns towards the killer
  *   dbno   eye eased down to DBNO_EYE while down, back up on revive
@@ -56,20 +57,47 @@ import { zoomToFov } from './fov';
  * kills (median kill-aim error 2.36°); prone is low confidence (12 kills).
  */
 export const EYE_HEIGHT = [1.64, 1.23, 0.66] as const;
-/** Sideways eye offset per lean side along the view's right vector (m), unit 03 calibration. */
-export const LEAN_OFFSETS = { left: 0.1, right: 0.13 } as const;
-/** Mean lean offset magnitude (m); the per-side values are in LEAN_OFFSETS. */
-export const LEAN_OFFSET = (LEAN_OFFSETS.left + LEAN_OFFSETS.right) / 2;
+/**
+ * Eye offset at full lean per stance (stand, crouch, prone): sideways along the view's right vector and
+ * downwards (m). Calibrated on the real maps (scripts/accuracy/lean-sweep.ts: 5 corpus maps, 191 kills
+ * by a leaning killer): the eye → victim ray is clear of the map most often at ≈0.20 m standing and
+ * ≈0.13 m crouched (0 m: 46 % → 62 % clear), while short-range kill aim stays within ≈0.3° of its best.
+ * Siege has no prone lean.
+ */
+export const LEAN_LATERAL = [0.2, 0.13, 0] as const;
+export const LEAN_DROP = [0.05, 0, 0] as const;
+/** Standing full-lean sideways offset per side (m). */
+export const LEAN_OFFSETS = { left: LEAN_LATERAL[0], right: LEAN_LATERAL[0] } as const;
+/** Standing full-lean sideways offset magnitude (m). */
+export const LEAN_OFFSET = LEAN_LATERAL[0];
 
-/** Signed sideways offset (m, + = right) for an eased lean amount (−1 left … +1 right). */
-export function leanOffsetMeters(amount: number): number {
-  return amount < 0 ? amount * LEAN_OFFSETS.left : amount * LEAN_OFFSETS.right;
+/** Piecewise-linear value over the stance eye heights (prone → crouch → stand), clamped. */
+function byEyeHeight(h: number, v: readonly number[]): number {
+  const [hs, hc, hp] = [EYE_HEIGHT[0], EYE_HEIGHT[1], EYE_HEIGHT[2]];
+  if (!(h > hp)) return v[2];
+  if (h >= hs) return v[0];
+  if (h >= hc) return v[1] + ((v[0] - v[1]) * (h - hc)) / (hs - hc);
+  return v[2] + ((v[1] - v[2]) * (h - hp)) / (hc - hp);
 }
 
 /**
- * How `view.lean` is read. 'classic' = 0 none / 1 left / 2 right (rec-format.md §2.2). Unit 03 found 0 to
- * be rare in real replays, with 1/2 following ADS, so 'auto' uses the classic mapping only on tracks
- * where 0 is the common (neutral) value and otherwise shows no lean at all.
+ * Signed sideways offset (m, + = right) for an eased lean amount (−1 left … +1 right) at an eye height
+ * (default standing); stance transitions blend between the per-stance values.
+ */
+export function leanOffsetMeters(amount: number, eyeH: number = EYE_HEIGHT[0]): number {
+  return amount * byEyeHeight(eyeH, CAMERA_TUNING.leanLateral);
+}
+
+/** Eye drop (m, ≥ 0) for an eased lean amount at an eye height. */
+export function leanDropMeters(amount: number, eyeH: number = EYE_HEIGHT[0]): number {
+  return Math.abs(amount) * byEyeHeight(eyeH, CAMERA_TUNING.leanDrop);
+}
+
+/**
+ * How `view.lean` is read. 'classic' = 0 none / 1 left / 2 right (rec-format.md §2.2), verified on real
+ * replays: lean is 0 in 91 % of sprinting samples (Siege cancels lean while sprinting), 1/2 dominate
+ * while aiming, and the map line-of-sight sweep puts 1 on the left and 2 on the right. 'auto' (the
+ * earlier hedge) only applies the classic mapping on tracks where 0 is the common value.
  */
 export type LeanMode = 'auto' | 'classic' | 'off';
 
@@ -93,7 +121,11 @@ export const CAMERA_TUNING = {
   dbnoDur: 0.5,
   reviveDur: 0.7,
   leanDur: 0.18,
-  leanMode: 'auto' as LeanMode,
+  leanMode: 'classic' as LeanMode,
+  /** Full-lean sideways offset per stance (m), see LEAN_LATERAL. */
+  leanLateral: [...LEAN_LATERAL] as number[],
+  /** Full-lean eye drop per stance (m), see LEAN_DROP. */
+  leanDrop: [...LEAN_DROP] as number[],
   /** 'auto': the classic mapping needs at least this share of lean = 0 samples. */
   leanNeutralShare: 0.5,
   /** Lean states shorter than this (s) are ignored (no flicker). */
@@ -422,10 +454,12 @@ export class ViewSampler {
     if (!feet) return null;
     const q = this.viewQAt(index, t) ?? [0, 0, 0, 1];
     const { right } = yawFrame(q);
-    const l = leanOffsetMeters(this.leanAt(index, t));
+    const h = this.eyeHeightAt(index, t);
+    const la = this.leanAt(index, t);
+    const l = leanOffsetMeters(la, h);
     feet[0] += right[0] * l;
     feet[1] += right[1] * l;
-    feet[2] += this.eyeHeightAt(index, t);
+    feet[2] += h - leanDropMeters(la, h);
     return feet;
   }
 
@@ -507,17 +541,19 @@ export class ViewSampler {
       feet[0] += tmp[0] * wt;
       feet[1] += tmp[1] * wt;
       feet[2] += tmp[2] * wt;
-      height += (forcedDbno ? CAMERA_TUNING.dbnoEye : evalEaseKeys(c.height, tt)) * wt;
+      const h = forcedDbno ? CAMERA_TUNING.dbnoEye : evalEaseKeys(c.height, tt);
+      height += h * wt;
       const la = evalEaseKeys(c.lean, tt);
       leanAmount += la * wt;
       if (la !== 0) {
         const { right } = yawFrame(this.viewQAt(index, tt, tq) ?? tq);
-        const m = leanOffsetMeters(la) * wt;
+        const m = leanOffsetMeters(la, h) * wt;
         lean[0] += right[0] * m;
         lean[1] += right[1] * m;
+        lean[2] -= leanDropMeters(la, h) * wt;
       }
     }
-    const eye: Vec3 = [feet[0] + lean[0], feet[1] + lean[1], feet[2] + height];
+    const eye: Vec3 = [feet[0] + lean[0], feet[1] + lean[1], feet[2] + height + lean[2]];
 
     let q = this.viewQAt(index, t) ?? ([0, 0, 0, 1] as Quat);
     if (Math.abs(leanAmount) > 0.01) {

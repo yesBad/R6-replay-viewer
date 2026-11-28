@@ -8,6 +8,7 @@
  *   await app.close();
  * Real data: launchApp({ env: { R6_OPEN_REPLAY: '<.rec>' } }) (coordinator, post-merge).
  */
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -107,7 +108,28 @@ export async function launchApp(opts: LaunchOptions = {}): Promise<LaunchedApp> 
     consoleErrors,
     userDataDir,
     async close() {
-      await app.close().catch(() => undefined);
+      // a busy worker can keep the main process alive: give it 15 s, then kill the process tree
+      const closed = await Promise.race([
+        app.close().then(
+          () => true,
+          () => true,
+        ),
+        new Promise<boolean>((res) => setTimeout(() => res(false), 15_000)),
+      ]);
+      // the main process can outlive close() (a worker stuck in a native call blocks teardown), which
+      // makes Playwright's worker teardown time out: wait briefly for exit, then kill the whole tree
+      const proc = app.process();
+      if (!closed || proc.exitCode === null) {
+        const exited = await new Promise<boolean>((res) => {
+          if (proc.exitCode !== null) return res(true);
+          const timer = setTimeout(() => res(false), closed ? 5_000 : 0);
+          proc.once('exit', () => {
+            clearTimeout(timer);
+            res(true);
+          });
+        });
+        if (!exited) killTree(proc.pid);
+      }
       try {
         rmSync(userDataDir, { recursive: true, force: true });
       } catch {
@@ -115,6 +137,18 @@ export async function launchApp(opts: LaunchOptions = {}): Promise<LaunchedApp> 
       }
     },
   };
+}
+
+/** Kill a process and all its children (Windows: taskkill /T; elsewhere SIGKILL). */
+function killTree(pid: number | undefined): void {
+  if (!pid) return;
+  try {
+    if (process.platform === 'win32')
+      execFileSync('taskkill', ['/F', '/T', '/PID', String(pid)], { stdio: 'ignore' });
+    else process.kill(pid, 'SIGKILL');
+  } catch {
+    /* already gone */
+  }
 }
 
 /** Wait until `__r6test.isReady(feature)` (features: app, engine, map, camera, characters, tactical, audio, hud, library…). */

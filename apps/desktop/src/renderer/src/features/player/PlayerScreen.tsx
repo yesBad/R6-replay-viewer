@@ -16,6 +16,7 @@ import { markReady, registerTestHook } from '../../test/r6test';
 import { Spinner } from '../../ui';
 import { Viewport3D } from '../engine';
 import { HudLayer } from '../hud';
+import { getSceneAt } from '../playback/scene';
 import { playerSlots } from '../playback/slots';
 import { onEnded, playback, playbackClock, usePlayback } from '../playback/store';
 import { Scoreboard } from '../scoreboard';
@@ -83,6 +84,20 @@ export function PlayerScreen({ round: ref }: PlayerScreenProps) {
 
   useEffect(() => bindGameHotkeys(), []);
   useEffect(() => registerTestHook('playback', playbackTestState), []);
+  // e2e control surface (used inside page.evaluate): playback actions plus the loaded round and its
+  // scene snapshot at any time (the same data the renderer draws)
+  useEffect(
+    () =>
+      registerTestHook('playbackControl', () => ({
+        ...playback,
+        round: () => usePlayback.getState().round,
+        sceneAt: (t: number) => {
+          const r = usePlayback.getState().round;
+          return r ? getSceneAt(r, t) : null;
+        },
+      })),
+    [],
+  );
 
   useEffect(() => {
     if (!round || !launch) return;
