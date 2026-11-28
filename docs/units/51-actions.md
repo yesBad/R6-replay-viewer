@@ -395,6 +395,32 @@ run passed in 3.2 min.
 - **In-app cost at 60 s (one dead body).** Actions measured 0.723 and 0.535 ms per 10 characters, against
   0.580 and 0.565 ms for unit 49. Again only the first value stands out.
 
+### Frame-cost gates (`24-engine`, `46-frame-cost`, thresholds unchanged)
+
+The game (`RainbowSix.exe`) ran on this machine for the whole session and loaded the GPU. Evidence is
+under `%TEMP%\r6-e2e\51\gates\` (TEMP redirected, `R6_46_TAG=u51`) and `%TEMP%\r6-e2e\51\ab\`.
+
+- **`46-frame-cost` passed.** The stress scene's per-pass profile puts `sys:characters` at 0.00 ms CPU: the
+  scene has no characters, so nothing in this unit runs there.
+- **`24-engine`: the mock map and context-loss tests passed. The stress scene failed its 58 fps floor**
+  (aerial orbit 34.1 and 46.4 fps, run and retry).
+- **A/B against the base.** The stress test was run alone, interleaved base (`phase4-actions`, b307644) /
+  head (2421c70), twice. Base and head both fail:
+
+  | Run    | Aerial orbit fpsAvg | Street fpsAvg | Inside fpsAvg | Synced ms/frame (aerial / street / inside) | Draws (aerial) | Triangles (aerial) |
+  | ------ | ------------------- | ------------- | ------------- | ------------------------------------------ | -------------- | ------------------ |
+  | 1 base | 25.5                | 31.0          | 42.5          | 23.1 / 24.2 / 19.0                         | 1216           | 9,895,094          |
+  | 1 head | 25.5                | 32.5          | 41.8          | 24.4 / 22.9 / 18.7                         | 1219           | 9,895,386          |
+  | 2 base | 42.4                | 32.7          | 52.5          | 18.5 / 17.6 / 14.1                         | 1218           | 9,894,954          |
+  | 2 head | 41.5                | 49.0          | 62.3          | 16.2 / 16.0 / 11.9                         | 1217           | 9,895,382          |
+  - The fps follows the machine load. The aerial view moves from about 25 to 42 fps between rounds, on
+    both sides. That swing is larger than any base/head gap, and in round 2 the head is the faster side
+    in two of three views.
+  - Draw calls and triangles match within the orbit's camera phase. The street and inside views differ
+    by at most 2 draws (1271–1273, 879–881), with no pattern by side.
+  - So this unit does not change the stress scene's cost. The gate still needs a re-run on an idle
+    machine.
+
 ## Decisions
 
 - **Select by the game's machine, feed it from the replay.**
@@ -539,6 +565,9 @@ Other notes:
   prone-back lean (no belly/back flag), so they are not used.
 - **Deaths ignore world geometry.** A clip that travels (up to 1.82 m, median 0.23 m) can pass through a
   wall or off a ledge, because the game's ragdoll collision is not reproduced.
+- **Stress-scene gate on an idle machine.** `24-engine`'s stress scene failed its fps floor on this
+  loaded machine, for the base as much as for this branch (see "Frame-cost gates"). It has not been
+  confirmed on an idle machine.
 - **Hub videos.** `<game>\videos\ui\*.webm` (12 files) contains no third-person death, DBNO, reload,
   throw or turn to compare against. They show empty map backdrops, one operator bundle pose, and
   first-person esports footage. Contact sheets are in `%TEMP%\r6-e2e\51\hub\`.
