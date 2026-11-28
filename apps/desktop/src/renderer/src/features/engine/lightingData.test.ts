@@ -36,6 +36,7 @@ function volume(): { v: MapGiVolume; bin: Uint8Array } {
     origin: [0, 0, 0],
     rotation: [1, 0, 0, 0, 1, 0, 0, 0, 1],
     irradiance: {
+      buffer: 0,
       byteOffset: 0,
       byteLength: 256,
       format: 'bc6h-uf16',
@@ -43,10 +44,18 @@ function volume(): { v: MapGiVolume; bin: Uint8Array } {
       height: 16,
       probeTexels: 8,
     },
-    distance: { byteOffset: 256, byteLength: 4096, format: 'rg16f', width: 32, height: 32, probeTexels: 16 },
-    probes: { byteOffset: 4352, byteLength: 32, format: 'rgba16f', width: 2, height: 2 },
+    distance: {
+      buffer: 0,
+      byteOffset: 256,
+      byteLength: 4096,
+      format: 'rg16f',
+      width: 32,
+      height: 32,
+      probeTexels: 16,
+    },
+    probes: { buffer: 0, byteOffset: 4352, byteLength: 32, format: 'rgba16f', width: 2, height: 2 },
     params: { irradianceGamma: 5, normalBias: 0.025, viewBias: 0.1 },
-    summary: { byteOffset: 4384, byteLength: 96, format: 'rgba16f', texelsPerProbe: 3 },
+    summary: { buffer: 0, byteOffset: 4384, byteLength: 96, format: 'rgba16f', texelsPerProbe: 3 },
   };
   return { v, bin };
 }
