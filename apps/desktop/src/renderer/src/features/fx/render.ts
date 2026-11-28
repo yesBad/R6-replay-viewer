@@ -1,7 +1,8 @@
 /**
  * GPU side of the fx system (unit 42):
  *  - `ParticleBatch`: one instanced draw for every particle. Camera-facing (or velocity-stretched) quads
- *    from a 4×4 sprite atlas, premultiplied-alpha blending so alpha-blended smoke and additive fire share
+ *    from one sprite atlas (unit 42's procedural 4×4 tiles, or unit 44's 16×16 atlas of the game's own
+ *    sprites with the procedural tiles in cells 0–15; flipbook particles blend two cells), premultiplied-alpha blending so alpha-blended smoke and additive fire share
  *    one sorted draw (additive particles write alpha 0). Smoke / dust are lit by the scene's hemisphere +
  *    sun (sampled from the scene lights) and by the fx point lights; fog and floor clipping like the map.
  *    No depth texture exists in the single-pass renderer, so instead of depth-fade soft particles the
@@ -11,7 +12,7 @@
  *  - `ScreenOverlay`: full-screen quad for being inside smoke and the stun white-out.
  */
 import * as THREE from 'three';
-import { ATLAS_GRID, ATLAS_PX, AtlasBuilder } from './atlas';
+import { ATLAS_GRID, ATLAS_PX, AtlasBuilder, mergeProcedural } from './atlas';
 import type { Particle, Sink } from './emit';
 
 export const STRIDE = 20;
@@ -25,7 +26,7 @@ attribute vec4 a0; // xyz, rotation
 attribute vec4 a1; // width, height, tile, additive
 attribute vec4 a2; // rgba
 attribute vec4 a3; // streak xyz (replay frame), lit
-attribute vec4 a4; // sun visibility
+attribute vec4 a4; // sun visibility, second cell (flipbook), blend towards it
 uniform float uGrid;
 uniform float uShow;
 uniform vec3 uSky;
@@ -35,6 +36,8 @@ uniform vec3 uSunDir;
 uniform vec3 uPLPos[${LIGHTS}];
 uniform vec4 uPLCol[${LIGHTS}];
 varying vec2 vUv;
+varying vec2 vUv2;
+varying float vBlend;
 varying vec4 vCol;
 varying float vAdd;
 void main() {
@@ -81,6 +84,8 @@ void main() {
   vAdd = a1.w;
   vec2 uv = mix( vec2( 0.012 ), vec2( 0.988 ), c * 0.5 + 0.5 );
   vUv = ( vec2( mod( a1.z, uGrid ), floor( a1.z / uGrid ) ) + uv ) / uGrid;
+  vUv2 = ( vec2( mod( a4.y, uGrid ), floor( a4.y / uGrid ) ) + uv ) / uGrid;
+  vBlend = a4.z;
   gl_Position = projectionMatrix * mvPosition;
   if ( uShow < 0.5 ) gl_Position = vec4( 2.0, 2.0, 2.0, 1.0 ); // other cameras (minimap): clipped
   #include <clipping_planes_vertex>
@@ -94,11 +99,14 @@ const FS = /* glsl */ `
 #include <clipping_planes_pars_fragment>
 uniform sampler2D uAtlas;
 varying vec2 vUv;
+varying vec2 vUv2;
+varying float vBlend;
 varying vec4 vCol;
 varying float vAdd;
 void main() {
   #include <clipping_planes_fragment>
   vec4 tex = texture2D( uAtlas, vUv );
+  if ( vBlend > 0.004 ) tex = mix( tex, texture2D( uAtlas, vUv2 ), vBlend );
   float a = tex.a * vCol.a;
   if ( a < 0.002 ) discard;
   gl_FragColor = vec4( vCol.rgb * tex.rgb, 1.0 );
@@ -188,7 +196,11 @@ export class ParticleBatch implements Sink {
   private readonly depth: Float32Array;
   private order: Uint32Array;
   private readonly atlas: AtlasBuilder;
-  private readonly tex: THREE.DataTexture;
+  private tex: THREE.DataTexture;
+  /** Game sprite atlas waiting for the procedural tiles (cells 0–15) before it replaces the texture. */
+  private pending: { data: Uint8Array; px: number; grid: number } | null = null;
+  /** Cells per atlas side of the texture in use (4 procedural, 16 with the game sprites). */
+  grid = ATLAS_GRID;
   count = 0;
   dropped = 0;
   /** Camera position and forward in the replay frame (for back-to-front sorting). */
@@ -260,9 +272,38 @@ export class ParticleBatch implements Sink {
     };
   }
 
-  /** Paint more atlas tiles (a few ms per frame until done). */
-  buildAtlas(budgetMs = 6): void {
+  /**
+   * Paint more procedural tiles (a few ms per frame until done). Returns true on the frame the game sprite
+   * atlas (`queueLibraryAtlas`) replaced the texture: the caller switches the sprite table at the same time.
+   */
+  buildAtlas(budgetMs = 6): boolean {
     if (this.atlas.step(budgetMs)) this.tex.needsUpdate = true;
+    if (!this.pending || !this.atlas.done) return false;
+    const { data, px, grid } = this.pending;
+    this.pending = null;
+    mergeProcedural(this.atlas.data, data, grid);
+    const tex = new THREE.DataTexture(data, px, px, THREE.RGBAFormat);
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.needsUpdate = true;
+    this.tex.dispose();
+    this.tex = tex;
+    this.grid = grid;
+    this.material.uniforms.uAtlas.value = tex;
+    this.material.uniforms.uGrid.value = grid;
+    return true;
+  }
+
+  /** Queue the game sprite atlas (RGBA8, rows bottom-up, `grid` × `grid` cells; cells 0–15 free). */
+  queueLibraryAtlas(data: Uint8Array, px: number, grid: number): void {
+    this.pending = { data, px, grid };
+  }
+
+  /** A library atlas is queued but not in use yet. */
+  get libraryPending(): boolean {
+    return this.pending !== null;
   }
 
   get atlasMs(): number {
@@ -310,8 +351,8 @@ export class ParticleBatch implements Sink {
     s[o + 14] = p.sz;
     s[o + 15] = p.lit;
     s[o + 16] = p.sun;
-    s[o + 17] = 0;
-    s[o + 18] = 0;
+    s[o + 17] = p.tile2;
+    s[o + 18] = p.blend;
     s[o + 19] = 0;
     const cp = this.camPos;
     const cf = this.camFwd;
