@@ -1,0 +1,559 @@
+/**
+ * Particle evaluation (unit 42). Everything here is a pure function of (event, age) plus static scene
+ * queries (ground height, wall reach) that do not depend on time, so any frame can be computed directly at
+ * any replay time: seeking backwards or forwards gives the same picture as playing up to that time.
+ *
+ * Motion is closed-form: x(τ) = x0 + v0·(1 − e^(−kτ))/k + (g/k)·(τ − (1 − e^(−kτ))/k) on z, clamped to the
+ * ground for heavy particles. Looping emitters (fire, thermite) respawn each particle every `life` seconds
+ * with per-cycle random parameters, gated by the event's emission span.
+ */
+import type { Vec3 } from '@r6/shared';
+import {
+  type BlindSpec,
+  type CloudSpec,
+  type Layer,
+  type LightSpec,
+  MUZZLE,
+  type RGB,
+  recipeOf,
+  SURFACE_DUST,
+} from './recipes';
+import { Rng } from './rng';
+import type { FxEvent } from './timeline';
+
+/** Receives particles. Returns false when full (the caller stops emitting). */
+export interface Sink {
+  push(p: Particle): boolean;
+}
+
+export interface Particle {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+  h: number;
+  rot: number;
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+  tile: number;
+  add: number;
+  lit: number;
+  /** Streak vector (replay frame, m); zero = camera-facing sprite. */
+  sx: number;
+  sy: number;
+  sz: number;
+  /** Sun visibility 0..1 for lit particles. */
+  sun: number;
+}
+
+export interface EmitEnv {
+  /** Ground height under the event (static). */
+  ground(ev: FxEvent): number;
+  /** Fraction (0..1] of `len` a cloud puff can travel from the event centre along `dir` (walls). */
+  reach(ev: FxEvent, index: number, dir: Vec3, len: number): number;
+  /** Sun visibility of the event position 0..1 (indoors 0). */
+  sunVis(ev: FxEvent): number;
+  /** Particle count multiplier (quality). */
+  density: number;
+}
+
+export const FLAT_ENV: EmitEnv = {
+  ground: (ev) => ev.pos[2] - 0.05,
+  reach: () => 1,
+  sunVis: () => 0,
+  density: 1,
+};
+
+const TAU = Math.PI * 2;
+const UP: Vec3 = [0, 0, 1];
+
+export function smoothstep(a: number, b: number, x: number): number {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a || 1e-9)));
+  return t * t * (3 - 2 * t);
+}
+
+function lerp3(a: RGB, b: RGB, u: number, s = 1): [number, number, number] {
+  return [(a[0] + (b[0] - a[0]) * u) * s, (a[1] + (b[1] - a[1]) * u) * s, (a[2] + (b[2] - a[2]) * u) * s];
+}
+
+/** Orthonormal basis (t1, t2) perpendicular to n. */
+function basis(n: Vec3): [Vec3, Vec3] {
+  const a: Vec3 = Math.abs(n[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+  const t1: Vec3 = [a[1] * n[2] - a[2] * n[1], a[2] * n[0] - a[0] * n[2], a[0] * n[1] - a[1] * n[0]];
+  const l = Math.hypot(t1[0], t1[1], t1[2]) || 1;
+  t1[0] /= l;
+  t1[1] /= l;
+  t1[2] /= l;
+  const t2: Vec3 = [n[1] * t1[2] - n[2] * t1[1], n[2] * t1[0] - n[0] * t1[2], n[0] * t1[1] - n[1] * t1[0]];
+  return [t1, t2];
+}
+
+/** Direction for a layer (unit vector). */
+export function direction(L: Layer, rng: Rng, normal: Vec3 | undefined, out: Vec3): Vec3 {
+  switch (L.dir) {
+    case 'sphere':
+      return rng.sphere(out);
+    case 'ring': {
+      const a = rng.next() * TAU;
+      const z = rng.range(-0.12, 0.2);
+      const r = Math.sqrt(1 - z * z);
+      out[0] = Math.cos(a) * r;
+      out[1] = Math.sin(a) * r;
+      out[2] = z;
+      return out;
+    }
+    case 'hemi': {
+      rng.sphere(out);
+      const n = normal ?? UP;
+      const d = out[0] * n[0] + out[1] * n[1] + out[2] * n[2];
+      if (d < 0) {
+        out[0] -= 2 * d * n[0];
+        out[1] -= 2 * d * n[1];
+        out[2] -= 2 * d * n[2];
+      }
+      return out;
+    }
+    default: {
+      const n = L.dir === 'up' ? UP : (normal ?? UP);
+      const ct = 1 - rng.next() * (1 - Math.cos(L.spread));
+      const st = Math.sqrt(Math.max(0, 1 - ct * ct));
+      const ph = rng.next() * TAU;
+      const [t1, t2] = basis(n);
+      const a = st * Math.cos(ph);
+      const b = st * Math.sin(ph);
+      out[0] = t1[0] * a + t2[0] * b + n[0] * ct;
+      out[1] = t1[1] * a + t2[1] * b + n[1] * ct;
+      out[2] = t1[2] * a + t2[2] * b + n[2] * ct;
+      return out;
+    }
+  }
+}
+
+/** Displacement and velocity after τ with drag k and vertical acceleration g. */
+export function ballistic(v0: Vec3, k: number, g: number, tau: number, pos: Vec3, vel: Vec3): void {
+  if (k > 1e-3) {
+    const e = Math.exp(-k * tau);
+    const f = (1 - e) / k;
+    pos[0] = v0[0] * f;
+    pos[1] = v0[1] * f;
+    pos[2] = v0[2] * f + (g / k) * (tau - f);
+    vel[0] = v0[0] * e;
+    vel[1] = v0[1] * e;
+    vel[2] = v0[2] * e + g * f;
+  } else {
+    pos[0] = v0[0] * tau;
+    pos[1] = v0[1] * tau;
+    pos[2] = v0[2] * tau + 0.5 * g * tau * tau;
+    vel[0] = v0[0];
+    vel[1] = v0[1];
+    vel[2] = v0[2] + g * tau;
+  }
+}
+
+/** Fade-in / fade-out envelope over normalised life u. */
+export function lifeAlpha(L: Pick<Layer, 'fadeIn' | 'fadeOut'>, u: number): number {
+  const fi = L.fadeIn > 0 ? Math.min(1, u / L.fadeIn) : 1;
+  const fo = u <= L.fadeOut ? 1 : 1 - (u - L.fadeOut) / Math.max(1e-6, 1 - L.fadeOut);
+  return Math.max(0, fi * fo);
+}
+
+/** Envelope of a looping emitter at emission time e over a span: fade in 0.3 s, die down over the last 1 s. */
+export function spanEnvelope(e: number, span: number): number {
+  return smoothstep(0, 0.3, e) * (1 - smoothstep(Math.max(0, span - 1), span, e));
+}
+
+const _p: Particle = {
+  x: 0,
+  y: 0,
+  z: 0,
+  w: 0,
+  h: 0,
+  rot: 0,
+  r: 0,
+  g: 0,
+  b: 0,
+  a: 0,
+  tile: 0,
+  add: 0,
+  lit: 0,
+  sx: 0,
+  sy: 0,
+  sz: 0,
+  sun: 0,
+};
+const _dir: Vec3 = [0, 0, 0];
+const _off: Vec3 = [0, 0, 0];
+const _pos: Vec3 = [0, 0, 0];
+const _vel: Vec3 = [0, 0, 0];
+const _v0: Vec3 = [0, 0, 0];
+
+function emitLayer(
+  ev: FxEvent,
+  li: number,
+  L: Layer,
+  age: number,
+  scale: number,
+  env: EmitEnv,
+  sink: Sink,
+): number {
+  const count = Math.max(L.count > 1 ? 1 : 0, Math.round(L.count * env.density));
+  let pushed = 0;
+  const ground = L.floor ? env.ground(ev) : Number.NEGATIVE_INFINITY;
+  const sun = L.lit > 0 ? env.sunVis(ev) : 0;
+  const vs = Math.sqrt(scale);
+  const color0 =
+    ev.kind === 'impactPuff' && L.tiles[0] === 12 && ev.surface ? SURFACE_DUST[ev.surface] : L.color0;
+  const color1 = color0 === L.color0 ? L.color1 : color0;
+  for (let i = 0; i < count; i++) {
+    let rng: Rng;
+    let tau: number;
+    let life: number;
+    let env2 = 1;
+    if (L.emit === 'loop') {
+      const r0 = new Rng(ev.id, li, i, 7);
+      life = r0.range(L.life[0], L.life[1]);
+      const phase = r0.next() * life;
+      const c = Math.floor((age + phase) / life);
+      tau = age + phase - c * life;
+      const emitAt = age - tau;
+      if (emitAt < 0 || emitAt > ev.span) continue;
+      env2 = spanEnvelope(emitAt, ev.span);
+      if (env2 <= 0.001) continue;
+      rng = new Rng(ev.id, li, i, c + 11);
+    } else {
+      rng = new Rng(ev.id, li, i);
+      const delay = rng.range(L.delay[0], L.delay[1]);
+      life = rng.range(L.life[0], L.life[1]);
+      tau = age - delay;
+      if (tau < 0 || tau > life) {
+        rng.next();
+        continue;
+      }
+    }
+    const u = tau / life;
+    const a = L.alpha * lifeAlpha(L, u) * env2;
+    if (a <= 0.002) continue;
+    direction(L, rng, ev.normal, _dir);
+    const speed = rng.range(L.speed[0], L.speed[1]) * vs;
+    _v0[0] = _dir[0] * speed;
+    _v0[1] = _dir[1] * speed;
+    _v0[2] = _dir[2] * speed;
+    const off = rng.range(L.offset[0], L.offset[1]) * scale;
+    if (off > 0) {
+      rng.sphere(_off);
+      if (L.dir === 'ring' || L.dir === 'up') _off[2] = Math.abs(_off[2]) * 0.2;
+    } else _off[0] = _off[1] = _off[2] = 0;
+    ballistic(_v0, L.drag, L.accel, tau, _pos, _vel);
+    const s0 = rng.range(L.size[0], L.size[1]) * scale;
+    const grow = 1 + (L.grow - 1) * (1 - (1 - u) * (1 - u));
+    const size = s0 * grow;
+    let z = ev.pos[2] + _off[2] * off + _pos[2];
+    if (z < ground + size * 0.3) z = ground + size * 0.3;
+    const col = lerp3(color0, color1, u);
+    const rot = rng.next() * TAU + rng.range(-L.spin, L.spin) * tau;
+    const p = _p;
+    p.x = ev.pos[0] + _off[0] * off + _pos[0];
+    p.y = ev.pos[1] + _off[1] * off + _pos[1];
+    p.z = z;
+    p.w = size;
+    p.h = size;
+    p.rot = rot;
+    p.r = col[0];
+    p.g = col[1];
+    p.b = col[2];
+    p.a = a;
+    p.tile = L.tiles[0] + Math.floor(rng.next() * (L.tiles[1] - L.tiles[0] + 1));
+    p.add = L.add;
+    p.lit = L.lit;
+    p.sun = sun;
+    if (L.stretch > 0) {
+      p.sx = _vel[0] * L.stretch;
+      p.sy = _vel[1] * L.stretch;
+      p.sz = _vel[2] * L.stretch;
+    } else p.sx = p.sy = p.sz = 0;
+    if (!sink.push(p)) return -1;
+    pushed++;
+  }
+  return pushed;
+}
+
+/** Settled-cloud expansion (0..1) at age for a puff that settles after `t` s. */
+export function expansion(age: number, t: number): number {
+  const u = Math.min(1, Math.max(0, age / t));
+  return 1 - (1 - u) ** 3;
+}
+
+/** Overall opacity envelope of a cloud (0..1) at age. */
+export function cloudEnvelope(c: CloudSpec, age: number): number {
+  return smoothstep(0, 0.35, age) * (1 - smoothstep(c.hold, c.hold + c.fade, age));
+}
+
+function emitCloud(ev: FxEvent, c: CloudSpec, age: number, env: EmitEnv, sink: Sink): number {
+  const count = Math.max(1, Math.round(c.count * env.density));
+  const ground = env.ground(ev);
+  const sun = env.sunVis(ev);
+  let pushed = 0;
+  for (let i = 0; i < count; i++) {
+    const rng = new Rng(ev.id, 101, i);
+    const rr = rng.next() ** 0.6;
+    const ang = rng.next() * TAU;
+    const h = c.height * rng.next() ** 1.25;
+    const len = Math.hypot(rr * c.radius, h);
+    _dir[0] = (Math.cos(ang) * rr * c.radius) / (len || 1);
+    _dir[1] = (Math.sin(ang) * rr * c.radius) / (len || 1);
+    _dir[2] = h / (len || 1);
+    const reach = len > 0.05 ? env.reach(ev, i, _dir, len) : 1;
+    const settle = c.expand * (0.25 + 0.75 * rr) * rng.range(0.8, 1.15);
+    const k = expansion(age, settle);
+    const holdEnd = c.hold + rng.range(-0.8, 0.8) - rr * 1.2;
+    const a =
+      c.alpha *
+      rng.range(0.75, 1) *
+      smoothstep(0, 0.3, age) *
+      (1 - smoothstep(holdEnd, holdEnd + c.fade, age));
+    const w1 = rng.range(0.15, 0.35);
+    const ph = rng.next() * TAU;
+    const s0 = rng.range(c.size[0], c.size[1]);
+    const tint = rng.range(0.9, 1.04);
+    const rot0 = rng.next() * TAU;
+    const spin = rng.range(-0.12, 0.12);
+    const tile = c.tiles[0] + Math.floor(rng.next() * (c.tiles[1] - c.tiles[0] + 1));
+    if (a <= 0.002) continue;
+    const d = len * reach * k;
+    const size = s0 * (0.4 + 0.6 * k) * (1 + 0.05 * Math.sin(age * 0.6 + ph));
+    const p = _p;
+    p.x = ev.pos[0] + _dir[0] * d + Math.sin(age * w1 + ph) * 0.18;
+    p.y = ev.pos[1] + _dir[1] * d + Math.cos(age * w1 * 1.3 + ph) * 0.18;
+    p.z = Math.max(ground + size * 0.32, ground + _dir[2] * d + 0.02 * age);
+    p.w = size;
+    p.h = size;
+    p.rot = rot0 + spin * age;
+    p.r = c.color[0] * tint;
+    p.g = c.color[1] * tint;
+    p.b = c.color[2] * tint;
+    p.a = a;
+    p.tile = tile;
+    p.add = 0;
+    p.lit = c.lit;
+    p.sun = sun;
+    p.sx = p.sy = p.sz = 0;
+    if (!sink.push(p)) return -1;
+    pushed++;
+  }
+  return pushed;
+}
+
+/** Emit every particle of an event at `age` s after its start. Returns -1 when the sink filled up. */
+export function emitEvent(ev: FxEvent, age: number, env: EmitEnv, sink: Sink): number {
+  if (age < 0 || ev.t + age > ev.end) return 0;
+  const r = recipeOf(ev.kind);
+  let n = 0;
+  if (r.cloud) {
+    const c = emitCloud(ev, r.cloud, age, env, sink);
+    if (c < 0) return -1;
+    n += c;
+  }
+  for (let li = 0; li < r.layers.length; li++) {
+    const c = emitLayer(ev, li, r.layers[li], age, r.scale, env, sink);
+    if (c < 0) return -1;
+    n += c;
+  }
+  return n;
+}
+
+/** Importance order under the particle cap: clouds first (they block sight), impact puffs last. */
+export function byPriority(a: FxEvent, b: FxEvent): number {
+  return a.priority - b.priority || a.t - b.t || a.id - b.id;
+}
+
+/**
+ * Emit the events active at t, most important first (sorts `active` in place). When the sink fills, the
+ * remaining, less important events are skipped. Returns false when the cap was reached.
+ */
+export function emitActive(active: FxEvent[], t: number, env: EmitEnv, sink: Sink): boolean {
+  active.sort(byPriority);
+  for (const ev of active) if (emitEvent(ev, t - ev.t, env, sink) < 0) return false;
+  return true;
+}
+
+/** Deterministic flicker 0..1 (sum of incommensurate sines). */
+export function flicker(t: number, seed: number): number {
+  const s = seed * 1.618;
+  return (
+    0.5 +
+    0.25 * Math.sin(t * 23.7 + s) +
+    0.15 * Math.sin(t * 41.3 + s * 2.1) +
+    0.1 * Math.sin(t * 9.1 + s * 3.7)
+  );
+}
+
+/** Light intensity (candela-like, three's physically based units) of an event at age. */
+export function lightIntensity(spec: LightSpec, ev: Pick<FxEvent, 'id' | 'span'>, age: number): number {
+  if (age < 0) return 0;
+  if (spec.decay <= 0) {
+    // looping (fire / thermite): for the emission span, flickering
+    if (age > ev.span + 0.6) return 0;
+    const env =
+      smoothstep(0, spec.rise, age) * (1 - smoothstep(Math.max(0, ev.span - 0.8), ev.span + 0.6, age));
+    const f = 1 - spec.flicker + spec.flicker * 2 * flicker(age, ev.id) * 0.9;
+    return spec.peak * env * Math.max(0, f);
+  }
+  if (age > spec.dur) return 0;
+  const k = age < spec.rise ? age / spec.rise : Math.exp(-(age - spec.rise) / spec.decay);
+  return spec.peak * k * (1 - smoothstep(spec.dur * 0.7, spec.dur, age));
+}
+
+export function eventLight(ev: FxEvent, age: number): { intensity: number; spec: LightSpec } | null {
+  const spec = recipeOf(ev.kind).light;
+  if (!spec) return null;
+  const i = lightIntensity(spec, ev, age);
+  return i > 0.01 ? { intensity: i, spec } : null;
+}
+
+/** Cloud density (0..~1) at point p (replay frame) for a cloud event at age; 0 for other kinds. */
+export function cloudDensityAt(ev: FxEvent, age: number, p: Readonly<Vec3>, ground = ev.pos[2]): number {
+  const c = recipeOf(ev.kind).cloud;
+  if (!c || age < 0) return 0;
+  const env = cloudEnvelope(c, age);
+  if (env <= 0) return 0;
+  const e = Math.max(0.25, expansion(age, c.expand * 0.8));
+  const rx = c.radius * e;
+  const rz = c.height * 0.65 * e + 0.4;
+  const dx = (p[0] - ev.pos[0]) / rx;
+  const dy = (p[1] - ev.pos[1]) / rx;
+  const dz = (p[2] - (ground + c.height * 0.4)) / rz;
+  const q = Math.sqrt(dx * dx + dy * dy + dz * dz);
+  return env * c.alpha * (1 - smoothstep(0.5, 1.05, q));
+}
+
+/** Optical depth of active clouds along segment a → b (sum of density × metres). */
+export function cloudOpticalDepth(
+  clouds: readonly { ev: FxEvent; age: number; ground?: number }[],
+  a: Readonly<Vec3>,
+  b: Readonly<Vec3>,
+  steps = 16,
+): number {
+  const len = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+  if (!clouds.length || len <= 0) return 0;
+  const p: Vec3 = [0, 0, 0];
+  let sum = 0;
+  for (let s = 0; s < steps; s++) {
+    const u = (s + 0.5) / steps;
+    p[0] = a[0] + (b[0] - a[0]) * u;
+    p[1] = a[1] + (b[1] - a[1]) * u;
+    p[2] = a[2] + (b[2] - a[2]) * u;
+    for (const c of clouds) sum += cloudDensityAt(c.ev, c.age, p, c.ground);
+  }
+  return (sum * len) / steps;
+}
+
+/** White-out amount (0..max) for an exposure (0..1) at age after a stun / flash. */
+export function blindAt(spec: BlindSpec, exposure: number, age: number): number {
+  if (exposure <= 0 || age < 0) return 0;
+  const hold = spec.hold * exposure;
+  const v = age <= hold ? 1 : Math.exp(-(age - hold) / spec.fade);
+  return v < 0.01 ? 0 : spec.max * exposure * v;
+}
+
+/**
+ * Exposure (0..1) of a viewer to a flash: requires line of sight; full within `near` m, none beyond `far`
+ * m; facing the flash counts fully, facing away 35 %.
+ */
+export function flashExposure(
+  spec: BlindSpec,
+  eye: Readonly<Vec3>,
+  forward: Readonly<Vec3>,
+  flash: Readonly<Vec3>,
+  lineOfSight: boolean,
+): number {
+  if (!lineOfSight) return 0;
+  const dx = flash[0] - eye[0];
+  const dy = flash[1] - eye[1];
+  const dz = flash[2] - eye[2];
+  const d = Math.hypot(dx, dy, dz);
+  const dist = 1 - smoothstep(spec.near, spec.far, d);
+  if (dist <= 0) return 0;
+  const c = d > 1e-3 ? (dx * forward[0] + dy * forward[1] + dz * forward[2]) / d : 1;
+  return dist * (0.35 + 0.65 * smoothstep(-0.2, 0.7, c));
+}
+
+// ── muzzle ──
+
+export interface MuzzlePose {
+  pos: Vec3;
+  /** Barrel direction (unit). */
+  fwd: Vec3;
+}
+
+/** Muzzle flash particles for one fired round at `age` (core star + 2 petals along the barrel). */
+export function emitMuzzleFlash(m: MuzzlePose, age: number, seed: number, sink: Sink): number {
+  if (age < 0 || age > MUZZLE.flash) return 0;
+  const k = 1 - age / MUZZLE.flash;
+  const rng = new Rng(seed, 3);
+  const s = rng.range(0.75, 1.25) * (0.6 + 0.4 * k);
+  const p = _p;
+  p.x = m.pos[0];
+  p.y = m.pos[1];
+  p.z = m.pos[2];
+  p.w = p.h = 0.3 * s;
+  p.rot = rng.next() * TAU;
+  p.r = MUZZLE.core[0];
+  p.g = MUZZLE.core[1];
+  p.b = MUZZLE.core[2];
+  p.a = Math.min(1, 0.35 + k);
+  p.tile = 8;
+  p.add = 1;
+  p.lit = 0;
+  p.sun = 0;
+  p.sx = p.sy = p.sz = 0;
+  if (!sink.push(p)) return -1;
+  let n = 1;
+  const petals = 1 + Math.floor(rng.next() * 2);
+  for (let i = 0; i < petals; i++) {
+    const len = rng.range(0.28, 0.5) * s;
+    const back = i === 0 ? 0.5 : 0.35;
+    p.x = m.pos[0] + m.fwd[0] * len * back;
+    p.y = m.pos[1] + m.fwd[1] * len * back;
+    p.z = m.pos[2] + m.fwd[2] * len * back;
+    p.w = rng.range(0.1, 0.16) * s;
+    p.h = 0.001;
+    p.sx = m.fwd[0] * len;
+    p.sy = m.fwd[1] * len;
+    p.sz = m.fwd[2] * len;
+    p.r = MUZZLE.petal[0];
+    p.g = MUZZLE.petal[1];
+    p.b = MUZZLE.petal[2];
+    p.a = k;
+    p.tile = 9;
+    p.rot = 0;
+    if (!sink.push(p)) return -1;
+    n++;
+  }
+  return n;
+}
+
+/** Muzzle smoke wisp of one round at `age`, from the shot-time muzzle pose. */
+export function emitMuzzleWisp(m: MuzzlePose, age: number, seed: number, sun: number, sink: Sink): number {
+  if (age < 0.02 || age > MUZZLE.wisp) return 0;
+  const rng = new Rng(seed, 5);
+  const u = age / MUZZLE.wisp;
+  const dist = (1 - Math.exp(-3 * age)) * rng.range(0.25, 0.45);
+  const p = _p;
+  p.x = m.pos[0] + m.fwd[0] * dist;
+  p.y = m.pos[1] + m.fwd[1] * dist;
+  p.z = m.pos[2] + m.fwd[2] * dist + 0.12 * age * age;
+  p.w = p.h = 0.07 + 0.32 * u;
+  p.rot = rng.next() * TAU + age * 0.6;
+  p.r = MUZZLE.wispColor[0];
+  p.g = MUZZLE.wispColor[1];
+  p.b = MUZZLE.wispColor[2];
+  p.a = 0.22 * (1 - u) * smoothstep(0.02, 0.08, age);
+  p.tile = 14;
+  p.add = 0;
+  p.lit = 1;
+  p.sun = sun;
+  p.sx = p.sy = p.sz = 0;
+  return sink.push(p) ? 1 : -1;
+}
