@@ -93,7 +93,14 @@ describe('decals and pings', () => {
     });
     const { misc } = decodeMisc(ps, fakeCtx([]));
     expect(misc).toEqual([
-      { kind: 'barricade', t: 0, pos: [1, 2, 3], entityId: '16', assetUid: '5', data: { despawn: 99 } },
+      {
+        kind: 'barricade',
+        t: 0,
+        pos: [1, 2, 3],
+        entityId: '16',
+        assetUid: '5',
+        data: { despawn: 99, qx: 0, qy: 0, qz: 0, qw: 1 },
+      },
     ]);
   });
 });

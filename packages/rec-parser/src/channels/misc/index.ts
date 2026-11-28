@@ -92,6 +92,11 @@ function decode(ps: PacketStream, ctx: DecodeContext): MiscResult {
     };
     const ends = [life.placements[0]?.parked, life.despawn].filter((x): x is number => x !== undefined);
     if (ends.length) obj.data = { despawn: Math.min(...ends) };
+    // entity rotation (quaternion x,y,z,w): stands the barricade panel up in its door/window frame (unit 36)
+    if (life.q.length >= 4) {
+      const r4 = (v: number) => Math.round(v * 10000) / 10000;
+      obj.data = { ...obj.data, qx: r4(life.q[0]), qy: r4(life.q[1]), qz: r4(life.q[2]), qw: r4(life.q[3]) };
+    }
     misc.push(obj);
   }
   misc.sort((a, b) => a.t - b.t);
