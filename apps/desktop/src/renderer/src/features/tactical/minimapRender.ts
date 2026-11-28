@@ -13,6 +13,7 @@
  */
 import type { FloorKey } from '@r6/shared';
 import * as THREE from 'three';
+import { minimapTuning, profileMark, profileResume } from '../engine/EngineProfile';
 import type { Vec2 } from './transforms';
 
 export interface MinimapFrameInfo {
@@ -118,6 +119,40 @@ function toneMaterial(): THREE.ShaderMaterial {
   });
 }
 
+// ── floor cut as the near plane ──
+
+const _d = new THREE.Vector3();
+const _e = new THREE.Vector3();
+
+/**
+ * Camera near distance that cuts exactly like `planes` (one plane facing straight along the view
+ * direction, camera on its clipped side), else null. The minimap's floor cut is such a plane (top-down
+ * camera, horizontal cut). Clipping it with the near plane instead of a renderer clipping plane keeps the
+ * same programs as the main view: a clipping plane is part of three's program key, so every material
+ * switched to its clipped program and back around each minimap render, re-deriving all programs twice.
+ * The scene is still drawn with the clipping plane when `minimapTuning.clipNext` says so: the engine sets
+ * it after a render that showed something never drawn clipped (EngineClipWarm.ts ClipUse), and that
+ * render draws again, clipped, right away. That first draw finishes the clipped programs (ANGLE completes
+ * programs on first use) in the frame they first appear, as every render did before. Never drawn, they
+ * would all take that cost on the first switch to the overhead view (real Outback: one 1.5 s frame
+ * instead of 0.14 s); drawn on the next render only, it would land after the HUD minimap is shown
+ * (entering first person: the viewmodel's clipped programs, ~0.5 s).
+ */
+export function nearPlaneCut(camera: THREE.Camera, planes: readonly THREE.Plane[]): number | null {
+  if (planes.length !== 1) return null;
+  const cam = camera as THREE.OrthographicCamera;
+  if (!cam.isOrthographicCamera && !(camera as THREE.PerspectiveCamera).isPerspectiveCamera) return null;
+  const p = planes[0];
+  camera.updateMatrixWorld();
+  camera.getWorldDirection(_d);
+  const nl = p.normal.length();
+  if (nl < 1e-9 || Math.abs(p.normal.dot(_d) / nl - 1) > 1e-6) return null;
+  const dist = p.distanceToPoint(_e.setFromMatrixPosition(camera.matrixWorld)) / nl;
+  if (dist >= 0) return null; // the eye is on the kept side: the plane is not a near cut
+  const near = -dist;
+  return near > cam.near && near < cam.far ? near : null;
+}
+
 // ── renderer ──
 
 export interface MinimapRenderRequest {
@@ -149,11 +184,13 @@ export class MinimapRenderer {
    * for an 11M-triangle map), which at 30 Hz pulled the main view under 60 fps; the main view's frame
    * rate matters more than the minimap's refresh.
    */
-  interval = 66;
+  get interval(): number {
+    return minimapTuning.interval;
+  }
 
   /** True when a new minimap frame should be rendered now. */
   due(now: number): boolean {
-    return !this.busy && now - this.last >= this.interval;
+    return !this.busy && this.interval > 0 && now - this.last >= this.interval;
   }
 
   private ensure(renderer: THREE.WebGLRenderer, w: number) {
@@ -203,13 +240,34 @@ export class MinimapRenderer {
     const prevClip = renderer.clippingPlanes;
     const prevAutoClear = renderer.autoClear;
     const overlayWas = overlay?.visible ?? false;
+    profileMark('minimap');
     try {
       // 1. map → HDR
       if (overlay) overlay.visible = false;
       renderer.autoClear = true;
-      renderer.clippingPlanes = req.clipPlanes;
+      const cut =
+        minimapTuning.nearCut && !minimapTuning.clipNext ? nearPlaneCut(req.camera, req.clipPlanes) : null;
+      const near0 = req.camera.near;
+      renderer.clippingPlanes = cut === null ? req.clipPlanes : [];
       renderer.setRenderTarget(hdr);
-      renderer.render(req.scene, req.camera);
+      try {
+        if (cut !== null) {
+          req.camera.near = cut;
+          req.camera.updateProjectionMatrix();
+        }
+        renderer.render(req.scene, req.camera);
+      } finally {
+        if (cut !== null) {
+          req.camera.near = near0;
+          req.camera.updateProjectionMatrix();
+        }
+      }
+      // it showed something never drawn with the clipping plane (the engine sets clipNext after the
+      // render): draw it so now, in this frame, as every render did before (see nearPlaneCut)
+      if (cut !== null && minimapTuning.clipNext) {
+        renderer.clippingPlanes = req.clipPlanes;
+        renderer.render(req.scene, req.camera);
+      }
       // 2. tone map → sRGB
       renderer.clippingPlanes = [];
       renderer.setRenderTarget(out);
@@ -225,6 +283,7 @@ export class MinimapRenderer {
       renderer.autoClear = prevAutoClear;
       renderer.setRenderTarget(prevTarget);
       renderer.clippingPlanes = prevClip;
+      profileResume();
     }
     const gen = this.gen;
     this.busy = true;

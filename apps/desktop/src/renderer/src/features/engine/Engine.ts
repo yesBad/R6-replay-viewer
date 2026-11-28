@@ -42,8 +42,12 @@ import {
   type EngineSystem,
   type RaycastHit,
 } from './context';
+import { AuxCull, type AuxCullStats } from './EngineAuxCull';
+import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
+import { FrameProfiler, MINIMAP_TUNING, minimapTuning, type ProfileResult } from './EngineProfile';
+import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineVariants';
 import { LightingRig, type LightingStats, setLightingRig } from './lighting';
-import { hookTree } from './lightingShader';
+import { hookTree, lightingShaderConfig, programKeyCalls, setLightingShaderConfig } from './lightingShader';
 import { PostPipeline, type PostStats } from './post/PostPipeline';
 import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
@@ -82,6 +86,12 @@ export interface EngineStatsExt extends EngineStats {
   ghost?: boolean;
   lighting?: LightingStats;
   post?: PostStats;
+  /** Instancing variants of shared materials (EngineVariants.ts). */
+  variants?: VariantStats;
+  /** Culling of other views of the scene (the tactical minimap; EngineAuxCull.ts). */
+  aux?: AuxCullStats;
+  /** Clip-plane programs compiled ahead for objects outside the map (EngineClipWarm.ts). */
+  clipWarm?: ClipWarmStats;
 }
 
 export interface BenchResult {
@@ -131,6 +141,17 @@ export class Engine {
   readonly ctx: EngineContext;
   readonly lighting: LightingRig;
   readonly post: PostPipeline;
+  /** Per-material program stability for materials drawn instanced and not (EngineVariants.ts). */
+  readonly variants: InstancingVariants;
+  private variantsOn = true;
+  /** Hides map instances outside other views' frustums during their renders (EngineAuxCull.ts). */
+  readonly aux: AuxCull;
+  private auxOn = true;
+  /** Compiles the clip-plane programs of objects outside the map ahead of the overhead view (EngineClipWarm.ts). */
+  private readonly clipWarm: ClipWarm;
+  /** Which materials the minimap has drawn clipped; when to draw it clipped again (EngineClipWarm.ts). */
+  private readonly clipUse: ClipUse;
+  private clipUseOn = true;
   private raf = 0;
   private disposed = false;
   private lastWall = 0;
@@ -153,6 +174,8 @@ export class Engine {
   private appliedShadows: boolean | null = null;
   /** 1×1 linear target: compiles programs for linear targets when the post chain is off. */
   private linearKey: THREE.WebGLRenderTarget | null = null;
+  /** Running `engine.profile` (per-pass timings), else null. */
+  private prof: FrameProfiler | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     registerAllSystems();
@@ -179,6 +202,53 @@ export class Engine {
     this.lighting = new LightingRig(scene, renderer);
     setLightingRig(scene, this.lighting);
     this.post = new PostPipeline(renderer);
+    // scene renders (main view, minimap, pick) draw instanced users of shared materials through variants
+    this.variants = new InstancingVariants(scene);
+    // other views of the scene (the minimap) skip the map instances outside their frustum; not while a
+    // static shadow map refresh is pending (the shadow pass would run with them hidden)
+    this.aux = new AuxCull(scene);
+    this.clipWarm = new ClipWarm(renderer, scene);
+    this.clipUse = new ClipUse();
+    const render = renderer.render.bind(renderer);
+    renderer.render = (obj, cam) => {
+      if (obj !== scene) {
+        render(obj, cam);
+        return;
+      }
+      const other = cam !== this.ctx.activeCamera;
+      // other views drawn with the clipping plane draw everything (they finish the clipped programs:
+      // EngineClipWarm.ts ClipUse)
+      const clipped = renderer.clippingPlanes.length > 0;
+      let aux = false;
+      const calls = renderer.info.render.calls;
+      const tris = renderer.info.render.triangles;
+      if (other) {
+        // what only the tactical views show (section caps) is visible now: compile its clip programs ahead
+        this.clipWarm.tick(performance.now(), this.ctx.world, this.ctx.map?.root, cam, 1);
+        if (clipped) this.clipWarm.stats.clippedRenders++;
+        if (!this.auxOn || clipped || renderer.shadowMap.needsUpdate) this.aux.stats.skipped++;
+        else aux = this.aux.apply(cam, this.ctx.map?.root);
+      }
+      if (this.variantsOn) this.variants.apply();
+      try {
+        render(obj, cam);
+        if (other && this.clipUseOn) {
+          minimapTuning.clipNext = this.clipUse.track(
+            renderer.renderLists.get(scene, 0),
+            clipped,
+            this.aux.hiddenNow,
+          );
+          if (minimapTuning.clipNext) this.clipWarm.stats.lastNew = this.clipUse.reason;
+        }
+      } finally {
+        if (this.variantsOn) this.variants.restore();
+        if (aux) this.aux.restore();
+        if (cam !== this.ctx.activeCamera) {
+          this.aux.stats.draws = renderer.info.render.calls - calls;
+          this.aux.stats.triangles = renderer.info.render.triangles - tris;
+        }
+      }
+    };
     // lighting hook before the first compile of anything the systems pre-compile (the map). Programs are
     // keyed on the target's output colour space and tone mapping and on the number of clipping planes, so
     // they are built for how the scene is really drawn: into the post chain's HDR target without clipping
@@ -292,12 +362,24 @@ export class Engine {
       useSettingsStore.subscribe((s) => this.applySettings(s.settings)),
       onSeek((t, from) => this.emit('seek', { t, from })),
       onSystemsChanged(() => this.syncSystems()),
+      this.on('map', () => {
+        this.variants.invalidate();
+        this.aux.invalidate();
+        this.clipWarm.reset();
+        this.clipUse.reset();
+        minimapTuning.clipNext = true;
+      }),
       registerTestHook('engine', () => this.stats()),
       registerTestHook('engine.setCamera', ((pose: CameraOverride | null) =>
         this.setCameraOverride(pose)) as unknown as () => unknown),
       registerTestHook('engine.bench', ((o?: { frames?: number }) =>
         this.bench(o?.frames)) as unknown as () => unknown),
       registerTestHook('engine.resetFps', () => this.resetFps()),
+      registerTestHook('engine.profile', ((o?: { frames?: number }) =>
+        this.profile(o?.frames)) as unknown as () => unknown),
+      registerTestHook('engine.experiment', ((o: Record<string, unknown>) =>
+        this.experiment(o)) as unknown as () => unknown),
+      registerTestHook('engine.variants', () => mixedMaterials(this.ctx.scene)),
       registerTestHook('engine.lighting', () => ({
         lighting: this.lighting.stats(),
         post: this.post.stats(),
@@ -629,18 +711,23 @@ export class Engine {
   private tick(now: number, sync = false) {
     const ctx = this.ctx;
     const t0 = performance.now();
+    const prof = this.prof;
+    prof?.beginFrame(now);
+    prof?.mark('snapshot');
     ctx.dt = Math.min(0.1, Math.max(0, (now - this.lastWall) / 1000));
     this.lastWall = now;
     ctx.time = playbackClock.getTime();
     ctx.snapshot = ctx.round ? getSceneAt(ctx.round, ctx.time) : null;
     for (const a of this.activeSystems) {
       try {
+        prof?.mark(`sys:${a.sys.id}`);
         a.sys.update?.(ctx);
       } catch (e) {
         console.error(`[engine] update ${a.sys.id}`, e);
       }
     }
     const c = this.activeController;
+    prof?.mark('camera');
     try {
       ctx.view = c ? c.update(ctx) : null;
       ctx.activeCamera = c?.getCamera?.(ctx) ?? ctx.camera;
@@ -648,12 +735,16 @@ export class Engine {
       console.error('[engine] camera update', e);
     }
     if (this.override) this.applyOverride(now);
+    prof?.mark('frame-event');
     this.emit('frame', { t: ctx.time, dt: ctx.dt });
+    prof?.mark('lighting');
     this.lighting.update(ctx.activeCamera, ctx.dt, this.post.enabled ? this.post.meter() : null);
     ctx.renderer.info.reset();
     if (this.post.enabled) this.post.exposure = this.lighting.exposure;
     else ctx.renderer.toneMappingExposure = this.lighting.exposure;
-    if (!this.contextLost) this.post.render(ctx.scene, ctx.activeCamera, this.lighting.adapt);
+    if (!this.contextLost) this.post.render(ctx.scene, ctx.activeCamera, this.lighting.adapt, prof);
+    prof?.close();
+    if (!this.contextLost) this.clipWarm.tick(now, ctx.world, ctx.map?.root, ctx.activeCamera);
     if (sync && !this.contextLost) {
       const gl = ctx.renderer.getContext();
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
@@ -706,6 +797,108 @@ export class Engine {
     return res;
   }
 
+  /** Per-pass timings over `frames` real (rAF) frames: see EngineProfile.ts. */
+  async profile(frames = 240): Promise<
+    ProfileResult & {
+      drawCalls: number;
+      triangles: number;
+      programKeysPerFrame: number;
+      keyNames: string[];
+      aux: AuxCullStats;
+      clipWarm: ClipWarmStats;
+    }
+  > {
+    if (this.prof) throw new Error('profile already running');
+    const p = new FrameProfiler(this.ctx.renderer.getContext() as WebGL2RenderingContext);
+    p.start();
+    this.prof = p;
+    const n = Math.max(1, Math.min(5000, frames));
+    const keys0 = programKeyCalls.n;
+    programKeyCalls.names = new Map();
+    try {
+      while (p.frames < n && !this.disposed) await new Promise((r) => requestAnimationFrame(r));
+    } finally {
+      this.prof = null;
+    }
+    const keyCalls = (programKeyCalls.n - keys0) / Math.max(1, p.frames);
+    const keyNames = [...(programKeyCalls.names ?? new Map()).entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 15)
+      .map(([k, v]) => `${k} ×${v}`);
+    programKeyCalls.names = null;
+    const res = await p.finish();
+    const info = this.ctx.renderer.info.render;
+    return {
+      ...res,
+      drawCalls: info.calls,
+      triangles: info.triangles,
+      programKeysPerFrame: Math.round(keyCalls),
+      keyNames,
+      aux: { ...this.aux.stats },
+      clipWarm: { ...this.clipWarm.stats },
+    };
+  }
+
+  /** Sky env map / lighting shader config switched off by `experiment` (restored by `reset`). */
+  private savedEnv: THREE.Texture | null | undefined;
+  private savedShader: ReturnType<typeof lightingShaderConfig> | null = null;
+
+  /**
+   * e2e / profiling switches (unit 46): post preset fields, minimap interval (ms; 0 = off), near-plane
+   * floor cut, ClipUse, instancing variants, aux cull, sky env map, lighting shader config, shadows;
+   * `reset` restores all. Returns the resulting state.
+   */
+  experiment(o: Record<string, unknown>): Record<string, unknown> {
+    const q = qualityOf(this.ctx.settings);
+    if (o.reset) {
+      this.post.configure(q.post);
+      Object.assign(minimapTuning, MINIMAP_TUNING);
+      this.variantsOn = true;
+      this.clipUseOn = true;
+      this.auxOn = true;
+      if (this.savedShader) setLightingShaderConfig(this.savedShader);
+      this.savedShader = null;
+      if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
+        this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
+      o = { env: true };
+    }
+    const post = o.post as Partial<typeof q.post> | undefined;
+    if (post) this.post.configure({ ...q.post, ...post });
+    if (typeof o.minimap === 'number') minimapTuning.interval = o.minimap;
+    if (typeof o.nearCut === 'boolean') minimapTuning.nearCut = o.nearCut;
+    if (typeof o.clipUse === 'boolean') {
+      this.clipUseOn = o.clipUse;
+      if (!o.clipUse) minimapTuning.clipNext = false;
+    }
+    if (typeof o.variants === 'boolean') this.variantsOn = o.variants;
+    if (typeof o.aux === 'boolean') this.auxOn = o.aux;
+    if (typeof o.env === 'boolean') {
+      const sc = this.ctx.scene;
+      if (!o.env && this.savedEnv === undefined) {
+        this.savedEnv = sc.environment;
+        sc.environment = null;
+      } else if (o.env && this.savedEnv !== undefined) {
+        sc.environment = this.savedEnv;
+        this.savedEnv = undefined;
+      }
+    }
+    const ls = o.lighting as { gi?: 0 | 1 | 2; lights?: number } | undefined;
+    if (ls) {
+      this.savedShader ??= { ...lightingShaderConfig() };
+      setLightingShaderConfig({ ...lightingShaderConfig(), ...ls });
+    }
+    if (typeof o.shadows === 'boolean') this.lighting.setShadows(o.shadows ? q.shadowMapSize : 0);
+    return {
+      post: this.post.stats(),
+      minimap: { ...minimapTuning, clipUse: this.clipUseOn },
+      variants: this.variantsOn,
+      aux: this.auxOn,
+      env: !!this.ctx.scene.environment,
+      lighting: lightingShaderConfig(),
+      shadows: this.ctx.renderer.shadowMap.enabled,
+    };
+  }
+
   stats(): EngineStatsExt {
     const cam = this.ctx.activeCamera;
     const r = this.ctx.renderer;
@@ -742,6 +935,9 @@ export class Engine {
       ghost: !!this.ctx.scene.userData.ghost,
       lighting: this.lighting.stats(),
       post: this.post.stats(),
+      variants: { ...this.variants.stats },
+      aux: { ...this.aux.stats },
+      clipWarm: { ...this.clipWarm.stats },
     };
   }
 
@@ -761,6 +957,8 @@ export class Engine {
     for (const a of this.activeSystems) this.teardown(a);
     this.activeSystems = [];
     this.listeners.clear();
+    this.variants.dispose();
+    this.aux.dispose();
     this.lighting.dispose();
     this.post.dispose();
     this.linearKey?.dispose();

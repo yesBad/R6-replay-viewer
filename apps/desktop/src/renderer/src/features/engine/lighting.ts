@@ -494,7 +494,7 @@ export class LightingRig {
     // camera → replay transform (shader) and camera position in the replay frame
     let camReplay: Vec3 = [0, 0, 0];
     if (world) {
-      world.updateMatrixWorld();
+      world.updateWorldMatrix(true, false); // its own matrix only: render() updates the subtree
       this.tmpM.copy(world.matrixWorld).invert().multiply(camera.matrixWorld);
       lightingUniforms.r6ViewToReplay.value.copy(this.tmpM);
       this.tmpV.setFromMatrixPosition(this.tmpM);

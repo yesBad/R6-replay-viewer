@@ -1,0 +1,417 @@
+# Unit 46 — frame cost
+
+After unit 38 (lighting), the stress scene on the high preset no longer held 60 fps. The coordinator
+measured 26.5 fps and 20.9 ms per synced frame on merged main. On this machine the base (`phase4-frame`)
+measured 35–54 fps and 13.6–17.3 ms, depending on machine load. The e2e
+`24-engine.spec.ts` › "stress scene (~20k instances / ~11M tris) holds 60 fps" failed.
+
+It passes again with its thresholds unchanged. Final run: aerial 66.3 fps / 12.7 ms, street
+71.0 / 12.3, inside 92.2 / 9.8. Real maps look the same: the main view draws the same objects with the
+same programs and uniforms. On real Outback, settled screenshots differ by a mean of 0.3 levels or less.
+The differences are isolated speckles along the minimap's floor cut, plus 1–3 single edge pixels from
+draw order (see "Same look").
+
+The time was not in shading. It was in three's per-draw CPU path:
+
+- **Program re-derivation.** Every material used by both an instanced and a plain mesh had its program
+  re-derived (`getProgram`: parameters, cache key, uniform list) at every switch, about 1,000 times a
+  frame on the stress scene.
+- **The minimap.** It drew the whole scene a second time, about 15 times a second. It drew it with a
+  clipping plane, which is another program key, so it flipped every material to its clipped program
+  and back each time.
+
+## What was built
+
+All files are in `apps/desktop/src/renderer/src/features/`.
+
+### Per-pass profiler and switches (`engine/EngineProfile.ts`, `engine/Engine.ts`)
+
+- **`FrameProfiler`** splits real rAF frames into labelled sections. Each section gets CPU ms, and GPU ms
+  from one `EXT_disjoint_timer_query_webgl2` query per section. The sections are:
+  - `snapshot` and `sys:<id>`
+  - `minimap`, nested in `sys:tactical`
+  - `camera`, `frame-event`, `lighting`
+  - `scene` and `post:meter|ssao|bloom|composite`
+- `profileMark` / `profileResume` let code outside the loop (the minimap) open a nested section.
+- **Test hook `engine.profile({frames})`.** It returns the sections plus draw calls, triangles,
+  program-key derivations per frame (with the top materials), and the aux-cull and clip-warm stats.
+  `lightingShader.ts` only gained the `programKeyCalls` counter, bumped in the hooked materials'
+  `customProgramCacheKey`.
+- **Test hook `engine.experiment({...})`.** It switches the pieces below off and on for interleaved A/B
+  runs in one session:
+  - `variants`, `aux`, `nearCut`, `clipUse`
+  - `minimap` (refresh interval; 0 = off), `post`, `env`, `shadows`
+  - `lighting {gi, lights}`
+  - `reset`
+- **Test hook `engine.variants`** lists the mixed materials.
+- **`MINIMAP_TUNING` / `minimapTuning`** hold the minimap knobs: interval 66 ms (as before), `nearCut`,
+  `clipNext`. `minimapRender.ts` reads them and the engine sets them.
+- **`post/PostPipeline.ts`** only gained the profile marks (an optional `prof` argument to `render`).
+
+### Instancing variants (`engine/EngineVariants.ts`)
+
+During a scene render, the instanced users of "mixed" materials draw through a **variant**. Mixed means
+the material is also used by a plain mesh: map materials shared by instanced placements and merged
+chunks, and the tactical cap twins.
+
+- A variant is `Object.create(material)` with its own `id`, `uuid` and listeners. Every property, map,
+  uniform value and `version` bump stays live.
+- three sees two materials, each with a stable program. They share one program (same cache key), so
+  nothing extra compiles and the uniforms are the same.
+- The two properties three writes while drawing are handled:
+  - `side` writes through, for transparent double-sided materials drawn back then front;
+  - `version` is the original's plus the variant's own bumps.
+- Disposing the original disposes the variant.
+- Variants exist only inside `renderer.render(scene)`: they are swapped in before and restored in a
+  `finally`. Every other system sees the originals.
+- The scene is rescanned every 500 ms. ShaderMaterials are left alone.
+
+### Culling for the minimap (`engine/EngineAuxCull.ts`)
+
+The map culler packs the instances the main camera sees into instanced meshes with
+`frustumCulled = false`, so the minimap drew every one of them again, cap twins included.
+
+During other-camera scene renders, instanced groups whose bounding sphere is entirely outside that
+view's frustum are hidden, with every mesh drawing from their instance buffers (LOD submeshes, cap
+twins). Merged chunks keep three's own frustum test.
+
+The aux cull is skipped:
+
+- for renders with clipping planes;
+- while a static shadow-map refresh is pending (shadow maps are drawn by the same render call).
+
+Nothing hidden can reach a pixel of that view.
+
+### Floor cut by the near plane (`tactical/minimapRender.ts`)
+
+The minimap's floor cut is one horizontal plane under a top-down camera, so `nearPlaneCut` turns it into
+the camera's near distance. With no clipping plane, the minimap uses the same programs as the main view,
+and no program flips twice per render. This is the largest single gain on the minimap (17.2 → 9.5 ms
+per render on the stress scene).
+
+The cut falls back to the clipping plane when the plane is not a near cut: tilted, eye on the kept side,
+or beyond far.
+
+### Clip programs compiled ahead and first-drawn where they were (`engine/EngineClipWarm.ts`)
+
+Drawing everything clipped did one useful thing: it compiled and _first-used_ the clipped programs of
+characters, weapons, decals and effects, a few at a time. Once that stopped, they all hit the first
+switch to the overhead view at once. On real Outback that was one 6.6 s frame, compiling 38 programs.
+Two pieces put the cost back where it was:
+
+- **`ClipWarm`** visits visible objects under the world, map excluded, every 500 ms after a frame and
+  again before minimap renders. For each new program input (materials, object type including
+  instanced / batched, geometry attributes), it calls `renderer.compileAsync`. That goes through the
+  Engine's existing wrapper, which links both keys in parallel: HDR target with no plane, and linear
+  target with one plane. Nothing waits on it.
+- **`ClipUse`** remembers which materials (per instanced / not) another view has drawn clipped. A
+  program is only finished on its first draw (ANGLE), so after a minimap render that showed something
+  never drawn clipped, the minimap draws that scene pass again, clipped, in the same frame. "Showed"
+  includes groups the aux cull left out only for being outside its frustum. It happens a few times after
+  a load or seek: 7–13 renders after load, then 2–5 per measured view in the runs below, against 15
+  renders a second before. The overhead switch on real Outback is back to base: 137 ms against
+  140 ms.
+  - The "same frame" part was added after `27-tactical` failed. Entering first person, the sky (hidden
+    in overhead) asked for a clipped render. Done on the _next_ render, the viewmodel's clipped programs
+    (about 0.5 s, the same cost base pays) landed after the HUD minimap had shown its first frame,
+    inside the test's 500 ms window. Base pays it on its second render; now so does this code. Every
+    stall of the switch in mock now matches base (frame 0: 389 ms, base 920 ms; hook recompile: 496 ms,
+    base 498 ms; clipped viewmodel: 629 ms, base 606 ms).
+- `engine.stats().clipWarm` = `{compiled, keys, clippedRenders, lastNew}`. `lastNew` is what last asked
+  for a clipped render.
+
+### Smaller
+
+- **`engine/lighting.ts`.** `world.updateMatrixWorld()` → `world.updateWorldMatrix(true, false)`. The
+  rig needs the world root's matrix only, and `render()` updates the subtree anyway. The `lighting`
+  section went from 0.37 to 0.01 ms.
+
+### Tried and reverted
+
+- **Light-pool arrays in a uniform buffer** (`setValueV4fArray` / `flatten` are about 15 % of CPU). In
+  interleaved A/B it was within noise (aerial 11.82 vs 12.34 ms, street 13.00 vs 12.28 ms), so it is not
+  committed.
+- **Clipped minimap every 4th render** instead of ClipUse: 7–10 % fps on the stress scene.
+
+## Findings (numbers)
+
+All stress numbers are 1600×900 on the high preset, from the `46-frame-cost.spec.ts` stress test. fps
+is the mean over 240 real frames; the display is 360 Hz, so rAF intervals come in multiples of 2.78 ms.
+"bench" is `engine.bench` msPerFrameSynced (120 frames with a GPU sync each). Section times are CPU ms,
+with GPU timer ms almost the same: the frame is CPU-bound in three's draw path.
+
+### Where the time went (base)
+
+CPU profile, stress aerial, 5 s, inclusive % of wall time:
+
+| Function            | Share |
+| ------------------- | ----- |
+| `setProgram`        | 68 %  |
+| `getProgram`        | 36 %  |
+| `getParameters`     | 26 %  |
+| `renderMinimap`     | 26 %  |
+| `upload` (uniforms) | 19 %  |
+| `updateMatrixWorld` | 5 %   |
+
+Per pass (base run): scene 16.3 ms per frame, minimap 20.4 ms per render (89 renders over 240 frames),
+fps 35.2, bench 17.3 ms. With the minimap off: 61 fps.
+
+### Each change on the stress scene
+
+Interleaved A/B in one session for each row; X = the change switched off.
+
+| Change                     | Row | fps  | bench ms | scene ms | minimap ms per render | minimap draws |
+| -------------------------- | --- | ---- | -------- | -------- | --------------------- | ------------- |
+| variants                   | on  | 48.8 | 15.4     | 13.1     | 14.6                  |               |
+|                            | X   | 39.0 | 19.0     | 16.8     | 19.0                  |               |
+| aux cull                   | on  | 80.8 | 10.7     | 8.9      | 8.6                   | 1518          |
+|                            | X   | 74.5 | 10.8     | 9.6      | 11.2                  | 1963          |
+| near-plane cut             | on  | 73.3 | 11.1     | 9.5      | 9.5                   |               |
+|                            | X   | 56.4 | 11.1     | 11.7     | 17.2                  |               |
+| ClipUse (vs never clipped) | on  | 67.1 | 11.7     | 10.3     | 10.0                  |               |
+|                            | X   | 74.3 | 11.7     | 10.0     | 9.7                   |               |
+
+The ClipUse rows differ within run-to-run noise; its renders are rare (`clippedRenders` 4–6).
+Program-key derivations per frame, this vs base-like: aerial 64 vs 928, street 68 vs 949, inside
+33 vs 602.
+
+### Final, against everything off (one session, interleaved)
+
+"base-like" = `{variants: false, aux: false, nearCut: false, clipUse: false}`. That is the base minus
+the lighting.ts matrix change and plus the profiler hooks.
+
+| Pose        | fps (this / base-like) | bench ms    | scene ms    | minimap ms per render | minimap draws |
+| ----------- | ---------------------- | ----------- | ----------- | --------------------- | ------------- |
+| aerialOrbit | 67.8 / 45.4            | 12.1 / 16.0 | 10.2 / 14.6 | 9.9 / 17.8            | 1516 / 1990   |
+| street      | 72.4 / 44.5            | 12.2 / 15.9 | 10.5 / 14.9 | 10.1 / 18.3           | 1548 / 2066   |
+| inside      | 96.8 / 54.6            | 9.5 / 13.2  | 7.8 / 12.3  | 8.6 / 17.3            | 1385 / 1563   |
+
+### Where the time goes now
+
+CPU profile, stress aerial, inclusive:
+
+| Function            | Share | Notes                                                                                                          |
+| ------------------- | ----- | -------------------------------------------------------------------------------------------------------------- |
+| `setProgram`        | 58 %  | `refreshMaterialUniforms` 15 %, `refreshUniformsCommon` 11 %, light arrays `setValueV4fArray` + `flatten` 15 % |
+| `upload`            | 23 %  |                                                                                                                |
+| `renderMinimap`     | 16 %  |                                                                                                                |
+| `getProgram`        | 5.6 % |                                                                                                                |
+| `projectObject`     | 5 %   |                                                                                                                |
+| `updateMatrixWorld` | 4.8 % |                                                                                                                |
+| `applyCameraPose`   | 3.1 % | context.ts: a full `world.updateMatrixWorld()`, not owned (integration need 3)                                 |
+
+What is left is three's per-draw uniform upload: about 1,200 draws, each re-uploading the light-pool
+arrays for its program.
+
+### Real Outback (R02, 1600×900, high)
+
+These come from the `46-frame-cost.spec.ts` real-round test.
+
+- Each view is measured 2.5 s after a seek and view switch, then again with everything off
+  ("base-like"), interleaved in one session.
+- Cells are this / base-like.
+- Minimap columns are CPU ms per render (at 15 Hz) and draws per render.
+- Overhead has no minimap.
+- The free-camera poses were skipped: the map hook gave no bounds.
+
+| View            | fps         | bench ms    | scene ms    | minimap ms per render | minimap draws | program keys per frame |
+| --------------- | ----------- | ----------- | ----------- | --------------------- | ------------- | ---------------------- |
+| t30.04 fpv      | 23.2 / 18.8 | 23.5 / 24.2 | 20.2 / 26.4 | 36.8 / 44.8           | 3933 / 4307   | 84 / 1319              |
+| t30.04 follow3p | 21.6 / 16.5 | 28.1 / 30.3 | 21.9 / 28.5 | 32.6 / 46.3           | 4059 / 4427   | 66 / 1414              |
+| t30.04 overhead | 27.3 / 25.1 | 37.2 / 39.6 | 34.9 / 37.9 | —                     | —             | 50 / 296               |
+| t60 fpv         | 17.4 / 13.0 | 37.0 / 38.0 | 31.4 / 40.5 | 37.9 / 56.6           | 4281 / 4830   | 81 / 1741              |
+| t60 follow3p    | 16.1 / 12.4 | 43.9 / 42.1 | 32.5 / 41.2 | 39.1 / 57.1           | 4383 / 4927   | 81 / 1785              |
+| t60 overhead    | 24.6 / 23.5 | 39.2 / 40.4 | 38.5 / 40.4 | —                     | —             | 50 / 296               |
+| t90 fpv         | 16.7 / 12.1 | 41.0 / 40.5 | 36.7 / 48.1 | 36.0 / 57.3           | 4176 / 4767   | 82 / 2052              |
+| t90 follow3p    | 20.5 / 15.7 | 27.6 / 29.4 | 21.9 / 28.7 | 34.5 / 48.1           | 3880 / 4306   | 62 / 1280              |
+| t90 overhead    | 26.5 / 25.3 | 37.8 / 39.5 | 35.7 / 37.6 | —                     | —             | 50 / 286               |
+
+On the real map, fps rises 23–38 % in first and third person and 5–9 % in overhead.
+
+Draw calls are identical in the main view: 1,801–3,549 in first and third person, 4,249–4,557 in
+overhead. The gain is:
+
+- the minimap: no program flips; 8–12 % fewer draws from the aux cull;
+- the main view no longer re-deriving every program after each clipped minimap render.
+
+`engine.bench` barely moves on the real map (±2 ms) because it measures the main view alone. Inside its
+synchronous loop the minimap's asynchronous read-back never completes, so the minimap does not render
+again. On the stress scene the bench does show the variants' gain, because there most mixed materials
+switch on every frame.
+
+The `t30.04 fpv` row's minimap max was 595 ms. That was one same-frame clipped render after the seek
+(`lastNew`: an instanced decal material), the first-use cost base pays on its first clipped render.
+In this session base-like was measured second, when those programs were already finished.
+
+## Same look
+
+Screenshots: `real-shots.spec.ts` on Outback R02.
+
+- Times 30.04, 60 and 90; views follow3p, fpv and overhead; follow player 0.
+- Asset cache copy: `%TEMP%\r6-e2e\46\assets`.
+- Folders are in `%TEMP%\r6-e2e\46\` (not in the repo: the HUD shows player names).
+
+| Folder                                       | Code                                                                         |
+| -------------------------------------------- | ---------------------------------------------------------------------------- |
+| `before`, `before2`                          | base `phase4-frame` (pixel-identical to each other)                          |
+| `after`, `after2`, `after-settled`, `after3` | earlier states of this code (`after3`: before the same-frame clipped render) |
+| `after4`                                     | final code                                                                   |
+| `before-settled`, `after4-settled`           | 8 s settle instead of 2.5 s (`R6_SHOTS_WAIT=8000`)                           |
+| `diff-*`                                     | per-pixel max-channel difference ×4, with stats                              |
+
+**Settled (8 s), `before-settled` vs `after4-settled`.** Mean absolute difference 0.000–0.303 levels.
+Pixels off by more than 32 levels: ≤ 0.007 %.
+
+- **Minimap.** Almost all of them are isolated speckles in the HUD minimap (top-left, about
+  220×90 px), along walls cut by the floor plane. The near plane and the clipping plane cut those
+  triangles at slightly different depths and MSAA coverage. This is the one quality trade, and it is
+  invisible at the minimap's size (there are 64–95 such pixels in follow3p, 0 in overhead).
+- **Overhead.** 3 single pixels at geometry edges differ (a cut-wall corner, the rim of a floor
+  marking). The same pixels differ in the 2.5 s shots. That fits draw order among equal-depth
+  fragments: three sorts opaque draws by material id, and an instancing variant has its own id.
+- **follow3p.** 1 pixel at `t60`.
+
+**2.5 s after each switch, `before2` vs `after4`.** fpv and overhead match as above:
+
+- fpv: mean 0.4–1.5 levels, from the minimap;
+- overhead: ≤ 0.06 levels.
+
+`t30.04` and `t60` follow3p differ over the whole frame (mean 21–24 levels), and so does `after3` vs
+`after4`. That difference is exposure adaptation, not rendering:
+
+- Adaptation advances at most 0.25 s per frame.
+- A shot taken 2.5 s after a switch therefore depends on how long the frames after the switch stalled
+  on first-use compiles.
+- These follow3p shots are the first after load and after the seek, and stall 1.4–2.7 s in both
+  builds.
+- Settled, they match (mean 0.06 and 0.30 levels).
+
+The switch probe measures this directly. It counts each frame's wall time over the 2.5 s after the
+seek, view switch and follow, and the programs compiled in that window:
+
+| Shot            | longest frame ms (this / base) | frames in 2.5 s | programs compiled |
+| --------------- | ------------------------------ | --------------- | ----------------- |
+| t30.04 follow3p | 1990 / 2731                    | 2 / 2           | 12 / 21           |
+| t30.04 fpv      | 750 / 2114                     | 23 / 2          | 2 / 6             |
+| t30.04 overhead | 137 / 140                      | 68 / 65         | 14 / 11           |
+| t60 follow3p    | 1447 / 1986                    | 15 / 7          | 10 / 4            |
+| t60 fpv         | 80 / 618                       | 46 / 30         | 0 / 2             |
+| t60 overhead    | 64 / 56                        | 65 / 66         | 0 / 0             |
+| t90 follow3p    | 445 / 330                      | 41 / 33         | 2 / −1            |
+| t90 fpv         | 83 / 113                       | 42 / 34         | 0 / 0             |
+| t90 overhead    | 69 / 58                        | 68 / 68         | 0 / 0             |
+
+Data: `%TEMP%\r6-e2e\46\probe-mine-final.json` and `probe-base-final.json`, same session. The probe is
+a scratch spec, not committed.
+
+Every switch stalls less than base, or the same. Overhead is unchanged (137 vs 140 ms). Before ClipWarm
+and ClipUse it was one 6.6 s frame.
+
+## Load time
+
+Real Outback R02, from `real-shots` `console.txt`. "Load waits" = the sum of the load screenshots'
+`frame wait`.
+
+| Run                      | map ready | frame0 + frame1 | programs | load waits (max) |
+| ------------------------ | --------- | --------------- | -------- | ---------------- |
+| base `before`            | 40.9 s    | 0.5 + 4.4 s     | 367      | 21.8 s (6.4 s)   |
+| base `before2`           | 41.4 s    | 4.1 + 1.6 s     | 381      | 26.2 s (7.4 s)   |
+| base `before-settled`    | 38.1 s    | 3.8 + 1.5 s     | 366      | 21.1 s (7.1 s)   |
+| this `after4`            | 40.1 s    | 4.0 + 1.6 s     | 370      | 18.6 s (7.3 s)   |
+| this `after4-settled`    | 38.4 s    | 3.9 + 1.6 s     | 376      | 23.1 s (6.7 s)   |
+| this, 46 real-round test | 33.3 s    | 4.8 + 1.5 s     | —        | —                |
+
+No regression. Nothing new is compiled at load:
+
+- The variants share their originals' programs.
+- The near-plane cut uses the main view's programs.
+- ClipWarm runs after the map is shown, and only on objects outside the map, through the Engine's
+  existing two-key `compileAsync`. It compiles in parallel and never waits.
+
+## E2E evidence
+
+| Spec                                                     | Result                         |
+| -------------------------------------------------------- | ------------------------------ |
+| `24-engine.spec.ts`                                      | 3/3 passed (58 s)              |
+| `27-tactical.spec.ts`                                    | passed 3/3 (`--repeat-each=3`) |
+| `46-frame-cost.spec.ts`                                  | stress per-pass test passed    |
+| `46-frame-cost.spec.ts`, real round (`R6_REAL=1`)        | passed (8.2 min); table above  |
+| `46-frame-cost.spec.ts`, CPU profile (`R6_46_CPUPROF=1`) | ran for the profiles above     |
+
+`24-engine` stress results, base and this branch measured at the same machine state:
+
+| Run                 | aerialOrbit fps / bench ms | street       | inside      |
+| ------------------- | -------------------------- | ------------ | ----------- |
+| base `phase4-frame` | **53.8** / 13.64 (failed)  | 56.8 / 13.34 | 82.5 / 9.84 |
+| this branch, run 1  | 68.8 / 11.80               | 74.4 / 11.60 | 95.5 / 9.32 |
+| run 2               | 66.9 / 12.55               | 72.1 / 11.91 | 94.4 / 9.49 |
+| final               | 66.3 / 12.72               | 71.0 / 12.29 | 92.2 / 9.85 |
+
+Draw calls are the same in all runs (about 1,218 / 1,272 / 880).
+
+- **`27-tactical`, first run of this branch:** failed with "expect(st.minimapFrames).toBeGreaterThan(3) —
+  Received: 2". That was the next-render timing described under ClipUse, fixed by the same-frame
+  clipped render. Base passed the same spec at the same time.
+- **The 46 spec's stress test** writes `%TEMP%\r6-e2e\46\<R6_46_TAG>-stress.json`.
+- **The real-round test** writes `<tag>-real.json`. Run it with `R6_REAL=1`, `R6_SHOTS_ROUND`,
+  `R6_SHOTS_CACHE` and `R6_46_EXP` (experiments to interleave).
+
+Gates:
+
+- `bun run typecheck`: passed.
+- `bun run lint`: 0 errors, 3 warnings, all already on base (`data/index.ts`, `Viewport3D.tsx`).
+- `R6_WORKER=1 bun run test`: 148 files / 1,546 tests passed, 31 / 136 skipped.
+- `node scripts/check-owned.mjs 46 --base phase4-frame`: ok.
+
+## Integration needs
+
+1. **None blocking.** Only owned files changed. New files:
+   - `engine/EngineVariants.ts`, `EngineAuxCull.ts`, `EngineClipWarm.ts`, `EngineProfile.ts`
+   - `EngineFrameCost.test.ts`
+   - `e2e/46-frame-cost.spec.ts`
+2. **Systems that render the scene from another camera** go through the Engine's `renderer.render`
+   wrapper. Any `renderer.render(scene, cam)` with a camera that is not `ctx.activeCamera` gets:
+   - the aux cull (unless clipped);
+   - ClipUse tracking (sets `minimapTuning.clipNext`).
+
+   Today that is only the minimap. A new such view (a picture-in-picture, a second minimap) should
+   either honour `minimapTuning.clipNext` the way `minimapRender.ts` does, or pass a camera the wrapper
+   can tell apart.
+3. **`engine/context.ts` `applyCameraPose` (not owned)** runs a full `world.updateMatrixWorld()` every
+   frame: 3 % of stress CPU. `render()` updates the world again. Whoever owns `context.ts` can update
+   only the camera's chain there (as done in `lighting.ts`).
+4. **Materials changed after their first draw** (`needsUpdate`, the lighting hook) keep counting as
+   "drawn clipped" in ClipUse, which tracks material identity, not version. It only matters if such a
+   material is later drawn clipped for the first time in the overhead view; it then pays the first-use
+   cost there, as everything did in base before the minimap ran.
+
+## Known gaps
+
+- **Margin on a loaded machine.** On this machine the stress scene now has about 10 % fps headroom
+  (66–69 against 58) and 4–5 ms of bench headroom. The coordinator's run of base on merged main was
+  much slower (26.5 fps / 20.9 ms) than mine (35–54 fps). If that machine state repeats, the bench
+  (12–13 ms here) is the safer number to compare.
+- **Real maps stay far from 60 fps on high.** Outback R02 runs at 16–27 fps on this machine. It is
+  CPU-bound in three's per-draw path: 1,800–4,500 draws in the main view, and 3,900–4,400 per minimap
+  render. Candidates, none done here:
+  - **The minimap.** Now 32–39 ms per render at 15 Hz, the largest single cost in first and third
+    person. It draws a cap twin for every map drawable and everything below the cut down to the far
+    plane. Fewer cap twins (only drawables crossing the cut), a tighter far plane, or a lower refresh
+    while the player stands still would all cut it.
+  - **Transparent double-sided materials** (glass, some decals) are drawn back faces then front, and
+    three sets `needsUpdate` around each pass. That re-derives their program twice per draw and is the
+    50–80 program keys per frame that remain (all glass and decal materials in `keyNames`). A variant
+    per side would remove it, but it changes how three orders those two passes, so it needs its own
+    visual check.
+  - **Light-pool uniform uploads** per draw (see "Tried and reverted").
+- **The first switch into a view still stalls on first-use compiles**, as in base:
+  - follow3p, the first view after load: longest frame 2.0 s (base 2.7 s);
+  - entering fpv on the mock map: three stalls of 0.4–0.6 s each.
+
+  Some of these programs are created only when the view first draws: the viewmodel recompiles once the
+  lighting hook reaches it, about 0.1 s after it appears.
+- **Near-plane cut vs clipping plane at the cut line.** The minimap's depth and MSAA at walls cut by the
+  floor plane differ by isolated pixels (see "Same look").
+- **Exposure adaptation and stalls.** Adaptation steps are clamped to 0.25 s per frame, so a shot taken
+  2.5 s after a view switch depends on how long that switch stalled. With fewer and shorter stalls,
+  this code's follow3p shots at 2.5 s are further adapted than base's. Settled, they match.

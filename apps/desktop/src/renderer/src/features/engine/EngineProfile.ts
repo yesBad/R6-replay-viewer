@@ -1,0 +1,219 @@
+/**
+ * Per-pass frame profiler (unit 46, test hook `engine.profile`): splits each frame into labelled
+ * sections (`mark(label)` ends the open section and starts the next) and records, per section and
+ * frame, CPU ms (performance.now) and, when EXT_disjoint_timer_query_webgl2 is exposed, GPU ms from
+ * one TIME_ELAPSED query per section. Sections are flat (queries cannot nest); a label marked twice in
+ * a frame sums. Runs over real rAF frames, so vsync, the minimap's 15 Hz cadence and CPU/GPU overlap
+ * are what the app really sees.
+ */
+
+interface TimerExt {
+  TIME_ELAPSED_EXT: number;
+  GPU_DISJOINT_EXT: number;
+}
+
+interface Pending {
+  q: WebGLQuery;
+  frame: number;
+  label: string;
+}
+
+export interface SectionStats {
+  /** Frames in which the section ran. */
+  frames: number;
+  cpu: { mean: number; p50: number; max: number };
+  gpu?: { mean: number; p50: number; max: number };
+  /** Mean per frame over all profiled frames (0 where it did not run). */
+  cpuPerFrame: number;
+  gpuPerFrame?: number;
+}
+
+export interface ProfileResult {
+  frames: number;
+  gpuTimer: boolean;
+  disjoint: number;
+  /** Wall ms between consecutive frame starts. */
+  interval: { mean: number; p50: number; max: number };
+  /** Sum of sections per frame. */
+  cpuTotal: { mean: number; p50: number; max: number };
+  gpuTotal?: { mean: number; p50: number; max: number };
+  sections: Record<string, SectionStats>;
+}
+
+const r2 = (v: number) => Math.round(v * 1000) / 1000;
+
+function summary(v: number[]): { mean: number; p50: number; max: number } {
+  if (!v.length) return { mean: 0, p50: 0, max: 0 };
+  const s = [...v].sort((a, b) => a - b);
+  return {
+    mean: r2(v.reduce((a, b) => a + b, 0) / v.length),
+    p50: r2(s[s.length >> 1]),
+    max: r2(s[s.length - 1]),
+  };
+}
+
+/**
+ * Tactical minimap knobs (read by `tactical/minimapRender.ts`; `engine.experiment` switches them): refresh
+ * interval (wall ms between renders; 0 = never), whether the floor cut is done with the camera's near
+ * plane (`nearPlaneCut`) instead of a clipping plane, and whether the next render still uses the clipping
+ * plane (set by the engine after each render: EngineClipWarm.ts ClipUse; true for the first one).
+ */
+export const MINIMAP_TUNING = { interval: 66, nearCut: true, clipNext: true } as const;
+export const minimapTuning: { interval: number; nearCut: boolean; clipNext: boolean } = { ...MINIMAP_TUNING };
+
+let active: FrameProfiler | null = null;
+
+/** Section mark for code outside the engine loop (no-op unless a profile is running). */
+export function profileMark(label: string): void {
+  active?.mark(label);
+}
+
+/** Re-open the section that was open before the last `profileMark` (end of a nested region). */
+export function profileResume(): void {
+  active?.resume();
+}
+
+export class FrameProfiler {
+  private readonly ext: TimerExt | null;
+  private open: { label: string; t0: number; q: WebGLQuery | null } | null = null;
+  private prevLabel: string | null = null;
+  private frame = -1;
+  private cpu: Map<string, number>[] = [];
+  private gpu: Map<string, number>[] = [];
+  private starts: number[] = [];
+  private pending: Pending[] = [];
+  private pool: WebGLQuery[] = [];
+  private disjoint = 0;
+
+  constructor(private readonly gl: WebGL2RenderingContext) {
+    this.ext = gl.getExtension('EXT_disjoint_timer_query_webgl2') as TimerExt | null;
+  }
+
+  get frames(): number {
+    return this.frame + 1;
+  }
+
+  start(): void {
+    active = this;
+  }
+
+  beginFrame(now: number): void {
+    this.close();
+    this.frame++;
+    this.cpu.push(new Map());
+    this.gpu.push(new Map());
+    this.starts.push(now);
+    this.poll();
+  }
+
+  mark(label: string): void {
+    if (this.frame < 0) return;
+    this.prevLabel = this.open?.label ?? null;
+    this.close();
+    let q: WebGLQuery | null = null;
+    if (this.ext) {
+      q = this.pool.pop() ?? this.gl.createQuery();
+      if (q) this.gl.beginQuery(this.ext.TIME_ELAPSED_EXT, q);
+    }
+    this.open = { label, t0: performance.now(), q };
+  }
+
+  resume(): void {
+    if (this.prevLabel) this.mark(this.prevLabel);
+  }
+
+  /** End the open section (call at the end of a frame). */
+  close(): void {
+    const o = this.open;
+    if (!o) return;
+    this.open = null;
+    const m = this.cpu[this.frame];
+    m.set(o.label, (m.get(o.label) ?? 0) + performance.now() - o.t0);
+    if (o.q && this.ext) {
+      this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
+      this.pending.push({ q: o.q, frame: this.frame, label: o.label });
+    }
+  }
+
+  private poll(): void {
+    const gl = this.gl;
+    const ext = this.ext;
+    if (!ext || !this.pending.length) return;
+    if (gl.getParameter(ext.GPU_DISJOINT_EXT)) {
+      this.disjoint++;
+      for (const p of this.pending) this.pool.push(p.q);
+      this.pending = [];
+      return;
+    }
+    let i = 0;
+    for (; i < this.pending.length; i++) {
+      const p = this.pending[i];
+      if (!gl.getQueryParameter(p.q, gl.QUERY_RESULT_AVAILABLE)) break;
+      const ns = gl.getQueryParameter(p.q, gl.QUERY_RESULT) as number;
+      const m = this.gpu[p.frame];
+      m.set(p.label, (m.get(p.label) ?? 0) + ns / 1e6);
+      this.pool.push(p.q);
+    }
+    this.pending.splice(0, i);
+  }
+
+  /** Collect outstanding query results (waits up to `ms` across animation frames). */
+  async finish(ms = 1000): Promise<ProfileResult> {
+    this.close();
+    if (active === this) active = null;
+    const t0 = performance.now();
+    while (this.pending.length && performance.now() - t0 < ms) {
+      await new Promise((r) => requestAnimationFrame(r));
+      this.poll();
+    }
+    for (const p of this.pending) this.gl.deleteQuery(p.q);
+    for (const q of this.pool) this.gl.deleteQuery(q);
+    this.pending = [];
+    this.pool = [];
+    return this.result();
+  }
+
+  private result(): ProfileResult {
+    const n = this.frames;
+    const labels = new Set<string>();
+    for (const m of this.cpu) for (const k of m.keys()) labels.add(k);
+    const gpuOn = !!this.ext;
+    const sections: Record<string, SectionStats> = {};
+    for (const l of labels) {
+      const c: number[] = [];
+      const g: number[] = [];
+      let cSum = 0;
+      let gSum = 0;
+      for (let f = 0; f < n; f++) {
+        const cv = this.cpu[f].get(l);
+        if (cv === undefined) continue;
+        c.push(cv);
+        cSum += cv;
+        const gv = this.gpu[f].get(l);
+        if (gv !== undefined) {
+          g.push(gv);
+          gSum += gv;
+        }
+      }
+      sections[l] = {
+        frames: c.length,
+        cpu: summary(c),
+        cpuPerFrame: r2(cSum / Math.max(1, n)),
+        ...(gpuOn && g.length ? { gpu: summary(g), gpuPerFrame: r2(gSum / Math.max(1, n)) } : {}),
+      };
+    }
+    const iv: number[] = [];
+    for (let f = 1; f < n; f++) iv.push(this.starts[f] - this.starts[f - 1]);
+    const tot = (ms: Map<string, number>[]) =>
+      ms.slice(0, n).map((m) => [...m.values()].reduce((a, b) => a + b, 0));
+    return {
+      frames: n,
+      gpuTimer: gpuOn,
+      disjoint: this.disjoint,
+      interval: summary(iv),
+      cpuTotal: summary(tot(this.cpu)),
+      ...(gpuOn ? { gpuTotal: summary(tot(this.gpu)) } : {}),
+      sections,
+    };
+  }
+}

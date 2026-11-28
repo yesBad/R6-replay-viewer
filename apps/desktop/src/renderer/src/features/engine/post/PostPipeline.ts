@@ -310,8 +310,14 @@ export class PostPipeline {
    * Render the scene through the chain (or directly when disabled). `tag` is returned with the exposure
    * reading of this frame (the lighting rig passes its light scale).
    */
-  render(scene: THREE.Scene, camera: THREE.Camera, tag = 1): void {
+  render(
+    scene: THREE.Scene,
+    camera: THREE.Camera,
+    tag = 1,
+    prof?: { mark(label: string): void } | null,
+  ): void {
     const r = this.renderer;
+    prof?.mark('scene');
     if (!this.enabled || !this.hdr) {
       r.setRenderTarget(null);
       r.render(scene, camera);
@@ -323,7 +329,9 @@ export class PostPipeline {
     r.render(scene, camera);
     r.autoClear = false;
     const color = this.hdr.texture;
+    prof?.mark('post:meter');
     this.measure(color, tag);
+    prof?.mark('post:ssao');
     // SSAO
     let aoTex: THREE.Texture = this.white;
     if (this.ao && this.aoBlur && this.hdr.depthTexture) {
@@ -350,6 +358,7 @@ export class PostPipeline {
       aoTex = this.aoBlur.texture;
     }
     // bloom
+    prof?.mark('post:bloom');
     let bloomTex: THREE.Texture = this.black;
     if (this.bloom.length) {
       const p = this.preMat.uniforms;
@@ -375,6 +384,7 @@ export class PostPipeline {
       }
       bloomTex = src.texture;
     }
+    prof?.mark('post:composite');
     const c = this.compMat.uniforms;
     c.tColor.value = color;
     c.tAo.value = aoTex;
