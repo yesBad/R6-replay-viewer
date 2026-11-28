@@ -222,6 +222,16 @@
       "slug": "fx",
       "paths": ["apps/desktop/src/renderer/src/features/fx/**", "packages/forge/src/fx/**"]
     },
+    "43": {
+      "slug": "melee-complete",
+      "paths": [
+        "packages/rec-parser/src/channels/{destruction,entities,possession,properties,health,weapons}/**",
+        "packages/rec-parser/src/match/**",
+        "packages/rec-parser/src/serialize/**",
+        "packages/game-data/src/**",
+        "docs/research/rec-format.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
