@@ -399,6 +399,18 @@ export class LightingRig {
   private pool = new LightPool();
   private logAdapt = 0;
   private adaptInit = false;
+  /**
+   * Frames left in which the adaptation snaps to its target instead of easing: set on a camera cut
+   * (seek, new round, camera mode, followed player, a teleport) so the new view does not open at the
+   * previous view's exposure. Several frames, because the meter reads back ~2 frames late: the first
+   * snaps land on the GI estimate (or the last view's reading), the later ones on the new view's own.
+   */
+  private snapFrames = 0;
+  private ctx: EngineContext | null = null;
+  private lastFollowed = -1;
+  private lastCam: THREE.Camera | null = null;
+  private readonly lastCamPos = new THREE.Vector3(Number.NaN, 0, 0);
+  private readonly camPos = new THREE.Vector3();
   private exteriorL = 1;
   private lampScale = 1;
   private lampMode: 'data' | 'rule' = 'rule';
@@ -493,7 +505,13 @@ export class LightingRig {
   /** Follow the engine's map (load / drop the map lighting). */
   attach(ctx: EngineContext): void {
     this.world = ctx.world;
-    this.unsubs.push(ctx.on('map', (m) => void this.onMap(m)));
+    this.ctx = ctx;
+    this.unsubs.push(
+      ctx.on('map', (m) => void this.onMap(m)),
+      ctx.on('seek', () => this.cut()),
+      ctx.on('round', () => this.cut()),
+      ctx.on('cameraMode', () => this.cut()),
+    );
     if (ctx.map) void this.onMap(ctx.map);
     else markReady('lighting');
   }
@@ -775,9 +793,11 @@ export class LightingRig {
     const target = this.adaptTarget(probe, ortho, fresh, lampE);
     this.metered = !!fresh && !ortho;
     const lt = Math.log(target);
-    if (!this.adaptInit) {
+    this.detectCut(camera);
+    if (!this.adaptInit || this.snapFrames > 0) {
       this.logAdapt = lt;
       this.adaptInit = true;
+      if (this.snapFrames > 0) this.snapFrames--;
     } else {
       const speed = lt > this.logAdapt ? 1.2 : 2.5; // dark adaptation is slower
       this.logAdapt += (lt - this.logAdapt) * (1 - Math.exp(-Math.min(0.25, dt) * speed));
@@ -906,6 +926,25 @@ export class LightingRig {
     visit(this.scene); // the world and camera-attached objects (first-person viewmodel)
   }
 
+  /** Camera cut: the next frames take the new view's exposure at once instead of adapting to it. */
+  cut(): void {
+    this.snapFrames = CUT_SNAP_FRAMES;
+  }
+
+  /** Cuts no event reports: another camera object, another followed player, a teleport. */
+  private detectCut(camera: THREE.Camera) {
+    camera.getWorldPosition(this.camPos);
+    const followed = this.ctx?.followed ?? -1;
+    const jumped =
+      Number.isFinite(this.lastCamPos.x) && this.camPos.distanceToSquared(this.lastCamPos) > CUT_JUMP_M ** 2;
+    if (camera !== this.lastCam || followed !== this.lastFollowed || jumped) {
+      if (this.lastCam) this.cut();
+      this.lastCam = camera;
+      this.lastFollowed = followed;
+    }
+    this.lastCamPos.copy(this.camPos);
+  }
+
   /** Lights scale (exposure folded in): mid-grey for the metered (or estimated) scene luminance. */
   private adaptTarget(
     probe: ProbeSummary | null,
@@ -1021,6 +1060,11 @@ export class LightingRig {
  * 0.1). Near zero because the GI bakes already hold the mode-2 lamps' light (docs/units/53-lighting-reference.md).
  */
 const LAMP_EST_K = 0.02;
+
+/** Frames the adaptation snaps after a camera cut: the meter's read-back lag (~2) plus margin. */
+const CUT_SNAP_FRAMES = 6;
+/** A camera step longer than this in one frame is a cut (m): teleports, device views, far switches. */
+const CUT_JUMP_M = 4;
 
 /**
  * GI units per lux of the map lamps (unit 47, docs/research/lighting.md §lamp scale). The bakes hold the
