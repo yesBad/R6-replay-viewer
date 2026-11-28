@@ -498,14 +498,22 @@ export interface CrosshairModel {
   visible: boolean;
   /** Half-gap in px (spreads with movement speed). */
   gap: number;
-  /** Aiming down sights: draw a reticle dot instead of the hip-fire cross. */
+  /** Aiming down sights (third person only; first person hides the crosshair): a dot instead of the cross. */
   ads: boolean;
 }
 
 export function crosshairModel(snap: SceneSnapshot, followed: number, mode: CameraMode): CrosshairModel {
   const p = snap.players[followed];
-  const visible = !!p && (mode === 'fpv' || mode === 'follow3p') && p.alive && !p.viewing && !(p.zoom < 0.5);
   const ads = !!p && p.zoom < 0.98;
+  // first person: aiming down sights looks through the weapon's own sight (unit 55 draws its reticle), so
+  // the HUD crosshair goes away as in the game; third person keeps a dot (no sight to look through)
+  const visible =
+    !!p &&
+    (mode === 'fpv' || mode === 'follow3p') &&
+    p.alive &&
+    !p.viewing &&
+    !(p.zoom < 0.5) &&
+    !(mode === 'fpv' && ads);
   const gap = Math.round(4 + Math.min(10, Math.max(0, (p?.speed ?? 0) * 1.6)));
   return { visible, gap: visible ? gap : 0, ads: visible && ads };
 }

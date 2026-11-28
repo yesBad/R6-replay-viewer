@@ -57,3 +57,6 @@ export function writeMockGadget(cacheDir: string, assetUid: string): void {
   fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(asset));
   writeStamp(dir, { v: 1, kind: 'gadgets', key: assetUid, jobId: MOCK_JOB_ID, builtAt: asset.builtAt });
 }
+
+/** Mock attachment manifest (unit 55): no model, so the renderer keeps the procedural optic. */
+export { writeMockAttachmentManifest as writeMockAttachment } from './attach';

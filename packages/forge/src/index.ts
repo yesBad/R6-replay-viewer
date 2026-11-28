@@ -2,6 +2,13 @@
 
 export * from './animation';
 export { assetCodeVersion, UI_BUILD_VERSION } from './assetVersions';
+export {
+  ATTACHMENT_BUILD_VERSION,
+  attachmentKey,
+  buildAttachment,
+  buildAttachments,
+  resolveAttachment,
+} from './attachment';
 export { buildGuiCatalog, extractKnownIcons, type KnownIcons } from './catalog';
 export { buildCharacter } from './character';
 export * from './contracts';

@@ -221,6 +221,7 @@ const JOB_LABEL: Record<JobKind, string> = {
   characters: 'operator models',
   sound: 'sound bank',
   gadgets: 'gadget models',
+  attachments: 'weapon attachments',
 };
 
 /** " (mapart 3 / 27)" / " (40%)": what the job ahead in the queue is doing. */

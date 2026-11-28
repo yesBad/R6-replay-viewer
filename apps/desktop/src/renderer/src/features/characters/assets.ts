@@ -47,6 +47,17 @@ export interface LoadedWeapon {
   sightHeight: number;
   /** Procedural rail optic for long guns (exports carry no attachments); absent for iron sights. */
   optic?: WeaponOptic;
+  // ── unit 55 (features/optics): the replay weapon with its real attachments ──
+  /** Holder cache key (default `glb:<itemUid>:<slot>`): differs per attachment set. */
+  key?: string;
+  /** Adds per-holder extras (lens glass, reticles) under the holder group; returns their disposer. */
+  decorate?: (group: THREE.Group, viewmodel: boolean, renderOrder: number) => () => void;
+  /** Aim point of the real sight (holder frame); `sightHeight` is its height. */
+  aim?: Vec3;
+  /** Sight magnification from the item name (1 for red dot / holo / reflex / iron). */
+  magnification?: number;
+  /** Holder-frame Y of the sight's rear lens (eyepiece / rear window), for the ADS eye distance. */
+  eyepiece?: number;
 }
 
 export interface WeaponOptic {
@@ -206,7 +217,7 @@ function resolveUrl(url: string, base: string): string {
   }
 }
 
-async function loadPart(
+export async function loadPart(
   url: string | undefined,
   base: string,
   what: string,

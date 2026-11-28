@@ -180,6 +180,10 @@ export interface WeaponModelInfo {
   muzzle: Vec3;
   /** Sight line height above the grip origin. */
   sightHeight: number;
+  /** Unit 55: real sight aim point (weapon frame), magnification and rear-lens Y, when known. */
+  aim?: Vec3;
+  magnification?: number;
+  eyepiece?: number;
 }
 
 /** Proxy rifle holo-sight line height above the grip (centre of the open sight window). */

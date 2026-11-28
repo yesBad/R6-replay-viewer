@@ -4,6 +4,7 @@
  * existing caches even when the install did not change. Bump the owning constant, not this file.
  */
 import type { JobKind } from '@r6/shared';
+import { ATTACHMENT_BUILD_VERSION } from './attachment/build';
 import { CHARACTER_BUILD_VERSION } from './character';
 import { OPERATOR_CACHE_VERSION } from './extract';
 import { GADGET_BUILD_VERSION } from './gadget/build';
@@ -30,6 +31,8 @@ export function assetCodeVersion(kind: JobKind): string | undefined {
       return `ch${CHARACTER_BUILD_VERSION}`;
     case 'gadgets':
       return `gd${GADGET_BUILD_VERSION}`;
+    case 'attachments':
+      return `at${ATTACHMENT_BUILD_VERSION}`;
     case 'sound':
       return `media${MEDIA_INDEX_REVISION}.sm${SOUNDMAP_BUILD_VERSION}`;
     default:
