@@ -68,6 +68,15 @@ export interface MeleeEvent extends EventBase<'melee'> {
   pos?: Vec3;
   /** Whether the swing connected with anything (undefined = unknown). */
   hit?: boolean;
+  /**
+   * (unit 43) How the event was derived: `destruction` = melee-category hits on a destructible object
+   * (one event per swing), `kill` = a kill-feed kill with the melee weapon (when the same swing also hit
+   * an object, that event gains the `victim` and keeps its `target` / `pos`). The replay records nothing
+   * else for a swing: swings that miss or hit only indestructible geometry are absent, and so are
+   * non-lethal hits on players (recorded only as health damage without an attacker). See
+   * docs/units/43-melee-complete.md.
+   */
+  source?: 'destruction' | 'kill';
 }
 
 declare module './replay' {

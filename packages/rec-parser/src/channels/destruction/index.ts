@@ -7,7 +7,9 @@
  * entity uid once first damaged; barricades and other destructible gadgets under their replay entity id)
  * with its impact points, damage resource and instigator, and a "destroyed" mark. It does not record
  * melee swings that hit nothing or a player (only melee kills, in the kill feed), nor reinforcement
- * state changes (reinforcements carry no destructible component).
+ * state changes (reinforcements carry no destructible component). Unit 43 searched the pawn, its
+ * weapons, the property tree, sound, FX and decal channels for a swing marker and found none
+ * (docs/units/43-melee-complete.md).
  */
 import type { DestructionEvent, GameEvent } from '@r6/shared';
 import type { DecodeContext, DestructionResult } from '../../contracts';

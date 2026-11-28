@@ -66,17 +66,17 @@ Sections appear in streamId order (varies per file); each channel's data is cont
 
 ### 1.5 Channels (typeId = h0, stable)
 
-| typeId                             | Content                                                                                                                                           | Size / ~200 s round                 |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
-| `E3C4A520`                         | Entity replication: pawns (feet pos, body quat, camera block, IK targets), drones, gadgets, Black Eye, destruction (§2.4)                         | 30–70 MB, ~6000 records at ~28.6 Hz |
-| `0BDD8FA9`                         | Game-state property tree: players, operators, round clock, kill feed, defuser, site, scoreboard, ammo, messages                                   | 0.4–0.9 MB (+ ~46 KB static)        |
-| `D354FE63`                         | Health (`0x4171D3C3` occurs only here) and other per-entity state                                                                                 | 3–8 MB                              |
-| `35C4A4AC`                         | Possession: header playerid → controlled pawn / viewed drone / camera                                                                             | 20–150 KB                           |
-| `3D6AEEF5`                         | FX handles (unit 33: op bitmask, u32 count, 36-B entries {u64 fx resource, u64 target entity / map uid, u64 handle, u64 0/1, u32 0}; not decoded) | ~1 MB                               |
-| `832DE4EE`                         | Probably loadouts (weapon hash `0x516BCE2C` + playerid)                                                                                           | 1–3 KB                              |
-| `6F97875F`                         | Spawned objects with position, scale, asset id (marks/decals?)                                                                                    | ~50 KB                              |
-| `C1C2B926`                         | Position + playerid records (pings?)                                                                                                              | ~2 KB                               |
-| `1C78F6E3`, `67425EBE`, `F43A4E01` | Tiny / empty                                                                                                                                      | —                                   |
+| typeId                             | Content                                                                                                                                                | Size / ~200 s round                 |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------- |
+| `E3C4A520`                         | Entity replication: pawns (feet pos, body quat, camera block, IK targets), drones, gadgets, Black Eye, destruction (§2.4)                              | 30–70 MB, ~6000 records at ~28.6 Hz |
+| `0BDD8FA9`                         | Game-state property tree: players, operators, round clock, kill feed, defuser, site, scoreboard, ammo, messages                                        | 0.4–0.9 MB (+ ~46 KB static)        |
+| `D354FE63`                         | Sound-engine replication: posted events, emitter positions / orientations, switches, RTPCs (§5; `CHANNEL.health` in code, but health is in `0BDD8FA9`) | 3–8 MB                              |
+| `35C4A4AC`                         | Possession: header playerid → controlled pawn / viewed drone / camera                                                                                  | 20–150 KB                           |
+| `3D6AEEF5`                         | FX instances: creates {u64 fx resource, u64 target, u32 handle …}, params, positions, rotations, removes (§5.1)                                        | ~1 MB                               |
+| `832DE4EE`                         | Probably loadouts (weapon hash `0x516BCE2C` + playerid)                                                                                                | 1–3 KB                              |
+| `6F97875F`                         | Surface decals: bullet impacts, blood, others (unit 04, `channels/misc`)                                                                               | ~50 KB                              |
+| `C1C2B926`                         | Position + playerid records (pings?)                                                                                                                   | ~2 KB                               |
+| `1C78F6E3`, `67425EBE`, `F43A4E01` | Tiny / empty                                                                                                                                           | —                                   |
 
 ## 2. Entity channel `E3C4A520`
 
@@ -215,6 +215,30 @@ u8 state (0..3) + 108-byte hit + n × 40-byte entries (object-local frame):
 - **Unresolved targets:** 86 events on 24 Outback objects whose uids are not among forge's collected world entities.
 - **Level pre-damage:** hits at t ≈ 0.04 with no instigator. They are identical across the rounds of a map (e.g. 75/75, 124/122), so they come from level design and are not shots.
 
+### 2.5 Melee (unit 43)
+
+A melee swing leaves a trace in the replay only through what it hit:
+
+| Swing outcome                          | Recorded as                                                                                |
+| -------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Hits a destructible (wall, barricade…) | category-22 hits in the destructible component (§2.4), instigator = the swinger's pawn     |
+| Kills a player                         | kill-feed entry with weapon hash `3099101909` (§4.1) plus an hp drop with no shooter       |
+| Hits a player without killing          | only the victim's hp drop (property tree, `channels/health`); the attacker is not recorded |
+| Misses, or hits indestructible surface | nothing                                                                                    |
+
+One swing's hits usually arrive within 0.05 s. A swing that cuts neighbouring cells of a soft wall can replicate them up to 0.38 s apart, and the same wall gives the same pattern in different matches. Consecutive swings by one player are at least 0.66 s apart. The parser therefore merges a player's melee hits within 0.45 s of the swing's first hit (`MELEE_MERGE_S`).
+
+**Searched without a result**: 272 swing windows (−0.6 … +0.3 s around labelled swings) against 1,144 control windows (the same player 1.5–4 s away), over 57 rounds. Every feature that is more frequent in swing windows is explained by the hit itself, by standing still or by aim. The sources searched:
+
+- the pawn payload: every u32 at every offset, the 722-byte anim block per offset and value, the IK chains, the camera flags, and the component mask bits;
+- the weapon entities and every other entity whose payload names the swinger (only destructibles do);
+- the property tree, as token keys and small values, also for the recording player's own 28 swings;
+- `D354FE63` events, params and sections, keyed by the swinger's entities or by any entity;
+- `3D6AEEF5` FX creates (only the destruction debris FX of the hit);
+- `6F97875F` decals and the `35C4A4AC` possession records.
+
+Hit-indicator nodes (`86BA476F` children, §5.2) carry no damage type, and the one measured melee kill has none.
+
 ## 3. Possession `35C4A4AC`
 
 Static = `u64 len, u8 count`; records = `u8 count; count × {u64 playerId, u16 flags, fields in ascending bit order}`. Initial copy begins `u64 0xc6, u8 9`.
@@ -267,11 +291,67 @@ Tokens (tokenizer implemented in `core/propertyTree.ts`):
 
 Ammo record `77 CA 96 DE`: magazine field `0x29C80A40`/`0xDE96CA77` decrementing; each record preceded by `18 37 46 6C 04 <u32 ms>` (millisecond countdown, e.g. 3767 → 3699 → 3630 → 3552). 1 ms timestamps on 42 % of records; carry forward otherwise. Gap p10/p50/p90 = 35/71/732 ms. Decrement size 1 in ~80 % (multi-round updates: spread at weapon cadence). R04 of `Match-2026-11-25_20-06-26-22976` has 628 shots in total. Reload = magazine goes up (45–60 per round). Weapon entity→player mapping needs the tree links (§4).
 
-## 5. Health `D354FE63`
+## 5. Sound `D354FE63` (named "health" in code)
 
-Entries `0x4171D3C3`, keyed by values that look like memory addresses. Not decoded.
+Entries `0x4171D3C3`, keyed by values that look like memory addresses (the early reading; layout below).
 
-Unit 33: records are `u16 section mask`, then per set bit `u16 n` + n entries. Sizes per bit: 0 = 58 B + optional parameters when the flag byte at +56 is 1 (a post-event: game-object key, event value, playing id, kind 10/4/0); 1 = 24 B (key + position); 2 = 24 B (key + orientation); 3 = 16 B (key, switch group, state); 4 = 16 B (key, RTPC hash, f32 value); 7 = 12 B. So this is sound-engine (Wwise-like) replication. Per-pawn event values are per-round pointers, not stable ids, so melee swing sounds cannot be identified across rounds. DBNO not found yet (candidates: this channel, or the animation-state list on per-player entities like `f00cdd8a`). A damage rate of ~0.133 per bullet was observed by one fork ("healthEvents").
+Unit 33: records are `u16 section mask`, then per set bit `u16 n` + n entries. Sizes per bit: 0 = 58 B + optional parameters when the flag byte at +56 is 1 (a post-event: game-object key, event value, playing id, kind 10/4/0); 1 = 24 B (key + position); 2 = 24 B (key + orientation); 3 = 16 B (key, switch group, state); 4 = 16 B (key, RTPC hash, f32 value); 7 = 12 B. So this is sound-engine (Wwise-like) replication. DBNO not found yet (candidates: this channel, or the animation-state list on per-player entities like `f00cdd8a`). A damage rate of ~0.133 per bullet was observed by one fork ("healthEvents"). Health and DBNO are in the property tree instead (unit 04, `channels/health`).
+
+**Exact layout (unit 43)**: 294,993 of 297,016 records (99.3 %) parse to their exact length over 57 rounds. Sections come in ascending bit order.
+
+```
+u16 mask; per set bit: u16 n, n entries
+bit 0  event, 58 B:
+  +0  u64 key (game object)       +8  u32 0
+  +12 u64 a                       +20 u64 b
+  +28 u64 key & ~0xff             +36 u16
+  +38 u16 seq                     +40 u64 entity
+  +48 u32 kind (10 / 4 / 0 / 1 / 9)   +52 u32 (0 / 3)
+  +56 u8 flag                     +57 u8 type
+  flag 1, type ≠ 0xff → params follow:
+    38 B { u32 event id, u32 0, f32 (100 / FLT_MAX …), u32 (4 / 0), f32, u8, u8, u64, u64 }
+    another param while the next two bytes are 01 <type ∈ {0, 1, 0d, 0e, 0f}>
+    a single 00 terminator, when present
+  flag 1, type 0xff → the event is 57 B (no params)
+bit 1  24 B {u64 key, f32 x, y, z, u32 0}       position
+bit 2  24 B {u64 key, f32[3] direction, u32}    orientation
+bit 3  16 B {u64 key, u32 switch group, u32 state}
+bit 4  16 B {u64 key, u32 RTPC hash, f32 value}  (e.g. A644FE30 = movement speed)
+bit 5  11 B
+bit 7  12 B {u64 key, u16, u16}
+```
+
+The param event id is the same across rounds. Most param events are keyed by non-pawn objects (weapons, emitters). No event id, switch, RTPC or section entry keyed by the swinger's pawn, weapon or companion entities is enriched near melee swings: the best param id is 0.151 vs 0.128 in control windows, and the best RTPC is speed, 0.699 vs 0.497, a movement confound. The swing sound is not replicated.
+
+### 5.1 FX instances `3D6AEEF5` (unit 43)
+
+Over 10 rounds, 15,936 of 22,382 records parse exactly; the rest carry bit 6 or 7.
+
+```
+u8 mask; per set bit, in the order 0, 2, 3, 4, 5, (6, 7), 1: u32 n, n entries
+bit 0  create 36 B {u64 fx resource, u64 target entity (0 = world), u32 handle, u32 0, u64 x, u32 y}
+bit 2  12 B {u32 handle, u32 hash, u32 value}
+bit 3  12 B {u32 handle, u32 param hash, f32 value}     e.g. 77EC438C
+bit 4  24 B {u32 handle, u32 300BCC9A, f32 x, y, z, u32}  position (0 for attached / world FX)
+bit 5  24 B {u32 handle, u32 hash, f32[4]}               rotation
+bit 6, 7  variable length, not decoded
+bit 1  remove 7 B {u32 handle, u8, u16}
+```
+
+FX resources are stable u64 ids. `4D55E0E9` is created on barricades as they go up; `734A6381`, `3084C833B2` and `5F23EA5D4` (target 0) come with destructible hits. No FX is specific to a swing.
+
+### 5.2 Hit indicator (property tree)
+
+Player ─`3C8A7831`→ component; array `86BA476F` slots [0..2] point to nodes with:
+
+| Field      | Content                                                                       |
+| ---------- | ----------------------------------------------------------------------------- |
+| `C1406A0D` | f32 hit direction in degrees (entity property, rewritten as the victim turns) |
+| `DA242EFC` | 0                                                                             |
+| `1850F906` | 1                                                                             |
+| `F734528F` | 1, written when a slot is (re)filled                                          |
+
+A new node arrives within ±0.06 s for 663 of 971 shooter-attributed damage events and for 68 of 158 unattributed ones (explosions included). It is a directional damage indicator with no damage type.
 
 ## 6. Lookup tables
 

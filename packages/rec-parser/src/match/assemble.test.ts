@@ -12,7 +12,7 @@ import type { PacketStream } from '../core/PacketStream';
 import { assembleRound, matchIdFromFile } from './assemble';
 import { type DecoderResults, type DecoderTable, emptyResults, runDecoders } from './decoders';
 import { parseRoundFromStream } from './index';
-import { isPlainData } from './plain';
+import { isPlainData, plainify } from './plain';
 
 const MATCH_KINDS = new Set([
   'kill',
@@ -232,6 +232,16 @@ describe('assembleRound sanitising synthetic decoder output', () => {
     expect(tr.pos.buffer.byteLength).toBe(27 * 4); // compacted out of the 4 KB buffer
     expect(r.misc[0].data).toEqual({ a: 1 });
     expect(isPlainData(r)).toBe(true);
+  });
+
+  it('turns −0 into 0 in plain numbers so a cached round equals a fresh parse', () => {
+    const typed = new Float32Array([-0, 1]);
+    const out = plainify({ n: [-0, 0.5], o: { x: -0 }, typed });
+    expect(Object.is(out.n[0], 0)).toBe(true);
+    expect(Object.is(out.o.x, 0)).toBe(true);
+    expect(out.n[1]).toBe(0.5);
+    expect(Object.is(out.typed[0], -0)).toBe(true); // typed arrays are stored binary and keep the sign
+    expect(JSON.parse(JSON.stringify(out.o))).toEqual(out.o);
   });
 
   it('fills empty tracks for players without one', () => {
