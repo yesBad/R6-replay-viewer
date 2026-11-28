@@ -10,6 +10,7 @@ import { GADGET_BUILD_VERSION } from './gadget/build';
 import { MAPSCENE_BUILD_VERSION } from './mapscene/cache';
 import { FORGE_SOURCE_VERSION } from './mapscene/source';
 import { MEDIA_INDEX_REVISION } from './sound/media';
+import { SOUNDMAP_BUILD_VERSION } from './sound/soundmap';
 
 /**
  * Version of the UI job's own output: curated icons and map art (`catalog/known-icons.json`) and GUI
@@ -29,7 +30,7 @@ export function assetCodeVersion(kind: JobKind): string | undefined {
     case 'gadgets':
       return `gd${GADGET_BUILD_VERSION}`;
     case 'sound':
-      return `media${MEDIA_INDEX_REVISION}`;
+      return `media${MEDIA_INDEX_REVISION}.sm${SOUNDMAP_BUILD_VERSION}`;
     default:
       return undefined;
   }
