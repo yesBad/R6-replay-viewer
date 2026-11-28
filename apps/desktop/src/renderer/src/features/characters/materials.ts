@@ -97,24 +97,86 @@ export interface RimUniforms {
   uRimStrength: { value: number };
 }
 
-/** Patch a MeshStandard/Physical material with a fresnel rim in the team colour (shared uniforms). */
-export function patchRim<M extends THREE.Material>(material: M, rim: RimUniforms): M {
-  material.onBeforeCompile = (shader) => {
-    shader.uniforms.uRimColor = rim.uRimColor;
-    shader.uniforms.uRimStrength = rim.uRimStrength;
-    shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform vec3 uRimColor;\nuniform float uRimStrength;')
-      .replace(
-        '#include <emissivemap_fragment>',
-        `#include <emissivemap_fragment>
+/** Game shader a character GLB material was baked from (forge `extras.r6.shader`, unit 48). */
+export type GameShader = 'eye' | 'eyeFilm';
+
+export interface GameShaderInfo {
+  shader?: GameShader;
+  /** Eye film `FresnelExponent`. */
+  fresnelExponent?: number;
+}
+
+/** The game shader recorded in a GLB material's extras (GLTFLoader puts them in `userData`). */
+export function gameShaderOf(m: THREE.Material): GameShaderInfo {
+  const r6 = (m.userData as { r6?: { shader?: unknown; fresnelExponent?: unknown } } | undefined)?.r6;
+  const shader = r6?.shader === 'eye' || r6?.shader === 'eyeFilm' ? r6.shader : undefined;
+  if (!shader || !(m as THREE.MeshStandardMaterial).emissiveMap) return {};
+  const f = Number(r6?.fresnelExponent);
+  return { shader, fresnelExponent: Number.isFinite(f) && f > 0 ? f : 1 };
+}
+
+/**
+ * Eye matcap of the game's eye shaders (0x557005948D, 0x2B188360D9), replacing `emissivemap_fragment`:
+ * the emissive map is the "SecondaryEnv" matcap, sampled by the view-space reflection
+ * (`MatcapUV`: uv = r.xy / (2√2 · sqrt(r.z + 1)) + 0.5, y flipped, see below) at the mip of `GetMipLevelFromUserRoughnessUser
+ * (1 − gloss, 6)`, times the cavity (eye: ORM red; film: 1). Gloss is recovered from three's roughness
+ * (the forge bakes `saturate(0.9 − gloss / 1.15)`). The film also gets its fresnel opacity
+ * `1 − |1 − n·v|^FresnelExponent` (vertex normal) and the emissive × opacity of its shader.
+ */
+export function eyeShaderChunk(shader: GameShader): string {
+  return /* glsl */ `
+#ifdef USE_EMISSIVEMAP
+{
+  ${
+    shader === 'eyeFilm'
+      ? 'diffuseColor.a *= 1.0 - pow( abs( 1.0 - dot( normalize( nonPerturbedNormal ), normalize( vViewPosition ) ) ), uR6Fresnel );'
+      : ''
+  }
+  vec3 r6R = reflect( normalize( -vViewPosition ), normal );
+  // the y sign of the game's view space is not in the data: image-up = reflection-up keeps the matcap's
+  // catchlights (upper half of the texture) lit from above
+  vec2 r6Uv = vec2( r6R.x, -r6R.y ) / ( 2.8284271247461903 * sqrt( max( r6R.z + 1.0, 1e-4 ) ) ) + 0.5;
+  float r6Gloss = saturate( ( 0.9 - roughnessFactor ) * 1.15 );
+  float r6A = max( 0.02, 1.0 - r6Gloss );
+  r6A *= r6A;
+  float r6Lod = max( 0.0, 6.0 - 0.375 * log2( 2.0 / ( r6A * r6A ) - 2.0 ) );
+  float r6Cavity = 1.0;
+  ${shader === 'eye' ? '#ifdef USE_AOMAP\n  r6Cavity = texture2D( aoMap, vAoMapUv ).r;\n  #endif' : ''}
+  totalEmissiveRadiance = textureLod( emissiveMap, r6Uv, r6Lod ).rgb * r6Cavity${shader === 'eyeFilm' ? ' * diffuseColor.a' : ''};
+}
+#endif`;
+}
+
+/** The fragment-shader edits of a character material: optional eye chunk, then the team rim. */
+export function patchCharacterFragment(src: string, shader?: GameShader): string {
+  const rimChunk = `
         {
           // geometric normal: with the game normal maps (unit 39) the perturbed one lit whole surfaces
           float rimF = 1.0 - saturate( dot( normalize( nonPerturbedNormal ), normalize( vViewPosition ) ) );
           totalEmissiveRadiance += uRimColor * uRimStrength * pow( rimF, 2.5 );
-        }`,
-      );
+        }`;
+  const uniforms = `uniform vec3 uRimColor;\nuniform float uRimStrength;${shader === 'eyeFilm' ? '\nuniform float uR6Fresnel;' : ''}`;
+  return src
+    .replace('#include <common>', `#include <common>\n${uniforms}`)
+    .replace(
+      '#include <emissivemap_fragment>',
+      `${shader ? eyeShaderChunk(shader) : '#include <emissivemap_fragment>'}${rimChunk}`,
+    );
+}
+
+/**
+ * Patch a MeshStandard/Physical material with a fresnel rim in the team colour (shared uniforms) and,
+ * for materials baked from the game's eye shaders, their matcap / film opacity (`eyeShaderChunk`).
+ */
+export function patchRim<M extends THREE.Material>(material: M, rim: RimUniforms): M {
+  const info = gameShaderOf(material);
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uRimColor = rim.uRimColor;
+    shader.uniforms.uRimStrength = rim.uRimStrength;
+    if (info.shader === 'eyeFilm') shader.uniforms.uR6Fresnel = { value: info.fresnelExponent ?? 1 };
+    shader.fragmentShader = patchCharacterFragment(shader.fragmentShader, info.shader);
   };
-  material.customProgramCacheKey = () => 'r6-rim';
+  material.customProgramCacheKey = () => (info.shader ? `r6-rim-${info.shader}` : 'r6-rim');
   return material;
 }
 

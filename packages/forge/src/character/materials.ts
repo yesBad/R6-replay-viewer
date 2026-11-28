@@ -8,18 +8,34 @@
  *   - base colour: albedo (alpha kept only for mask / blend materials)
  *   - normal: BC5 XY with Z rebuilt
  *   - occlusion + metallic-roughness (one ORM image): spec map R = metal, G = gloss, B = cavity/AO →
- *     glTF R = AO, G = 1 − gloss, B = metal
- * Layered (class 16) materials: the role-7 mask selects three layers whose tints (and tiling layer
- * albedos) are baked into the base colour (layers.ts `bakeLayerTints`); their tiling detail normals are
- * not baked. Without a definition a slot gets a default colour.
+ *     glTF R = AO, G = roughness (the engine's `saturate(0.9 − gloss / 1.15)`), B = metal
+ * Materials whose shader code is in the data (shaderSource.ts, unit 48) follow it:
+ *   - layered gear (0x1397A32F38): the colour mask selects three layers whose tints and camo textures are
+ *     baked into the base colour and whose tiling detail normals into the normal map (layers.ts
+ *     `bakeLayered`, `bakeDetailNormals`);
+ *   - eye (0x557005948D): base colour, roughness and cavity from the mask atlas (eye.ts), the matcap as
+ *     the emissive texture with `extras.r6.shader = 'eye'` for the renderer;
+ *   - eye film (0x2B188360D9): a transparent metal film in the material colour, fresnel opacity in the
+ *     renderer and the depth fade baked per vertex (eyeFilm.ts).
+ * Legacy class-15 materials keep unit 39's tint bake. Without a definition a slot gets a default colour.
  */
 import { PNG } from 'pngjs';
 import type { DecodedMesh, MaterialDef, TextureData } from '../contracts';
 import type { Forge } from '../core/forge';
 import { encodePng } from '../core/png';
 import { decodeTextureRgba, type TexturePayload } from '../core/texture';
+import { bakeEye, glossToRoughness, maskEyeNormal } from './eye';
 import type { MaterialInput } from './glb';
-import { bakeLayerTints, bakeLegacyTint, type LayerImage, type MaterialLayers, NEUTRAL_TINT } from './layers';
+import {
+  bakeDetailNormals,
+  bakeLayered,
+  bakeLegacyTint,
+  type CamoSource,
+  type LayerImage,
+  type MaterialLayer,
+  type MaterialLayers,
+} from './layers';
+import { type CustomShader, eyeFilmParams, eyeParams } from './shaderSource';
 
 export interface CharacterDeps {
   decodeMesh: (forge: Forge, uid: bigint) => Promise<DecodedMesh | undefined>;
@@ -29,6 +45,8 @@ export interface CharacterDeps {
   readLayers?: (forge: Forge, uid: bigint) => Promise<MaterialLayers | undefined>;
   /** TextureMapSpec uid → TextureMap uid (layer albedos are spec refs). */
   resolveSpec?: (forge: Forge, spec: bigint) => Promise<bigint | undefined>;
+  /** Custom shader of a material: kind + named values (unit 48; default: shaderSource.ts). */
+  readShader?: (forge: Forge, uid: bigint) => Promise<CustomShader | undefined>;
 }
 
 /** Largest PNG edge embedded in a GLB (keeps per-character GLBs in the tens of MB). */
@@ -36,6 +54,13 @@ export const MAX_TEXTURE_EDGE = 2048;
 
 /** Neutral fallback for untextured character materials whose header colour is an ID colour. */
 export const NEUTRAL_CHARACTER_COLOR: [number, number, number] = [0.3, 0.31, 0.3];
+
+/** Eye maps: the iris (radius 0.19 of the atlas height) is ≈ 200 px across at 1024. */
+const EYE_MAX_EDGE = 1024;
+/** Matcap ("SecondaryEnv"): 256² with 6 mips per the shader's comment. */
+const MATCAP_MAX_EDGE = 256;
+/** Camo textures (tiled 4× and more on every material measured). */
+const CAMO_MAX_EDGE = 512;
 
 /** Largest edge of a texture that can be a flat placeholder (layered character materials bind 8×8 ones). */
 const PLACEHOLDER_MAX_EDGE = 64;
@@ -93,10 +118,13 @@ export function encodePngRgb(rgba: Uint8Array, width: number, height: number): U
   return new Uint8Array(PNG.sync.write(png, { colorType: 2, inputColorType: 6, inputHasAlpha: true }));
 }
 
+/** Gloss byte → roughness byte (the engine's curve, `GetUserRoughnessFromSpecularGlossUser`). */
+const ROUGHNESS_LUT = Uint8Array.from({ length: 256 }, (_, g) => Math.round(glossToRoughness(g / 255) * 255));
+
 /**
  * Spec map (R metal, G gloss, B cavity) → glTF ORM (R occlusion, G roughness, B metal), in place.
- * Roughness = 1 − gloss (the usual gloss→roughness conversion; the exact curve of the game shader is
- * not known).
+ * Roughness = `saturate(0.9 − gloss / 1.15)` (EKSpecularCommon.hlsl, quoted in the eye shaders' code);
+ * the engine squares it for its Beckmann α as three does for GGX.
  */
 export function specToOrm(rgba: Uint8Array): Uint8Array {
   for (let i = 0; i + 3 < rgba.length; i += 4) {
@@ -104,7 +132,7 @@ export function specToOrm(rgba: Uint8Array): Uint8Array {
     const gloss = rgba[i + 1];
     const ao = rgba[i + 2];
     rgba[i] = ao;
-    rgba[i + 1] = 255 - gloss;
+    rgba[i + 1] = ROUGHNESS_LUT[gloss];
     rgba[i + 2] = metal;
     rgba[i + 3] = 255;
   }
@@ -190,6 +218,49 @@ export interface MaterialStats {
    */
   layered: number;
   layeredChanged: number;
+  /** Eye / eye-film materials baked from their shaders (unit 48). */
+  eyes: number;
+  films: number;
+  /** Layered materials with baked detail normals, and the sum of their mean normal change (degrees). */
+  detailNormals: number;
+  detailAngle: number;
+}
+
+/** Flat tangent-space normal map (128, 128, 255). */
+function flatNormalMap(width: number, height: number): LayerImage {
+  const rgba = new Uint8Array(width * height * 4);
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = 128;
+    rgba[i + 1] = 128;
+    rgba[i + 2] = 255;
+    rgba[i + 3] = 255;
+  }
+  return { rgba, width, height };
+}
+
+/** Bilinear resample of an RGBA byte image (clamped edges). */
+export function resizeRgba(img: LayerImage, width: number, height: number): LayerImage {
+  if (img.width === width && img.height === height) return img;
+  const out = new Uint8Array(width * height * 4);
+  const at = (x: number, y: number, c: number) => img.rgba[(y * img.width + x) * 4 + c];
+  for (let y = 0; y < height; y++) {
+    const sy = Math.min(img.height - 1, Math.max(0, ((y + 0.5) * img.height) / height - 0.5));
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(img.height - 1, y0 + 1);
+    const fy = sy - y0;
+    for (let x = 0; x < width; x++) {
+      const sx = Math.min(img.width - 1, Math.max(0, ((x + 0.5) * img.width) / width - 0.5));
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(img.width - 1, x0 + 1);
+      const fx = sx - x0;
+      for (let c = 0; c < 4; c++) {
+        const top = at(x0, y0, c) + (at(x1, y0, c) - at(x0, y0, c)) * fx;
+        const bot = at(x0, y1, c) + (at(x1, y1, c) - at(x0, y1, c)) * fx;
+        out[(y * width + x) * 4 + c] = Math.round(top + (bot - top) * fy);
+      }
+    }
+  }
+  return { rgba: out, width, height };
 }
 
 interface Resolved {
@@ -216,6 +287,10 @@ export class MaterialLoader {
     tinted: 0,
     layered: 0,
     layeredChanged: 0,
+    eyes: 0,
+    films: 0,
+    detailNormals: 0,
+    detailAngle: 0,
   };
 
   constructor(
@@ -223,7 +298,7 @@ export class MaterialLoader {
     private readonly tierCap: number,
     private readonly deps: Pick<
       CharacterDeps,
-      'readMaterial' | 'readTextureMap' | 'readLayers' | 'resolveSpec'
+      'readMaterial' | 'readTextureMap' | 'readLayers' | 'resolveSpec' | 'readShader'
     >,
     private readonly log: (msg: string) => void = () => {},
   ) {}
@@ -240,15 +315,19 @@ export class MaterialLoader {
     return p;
   }
 
-  private texture(uid: bigint | undefined, bake: TextureBake): Promise<Uint8Array | undefined> {
+  private texture(
+    uid: bigint | undefined,
+    bake: TextureBake,
+    maxEdge = BAKE_MAX_EDGE[bake],
+  ): Promise<Uint8Array | undefined> {
     if (!uid) return Promise.resolve(undefined);
-    const key = `${uid}:${bake}`;
+    const key = `${uid}:${bake}:${maxEdge}`;
     let p = this.textures.get(key);
     if (!p) {
       p = (async () => {
         try {
           const td = await this.deps.readTextureMap(this.forge, uid, this.tierCap);
-          const png = td ? await textureToPng(td, BAKE_MAX_EDGE[bake], bake) : undefined;
+          const png = td ? await textureToPng(td, maxEdge, bake) : undefined;
           if (png) this.stats.textures++;
           return png;
         } catch (e) {
@@ -338,47 +417,156 @@ export class MaterialLoader {
     }
   }
 
-  /** Base colour with the layer tints baked in (undefined → plain albedo). */
-  private async layeredAlbedo(def: MaterialDef, alpha: boolean): Promise<Uint8Array | undefined> {
-    const maskMap = def.textures?.find((t) => t.role === 7)?.map;
+  /** A layer's camo texture: decoded (≤ 512 px), a 1×1 colour for flat placeholders, the base albedo itself. */
+  private async camoSource(
+    def: MaterialDef,
+    spec: bigint | undefined,
+    base: LayerImage,
+  ): Promise<CamoSource> {
+    const map = spec && (await this.deps.resolveSpec?.(this.forge, spec));
+    if (!map) return undefined;
+    if (map === def.albedo) return { rgba: base.rgba.slice(), width: base.width, height: base.height };
+    const img = await this.decodeMap(map, CAMO_MAX_EDGE);
+    if (!img) return undefined;
+    return isPlaceholderTexture(img.rgba, img.width, img.height)
+      ? { rgba: img.rgba.slice(0, 4), width: 1, height: 1 }
+      : img;
+  }
+
+  /**
+   * Layered material maps (layers.ts): base colour with tints + camo, and — when a layer binds a real
+   * detail normal — the normal map with the details blended in. Undefined entries → plain textures.
+   */
+  private async layeredMaps(
+    def: MaterialDef,
+    alpha: boolean,
+  ): Promise<{ color?: Uint8Array; normal?: Uint8Array } | undefined> {
     if (!def.albedo || !this.deps.readLayers) return undefined;
     const layers = await this.deps.readLayers(this.forge, def.uid).catch(() => undefined);
-    if (layers?.legacy && !layers.layers.length) return this.legacyAlbedo(def, layers.legacy, alpha);
-    if (!layers?.layers.length || (layers.masked && !maskMap)) return undefined;
-    const used = layers.masked ? layers.layers : layers.layers.slice(0, 1);
-    const layerAlbedo: (LayerImage | number | undefined)[] = await Promise.all(
-      used.map(async (l) => {
-        const map = l.albedo && (await this.deps.resolveSpec?.(this.forge, l.albedo));
-        if (!map || map === def.albedo) return NEUTRAL_TINT; // reuses the base albedo: tint only
-        const img = await this.decodeMap(map, 512);
-        if (!img) return undefined;
-        // flat placeholder → its constant value (mid grey = neutral)
-        return isPlaceholderTexture(img.rgba, img.width, img.height) ? img.rgba[0] / 255 : img;
-      }),
-    );
-    const neutral = (v: number | undefined) => v === undefined || Math.abs(v - NEUTRAL_TINT) < 0.004;
-    if (
-      used.every(
-        (l, i) =>
-          l.tint.every(neutral) &&
-          typeof layerAlbedo[i] !== 'object' &&
-          neutral(layerAlbedo[i] as number | undefined),
-      )
-    )
-      return undefined;
+    if (layers?.legacy && !layers.layers.length) {
+      const color = await this.legacyAlbedo(def, layers.legacy, alpha);
+      return color && { color };
+    }
+    if (!layers?.layers.length) return undefined;
+    const maskMap = layers.masked ? def.textures?.find((t) => t.role === 7)?.map : undefined;
+    // HasColorMask without a mask texture: every weight is 0 and the shader leaves the albedo as is
+    if (layers.masked && !maskMap) return undefined;
     const [base, mask] = await Promise.all([
       this.decodeMap(def.albedo, MAX_TEXTURE_EDGE),
-      layers.masked ? this.decodeMap(maskMap, MAX_TEXTURE_EDGE) : Promise.resolve(undefined),
+      maskMap ? this.decodeMap(maskMap, MAX_TEXTURE_EDGE) : Promise.resolve(undefined),
     ]);
-    if (!base || (layers.masked && !mask) || isPlaceholderTexture(base.rgba, base.width, base.height))
+    if (!base || (maskMap && !mask) || isPlaceholderTexture(base.rgba, base.width, base.height))
       return undefined;
-    const changed = bakeLayerTints(base, mask, used, layerAlbedo);
+    const used = layers.layers.slice(0, 3);
+    const camo = await Promise.all(used.map((l) => this.camoSource(def, l.albedo, base)));
+    const changed = bakeLayered(base, mask, layers.masked, used, camo);
     this.stats.layered++;
     this.stats.layeredChanged += changed;
     this.stats.textures++;
-    return alpha
+    // before the colour PNG: without a colour mask the albedo alpha selects the detail layers
+    const normal = await this.detailNormals(def, used, layers.masked, mask, base);
+    const color = alpha
       ? encodePng(base.rgba, base.width, base.height)
       : encodePngRgb(base.rgba, base.width, base.height);
+    return { color, normal };
+  }
+
+  /**
+   * Normal map with the layers' detail normals (layers.ts `bakeDetailNormals`), at the albedo's size up to
+   * the normal cap. Each detail is read at the mip that matches its tiling (edge ≈ output / tiling), as
+   * the GPU would filter it. Undefined when no layer binds a real (non-flat) detail map.
+   */
+  private async detailNormals(
+    def: MaterialDef,
+    used: readonly MaterialLayer[],
+    hasColorMask: boolean,
+    mask: LayerImage | undefined,
+    albedo: LayerImage,
+  ): Promise<Uint8Array | undefined> {
+    const scale = Math.min(1, BAKE_MAX_EDGE.normal / Math.max(albedo.width, albedo.height));
+    const w = Math.max(1, Math.round(albedo.width * scale));
+    const h = Math.max(1, Math.round(albedo.height * scale));
+    const details = await Promise.all(
+      used.map(async (l) => {
+        const map = l.normal && (await this.deps.resolveSpec?.(this.forge, l.normal));
+        if (!map) return undefined;
+        const tiles = Math.max(1, l.normalTile ?? 1);
+        const img = await this.decodeMap(map, Math.max(4, Math.ceil(Math.max(w, h) / tiles)));
+        return img && !isPlaceholderTexture(img.rgba, img.width, img.height) ? img : undefined;
+      }),
+    );
+    if (!details.some(Boolean)) return undefined;
+    let normal = await this.decodeMap(def.normal, BAKE_MAX_EDGE.normal);
+    if (normal && isPlaceholderTexture(normal.rgba, normal.width, normal.height)) normal = undefined;
+    const base = normal ? resizeRgba(normal, w, h) : flatNormalMap(w, h);
+    const angle = bakeDetailNormals(base, mask, hasColorMask, albedo, used, details);
+    this.stats.detailNormals++;
+    this.stats.detailAngle += angle;
+    this.stats.textures++;
+    return encodePngRgb(base.rgba, w, h);
+  }
+
+  /** The matcap of an eye shader ("SecondaryEnv" TextureMapSpec) as an sRGB PNG. */
+  private async matcap(spec: bigint | undefined): Promise<Uint8Array | undefined> {
+    const map = spec && (await this.deps.resolveSpec?.(this.forge, spec));
+    return map ? this.texture(map, 'color', MATCAP_MAX_EDGE) : undefined;
+  }
+
+  /** Eye (shader 0x557005948D): eye.ts bakes; undefined when the atlas is missing (plain path). */
+  private async eyeMaterial(
+    def: MaterialDef,
+    name: string,
+    shader: CustomShader,
+  ): Promise<MaterialInput | undefined> {
+    const p = eyeParams(shader.params);
+    const atlas = await this.decodeMap(def.albedo, EYE_MAX_EDGE);
+    if (!atlas || isPlaceholderTexture(atlas.rgba, atlas.width, atlas.height)) return undefined;
+    const eye = bakeEye(atlas, p);
+    const normal = await this.decodeMap(def.normal, EYE_MAX_EDGE);
+    const flatNormal = !normal || isPlaceholderTexture(normal.rgba, normal.width, normal.height);
+    const emissivePng = await this.matcap(p.secondaryEnv);
+    this.stats.eyes++;
+    this.stats.textures += flatNormal ? 2 : 3;
+    const rgb = (v: number[]) => v.map((x) => x.toFixed(2)).join(',');
+    this.log(
+      `eye ${def.uid.toString(16)}: iris ${rgb(eye.irisMean)} sclera ${rgb(eye.scleraMean)}${emissivePng ? ' + matcap' : ''}`,
+    );
+    return {
+      name: `${name}_${def.uid.toString(16)}`,
+      color: [1, 1, 1, 1],
+      alphaMode: 'opaque',
+      doubleSided: def.doubleSided,
+      baseColorPng: encodePngRgb(eye.albedo.rgba, eye.albedo.width, eye.albedo.height),
+      normalPng:
+        normal && !flatNormal
+          ? encodePngRgb(maskEyeNormal(normal, p.irisUvRadius).rgba, normal.width, normal.height)
+          : undefined,
+      ormPng: encodePngRgb(eye.orm.rgba, eye.orm.width, eye.orm.height),
+      emissivePng,
+      extras: { r6: { shader: 'eye' } },
+    };
+  }
+
+  /**
+   * Eye film (shader 0x2B188360D9): base colour = the material colour (alpha = its opacity), metalness
+   * and gloss 1 (`UM_DecodeSpecularMap(1, 1, 1, 1)`), the matcap as emissive; the renderer adds the
+   * fresnel opacity, the GLB writer the baked depth fade.
+   */
+  private async eyeFilm(def: MaterialDef, name: string, shader: CustomShader): Promise<MaterialInput> {
+    const p = eyeFilmParams(shader.params);
+    this.stats.films++;
+    const c = def.color;
+    return {
+      name: `${name}_${def.uid.toString(16)}`,
+      color: [c[0], c[1], c[2], c[3]],
+      alphaMode: 'blend',
+      doubleSided: def.doubleSided,
+      metallic: 1,
+      roughness: glossToRoughness(1),
+      emissivePng: await this.matcap(p.secondaryEnv),
+      depthFade: p.depthScale > 0 ? p.depthScale : undefined,
+      extras: { r6: { shader: 'eyeFilm', fresnelExponent: p.fresnelExponent, depthScale: p.depthScale } },
+    };
   }
 
   /** Legacy (class 15) albedo × lerp(A, B, albedo alpha); alpha-tested ones keep alpha as coverage. */
@@ -399,14 +587,19 @@ export class MaterialLoader {
   }
 
   private async bake(def: MaterialDef, name: string): Promise<MaterialInput> {
+    const shader = await this.deps.readShader?.(this.forge, def.uid).catch(() => undefined);
+    if (shader?.kind === 'eye') {
+      const eye = await this.eyeMaterial(def, name, shader);
+      if (eye) return eye;
+    }
+    if (shader?.kind === 'eyeFilm') return this.eyeFilm(def, name, shader);
     // an alpha test with reference 0 discards nothing (weapon skins: albedo alpha is a metal mask)
     const alphaMode = def.alphaMode === 'mask' && !def.alphaCutoff ? 'opaque' : def.alphaMode;
     const alpha = alphaMode === 'mask' || alphaMode === 'blend';
+    const layered = await this.layeredMaps(def, alpha);
     const [baseColorPng, normalPng, ormPng] = await Promise.all([
-      this.layeredAlbedo(def, alpha).then(
-        (png) => png ?? this.texture(def.albedo, alpha ? 'colorAlpha' : 'color'),
-      ),
-      this.texture(def.normal, 'normal'),
+      layered?.color ?? this.texture(def.albedo, alpha ? 'colorAlpha' : 'color'),
+      layered?.normal ?? this.texture(def.normal, 'normal'),
       this.texture(def.spec, 'orm'),
     ]);
     const c = def.color;

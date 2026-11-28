@@ -1,16 +1,21 @@
 /**
- * Unit 39: character material layers — remap tables, default weapon skins, layered / legacy tint
- * decode and bakes, PBR texture bakes and the MaterialLoader resolution order (synthetic records).
+ * Units 39 + 48: character material layers — remap tables, default weapon skins, layered / legacy tint
+ * decode, the layered shader port (tint, camo, detail normals), PBR texture bakes and the MaterialLoader
+ * resolution order (synthetic records).
  */
 import { describe, expect, it } from 'vitest';
 import type { TextureData } from '../contracts';
 import type { SubFile } from '../core/container';
 import type { Forge } from '../core/forge';
 import { decodePng } from '../core/png';
+import { lin8, srgb8 } from './eye';
 import {
-  bakeLayerTints,
+  bakeDetailNormals,
+  bakeLayered,
   bakeLegacyTint,
+  camoUv,
   collectMaterialRemaps,
+  colorMaskAt,
   defaultWeaponSkin,
   KIND_MATERIAL,
   KIND_SKIN,
@@ -18,7 +23,9 @@ import {
   LAYER_HASHES,
   LAYERS_MASKED_HASH,
   type LayerImage,
+  type MaterialLayer,
   type MaterialLayers,
+  overlay,
   PARAM_TEXTURE_TAG,
   parseLegacyTint,
   parseMaterialLayers,
@@ -247,7 +254,15 @@ describe('layered material params', () => {
     expect(l?.layers.length).toBe(3);
     expect(l?.masked).toBe(true);
     expect(l?.knownHashes).toBe(true);
-    expect(l?.layers[1]).toMatchObject({ albedo: U(101), tile: [12, 14], normal: U(201), normalTile: 16 });
+    expect(l?.layers[1]).toMatchObject({
+      albedo: U(101),
+      tile: [12, 14],
+      rotation: 0,
+      camoGloss: 0,
+      camoMetal: 0,
+      normal: U(201),
+      normalTile: 16,
+    });
     expect(l?.layers[1].tint[0]).toBeCloseTo(0.5);
     expect(parseMaterialLayers(layeredPayload([[0.2, 0.2, 0.2]], 0))?.masked).toBe(false);
     const other = [
@@ -269,45 +284,139 @@ const img = (w: number, h: number, px: (x: number, y: number) => number[]): Laye
   return { rgba, width: w, height: h };
 };
 
-describe('layer tint bake', () => {
-  const layers = (t: number[][]) =>
+describe('layered bake (game shader 0x1397A32F38)', () => {
+  const layers = (t: number[][]): MaterialLayer[] =>
     t.map((tint) => ({ tint: tint as [number, number, number], tile: [1, 1] as [number, number] }));
+  /** Expected texel: srgb(lerp(d, overlay(camo, d), f) · tint · 2) in linear space. */
+  const expected = (albedo: number, camo: number, tint: number, f = 1) => {
+    const d = lin8(albedo);
+    return srgb8((d + (overlay(lin8(camo), d) - d) * f) * (0.5 + (tint - 0.5) * f) * 2);
+  };
 
-  it('neutral tints over the mid-grey placeholder leave the albedo unchanged', () => {
-    const a = img(4, 4, () => [100, 150, 200, 255]);
-    const mask = img(2, 2, (x) => (x ? [255, 0, 0, 255] : [0, 255, 0, 255]));
-    const changed = bakeLayerTints(
+  it('is linear-space ×2 tint over an overlay camo; the mid-grey placeholder camo darkens by 2 · 0.216', () => {
+    const a = img(4, 2, () => [200, 120, 40, 255]);
+    // left half masked R (layer 1), right half unmasked
+    const mask = img(4, 2, (x) => (x < 2 ? [255, 0, 0, 255] : [0, 0, 0, 255]));
+    const changed = bakeLayered(a, mask, true, layers([[0.5, 0.25, 0.1]]), [undefined]);
+    expect(changed).toBeCloseTo(0.5);
+    expect([...a.rgba.subarray(0, 3)]).toEqual([
+      expected(200, 128, 0.5),
+      expected(120, 128, 0.25),
+      expected(40, 128, 0.1),
+    ]);
+    expect([...a.rgba.subarray(12, 15)]).toEqual([200, 120, 40]);
+    expect(lin8(128) * 2).toBeCloseTo(0.4316, 3);
+  });
+
+  it('a camo of linear 0.5 under a 0.5 tint is neutral (within 0.01 linear)', () => {
+    const a = img(2, 2, () => [30, 128, 230, 255]);
+    const camo = img(1, 1, () => [188, 188, 188, 255]); // sRGB 188 = linear 0.503
+    bakeLayered(a, undefined, false, layers([[0.5, 0.5, 0.5]]), [camo]);
+    for (const [c, v] of [30, 128, 230].entries())
+      expect(Math.abs(lin8(a.rgba[c]) - lin8(v))).toBeLessThan(0.01);
+  });
+
+  it('without a colour mask the albedo alpha picks the layer: round(a · 2) = 2 red, 1 green, 0 none', () => {
+    const m = new Float32Array(4);
+    expect([...colorMaskAt(undefined, false, 0, 0, 1, m)].slice(0, 3)).toEqual([1, 0, 0]);
+    expect([...colorMaskAt(undefined, false, 0, 0, 0.5, m)].slice(0, 3)).toEqual([0, 1, 0]);
+    expect([...colorMaskAt(undefined, false, 0, 0, 0.2, m)].slice(0, 3)).toEqual([0, 0, 0]);
+    const a = img(3, 1, (x) => [200, 200, 200, [255, 128, 0][x]]);
+    bakeLayered(
+      a,
+      undefined,
+      false,
+      layers([
+        [0.25, 0.25, 0.25],
+        [0.75, 0.75, 0.75],
+      ]),
+      [undefined, undefined],
+    );
+    expect([a.rgba[0], a.rgba[4], a.rgba[8]]).toEqual([
+      expected(200, 128, 0.25),
+      expected(200, 128, 0.75),
+      200,
+    ]);
+  });
+
+  it('normalises the mask by max(Σ, 1) and fades the effect by saturate(length(mask))', () => {
+    const m = new Float32Array(4);
+    const mask = img(1, 1, () => [255, 255, 0, 255]);
+    colorMaskAt(mask, true, 0.5, 0.5, 1, m);
+    expect(m[0]).toBeCloseTo(0.5);
+    expect(m[1]).toBeCloseTo(0.5);
+    const a = img(1, 1, () => [200, 200, 200, 255]);
+    bakeLayered(
       a,
       mask,
+      true,
       layers([
-        [0.5, 0.5, 0.5],
-        [0.502, 0.502, 0.502],
+        [0.2, 0.2, 0.2],
+        [0.6, 0.6, 0.6],
       ]),
-      [0.5, 0.5],
+      [undefined, undefined],
     );
-    expect(changed).toBe(0);
-    // 0.502 (8-bit 128) is neutral to within one step
-    for (let i = 0; i < a.rgba.length; i += 4)
-      for (const [c, v] of [100, 150, 200].entries())
-        expect(Math.abs(a.rgba[i + c] - v)).toBeLessThanOrEqual(1);
+    // tint 0.4 (= 0.5 · 0.2 + 0.5 · 0.6) faded by f = |(0.5, 0.5)| = 0.707
+    expect(a.rgba[0]).toBe(expected(200, 128, 0.4, Math.SQRT1_2));
   });
 
-  it('tints only the masked texels (×2 multiply), unmasked texels keep the base', () => {
-    const a = img(4, 2, () => [200, 200, 200, 255]);
-    // left half masked R (layer 1 dark), right half unmasked
-    const mask = img(4, 2, (x) => (x < 2 ? [255, 0, 0, 255] : [0, 0, 0, 255]));
-    const changed = bakeLayerTints(a, mask, layers([[0.1, 0.25, 0.5]]), [0.5]);
-    expect(changed).toBeCloseTo(0.5);
-    expect([...a.rgba.subarray(0, 3)]).toEqual([40, 100, 200]);
-    expect([...a.rgba.subarray(12, 15)]).toEqual([200, 200, 200]);
+  it('rotates the red camo before scaling it, the green and blue ones after (HLSL order)', () => {
+    const l: MaterialLayer = { tint: [0.5, 0.5, 0.5], tile: [2, 1], rotation: 90 };
+    const [ru, rv] = camoUv(l, 0, 0.75, 0.5);
+    const [gu, gv] = camoUv(l, 1, 0.75, 0.5);
+    expect([ru, rv].map((x) => +x.toFixed(6))).toEqual([1, 0.75]);
+    expect([gu, gv].map((x) => +x.toFixed(6))).toEqual([0.5, 1.5]);
+    expect(overlay(0.25, 0.8)).toBeCloseTo(0.4);
+    expect(overlay(0.75, 0.8)).toBeCloseTo(0.9);
   });
 
-  it('whole-surface mode (no mask) applies layer 1 everywhere; a tiled layer albedo modulates it', () => {
-    const a = img(2, 1, () => [100, 100, 100, 255]);
-    const detail = img(2, 1, (x) => (x ? [255, 255, 255, 255] : [0, 0, 0, 255]));
-    bakeLayerTints(a, undefined, layers([[0.5, 0.5, 0.5]]), [detail]);
+  it('a textured camo is sampled tiled and overlaid', () => {
+    const a = img(2, 1, () => [200, 200, 200, 255]);
+    const camo = img(2, 1, (x) => (x ? [255, 255, 255, 255] : [0, 0, 0, 255]));
+    const l: MaterialLayer[] = [{ tint: [0.5, 0.5, 0.5], tile: [1, 1] }];
+    bakeLayered(a, undefined, false, l, [camo]);
+    // texel centres sample the camo texel centres: black → overlay 0, white → 1 − 2 · 0 · … = 1
     expect(a.rgba[0]).toBe(0);
-    expect(a.rgba[4]).toBe(200);
+    expect(a.rgba[4]).toBe(255);
+  });
+});
+
+describe('layer detail normals (BlendDetailMap)', () => {
+  const red: MaterialLayer[] = [{ tint: [0.5, 0.5, 0.5], tile: [1, 1], normalTile: 4 }];
+  const enc = (v: number) => Math.round((v * 0.5 + 0.5) * 255);
+
+  it('on a flat base the result is the detail decoded as 2 · raw − 1', () => {
+    const n = img(2, 2, () => [128, 128, 255, 255]);
+    const detail = img(4, 4, () => [191, 128, 0, 255]);
+    const angle = bakeDetailNormals(n, undefined, false, undefined, red, [detail]);
+    const x = (191 / 255) * 2 - 1;
+    const y = (128 / 255) * 2 - 1;
+    const z = Math.sqrt(1 - x * x - y * y);
+    for (const [c, v] of [x, y, z].entries()) expect(Math.abs(n.rgba[c] - enc(v))).toBeLessThanOrEqual(1);
+    expect(angle).toBeGreaterThan(25);
+  });
+
+  it('reorients the detail onto a tilted base normal (RNM)', () => {
+    const n = img(1, 1, () => [enc(0.6), 128, enc(0.8), 255]);
+    const detail = img(1, 1, () => [128, 191, 0, 255]);
+    bakeDetailNormals(n, undefined, false, undefined, red, [detail]);
+    // t = (0.6, 0, 1.8), d = (0, −0.5, 0.866): t · dot(t, d) − d · t.z, normalised ≈ (0.52, 0.5, 0.69)
+    for (const [c, v] of [0.5196, 0.5, 0.6928].entries())
+      expect(Math.abs(n.rgba[c] - enc(v))).toBeLessThanOrEqual(2);
+  });
+
+  it('leaves texels without a detail layer (mask 0, or a flat 0.5 detail) untouched', () => {
+    const n = img(2, 1, () => [140, 120, 250, 255]);
+    const alpha = img(2, 1, (x) => [0, 0, 0, x ? 255 : 0]);
+    const detail = img(1, 1, () => [200, 60, 0, 255]);
+    bakeDetailNormals(n, undefined, false, alpha, red, [detail]);
+    expect([...n.rgba.subarray(0, 3)]).toEqual([140, 120, 250]); // alpha 0 → no layer
+    expect([...n.rgba.subarray(4, 7)]).not.toEqual([140, 120, 250]);
+    // a near-flat detail (8-bit 128) moves the base by at most one step
+    const flat = img(1, 1, () => [enc(0.6), 128, enc(0.8), 255]);
+    bakeDetailNormals(flat, undefined, false, undefined, red, [img(1, 1, () => [128, 128, 0, 255])]);
+    for (const [c, v] of [enc(0.6), 128, enc(0.8)].entries())
+      expect(Math.abs(flat.rgba[c] - v)).toBeLessThanOrEqual(1);
   });
 });
 
@@ -347,7 +456,10 @@ describe('legacy (class 15) tint', () => {
 
 describe('PBR texture bakes', () => {
   it('spec (R metal, G gloss, B cavity) → glTF ORM (R occlusion, G roughness, B metal)', () => {
-    expect([...specToOrm(Uint8Array.of(255, 200, 90, 17))]).toEqual([90, 55, 255, 255]);
+    // roughness = saturate(0.9 − gloss / 1.15): gloss 200 → 0.218, gloss 255 → 0.030, gloss 0 → 0.9
+    expect([...specToOrm(Uint8Array.of(255, 200, 90, 17))]).toEqual([90, 56, 255, 255]);
+    expect(specToOrm(Uint8Array.of(0, 255, 0, 0))[1]).toBe(8);
+    expect(specToOrm(Uint8Array.of(0, 0, 0, 0))[1]).toBe(230);
   });
 
   it('RGB PNGs keep the colour of texels whose alpha holds a mask (no white composite)', () => {
@@ -430,8 +542,10 @@ describe('MaterialLoader resolution', () => {
     const l = loader();
     const m = await l.material(U(4), 'x');
     const png = decodePng(m?.baseColorPng as Uint8Array);
-    // 200 × (2·0.1) × (2·0.5 placeholder) = 40
-    expect([...png.rgba.subarray(0, 3)]).toEqual([40, 40, 40]);
+    // linear: 200 → overlay(placeholder 128, ·) · (2 · 0.1)
+    const v = srgb8(overlay(lin8(128), lin8(200)) * 0.2);
+    expect([...png.rgba.subarray(0, 3)]).toEqual([v, v, v]);
     expect(l.stats.layered).toBe(1);
+    expect(m?.normalPng).toBeUndefined(); // no detail normal bound
   });
 });

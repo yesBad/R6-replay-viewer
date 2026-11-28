@@ -11,6 +11,7 @@
  */
 import { Document, type Material, type Node, NodeIO, type Skin, type Texture } from '@gltf-transform/core';
 import type { DecodedMesh } from '../contracts';
+import { filmDepthMask, type TriangleSoup } from './eyeFilm';
 import type { BindingRecord } from './records';
 import type { Rig } from './rig';
 
@@ -25,6 +26,21 @@ export interface MaterialInput {
   normalPng?: Uint8Array;
   /** glTF ORM image (R occlusion, G roughness, B metal): occlusion + metallic-roughness texture. */
   ormPng?: Uint8Array;
+  /**
+   * Emissive texture (sRGB PNG) with an emissive factor of 0: on the eye shaders it carries the matcap
+   * ("SecondaryEnv") that the renderer samples by reflection vector (unit 48).
+   */
+  emissivePng?: Uint8Array;
+  /** Metallic / roughness factors (default 0 / 0.75, or 1 / 1 with an ORM map). */
+  metallic?: number;
+  roughness?: number;
+  /**
+   * Eye film `DepthScale`: the primitive gets a COLOR_0 (rgb 1, alpha = saturate(gap to the opaque
+   * geometry of the part · depthFade)), the baked depth fade of eyeFilm.ts.
+   */
+  depthFade?: number;
+  /** glTF material extras (three: `material.userData`), e.g. `{ r6: { shader: 'eye' } }`. */
+  extras?: Record<string, unknown>;
 }
 
 export interface LodGeometry {
@@ -267,6 +283,13 @@ function addMaterial(doc: Document, cache: DocCache, m: MaterialInput): Material
     const orm = texture(doc, cache, m.ormPng, `${m.name}_orm`);
     mat.setMetallicFactor(1).setRoughnessFactor(1).setMetallicRoughnessTexture(orm).setOcclusionTexture(orm);
   }
+  if (m.metallic !== undefined) mat.setMetallicFactor(m.metallic);
+  if (m.roughness !== undefined) mat.setRoughnessFactor(m.roughness);
+  if (m.emissivePng)
+    mat
+      .setEmissiveTexture(texture(doc, cache, m.emissivePng, `${m.name}_matcap`))
+      .setEmissiveFactor([0, 0, 0]);
+  if (m.extras) mat.setExtras(m.extras);
   return mat;
 }
 
@@ -293,6 +316,7 @@ function addMeshPrimitives(
   materials: (MaterialInput | undefined)[],
   cache: DocCache,
   skin?: SkinWeights,
+  occluders: readonly TriangleSoup[] = [],
 ) {
   const buffer = doc.getRoot().listBuffers()[0];
   const mesh = doc.createMesh(name);
@@ -316,6 +340,14 @@ function addMeshPrimitives(
       mi = cache.defaults.get(g.slot) ?? defaultMaterial(`default_slot${g.slot}`, g.slot);
       cache.defaults.set(g.slot, mi);
     }
+    if (mi.depthFade)
+      prim.setAttribute(
+        'COLOR_0',
+        doc
+          .createAccessor(`${name}_fade${g.slot}`, buffer)
+          .setType('VEC4')
+          .setArray(filmDepthMask(geo.positions, g.indices, occluders, mi.depthFade)),
+      );
     let mat = cache.materials.get(mi);
     if (!mat) {
       mat = addMaterial(doc, cache, mi);
@@ -359,6 +391,18 @@ export interface GlbResult {
   joints: number;
 }
 
+/** Opaque and alpha-tested triangles of a part: what an eye film's depth fade sees behind it. */
+function opaqueSoup(
+  meshes: readonly { geo: LodGeometry; materials: (MaterialInput | undefined)[] }[],
+): TriangleSoup[] {
+  const out: TriangleSoup[] = [];
+  for (const m of meshes)
+    for (const g of m.geo.groups)
+      if (m.materials[g.slot]?.alphaMode !== 'blend')
+        out.push({ positions: m.geo.positions, indices: g.indices });
+  return out;
+}
+
 /** Build a GLB with the full rig hierarchy and one skinned mesh per binding. */
 export async function buildSkinnedGlb(
   rig: Rig,
@@ -388,9 +432,11 @@ export async function buildSkinnedGlb(
   let triangles = 0;
   let vertices = 0;
   let joints = 0;
+  const films = meshes.some((m) => m.materials.some((x) => x?.depthFade));
+  const occluders = films ? opaqueSoup(meshes) : [];
   for (const m of meshes) {
     if (!m.geo.vertexCount) continue;
-    const mesh = addMeshPrimitives(doc, m.name, m.geo, m.materials, cache, m.skin);
+    const mesh = addMeshPrimitives(doc, m.name, m.geo, m.materials, cache, m.skin, occluders);
     const node = doc.createNode(m.name).setMesh(mesh);
     if (m.skin) {
       const skin: Skin = doc.createSkin(`${m.name}_skin`);
@@ -424,9 +470,14 @@ export async function buildRigidGlb(
   const cache = newCache();
   let triangles = 0;
   let vertices = 0;
+  const occluders = meshes.some((m) => m.materials.some((x) => x?.depthFade)) ? opaqueSoup(meshes) : [];
   for (const m of meshes) {
     if (!m.geo.vertexCount) continue;
-    scene.addChild(doc.createNode(m.name).setMesh(addMeshPrimitives(doc, m.name, m.geo, m.materials, cache)));
+    scene.addChild(
+      doc
+        .createNode(m.name)
+        .setMesh(addMeshPrimitives(doc, m.name, m.geo, m.materials, cache, undefined, occluders)),
+    );
     triangles += m.geo.triangles;
     vertices += m.geo.vertexCount;
   }

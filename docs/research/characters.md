@@ -108,9 +108,10 @@ Code: `packages/forge/src/character/layers.ts` (parsers), `materials.ts` (bakes)
   1 = mask R/G/B select layers 1/2/3; 0 = layer 1 over the whole surface (then its albedo is the base
   albedo, e.g. Ash). Tints are 8-bit picker values (0.5 / 0.502 = neutral); layer albedos are usually the
   8×8 mid-grey placeholder.
-- **Our bake (a reading, not a decoded shader):** factor = w0 + Σ wᵢ · 2·tintᵢ · 2·layerAlbedoᵢ(uv·tile),
+- **Unit 39's bake (a reading, not a decoded shader):** factor = w0 + Σ wᵢ · 2·tintᵢ · 2·layerAlbedoᵢ(uv·tile),
   in display space. Tinted regions hold ~50 % grey detail and the results match the full-body art
-  (Thermite's black uniform and tan gloves, Ash's black vest).
+  (Thermite's black uniform and tan gloves, Ash's black vest). Unit 48 replaced it with the shader's own
+  code for layered materials (§4.1); the layer "albedo" is the camo texture.
 - **Legacy materials (class 15, launch-era operators: Blitz, Mute).** Length 1351, no named params. Two
   colours at fixed offsets: A @170 and B @186 (f32 RGBA, alpha 1). Fixed editor colours at 254
   (0.95, 0.15, 0.15, 1) and 270 (0.15, 0.95, 0.15, 1) serve as a layout check. Albedo alpha selects
@@ -120,10 +121,71 @@ Code: `packages/forge/src/character/layers.ts` (parsers), `materials.ts` (bakes)
   skin `0x0D94BADC` with shop item u64 @84 = 0 and rarity (last u32) = 0 → appearance u64 @8 → class-19
   materials with real textures (albedo alpha = metal mask, alpha-test reference 0, so drawn opaque).
   Found for 15 of 17 weapons (none for Gridlock slot 3 or Mute slot 2). Weapons without one stay untextured.
+  Unit 48 rechecked these two and Maestro slot 3:
+  - Their `0x8AA20BD3` sets are empty (`0x37802CD0F0`, `0x37802CCD6E`, `0x37802CCAD8`: 0 skins). Working
+    weapons list 194, with one default each.
+  - Their bindings use the shared ID material `0x5F82132EC`. Maestro's second binding is the only
+    exception.
+  - The `0xF547EDC2` sets on every weapon item carry the same eleven default skins on every weapon, so
+    they are shared (attachment) skins, not the weapon body.
+  - The data has no default look for them.
 - **Eyes** (class 16, shader `0x557005948D`, 1447 bytes): albedo is an R/G/B mask atlas plus 4 colour
-  params. Not baked yet; the atlas reads green.
+  params. Decoded by unit 48 (§4.1).
 - **Results** (`character look`, tier 1): real textured materials 136 / 138 slots. Ash 15/15,
   Thermite 14/14, Gridlock 16/16, Blitz 16/16, Tubarão 19/19, Noor 17/17, Maestro 16/17, Ela 16/16,
   Mute 7/8. Build 0.6–2.6 s per operator, ~20 MB of PNG each.
 - **Animations:** not investigated further in unit 39. Weapon appearances reference many clips. Unit 45 later decoded
   the format: see [animation.md](animation.md).
+
+### 4.1 Shader code (unit 48)
+
+Code: `packages/forge/src/character/shaderSource.ts` (records), `layers.ts` (layered), `eye.ts`, `eyeFilm.ts`;
+renderer `apps/desktop/src/renderer/src/features/characters/materials.ts` (matcap, film fresnel).
+
+- **Where the code is.** Material `0x505A2021` payload +4 = u64 ShaderDefines record (`0xD01611C7`). It holds
+  the `#define`s that name the material's params (`#define MaskRed_Color UM_CustomParamVector3`, …) and a code
+  record `0xD8F8C3E5`: a list of param names (each with its crc32, which validates the parse) and the
+  pixel body as HLSL text. A material's param records (§4) come in the same order as these names, so
+  params are matched by position. Engine functions (`UM_DecodeSpecularMap`, `UM_DecodeNormalMap`, the
+  lighting) are not in the data. In the 9 operators of the Outback round: 115 materials, 50 layered
+  (`0x1397A32F38`), 5 eye (`0x557005948D`), 2 eye film (`0x2B188360D9`), 58 other (skin `0x841DC11F9`
+  with a detail albedo + normal, hair `0x3051C028` with Kajiya-Kay shift / exponent params, weapons,
+  legacy class 15). The class-15 records of Blitz and Mute have defines but no code record.
+- **Layered gear (`0x1397A32F38`)**, linear space:
+  - mask = ColorMask.rgb / max(Σ, 1); with `HasColorMask` = 0 the diffuse alpha picks one layer
+    (round(a·2): 2 red, 1 green).
+  - f = saturate(|mask|); tint = Σ colorᵢ·maskᵢ; camo = Σ camoᵢ(uvᵢ)·maskᵢ. Camo UVs: red rotates about
+    0.5, then scales; green and blue scale, then rotate (degrees ÷ 57.2958).
+  - Base = lerp(diffuse, overlay(camo, diffuse), f), with overlay(b, x) = b < 0.5 ? 2bx : 1 − 2(1−b)(1−x).
+    Then × lerp(0.5, tint, f) × 2.
+  - Detail normal = lerp chain from (0.5, 0.5) over the three layers' `.rg`, each at its own UV factor,
+    blended onto the base normal by reoriented normal mapping (t = n + (0,0,1), u.xy = 1 − 2·raw,
+    r = t·dot(t,u) − u·t.z).
+  - Camo gloss / metal add `camo.a · mask · param`. All those params are 0 in this data.
+  - The camo is the "layer albedo" of §4. Usually it is the 8×8 placeholder, BC1 value 128 flagged
+    sRGB: linear 0.216, so overlay(0.216, d) = 0.43 d. A neutral tint (0.5) therefore darkens a
+    masked region to 0.43× in linear terms. Ported literally. Whether the game samples this placeholder
+    as sRGB is not in the data (a linear 0.5 would be neutral). The literal reading puts Tubarão closer
+    to his art in all 4 measured regions (unit 48 report).
+  - Base normals are standard GL (+Y): the Laplacian of the decoded height correlates −0.38 to −0.42
+    with the cavity channel on two of Blitz's maps (`0xA87160A46`, `0xA87164C0E`), i.e. creases are
+    cavities.
+- **Eye (`0x557005948D`).** The atlas is not colour: R lerps between the two sclera / iris colours, A is
+  the iris colour mask (0 in the pupil), B the cavity, G unused. Iris mask from `IrisUVRadius` around
+  (0.75, 0.5), limbus darkening from `LimbusDarkScale` / `LimbusPow`, the normal map only inside the
+  iris, gloss from `ScleraGlossiness` / `IrisGlossiness`. Full formula in `eye.ts`. The emissive term is
+  a matcap ("SecondaryEnv", 256², 6 mips): MatcapUV = R.xy / (2√2 · √(R.z + 1)) + 0.5 with
+  R = reflect(view, normal) in view space, × cavity, at lod 6 − 0.375 log2(2/a² − 2),
+  a = max(0.02, 1 − gloss)². Engine roughness from gloss is saturate(0.9 − gloss/1.15) (EKSpecularCommon,
+  quoted in the code; also used for all ORM bakes now). Refraction (`EyeMidPlaneDisplacement`, a BC6H
+  midplane map) is left out.
+  - The y sign of the game's view space is not in the data. The matcaps keep their catchlights in the
+    upper half, so we flip y so that they reflect from above.
+  - Iris means over the eye half (sRGB): 0.32/0.25/0.18 (brown, Tubarão / Noor) to 0.39/0.43/0.44
+    (grey-blue, Blitz); sclera 0.65/0.53/0.52 for all.
+- **Eye film (`0x2B188360D9`)**, the wet layer over the eye (Tubarão, Noor, …):
+  - opacity = DiffuseColor.a · (1 − |1 − n·v|^FresnelExponent) · saturate(depthDist · DepthScale) ·
+    vertex alpha;
+  - metal 1, gloss 1; emissive = matcap · opacity.
+  - depthDist is the distance to the depth buffer behind the film. We bake it per vertex: the distance
+    to the nearest opaque triangle of the same model, × DepthScale.
