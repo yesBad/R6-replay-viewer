@@ -158,7 +158,10 @@ describe('first-person HUD', () => {
     expect(crosshairModel(at(50), 0, 'overhead').visible).toBe(false);
     expect(crosshairModel(at(20), 0, 'fpv').visible).toBe(false); // viewing a drone
     expect(crosshairModel(at(72), 1, 'fpv').visible).toBe(false); // dead
-    expect(crosshairModel(at(81.5), 0, 'fpv').ads).toBe(true);
+    // aiming down sights: first person looks through the weapon sight (no HUD crosshair), third person a dot
+    expect(crosshairModel(at(81.5), 0, 'fpv').visible).toBe(false);
+    expect(crosshairModel(at(81.5), 0, 'fpv').ads).toBe(false);
+    expect(crosshairModel(at(81.5), 0, 'follow3p').ads).toBe(true);
   });
 });
 

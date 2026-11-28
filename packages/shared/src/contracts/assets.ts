@@ -16,7 +16,7 @@
  */
 import type { U64 } from './common';
 
-export type AssetKind = 'ui' | 'mapscene' | 'characters' | 'sound' | 'index' | 'gadgets';
+export type AssetKind = 'ui' | 'mapscene' | 'characters' | 'sound' | 'index' | 'gadgets' | 'attachments';
 
 export type IconKey =
   | 'headshot'
@@ -68,8 +68,8 @@ export interface AssetManifest {
   mapArt: Record<U64, ImageEntry>;
 }
 
-/** `gadgets` (additive, unit 36): key = comma-separated spawn resource uids (decimal). */
-export type JobKind = 'index' | 'ui' | 'mapScene' | 'characters' | 'sound' | 'gadgets';
+/** `gadgets` (additive, unit 36): key = comma-separated spawn resource uids (decimal). `attachments` (unit 55): comma-separated loadout attachment uids. */
+export type JobKind = 'index' | 'ui' | 'mapScene' | 'characters' | 'sound' | 'gadgets' | 'attachments';
 
 export type JobPhase = 'queued' | 'running' | 'done' | 'error' | 'cancelled';
 

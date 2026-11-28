@@ -4,7 +4,7 @@
  *   runJob(req: JobRequest, opts: ExtractWorkerOptions) → job result; posts ExtractionProgress-like progress
  */
 
-import { buildGadgets, type Forge, type JobContext, openForge, runJob } from '@r6/forge';
+import { buildAttachments, buildGadgets, type Forge, type JobContext, openForge, runJob } from '@r6/forge';
 import type { JobRequest } from '@r6/shared';
 import { serveWorker } from './serve';
 
@@ -55,6 +55,11 @@ serveWorker({
     if (r.kind === 'gadgets') {
       const assets = await buildGadgets(ctx, (r.key ?? '').split(',').filter(Boolean));
       return { gadgets: assets.length, models: assets.filter((a) => a.model).length };
+    }
+    // unit 55: weapon attachments (key = comma-separated loadout attachment uids)
+    if (r.kind === 'attachments') {
+      const assets = await buildAttachments(ctx, (r.key ?? '').split(',').filter(Boolean));
+      return { attachments: assets.length, models: assets.filter((a) => a.model).length };
     }
     return runJob(r, ctx);
   },

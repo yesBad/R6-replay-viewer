@@ -9,7 +9,7 @@ import { MOCK_WORLD_ID } from '@r6/shared';
 import type { WorkerClient } from '../workers/client';
 import type { ExtractWorkerOptions } from '../workers/extract.worker';
 import { JobCancelledError, type RunnableJob, type WorkerProgress } from './jobRunner';
-import { writeMockCharacter, writeMockGadget, writeMockMapScene } from './mock';
+import { writeMockAttachment, writeMockCharacter, writeMockGadget, writeMockMapScene } from './mock';
 
 /** Everything the extract worker needs besides the request (resolved when the job starts). */
 export interface JobEnv {
@@ -54,7 +54,9 @@ export function mockExecutor(opts: { stepMs?: number; stepsPerPhase?: number } =
     run: async (job, env, onProgress) => {
       const { kind, key, force } = job.req;
       const heroes =
-        kind === 'characters' || kind === 'gadgets' ? (key ?? '').split(',').filter(Boolean) : [];
+        kind === 'characters' || kind === 'gadgets' || kind === 'attachments'
+          ? (key ?? '').split(',').filter(Boolean)
+          : [];
       const phases = heroes.length ? heroes.map(() => kind) : (MOCK_PHASES[kind] ?? [kind]);
       const total = Math.max(1, phases.length * perPhase);
       for (let i = 0; i < total; i++) {
@@ -68,6 +70,7 @@ export function mockExecutor(opts: { stepMs?: number; stepsPerPhase?: number } =
       if (kind === 'mapScene') writeMockMapScene(env.cacheDir, !!force);
       for (const h of heroes)
         if (kind === 'gadgets') writeMockGadget(env.cacheDir, h);
+        else if (kind === 'attachments') writeMockAttachment(env.cacheDir, h);
         else writeMockCharacter(env.cacheDir, h);
       onProgress({ phase: 'done', done: total, total });
       if (kind === 'index') return { entries: 0 };

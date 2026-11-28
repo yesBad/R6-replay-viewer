@@ -18,6 +18,7 @@ import path from 'node:path';
 import {
   type AssetManifest,
   type AssetStatus,
+  type AttachmentRef,
   type CharacterRef,
   characterUrl,
   createMockSoundMap,
@@ -36,6 +37,7 @@ import {
   type Settings,
   type SoundMap,
 } from '@r6/shared';
+import { type AttachHost, attachmentStates, ensureAttachmentsWith } from './attach';
 import {
   type AssetStamp,
   assetDir,
@@ -83,6 +85,7 @@ const DEMAND_BOOST: Record<JobKind, number> = {
   mapScene: 4,
   characters: 3,
   gadgets: 2.5,
+  attachments: 2.5,
   sound: 2,
   ui: 1,
   index: 0,
@@ -90,7 +93,7 @@ const DEMAND_BOOST: Record<JobKind, number> = {
 const demand = (kind: JobKind) => PRIORITY.demand + DEMAND_BOOST[kind];
 const OODLE_RETRY_MS = 30_000;
 /** Kinds the loading screen waits for, and the kinds that yield to them (`preemptWarmup`). */
-const YIELDS_TO: ReadonlySet<JobKind> = new Set(['mapScene', 'characters', 'gadgets']);
+const YIELDS_TO: ReadonlySet<JobKind> = new Set(['mapScene', 'characters', 'gadgets', 'attachments']);
 const WARMUP_KINDS: ReadonlySet<JobKind> = new Set(['ui', 'sound']);
 
 const JOB_KINDS: ReadonlySet<JobKind> = new Set([
@@ -99,10 +102,11 @@ const JOB_KINDS: ReadonlySet<JobKind> = new Set([
   'mapScene',
   'characters',
   'gadgets',
+  'attachments',
   'sound',
 ]);
 /** Kinds whose job key is a comma-separated list of asset keys (one output dir + stamp each). */
-const MULTI_KEY: ReadonlySet<JobKind> = new Set(['characters', 'gadgets']);
+const MULTI_KEY: ReadonlySet<JobKind> = new Set(['characters', 'gadgets', 'attachments']);
 
 /** Spawn resource uids as cache keys: canonical decimal (no leading zeros), never '0' (map objects). */
 function gadgetKeys(list: readonly unknown[]): string[] {
@@ -246,7 +250,8 @@ export class AssetService {
   private async freshness(kind: JobKind): Promise<Freshness> {
     if (this.d.mock) return {};
     const stats = await this.forgeStats();
-    const tiered = kind === 'mapScene' || kind === 'characters' || kind === 'gadgets';
+    const tiered =
+      kind === 'mapScene' || kind === 'characters' || kind === 'gadgets' || kind === 'attachments';
     return {
       fingerprint: stats?.fingerprint,
       textureTier: tiered ? this.d.settings.get().assets.textureTier : undefined,
@@ -437,6 +442,16 @@ export class AssetService {
       if (!uids.length || !raw.every((u) => isU64(u) && /[1-9]/.test(u)))
         throw new Error('gadgets job needs key = comma-separated spawn resource uids');
       return { kind: 'gadgets', key: uids.sort().join(','), force };
+    }
+    if (req.kind === 'attachments') {
+      const raw = String(req.key ?? '')
+        .split(',')
+        .map((u) => u.trim())
+        .filter(Boolean);
+      const uids = gadgetKeys(raw);
+      if (!uids.length || !raw.every((u) => isU64(u) && /[1-9]/.test(u)))
+        throw new Error('attachments job needs key = comma-separated loadout attachment uids');
+      return { kind: 'attachments', key: uids.sort().join(','), force };
     }
     return { kind: req.kind, force };
   }
@@ -741,6 +756,31 @@ export class AssetService {
     return out;
   }
 
+  /**
+   * Weapon attachment models (unit 55) for loadout attachment uids (`Loadout.attachments[].uid`), mirroring
+   * ensureGadgets: one attachments job for the missing uids. null = no manifest (can't extract, failed).
+   */
+  async ensureAttachments(uidList: string[]): Promise<Record<string, AttachmentRef | null>> {
+    return ensureAttachmentsWith(this.attachHost(), uidList);
+  }
+
+  private attachHost(): AttachHost {
+    return {
+      mock: this.d.mock,
+      cacheDir: () => this.cacheDir(),
+      freshness: () => this.freshness('attachments'),
+      active: () => this.runner.active(),
+      rejoin: (req) => this.runner.submit(req, { priority: demand('attachments') }).promise,
+      inCooldown: (u) => this.inCooldown('attachments', u),
+      canSubmit: async () => this.d.settings.get().assets.autoExtract && (await this.canExtract()).ok,
+      submit: async (key) => (await this.submit({ kind: 'attachments', key }, demand('attachments'))).promise,
+      fail: (u) => this.failures.set(this.failureKey('attachments', u), Date.now()),
+      dirty: () => {
+        this.sizes.dirty = true;
+      },
+    };
+  }
+
   private readJson<T>(file: string): T | null {
     try {
       const st = fs.statSync(file);
@@ -908,6 +948,10 @@ export class AssetService {
       gadgets[u] = this.combine(assetState(cacheDir, 'gadgets', u, wantGadgets), gadgetJob.get(u));
     }
 
+    const attachments = attachmentStates(cacheDir, jobs, await this.freshness('attachments'), (s, j) =>
+      this.combine(s, j),
+    );
+
     const sizes = await this.cacheSizes().catch(() => undefined);
     const cacheBytes = sizes ? Object.values(sizes).reduce((a, b) => a + b, 0) : undefined;
     return {
@@ -926,6 +970,7 @@ export class AssetService {
       mapScenes,
       characters,
       gadgets,
+      attachments,
       cacheDir,
       cacheBytes,
       cacheByKind: sizes,

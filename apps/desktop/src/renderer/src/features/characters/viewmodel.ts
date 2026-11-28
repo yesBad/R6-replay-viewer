@@ -11,7 +11,7 @@
  * the model matrix, so a non-uniform scale would squash it).
  */
 import * as THREE from 'three';
-import type { LoadedCharacter } from './assets';
+import type { LoadedCharacter, LoadedWeapon } from './assets';
 import { createFlashSprite, pickWeapon, SkinnedRig, showFlash, WeaponHolder } from './character';
 import { asViewmodelMaterial, RENDER_ORDER } from './materials';
 import { FP_VISIBLE, type RigPose, type WeaponKind } from './rig';
@@ -104,8 +104,9 @@ export class Viewmodel {
     this.scaled.add(rig.group);
   }
 
-  setWeapon(kind: WeaponKind, slot?: number, itemUid?: string): void {
-    this.weapon.set(kind, pickWeapon(this.character, slot, itemUid, kind));
+  /** `real`: the replay weapon with its attachments (unit 55), preferred over the operator export. */
+  setWeapon(kind: WeaponKind, slot?: number, itemUid?: string, real?: LoadedWeapon): void {
+    this.weapon.set(kind, real ?? pickWeapon(this.character, slot, itemUid, kind));
   }
 
   get sightHeight(): number {

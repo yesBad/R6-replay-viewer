@@ -152,7 +152,15 @@ describe('sizes', () => {
     expect(await dirBytes(path.join(cache, 'mapscene'))).toBe(100);
     expect(await dirBytes(path.join(cache, 'nope'))).toBe(0);
     const by = await cacheBytesByKind(cache);
-    expect(by).toEqual({ ui: 5, mapscene: 100, characters: 0, gadgets: 0, sound: 0, index: 0 });
+    expect(by).toEqual({
+      ui: 5,
+      mapscene: 100,
+      characters: 0,
+      gadgets: 0,
+      attachments: 0,
+      sound: 0,
+      index: 0,
+    });
     expect(listKeys(cache, 'mapscene')).toEqual(['1']);
     expect(listKeys(cache, 'characters')).toEqual([]);
   });

@@ -1,7 +1,8 @@
 /**
  * Asset cache helpers (frozen layout in @r6/shared contracts/assets.ts):
  *   ui/manifest.json, mapscene/<worldId>/manifest.json, characters/<heroName>/manifest.json,
- *   sound/{media-index,soundmap}.json, index/forge-index.bin, gadgets/<assetUid>/manifest.json (unit 36)
+ *   sound/{media-index,soundmap}.json, index/forge-index.bin, gadgets/<assetUid>/manifest.json (unit 36),
+ *   attachments/<uid>/manifest.json (unit 55)
  *
  * Validity: a cached asset counts as built when its manifest exists AND the stamp `.r6-stamp.json` that
  * the asset service writes after a successful job matches the current install fingerprint (+ texture
@@ -17,7 +18,7 @@ export const STAMP_FILE = '.r6-stamp.json';
 export const MOCK_JOB_ID = 'mock';
 export const INDEX_REL = path.join('index', 'forge-index.bin');
 /** Cache dirs that `assets:clearCache` may remove (the forge index is kept). */
-export const CLEARABLE = ['ui', 'mapscene', 'characters', 'gadgets', 'sound'] as const;
+export const CLEARABLE = ['ui', 'mapscene', 'characters', 'gadgets', 'attachments', 'sound'] as const;
 export type ClearableDir = (typeof CLEARABLE)[number];
 
 const U64_RE = /^\d{1,20}$/;
@@ -41,6 +42,8 @@ export function assetDir(cacheDir: string, kind: JobKind, key?: string): string 
       return path.join(cacheDir, 'characters', key ?? '');
     case 'gadgets':
       return path.join(cacheDir, 'gadgets', key ?? '');
+    case 'attachments':
+      return path.join(cacheDir, 'attachments', key ?? '');
     case 'index':
       return path.join(cacheDir, 'index');
     default:
@@ -279,7 +282,7 @@ export async function dirBytes(dir: string): Promise<number> {
 }
 
 export async function cacheBytesByKind(cacheDir: string): Promise<Record<AssetKind, number>> {
-  const kinds: AssetKind[] = ['ui', 'mapscene', 'characters', 'gadgets', 'sound', 'index'];
+  const kinds: AssetKind[] = ['ui', 'mapscene', 'characters', 'gadgets', 'attachments', 'sound', 'index'];
   const sizes = await Promise.all(kinds.map((k) => dirBytes(path.join(cacheDir, k))));
   return Object.fromEntries(kinds.map((k, i) => [k, sizes[i]])) as Record<AssetKind, number>;
 }
@@ -289,7 +292,10 @@ export function removeDir(dir: string): void {
 }
 
 /** Sub-directories (asset keys) of mapscene/, characters/ or gadgets/ that look like U64 ids. */
-export function listKeys(cacheDir: string, dir: 'mapscene' | 'characters' | 'gadgets'): string[] {
+export function listKeys(
+  cacheDir: string,
+  dir: 'mapscene' | 'characters' | 'gadgets' | 'attachments',
+): string[] {
   try {
     return fs
       .readdirSync(path.join(cacheDir, dir), { withFileTypes: true })

@@ -274,6 +274,7 @@ export class WeaponHolder {
   private key = '';
   private owned: THREE.Material[] = [];
   private ownedGeo: THREE.BufferGeometry[] = [];
+  private undecorate: (() => void) | undefined;
 
   constructor(
     private readonly viewmodel: boolean,
@@ -285,7 +286,7 @@ export class WeaponHolder {
   }
 
   set(kind: WeaponKind, glb?: LoadedWeapon): void {
-    const key = glb ? `glb:${glb.itemUid}:${glb.slot}` : kind;
+    const key = glb ? (glb.key ?? `glb:${glb.itemUid}:${glb.slot}`) : kind;
     if (key === this.key) return;
     this.key = key;
     this.clear();
@@ -319,7 +320,14 @@ export class WeaponHolder {
         optic.frustumCulled = false;
         this.group.add(optic);
       }
-      this.info = { muzzle: glb.muzzle, sightHeight: glb.sightHeight };
+      if (glb.decorate) this.undecorate = glb.decorate(this.group, this.viewmodel, this.renderOrder);
+      this.info = {
+        muzzle: glb.muzzle,
+        sightHeight: glb.sightHeight,
+        aim: glb.aim,
+        magnification: glb.magnification,
+        eyepiece: glb.eyepiece,
+      };
       return;
     }
     let geo = proxyWeaponGeo.get(kind);
@@ -352,6 +360,8 @@ export class WeaponHolder {
   }
 
   private clear() {
+    this.undecorate?.();
+    this.undecorate = undefined;
     for (const m of this.owned) m.dispose();
     this.owned = [];
     for (const g of this.ownedGeo) g.dispose();
@@ -472,9 +482,10 @@ export class CharacterView {
     }
   }
 
-  setWeapon(kind: WeaponKind, slot?: number, itemUid?: string): void {
+  /** `real`: the replay weapon with its attachments (unit 55), preferred over the operator export. */
+  setWeapon(kind: WeaponKind, slot?: number, itemUid?: string, real?: LoadedWeapon): void {
     if (this.tier === 0) return;
-    this.weapon.set(kind, pickWeapon(this.character, slot, itemUid, kind));
+    this.weapon.set(kind, real ?? pickWeapon(this.character, slot, itemUid, kind));
   }
 
   /** T1/T2: apply a rig pose at the root (feet position, body yaw). */

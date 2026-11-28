@@ -1,7 +1,8 @@
 /**
  * First-person HUD of the followed player: health (bottom left, with DBNO / eliminated states), stance /
  * lean / ADS indicators, ammo + weapon (bottom right), the "Viewing drone/camera" banner, a red DBNO
- * vignette, and the crosshair (spreads with speed, reticle dot while aiming, hidden when scoped).
+ * vignette, and the crosshair (spreads with speed; hidden while aiming down sights, where the weapon sight
+ * draws its own reticle (unit 55), and when scoped).
  */
 import { clsx } from 'clsx';
 import { memo, type ReactNode } from 'react';

@@ -30,6 +30,7 @@ import { markReady, registerTestHook } from '../../test/r6test';
 import { eyeHeight, sampleView } from '../camera';
 import type { EngineContext } from '../engine/context';
 import { registerSystem } from '../engine/registry';
+import { OpticsLibrary } from '../optics';
 import { animLibrary, clipSkeleton, type MeleePlay, meleeLayer, meleePosture } from './anim';
 import { animActionsHook, deathInfo, downStateAt, reviveTail } from './animActions';
 import { animatePose, animLocoHook, footMarks, footPhase, LocoLibraryPoll } from './animLoco';
@@ -118,6 +119,8 @@ class CharacterSystem {
   private animDown = 0;
   private readonly locoPoll = new LocoLibraryPoll();
   private flinches = 0;
+  /** Unit 55: the replay weapons with their real attachments. */
+  private readonly optics = new OpticsLibrary();
   private tagCount = 0;
 
   constructor(private readonly ctx: EngineContext) {
@@ -146,6 +149,15 @@ class CharacterSystem {
         }
       }),
       registerTestHook('characters', () => this.stats()),
+      // unit 55: attachment stats + the viewmodel's sight line; `optics.enabled` switches real attachments (A/B)
+      registerTestHook('optics', () => ({
+        ...this.optics.stats(),
+        viewmodel: { visible: this.viewmodel.visible, info: this.viewmodel.weapon.info },
+      })),
+      registerTestHook('optics.enabled', (on?: boolean) => {
+        if (typeof on === 'boolean') this.optics.enabled = on;
+        return this.optics.enabled;
+      }),
       registerTestHook('characters.mockMelee', () => this.injectMockMelee()),
       // unit 45: re-read the animation library from the cache now (e2e before / after a library appears)
       registerTestHook('characters.animReload', () => animLibrary.load()),
@@ -179,6 +191,7 @@ class CharacterSystem {
     this.timeline = round ? buildTimeline(round) : null;
     this.roundMelee = !!round?.events.some((e) => e.kind === 'melee');
     this.weapons = round ? weaponIndex(round) : new Map();
+    this.optics.setRound(round);
     this.drive = (round?.players ?? []).map(() => newDriveState());
     this.fp = null;
     this.seeked = true;
@@ -344,7 +357,12 @@ class CharacterSystem {
           view.applyCapsule(stanceIndex(p.stance), p.alive, p.deadFor, d.pos, d.yaw);
           view.flash.visible = false;
         } else {
-          view.setWeapon(d.weapon.kind, d.weapon.slot, d.weapon.itemUid);
+          view.setWeapon(
+            d.weapon.kind,
+            d.weapon.slot,
+            d.weapon.itemUid,
+            this.optics.weapon(p.index, d.weapon.slot, d.weapon.kind),
+          );
           // a game melee clip replaces the procedural swing (the rig solves the plain hold under it)
           const play = view.tier === 2 ? this.meleePlay(view.skeleton, p, d, t) : null;
           const input = play ? { ...d.input, weapon: { ...d.input.weapon, melee: -1 } } : d.input;
@@ -513,7 +531,12 @@ class CharacterSystem {
     const p = fp.p;
     const hero = p.operator.heroName;
     this.viewmodel.configure(hero ? this.loaded.get(hero) : undefined, this.team[p.teamIndex].color);
-    this.viewmodel.setWeapon(fp.d.weapon.kind, fp.d.weapon.slot, fp.d.weapon.itemUid);
+    this.viewmodel.setWeapon(
+      fp.d.weapon.kind,
+      fp.d.weapon.slot,
+      fp.d.weapon.itemUid,
+      this.optics.weapon(p.index, fp.d.weapon.slot, fp.d.weapon.kind),
+    );
     const pose = solveViewmodel(
       this.viewmodel.skeleton,
       fp.d.input.weapon,
@@ -574,6 +597,7 @@ class CharacterSystem {
     this.kills.dispose();
     this.devices.dispose();
     this.viewmodel.dispose();
+    this.optics.dispose();
     this.ctx.world.remove(this.group, this.overlay);
     this.ctx.scene.remove(this.viewmodel.root, this.viewmodel.light);
     for (const tm of this.team) disposeTeamMaterials(tm);

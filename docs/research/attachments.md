@@ -1,0 +1,151 @@
+# Weapon attachments and optics (unit 55)
+
+How a replay's weapon attachments map to forge records, models, sockets and sight optics, and what the game
+data does not say. Code: `packages/forge/src/attachment/**` (decode and export),
+`apps/desktop/src/renderer/src/features/optics/**` (composition and reticles),
+`packages/shared/src/contracts/attachments.ts` (manifest). Evidence below is from the reference round
+(Outback R02, 17 weapons, 97 attachment uids) unless noted.
+
+## 1. Replay side
+
+`Loadout.attachments` (rec-parser `channels/loadout`) lists `{ slot, part, uid }` per player weapon. `slot`
+is the inventory slot (2 = primary, 3 = secondary). `part` is a hash that names the attachment slot.
+`uid` is a forge record. Every listed weapon has one entry per part, including "none" choices:
+
+| part hash  | role          | record kind of `uid` | notes                                                     |
+| ---------- | ------------- | -------------------- | --------------------------------------------------------- |
+| `02302D3D` | `weapon`      | `7FF0E4DF`           | references the weapon item (`1C5C0E2D`)                   |
+| `486B73A0` | `sight`       | `F547EDC2`           | optic, or `IRON SIGHT [PLACEHOLDER]`                      |
+| `9DCD3281` | `barrel`      | `8AA20BD3`           | suppressor / flash hider / compensator / muzzle brake / … |
+| `94C8A274` | `grip`        | `4582DD6F`           | vertical / angled / stub grip, or `HORIZONTAL GRIP`       |
+| `6490DD28` | `underBarrel` | `74AC0BDB`           | laser, or `REMOVE`                                        |
+| `CEFA4DB2` | `magazine`    | `116951D7`           | the weapon's magazine model                               |
+| `40FCADEE` | `charm`       | `5F5123B0`           | not drawn (see gaps)                                      |
+| `33E7DDEF` | `skin`        | `00FF18A8`           | the player's equipped weapon skin (not applied, see gaps) |
+
+`8AA20BD3` is the kind unit 39 named `KIND_SKIN_SET` (weapon item → "skin sets"). Here it is the barrel
+item kind. A barrel record holds one skin per weapon skin, which is why it looked like a skin set.
+
+The replay names the sight. A weapon always has a sight entry, so the "keep the weapon default when the
+replay does not name the sight" case did not occur in the corpus. It is still handled: no sight entry
+means no sight part, and the weapon draws as exported.
+
+## 2. Record chain
+
+```text
+attachment item (kind above)
+ ├─ name record      5743597F (sights) / 5D2F43CC (others) → tagged strings
+ │   └─ category     2AD039C6 (sights): "Magnifying" | "Non-Magnifying" | "IRON SIGHT [PLACEHOLDER]"
+ ├─ appearance       7FE5F877 → visual entities 3ADFCF6C → bindings 7DFEB735 + skeletons 8A6E72CB
+ └─ skins            0D94BADC (one flagged default) → appearance → materials
+```
+
+- String tag: `u32 0x5FC9CE4D, u32 length` (characters, no NUL), then the characters. The first non-empty
+  string is the display name (`EosHolo`, `RedDot`, `Reflex`, `SCOPE 2.5x B [PLACEHOLDER]`, `Suppressor`,
+  `Flash`, `Compensator`, `Muzzle Brake`, `Heavy`, `Stub Grip`, `Laser On`, …). `REMOVE` is the "none" item
+  of a slot (no model).
+- Magnification is not stored as a number anywhere we found. The only source is the name ("2.5x" → 2.5).
+  Non-magnifying and iron sights are 1. A magnifying sight without a number in its name stays unknown.
+- Some items carry several appearances. The first with bindings or skeletons is the model; the others are
+  empty stubs.
+- A visual entity's matrix at +4 is an editor layout translation (identity on every drawn part). It is
+  ignored and counted (`movedEntities`).
+- Weapon part: `7FF0E4DF` → weapon item `1C5C0E2D`. The model comes from the item's first non-empty
+  appearance group (same code as the character weapons). The sockets come from the weapon appearance →
+  `E261EA92` → entities → skeletons.
+
+## 3. Sockets and placement
+
+Skeleton node hashes (CRC32 of names we do not have; roles from where the nodes sit):
+
+| hash       | role                                   | where                                        |
+| ---------- | -------------------------------------- | -------------------------------------------- |
+| `B6C65665` | weapon root                            | weapon skeletons                             |
+| `7C0ED6ED` | sight mount                            | weapon + every sight                         |
+| `CF87BB02` | aim point (on the reticle / iron post) | sights; pistols' second weapon skeleton      |
+| `8750526E` | long-gun iron sight mount              | weapon                                       |
+| `A0DF02C8` | barrel mount                           | weapon + barrels                             |
+| `092BA12D` | muzzle                                 | weapon (child of the barrel mount) + barrels |
+| `857FE71D` | magazine mount (`827FEB59` on Maestro) | weapon + magazines                           |
+| `650079B4` | rounds inside a magazine               | magazines only (no weapon node: not placed)  |
+| `0EDA5D4C` | grip mount                             | weapon + grips                               |
+| `001521A9` | under-barrel mount                     | weapon + lasers                              |
+| `48189745` | laser emitter                          | lasers                                       |
+
+- A weapon has several skeletons: one rooted at the weapon root and sub-skeletons rooted at a socket
+  (`7C0ED6ED@0`). They are merged through the first shared node. Weapon-rooted, larger skeletons win.
+- Attachment meshes are authored in their mount frame. Sights have identity inverse binds. Placement of a
+  vertex: `v_mount = IB × v` when the bound bone is the mount, else `nodesInMount[bone] × IB × v`.
+  Boneless parts sit in the mount frame. Inverse binds are column-major.
+- Mount of an attachment: its bindings' bone (rounds `650079B4` skipped), else the role default.
+- The weapon socket wins. When the weapon has no such socket, the attachment's own weapon-rooted skeleton
+  says where its mount sits (`mountInWeapon`). Outback: 56 attachments placed, 1 unplaced (a magazine on
+  mount `8C7E1437` that its weapon does not have).
+- Iron sights of long guns have no model of their own in the sight slot (`IRON SIGHT [PLACEHOLDER]` has no
+  bindings): the weapon model carries them. Pistols aim over the `CF87BB02` node of their second weapon
+  skeleton: z = 0.096 to 0.104 m above the grip frame.
+
+## 4. Sight optics
+
+All values below come from the sight models' materials and geometry.
+
+- **Reticle:** the material with shader class 25. Its albedo texture is the reticle mask (alpha), its
+  colour is the reticle colour and its alpha cutoff is the threshold. The quad's uv map is fitted (affine,
+  least squares) so the renderer can sample the mask on any surface.
+
+  | sight   | reticle colour    | cutoff   | quad (mm)        | texture | aim above mount (mm) |
+  | ------- | ----------------- | -------- | ---------------- | ------- | -------------------- |
+  | EosHolo | 1, 0, 0           | 0.992    | 6 × 6            | 256²    | 43.8                 |
+  | RedDot  | 1, 0, 0           | 0.992    | 2 × 2            | 256²    | 18.1                 |
+  | Reflex  | 0.024, 1, 0       | 0        | 1.8 × 1.8        | 256²    | 30.6                 |
+  | 2.5x B  | 1, 0, 0 (2 quads) | 0, 0.992 | 6 × 7.1, 6 × 4.9 | 256×512 | 38.5                 |
+
+  The 2.5x reticle is one texture on two quads: the lower one (stadia, cutoff 0) and the upper chevron
+  (cutoff 0.992). The aim node sits at the chevron tip (z 38.5 mm), as on a real ACOG.
+- **Aim point:** node `CF87BB02`, always at the reticle height. It sits on the reticle centre for the
+  holo and red dot. For the reflex it is 3.6 mm in front of the reticle (y 42.5 vs 38.9 mm). For the 2.5x it
+  is 15 mm behind the reticle plane (y 29.7 vs 44.6 mm), at the chevron tip. Sight line height above the
+  grip frame: 0.096 to 0.213 m.
+- **Lens glass:** there is no glass flag in the data. Lenses are recognised by shape: planar groups
+  (thickness along Y ≤ 6 mm, mean normal |y| ≥ 0.85), untextured and not an ID material. The side comes
+  from the normal (+Y front, −Y rear). The 2.5x rear lens is 25 mm across, its front lens 43 mm. Holo
+  windows are 35 × 27 mm.
+- **Tube interior:** black, non-planar groups deep along Y in sights. Drawn opaque black, double-sided.
+- **Brightness and glass opacity** are not in the data. The renderer draws the reticle unlit at intensity 1,
+  not tone mapped, so it reads in the dark. Glass is drawn at opacity 0.1. Both are guesses.
+- **Reticle colour customisation:** the game lets players pick a reticle colour. The replay does not record
+  it, so the data default above is used.
+
+## 5. Default skin
+
+Attachments and weapons draw in their item's default skin: the item's direct `0D94BADC` refs, the one with
+the default flag and an appearance with materials. ID materials (untextured, max − min of the colour > 0.5)
+take the skin's materials. Some weapons have no default skin we can find (Outback: 238373619834,
+238373619867, 238373619912). They keep their own materials. The equipped skin (`33E7DDEF`) is not applied.
+
+## 6. Replay zoom and magnification
+
+| sight                  | replay `zoom` while aiming | magnification (name) |
+| ---------------------- | -------------------------- | -------------------- |
+| non-magnifying / iron  | 0.900                      | 1                    |
+| 2.5x A / B             | 0.420                      | 2.5                  |
+| 3.5x A (Hibana, Villa) | 0.439                      | 3.5                  |
+
+A tan model (`tan(fov/2)` scaled by zoom) gives 2.38× and 2.28× for these zooms, which contradicts
+3.5x > 2.5x. The linear model in `features/camera/fov.ts` (fov × zoom) is kept. We found no forge source
+for the zoom, so the 3.5x zoom stays unexplained (the game may magnify part of it inside the scope).
+
+## 7. In-engine footage
+
+Comparison frames are from `<game>\videos\` tutorial footage, extracted under `%TEMP%\r6-e2e\55\videos`.
+That is the 2015 build, so the models differ from the current ones.
+
+- ACOG-type ADS (`tutorial01` 17.2 s, `tutorial02` 18.5 s): the eyepiece opening spans 0.28 to 0.33 of the
+  screen height and the housing ring about 0.45. The reticle is a small red mark at screen centre.
+- Our 2.5x B in ADS (Ash, Outback 47.25 s): the opening spans about 0.08 of the height. The eye sits
+  0.31 m behind the rear lens (rig ADS grip offset 0.22 m + eyepiece 0.065 to 0.088 m in front of the
+  grip). In the 62° viewmodel framing, a 25 mm opening at 0.30 of the height needs the eye about 7 cm
+  behind the lens. If the game draws the viewmodel at the zoomed world FOV, it needs about 20 cm. Either
+  value is derived from footage, not read from game data.
+- Hip fire (`tutorial01` 26.2 s): the scope housing sits on the right of the frame over the receiver,
+  which matches our hip framing.

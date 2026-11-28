@@ -5,12 +5,13 @@
  *   index [--rebuild]             build/refresh the persistent index (R6_FORGE_INDEX)
  *   read <uid> [--refs]           resource kind/size/forge + hexdump (+ referenced uids)
  *   texture <uid> [out.png]       decode a texture resource to PNG
- *   ui | catalog | world | mesh | material | mapscene | character | gadget | sound-index | wem | wwise | soundmap | fx
- *                                 per-unit subcommands (units 07–17, 42)
+ *   ui | catalog | world | mesh | material | mapscene | character | gadget | attachment | sound-index | wem | wwise |
+ *   soundmap | fx                 per-unit subcommands (units 07–17, 36, 42, 55)
  */
 import path from 'node:path';
 import { testEnv } from '@r6/shared/node';
 import { run as animCli } from './animation/cli';
+import { run as attachmentCli } from './attachment/cli';
 import { run as catalogCli } from './catalog/cli';
 import { run as characterCli } from './character/cli';
 import { hex, hexdump, toUid } from './core/bytes';
@@ -42,6 +43,7 @@ const UNIT_CMDS: Record<string, Cmd> = {
   character: characterCli,
   anim: animCli,
   gadget: gadgetCli,
+  attachment: attachmentCli,
   'sound-index': soundIndexCli,
   wem: wemCli,
   wwise: wwiseCli,

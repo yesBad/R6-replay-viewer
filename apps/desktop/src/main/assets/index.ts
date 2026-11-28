@@ -121,6 +121,7 @@ export function registerAssets(ctx: MainContext): void {
       return refs;
     },
     'assets:ensureGadgets': (assetUids) => service.ensureGadgets(assetUids),
+    'assets:ensureAttachments': (uids) => service.ensureAttachments(uids),
     'assets:getSoundMap': () => service.getSoundMap(),
     'assets:clearCache': async (what) => {
       await service.clearCache(what);
