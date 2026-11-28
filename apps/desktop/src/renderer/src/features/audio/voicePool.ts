@@ -10,7 +10,17 @@
  */
 import type { SoundBus, SoundCueKind } from '@r6/shared';
 
-export type VoiceGroup = 'gunshot' | 'footstep' | 'explosion' | 'loop' | 'ui' | 'voice' | 'other';
+export type VoiceGroup =
+  | 'gunshot'
+  | 'footstep'
+  | 'explosion'
+  | 'loop'
+  | 'ui'
+  | 'voice'
+  // unit 40: surface impacts (per target), destruction + melee (per object / player)
+  | 'impact'
+  | 'destruction'
+  | 'other';
 
 export interface VoiceCaps {
   global: number;
@@ -22,8 +32,8 @@ export interface VoiceCaps {
 export const DEFAULT_CAPS: VoiceCaps = {
   global: 64,
   bus: { weapons: 28, foley: 16, gadgets: 20, ui: 6, ambience: 4, voice: 8, music: 2 },
-  group: { gunshot: 24, footstep: 12, explosion: 8, loop: 16, ui: 4, voice: 8 },
-  perSource: { gunshot: 3, footstep: 1, loop: 4, voice: 2 },
+  group: { gunshot: 24, footstep: 12, explosion: 8, loop: 16, ui: 4, voice: 8, impact: 8, destruction: 10 },
+  perSource: { gunshot: 3, footstep: 1, loop: 4, voice: 2, impact: 2, destruction: 3 },
 };
 
 export interface PoolVoice {
@@ -54,6 +64,11 @@ export function groupFor(kind: SoundCueKind, bus: SoundBus): VoiceGroup {
       return 'footstep';
     case 'explosion':
       return 'explosion';
+    case 'impact':
+      return 'impact';
+    case 'melee':
+    case 'destruction':
+      return 'destruction';
     case 'loopStart':
     case 'loopStop':
       return 'loop';

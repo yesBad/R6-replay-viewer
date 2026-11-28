@@ -13,6 +13,10 @@
  * late are dropped, never burst. Seek / pause / scrub release every voice and re-arm the cursor; loops
  * sounding at the new time restart at the right offset. The listener follows the active camera
  * (`updateSpatial()` once per frame with `ctx.listenerPose()`), in the replay frame (Z up).
+ *
+ * Occlusion rays go through `AudioFrame.raycast` (= `ctx.raycast`), so holes and broken walls open the
+ * sound up once unit 35 makes that raycast hole-aware. A destruction cue (unit 40) marks every voice's
+ * occlusion stale so the new opening is heard on the next frame (`invalidateOcclusion`).
  */
 import {
   buildSoundCues,
@@ -176,6 +180,8 @@ export interface AudioEngineStats extends AudioGraphStats {
   hrtfVoices: number;
   occludedVoices: number;
   raysCast: number;
+  /** Times a destruction cue marked every voice's occlusion stale (unit 40). */
+  occlusionInvalidations?: number;
   seeks: number;
   scrubs: number;
   suspends: number;
@@ -385,6 +391,7 @@ export class AudioEngine {
     missing: 0,
     unavailable: 0,
     rays: 0,
+    occlusionInvalidations: 0,
     seeks: 0,
     scrubs: 0,
     suspends: 0,
@@ -897,6 +904,7 @@ export class AudioEngine {
       if (recipe.spatial) env.gain.value = dbToGain(-3);
     }
     this.pool.add(v);
+    if (cue.kind === 'destruction') this.invalidateOcclusion();
 
     const anyLoopLayer = layers.some((l) => l.loop);
     for (const spec of layers) {
@@ -1210,6 +1218,15 @@ export class AudioEngine {
   }
 
   // ── spatial ──
+
+  /**
+   * Re-raycast every voice's occlusion on the next `updateSpatial` (instead of after OCC_REFRESH_MS): the
+   * map geometry changed (a destruction cue started, or the host reports a new hole).
+   */
+  invalidateOcclusion(): void {
+    for (const v of this.pool.voices) v.occNextAt = 0;
+    this.counters.occlusionInvalidations++;
+  }
 
   /** Per rendered frame (after the camera update): listener, moving emitters, attenuation, occlusion. */
   updateSpatial(f: AudioFrame): void {
@@ -1532,6 +1549,7 @@ export class AudioEngine {
       hrtfVoices: this.hrtfCount,
       occludedVoices: occluded,
       raysCast: this.counters.rays,
+      occlusionInvalidations: this.counters.occlusionInvalidations,
       seeks: this.counters.seeks,
       scrubs: this.counters.scrubs,
       suspends: this.counters.suspends,

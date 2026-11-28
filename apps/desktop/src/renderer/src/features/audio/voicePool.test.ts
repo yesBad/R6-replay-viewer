@@ -86,6 +86,9 @@ describe('VoicePool', () => {
 
   it('groups cue kinds', () => {
     expect(groupFor('shot', 'weapons')).toBe('gunshot');
+    expect(groupFor('impact', 'weapons')).toBe('impact');
+    expect(groupFor('melee', 'foley')).toBe('destruction');
+    expect(groupFor('destruction', 'gadgets')).toBe('destruction');
     expect(groupFor('burstEnd', 'weapons')).toBe('gunshot');
     expect(groupFor('footstep', 'foley')).toBe('footstep');
     expect(groupFor('explosion', 'gadgets')).toBe('explosion');

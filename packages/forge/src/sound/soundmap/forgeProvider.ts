@@ -17,6 +17,7 @@ import type {
   SoundBankInfo,
   SoundEventInfo,
   SoundMapProvider,
+  SoundSwitchInfo,
   SoundTags,
   SoundVoiceInfo,
 } from './provider';
@@ -142,6 +143,9 @@ export interface ResolveOpts {
   bankId?: number;
   maxDepth?: number;
   maxVoices?: number;
+  /** Switch group → state (unit 40: per-material resolves). */
+  switches?: Record<number, number>;
+  switchFallback?: 'first' | 'none';
 }
 
 export type ModelVoice = WwiseVoice & {
@@ -273,6 +277,25 @@ export function createForgeProvider(
     return out;
   };
 
+  const gunfireByBank = new Map<number, Map<number, string>>();
+  const eventInfo = (eid: number, scope: ResolveOpts, gunfire: Map<number, string>): SoundEventInfo => {
+    const convert = (vs: ModelVoice[]) =>
+      vs.map((v) => toVoice(v, gunfire)).filter((v): v is SoundVoiceInfo => v !== undefined);
+    const ev: SoundEventInfo = {
+      id: eid,
+      name: names.get(eid),
+      voices: convert(model.resolveEvent(wbanks, eid, scope)),
+    };
+    if (!model.eventVariants) return ev;
+    const alt = asVariantList(model.eventVariants(wbanks, eid, scope));
+    const variants = alt.variants.map(convert).filter((v) => v.length);
+    if (!variants.length) return ev;
+    ev.variants = variants;
+    if (alt.pick) ev.pick = alt.pick;
+    if (!ev.voices.length) ev.voices = variants.flat();
+    return ev;
+  };
+
   return {
     names,
     listBanks: () => [...bankEntries.values()].map((b) => ({ id: b.id, name: b.name ?? names.get(b.id) })),
@@ -286,28 +309,44 @@ export function createForgeProvider(
       wbanks.set(id, wb);
       for (const [oid, o] of wb.objects) if (!types.has(oid)) types.set(oid, o.type);
       const gunfire = scanGunfireNames(wb);
+      gunfireByBank.set(id, gunfire);
       const scope: ResolveOpts = { bankId: id };
-      const convert = (vs: ModelVoice[]) =>
-        vs.map((v) => toVoice(v, gunfire)).filter((v): v is SoundVoiceInfo => v !== undefined);
       return {
         id,
         name: entry.name ?? wb.name ?? names.get(id),
-        events: wb.events.map((eid): SoundEventInfo => {
-          const ev: SoundEventInfo = {
-            id: eid,
-            name: names.get(eid),
-            voices: convert(model.resolveEvent(wbanks, eid, scope)),
-          };
-          if (!model.eventVariants) return ev;
-          const alt = asVariantList(model.eventVariants(wbanks, eid, scope));
-          const variants = alt.variants.map(convert).filter((v) => v.length);
-          if (!variants.length) return ev;
-          ev.variants = variants;
-          if (alt.pick) ev.pick = alt.pick;
-          if (!ev.voices.length) ev.voices = variants.flat();
-          return ev;
-        }),
+        events: wb.events.map((eid) => eventInfo(eid, scope, gunfire)),
       };
+    },
+    eventSwitches: (bankId, eventId): SoundSwitchInfo[] => {
+      if (!wbanks.has(bankId)) return [];
+      const out = new Map<number, SoundSwitchInfo>();
+      const walk = (n: wwise.ResolvedNode) => {
+        if (n.switch) {
+          const e = out.get(n.switch.groupId) ?? {
+            groupId: n.switch.groupId,
+            defaultState: n.switch.stateId,
+            states: [],
+          };
+          const f = wwise.findObject(wbanks, n.id, bankId);
+          const so = f && f.obj.type === HIRC_SWITCH ? (f.obj as wwise.SwitchObject) : undefined;
+          for (const p of so?.packages ?? [])
+            if (p.nodes.length && !e.states.includes(p.switchId)) e.states.push(p.switchId);
+          if (!e.states.includes(e.defaultState)) e.states.unshift(e.defaultState);
+          out.set(e.groupId, e);
+        }
+        for (const c of n.children) walk(c);
+      };
+      for (const a of wwise.resolveEventTree(wbanks, eventId, { bankId, maxVoices: 1024 }).actions)
+        if (a.tree) walk(a.tree);
+      return [...out.values()];
+    },
+    resolveSwitched: (bankId, eventId, switches) => {
+      if (!wbanks.has(bankId)) return undefined;
+      return eventInfo(
+        eventId,
+        { bankId, switches, switchFallback: 'none' },
+        gunfireByBank.get(bankId) ?? new Map(),
+      );
     },
     plugInfo: async (mediaId): Promise<PlugInfo | undefined> => {
       const e = mediaById.get(mediaId);

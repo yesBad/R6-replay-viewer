@@ -610,3 +610,53 @@ describe('AudioEngine with the mock round', () => {
     expect(st.voicesPeak).toBeLessThanOrEqual(64);
   });
 });
+
+describe('AudioEngine · destruction (unit 40)', () => {
+  // occlusion rays go through AudioFrame.raycast (= ctx.raycast); unit 35 makes that raycast hole-aware, so
+  // after a destruction cue every voice re-raycasts on the next frame instead of after OCC_REFRESH_MS
+  async function occludedAfterHole(withDestruction: boolean) {
+    const round = createMockRound(1);
+    const snap = getSceneAt(round, 60);
+    let open = false;
+    const raycast: AudioFrame['raycast'] = (_o, _d, max) => (!open && max > 2 ? { distance: 1 } : null);
+    const p0 = snap.players[0];
+    const src: Vec3 = [p0.pos[0] + 10, p0.pos[1], p0.pos[2] + 1.6];
+    const cues: SoundCue[] = [{ t: 60.05, kind: 'explosion', recipe: 'mock.explosion.frag', pos: src }];
+    if (withDestruction) cues.push({ t: 60.25, kind: 'destruction', recipe: 'mock.bullet.impact', pos: src });
+    const h = harness({ cues, raycast });
+    await h.warm();
+    const pose = {
+      position: [p0.pos[0], p0.pos[1], p0.pos[2] + 1.6] as Vec3,
+      forward: [1, 0, 0] as Vec3,
+      up: [0, 0, 1] as Vec3,
+    };
+    h.eng.updateSpatial({ ...h.frame, snapshot: snap, listener: pose });
+    h.pump({ time: 60, snapshot: snap });
+    const before = h.eng.stats().occludedVoices;
+    open = true; // the wall between listener and explosion just got a hole
+    h.advance(60);
+    h.pump();
+    h.eng.updateSpatial({ ...h.frame, snapshot: snap, listener: pose });
+    const st = h.eng.stats();
+    return { before, after: st.occludedVoices, invalidations: st.occlusionInvalidations };
+  }
+
+  it('re-raycasts occlusion on the frame after a destruction cue starts', async () => {
+    expect(await occludedAfterHole(true)).toEqual({ before: 1, after: 0, invalidations: 1 });
+    // without one the stale occlusion holds until the periodic refresh
+    expect(await occludedAfterHole(false)).toEqual({ before: 1, after: 1, invalidations: 0 });
+  });
+
+  it('caps impacts per target and routes melee / destruction to their own group', async () => {
+    const cues: SoundCue[] = Array.from({ length: 6 }, (_, i) => ({
+      t: 60.05 + i * 0.001,
+      kind: 'impact' as const,
+      recipe: 'mock.bullet.impact',
+      entityId: 'wall',
+    }));
+    const h = harness({ cues });
+    await h.warm();
+    h.pump({ time: 60 });
+    expect(h.eng.stats().voicesActive).toBe(2); // perSource impact cap
+  });
+});

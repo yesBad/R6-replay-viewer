@@ -126,6 +126,9 @@ const KIND_RANK: Partial<Record<SoundCueKind, number>> = {
   loopStart: 12,
   footstep: 13,
   ui: 14,
+  destruction: 15,
+  melee: 16,
+  impact: 17,
 };
 
 /** Cue order: time, then kind rank, then player index (none first). Used with a stable sort. */

@@ -54,6 +54,15 @@ export type SoundTags = Record<
   { category?: SoundCategory; weaponKey?: string; note?: string } | null
 >;
 
+/** A switch group an event's container tree passes through (unit 40: surface materials). */
+export interface SoundSwitchInfo {
+  groupId: number;
+  /** State the default resolution took. */
+  defaultState: number;
+  /** States with a non-empty package, in container order (default included). */
+  states: number[];
+}
+
 export interface SoundMapProvider {
   /** Every bank known to the install (names optional; the builder also names banks via FNV-1). */
   listBanks(): SoundBankRef[];
@@ -65,6 +74,14 @@ export interface SoundMapProvider {
   media?(mediaId: number): { kind: MediaKind; channels: number; durationSec?: number } | undefined;
   tags?(): SoundTags;
   log?(msg: string): void;
+  /** Switch groups of an event of a loaded bank (unit 40). */
+  eventSwitches?(bankId: number, eventId: number): SoundSwitchInfo[];
+  /** The event of a loaded bank resolved with these switch states (group id → state id) (unit 40). */
+  resolveSwitched?(
+    bankId: number,
+    eventId: number,
+    switches: Record<number, number>,
+  ): SoundEventInfo | undefined;
 }
 
 /** Duration of the longest voice of an event (0 when unknown). */
@@ -81,6 +98,11 @@ export function createStaticProvider(
     plugs?: Record<number, PlugInfo>;
     tags?: SoundTags;
     media?: Record<number, { kind: MediaKind; channels: number; durationSec?: number }>;
+    /** Event id → one switch group and the voices each state plays (the default state = the event's voices). */
+    switched?: Record<
+      number,
+      { groupId: number; defaultState: number; states: Record<number, SoundVoiceInfo[]> }
+    >;
   } = {},
 ): SoundMapProvider {
   const byId = new Map(banks.map((b) => [b.id, b]));
@@ -94,8 +116,27 @@ export function createStaticProvider(
         for (const e of b.events)
           for (const v of e.voices)
             if (v.mediaId === id) return { kind: v.kind, channels: v.channels, durationSec: v.durationSec };
+      for (const sw of Object.values(opts.switched ?? {}))
+        for (const vs of Object.values(sw.states))
+          for (const v of vs)
+            if (v.mediaId === id) return { kind: v.kind, channels: v.channels, durationSec: v.durationSec };
       return undefined;
     },
     tags: () => opts.tags ?? {},
+    eventSwitches: (_bankId, eventId) => {
+      const sw = opts.switched?.[eventId];
+      if (!sw) return [];
+      return [
+        { groupId: sw.groupId, defaultState: sw.defaultState, states: Object.keys(sw.states).map(Number) },
+      ];
+    },
+    resolveSwitched: (bankId, eventId, switches) => {
+      const ev = byId.get(bankId)?.events.find((e) => e.id === eventId);
+      const sw = opts.switched?.[eventId];
+      if (!ev || !sw) return ev;
+      const state = switches[sw.groupId];
+      const voices = state === undefined ? ev.voices : sw.states[state];
+      return voices ? { id: ev.id, name: ev.name, voices } : undefined;
+    },
   };
 }

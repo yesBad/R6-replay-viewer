@@ -12,20 +12,29 @@ import type {
   WeaponSound,
 } from '@r6/shared';
 import { classifyWeaponBank, type WeaponBankClassification, type WeaponEventRole } from './classify';
+import { destructionRules, destructionStats } from './destruction';
 import { fnv1Lower } from './fnv';
 import type { SoundBankInfo, SoundBankRef, SoundEventInfo, SoundMapProvider, SoundTags } from './provider';
 import { eventDuration } from './provider';
 import {
   ALL_CATEGORIES,
   AMBIENCE_BANKS,
+  type AnySoundCategory,
   ambienceMapKey,
   CATEGORY_DEFAULTS,
   type CategoryDefaults,
+  categoryDefaults,
+  DESTRUCTION_BANKS,
+  DESTRUCTION_CATEGORIES,
+  DESTRUCTION_FALLBACKS,
+  DESTRUCTION_NAMED_RULES,
   FALLBACKS,
+  isDestructionCategory,
   NAMED_RULES,
   RULE_BANKS,
   WEAPON_DEFAULTS,
 } from './rules';
+import type { SurfaceScan } from './surfaces';
 import { eventToVariants } from './variants';
 import {
   classifyBankNames,
@@ -48,6 +57,8 @@ export interface BuildSoundMapOptions {
   signal?: AbortSignal;
   onProgress?(done: number, total: number, message?: string): void;
   log?(msg: string): void;
+  /** Surface material + object sound tables from game data (unit 40, surfaces.ts). */
+  surfaces?: SurfaceScan;
 }
 
 /** id → name for every bank/event the rules know by name (FNV-1 of the lower-case name). */
@@ -58,13 +69,15 @@ export function knownNames(): Map<number, string> {
   for (const n of Object.values(RULE_BANKS)) add(n);
   for (const n of AMBIENCE_BANKS) add(n);
   for (const list of Object.values(NAMED_RULES)) for (const n of list ?? []) add(n);
+  for (const n of Object.values(DESTRUCTION_BANKS)) add(n);
+  for (const list of Object.values(DESTRUCTION_NAMED_RULES)) for (const n of list ?? []) add(n);
   return out;
 }
 
 const NON_RULE_BANK = /^BNK_(VO|CS|SE|Menu_MTX|ONB)_/i;
 const RULE_BANK_NAME = /^BNK_(Global|G_|GM_|S_O_|S_Cam_|S_W_|A_)/i;
 
-function slug(name: string): string {
+export function slug(name: string): string {
   return name
     .replace(/^(Play|Stop)_/i, '')
     .toLowerCase()
@@ -72,7 +85,7 @@ function slug(name: string): string {
     .replace(/^_|_$/g, '');
 }
 
-function median(xs: number[]): number {
+export function median(xs: number[]): number {
   if (!xs.length) return 0;
   const s = [...xs].sort((a, b) => a - b);
   return s[Math.floor(s.length / 2)];
@@ -114,17 +127,20 @@ function withMaxDistance(
   return out;
 }
 
-interface RecipeOpts {
+export interface RecipeOpts {
   defaults: CategoryDefaults;
-  category?: SoundCategory;
+  category?: AnySoundCategory;
   label?: string;
   rule: string;
   confidence: 'high' | 'medium' | 'low';
 }
 
-class Builder {
+export class Builder {
   recipes: Record<string, SoundRecipe> = {};
-  categories: Partial<Record<SoundCategory, string[]>> = {};
+  /** Base and unit-40 categories (split into `SoundMap.categories` / `SoundMap.destruction` at the end). */
+  categories: Partial<Record<AnySoundCategory, string[]>> = {};
+  /** Surface material switch group (game data, else the bullet impact event's switch) (unit 40). */
+  surfaceGroup?: number;
   weapons: Record<string, WeaponSound> = {};
   ambienceByMap: Record<string, string> = {};
   /** event id → owner bank + event (first loaded bank wins). */
@@ -176,7 +192,7 @@ class Builder {
     return done;
   }
 
-  add(cat: SoundCategory, id: string, front = false) {
+  add(cat: AnySoundCategory, id: string, front = false) {
     const list = this.categories[cat] ?? [];
     if (!list.includes(id)) {
       if (front) list.unshift(id);
@@ -211,7 +227,7 @@ class Builder {
       },
     };
     if (d.attenuation) r.attenuation = withMaxDistance(d.attenuation, eventMaxDistance(ev));
-    if (o.category) r.category = o.category;
+    if (o.category) setCategory(r, o.category);
     if (o.label) r.label = o.label;
     this.recipes[id] = r;
     return r;
@@ -219,7 +235,7 @@ class Builder {
 
   /** Recipe for an event in a category (id `<cat>.<slug>`), registered in the category list. */
   categoryRecipe(
-    cat: SoundCategory,
+    cat: AnySoundCategory,
     hit: { bank: SoundBankInfo; event: SoundEventInfo },
     rule: string,
     confidence: RecipeOpts['confidence'],
@@ -230,7 +246,7 @@ class Builder {
     const r =
       this.recipes[id] ??
       this.recipeFromEvent(id, hit.bank, ev, {
-        defaults: CATEGORY_DEFAULTS[cat],
+        defaults: categoryDefaults(cat),
         category: cat,
         label: ev.name ?? `${hit.bank.name ?? `bank ${hit.bank.id}`} · event ${ev.id}`,
         rule,
@@ -243,6 +259,17 @@ class Builder {
 
   bankByName(name: string): SoundBankInfo | undefined {
     return this.banks.get(fnv1Lower(name));
+  }
+}
+
+/** Base categories go to `category`, unit-40 ones to `destructionCategory`. */
+export function setCategory(r: SoundRecipe, cat: AnySoundCategory): void {
+  if (isDestructionCategory(cat)) {
+    r.destructionCategory = cat;
+    delete r.category;
+  } else {
+    r.category = cat;
+    delete r.destructionCategory;
   }
 }
 
@@ -379,7 +406,7 @@ async function buildWeapon(
 
 const PREFERRED_GENERIC = ['m4', 'ak_12', 'r4_c', '556xi', 'l85a2', 'mp5'];
 
-function pickBest<T>(xs: T[], score: (x: T) => number): T | undefined {
+export function pickBest<T>(xs: T[], score: (x: T) => number): T | undefined {
   let best: T | undefined;
   let bs = Number.NEGATIVE_INFINITY;
   for (const x of xs) {
@@ -460,9 +487,18 @@ function structuralRules(b: Builder) {
     );
   }
 
-  // bullet impacts: the Bullets bank event with the most short alternatives
+  // bullet impacts: the Bullets bank event behind the surface material switch (unit 40), else the one
+  // with the most short alternatives
   const bullets = b.bankByName(RULE_BANKS.bullets);
-  if (bullets) {
+  const switched = bullets ? materialSwitched(b, bullets) : undefined;
+  if (bullets && switched)
+    b.categoryRecipe(
+      'bullet.impact',
+      { bank: bullets, event: switched.event },
+      'structure:bullets-material-switch',
+      'medium',
+    );
+  else if (bullets) {
     const best = pickBest(
       bullets.events.filter(
         (e) => e.voices.length && median(e.voices.map((v) => v.durationSec ?? 0.2)) <= 0.8,
@@ -509,6 +545,30 @@ function structuralRules(b: Builder) {
     }
   }
   b.categories['ambience.map']?.sort();
+}
+
+/**
+ * The short event of a bank whose container tree switches on the surface material group (most states, then
+ * most voices) (unit 40). Without a known group, the group of the bank's most-switched short event is taken.
+ */
+export function materialSwitched(
+  b: Builder,
+  bank: SoundBankInfo,
+  maxMedianSec = 0.8,
+): { event: SoundEventInfo; states: number[] } | undefined {
+  if (!b.p.eventSwitches) return undefined;
+  const cands = bank.events.flatMap((event) => {
+    if (!event.voices.length || median(event.voices.map((v) => v.durationSec ?? 0.2)) > maxMedianSec)
+      return [];
+    const sws = b.p.eventSwitches?.(bank.id, event.id) ?? [];
+    return sws
+      .filter((s) => (b.surfaceGroup === undefined ? s.states.length >= 4 : s.groupId === b.surfaceGroup))
+      .map((s) => ({ event, sw: s }));
+  });
+  const best = pickBest(cands, (c) => c.sw.states.length * 1000 + c.event.voices.length);
+  if (!best) return undefined;
+  b.surfaceGroup ??= best.sw.groupId;
+  return { event: best.event, states: best.sw.states };
 }
 
 function applyTags(b: Builder, tags: SoundTags) {
@@ -575,15 +635,18 @@ function applyTags(b: Builder, tags: SoundTags) {
   }
 }
 
-function applyFallbacks(b: Builder) {
-  for (const cat of ALL_CATEGORIES) {
+const fallbacksOf = (c: AnySoundCategory): AnySoundCategory[] =>
+  isDestructionCategory(c) ? DESTRUCTION_FALLBACKS[c] : FALLBACKS[c];
+
+function applyFallbacks(b: Builder, cats: AnySoundCategory[] = ALL_CATEGORIES) {
+  for (const cat of cats) {
     if (b.categories[cat]?.length) continue;
     // breadth-first over the fallback graph (only categories that have their own recipes)
-    const seen = new Set<SoundCategory>([cat]);
-    const queue = [...FALLBACKS[cat]];
+    const seen = new Set<AnySoundCategory>([cat]);
+    const queue = [...fallbacksOf(cat)];
     let src: string | undefined;
     while (queue.length && !src) {
-      const c = queue.shift() as SoundCategory;
+      const c = queue.shift() as AnySoundCategory;
       if (seen.has(c)) continue;
       seen.add(c);
       // never borrow fallbacks or auto bursts (a PLUG without its slice scheduling plays a whole burst)
@@ -591,11 +654,11 @@ function applyFallbacks(b: Builder) {
         (id) => !b.recipes[id]?.source?.rule?.startsWith('fallback') && !b.recipes[id]?.plug,
       );
       if (own) src = own;
-      else queue.push(...FALLBACKS[c]);
+      else queue.push(...fallbacksOf(c));
     }
     if (!src) continue;
     const base = b.recipes[src];
-    const d = CATEGORY_DEFAULTS[cat];
+    const d = categoryDefaults(cat);
     const id = `${cat}.fallback`;
     const r: SoundRecipe = {
       ...base,
@@ -605,9 +668,10 @@ function applyFallbacks(b: Builder) {
       priority: d.priority,
       spatial: d.spatial,
       source: { ...base.source, rule: `fallback:${src}`, confidence: 'low' },
-      category: cat,
       label: `${base.label ?? src} (fallback)`,
     };
+    delete r.materialState;
+    setCategory(r, cat);
     if (d.attenuation) r.attenuation = d.attenuation;
     else delete r.attenuation;
     b.recipes[id] = r;
@@ -629,6 +693,7 @@ export async function buildSoundMapFrom(
     ...weaponEntries().map((w) => w.bankId),
     ...Object.values(RULE_BANKS).map(fnv1Lower),
     ...AMBIENCE_BANKS.map(fnv1Lower),
+    ...Object.values(DESTRUCTION_BANKS).map(fnv1Lower),
   ]);
   const first = all.filter((r) => {
     const n = b.bankName(r);
@@ -646,6 +711,8 @@ export async function buildSoundMapFrom(
   }
   const wanted = new Set<number>(tagged);
   for (const list of Object.values(NAMED_RULES)) for (const n of list ?? []) wanted.add(fnv1Lower(n));
+  for (const list of Object.values(DESTRUCTION_NAMED_RULES))
+    for (const n of list ?? []) wanted.add(fnv1Lower(n));
   if ([...wanted].some((id) => !b.events.has(id))) {
     const rest = all.filter((r) => {
       const n = b.bankName(r);
@@ -729,11 +796,30 @@ export async function buildSoundMapFrom(
       b.categoryRecipe(cat, ev, 'named', 'high');
     }
   }
+  for (const cat of DESTRUCTION_CATEGORIES) {
+    for (const name of DESTRUCTION_NAMED_RULES[cat] ?? []) {
+      const hit = b.events.get(fnv1Lower(name));
+      if (!hit) continue;
+      const ev = hit.event.name ? hit : { ...hit, event: { ...hit.event, name } };
+      b.categoryRecipe(cat, ev, 'named', 'high');
+    }
+  }
 
-  // 4. structural rules, 5. tags (front), 6. fallbacks
+  // 4. structural rules (+ unit 40: materials, melee, reinforcements, object sounds), 5. tags (front),
+  // 6. fallbacks (base categories first: unit-40 chains end in them)
+  b.surfaceGroup = opts.surfaces?.groupId;
   structuralRules(b);
+  const destruction = destructionRules(b, opts.surfaces);
   applyTags(b, tags);
   applyFallbacks(b);
+  applyFallbacks(b, DESTRUCTION_CATEGORIES);
+  for (const cat of DESTRUCTION_CATEGORIES) {
+    const l = b.categories[cat];
+    if (l?.length) destruction.destruction.categories[cat] = l;
+  }
+  const baseCategories: Partial<Record<SoundCategory, string[]>> = {};
+  for (const [cat, l] of Object.entries(b.categories))
+    if (!isDestructionCategory(cat)) baseCategories[cat as SoundCategory] = l;
 
   // names / hashes
   const present = new Set(Object.keys(b.weapons));
@@ -765,8 +851,9 @@ export async function buildSoundMapFrom(
     weapons: b.weapons,
     weaponHashToKey,
     weaponNameToKey: nameIndex,
-    categories: b.categories,
+    categories: baseCategories,
     ambienceByMap: b.ambienceByMap,
+    destruction: destruction.destruction,
   };
   map.stats = soundMapStats(map, {
     bankNames: all.map((r) => b.bankName(r)).filter((n): n is string => !!n),
@@ -774,6 +861,7 @@ export async function buildSoundMapFrom(
     banksLoaded: b.banks.size,
     classifications: b.classifications,
   });
+  map.stats.destruction = destructionStats(map, destruction.banks);
   return map;
 }
 
