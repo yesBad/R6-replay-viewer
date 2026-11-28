@@ -223,9 +223,17 @@ describe('mapscene breakables (unit 34)', () => {
   });
 
   it('validator: scenes without breakables load; broken tables are rejected', async () => {
+    // the mock scene carries a breakables table (unit 35); with and without it, it validates
     const mock = createMockMapScene();
-    expect(mock.manifest.breakables).toBeUndefined();
+    expect(mock.manifest.breakables?.length).toBeGreaterThan(0);
     expect(validateMapScene(mock.manifest, filesFromRecord(mock.files)).errors).toEqual([]);
+    const bare: MapSceneManifest = JSON.parse(JSON.stringify(mock.manifest));
+    delete bare.breakables;
+    for (const p of bare.placements) {
+      delete p.fragment;
+      delete p.breakableGroup;
+    }
+    expect(validateMapScene(bare, filesFromRecord(mock.files)).errors).toEqual([]);
 
     const { manifest, files } = await build();
     const f = filesFromRecord(files);

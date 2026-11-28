@@ -358,12 +358,12 @@ export function createMockMapScene(): MockMapScene {
     ] as const
   ).map(([x0, x1, y0, y1]) =>
     box([x0, y0, z2 - SLAB], [x1, y1, z2], M.woodFloor, 'breakable', 2, {
-      breakableGroup: 2,
+      breakableGroup: 1,
       entityUids: [B.floor.uid],
     }),
   );
   const hatchPg = box([-11, -7, z2 - 0.1], [-10, -6, z2], M.plank, 'breakable', 1, {
-    breakableGroup: 3,
+    breakableGroup: 2,
     entityUids: [B.hatch.uid],
   });
   slab(MOCK_FLOOR_Z.R, M.concrete, [[minX, maxX, minY, maxY]]);
@@ -401,7 +401,7 @@ export function createMockMapScene(): MockMapScene {
   box([-WALL / 2, minY + WALL, f1z0], [WALL / 2, -8, f1z1], M.concrete, 'static', 2);
   box([-WALL / 2, -4, f1z0], [WALL / 2, 0, f1z1], M.concrete, 'static', 2);
   const softWallPg = box([-WALL / 2, 4, f1z0], [WALL / 2, maxY - WALL, f1z1], M.drywall, 'breakable', 2, {
-    breakableGroup: 1,
+    breakableGroup: 0,
     entityUids: [B.softWall.uid],
   });
 
@@ -409,7 +409,7 @@ export function createMockMapScene(): MockMapScene {
   const bx = B.barricade.center[0];
   const doorTop = f1z1 - 0.9;
   const barricadePg = box([bx - 0.025, 7, f1z0], [bx + 0.025, 9, doorTop], M.plank, 'breakable', 1, {
-    breakableGroup: 4,
+    breakableGroup: 3,
     entityUids: [B.barricade.uid],
   });
   const plankH = (doorTop - f1z0) / 6;
@@ -419,7 +419,7 @@ export function createMockMapScene(): MockMapScene {
     M.plank,
     Array.from({ length: 6 }, (_, i) => matrixTRS([bx, 8, f1z0 + plankH * (i + 0.5)])),
     'breakable',
-    { breakableGroup: 4, fragment: true, entityUids: Array.from({ length: 6 }, () => B.barricade.uid) },
+    { breakableGroup: 3, fragment: true, entityUids: Array.from({ length: 6 }, () => B.barricade.uid) },
   );
   const barricadePiecesPg = placements.length - 1;
 
@@ -439,7 +439,7 @@ export function createMockMapScene(): MockMapScene {
     'breakable',
     1,
     {
-      breakableGroup: 5,
+      breakableGroup: 4,
       entityUids: [B.cabinet.uid],
     },
   );
@@ -457,7 +457,7 @@ export function createMockMapScene(): MockMapScene {
           ]),
         );
   place(pieceMesh, M.cabinet, pieceMats, 'breakable', {
-    breakableGroup: 5,
+    breakableGroup: 4,
     fragment: true,
     entityUids: pieceMats.map(() => B.cabinet.uid),
   });
