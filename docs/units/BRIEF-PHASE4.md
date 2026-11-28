@@ -52,27 +52,28 @@ Engine systems `features/destruction` (unit 35) and `features/decals` (unit 41) 
 
 ## Units
 
-| NN  | Slug               | One line                                                                                                                                     |
-| --- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| 32  | loading            | Loading screen with real progress (parse, map build, map load, characters, sound)                                                            |
-| 33  | destruction-rec    | Decode destruction (walls, floors, hatches, barricades, props, reinforcements) and melee                                                     |
-| 34  | destruction-map    | MapScene breakables table: kinds, intact visuals, pre-fractured pieces, procedural surfaces                                                  |
-| 35  | destruction-render | Renderer: per-object breakables, holes cut in walls/floors, pieces, barricades, seek-exact                                                   |
-| 36  | gadget-models      | Real models for barricades, reinforcements, shields, drones, cameras, grenades, defuser …                                                    |
-| 37  | map-materials      | Map materials as in game: texture roles, packed channels, layered/blend materials, tints                                                     |
-| 38  | lighting           | Map lights, sun/sky/fog, GI or probes if decodable, tone mapping and post like the game                                                      |
-| 39  | characters-look    | Character materials (layers), and the melee swing on the procedural rig                                                                      |
-| 40  | destruction-sound  | Sound cues for melee, barricade and wall breaks, explosions on surfaces, impacts                                                             |
-| 41  | decals             | Bullet holes, impacts, blood and scorch decals with the game's decal textures                                                                |
-| 42  | fx                 | Muzzle flashes, impact puffs, explosions, smoke, flash, gas and fire effects (base `phase4-fx`)                                              |
-| 43  | melee-complete     | Every melee swing: misses and hits on players, not only kills and destructible hits (base `phase4-melee`)                                    |
-| 44  | fx-textures        | The game's own particle textures and effect parameters for unit 42's fx (base `phase4-fxtex`)                                                |
-| 45  | animations         | The game's character animations (decode 0x47B2697D keyframes) on the operator rigs, melee per weapon (base `phase4-anim`)                    |
-| 46  | frame-cost         | Frame time on high back under budget after lighting (stress scene 60 fps, minimap cost), same look (base `phase4-frame`)                     |
-| 47  | lighting-match     | Lighting from the data, not by eye: sun, sky, haze, grade, lamp scale, reflection probes; measured against the map art (base `phase4-close`) |
-| 48  | characters-detail  | Character eyes (class-16 shader), layer detail normals, the remaining grey materials and missing default skins (base `phase4-close`)         |
-| 49  | locomotion         | The game's locomotion, idle, aim, crouch, prone, death, DBNO, reload and first-person melee clips from the blend trees (base `phase4-close`) |
-| 50  | fx-params          | Decode the particle emitters (lifetimes, counts, sizes, velocities, spawn shapes) and find the blood effects (base `phase4-close`)           |
+| NN  | Slug               | One line                                                                                                                                                                                 |
+| --- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 32  | loading            | Loading screen with real progress (parse, map build, map load, characters, sound)                                                                                                        |
+| 33  | destruction-rec    | Decode destruction (walls, floors, hatches, barricades, props, reinforcements) and melee                                                                                                 |
+| 34  | destruction-map    | MapScene breakables table: kinds, intact visuals, pre-fractured pieces, procedural surfaces                                                                                              |
+| 35  | destruction-render | Renderer: per-object breakables, holes cut in walls/floors, pieces, barricades, seek-exact                                                                                               |
+| 36  | gadget-models      | Real models for barricades, reinforcements, shields, drones, cameras, grenades, defuser …                                                                                                |
+| 37  | map-materials      | Map materials as in game: texture roles, packed channels, layered/blend materials, tints                                                                                                 |
+| 38  | lighting           | Map lights, sun/sky/fog, GI or probes if decodable, tone mapping and post like the game                                                                                                  |
+| 39  | characters-look    | Character materials (layers), and the melee swing on the procedural rig                                                                                                                  |
+| 40  | destruction-sound  | Sound cues for melee, barricade and wall breaks, explosions on surfaces, impacts                                                                                                         |
+| 41  | decals             | Bullet holes, impacts, blood and scorch decals with the game's decal textures                                                                                                            |
+| 42  | fx                 | Muzzle flashes, impact puffs, explosions, smoke, flash, gas and fire effects (base `phase4-fx`)                                                                                          |
+| 43  | melee-complete     | Every melee swing: misses and hits on players, not only kills and destructible hits (base `phase4-melee`)                                                                                |
+| 44  | fx-textures        | The game's own particle textures and effect parameters for unit 42's fx (base `phase4-fxtex`)                                                                                            |
+| 45  | animations         | The game's character animations (decode 0x47B2697D keyframes) on the operator rigs, melee per weapon (base `phase4-anim`)                                                                |
+| 46  | frame-cost         | Frame time on high back under budget after lighting (stress scene 60 fps, minimap cost), same look (base `phase4-frame`)                                                                 |
+| 47  | lighting-match     | Lighting from the data, not by eye: sun, sky, haze, grade, lamp scale, reflection probes; measured against the map art (base `phase4-close`)                                             |
+| 48  | characters-detail  | Character eyes (class-16 shader), layer detail normals, the remaining grey materials and missing default skins (base `phase4-close`)                                                     |
+| 49  | locomotion         | The game's locomotion, idle, aim, crouch, prone, death, DBNO, reload and first-person melee clips from the blend trees (base `phase4-close`)                                             |
+| 50  | fx-params          | Decode the particle emitters (lifetimes, counts, sizes, velocities, spawn shapes) and find the blood effects (base `phase4-close`)                                                       |
+| 51  | actions            | The rest of the game's character animation: blend-tree thresholds, aim sweep, directional deaths, DBNO, reload, gadget throws, first-person melee, turn in place (base `phase4-actions`) |
 
 Owned paths are in `ownership.json` (units 32–41). Several units share a file on purpose (for example
 `mapscene/builder.ts` for 34, 38 and 41; `engine/mapSystem.ts` for 32 and 35; `data/**` for 32 and 36):

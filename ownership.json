@@ -306,6 +306,17 @@
         "docs/research/fx.md"
       ]
     },
+    "51": {
+      "slug": "actions",
+      "paths": [
+        "packages/forge/src/animation/**",
+        "apps/desktop/src/renderer/src/features/characters/{anim,drive,pose,ik,rig,skeleton,timeline,hands,melee,mockMelee,math3,sight,viewmodel,devices,index}*.ts",
+        "apps/desktop/src/main/assets/anim*.ts",
+        "packages/shared/src/contracts/animation.ts",
+        "apps/desktop/e2e/51-*.ts",
+        "docs/research/animation.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
