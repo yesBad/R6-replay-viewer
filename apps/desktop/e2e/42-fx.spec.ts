@@ -203,7 +203,8 @@ test('smoke grenade cloud (injected): expands, blocks sight, dissipates; inside 
     expect(through[53]).toBeGreaterThan(2); // opaque: sight lines through it are blocked
     expect(through[57]).toBeGreaterThan(2);
     expect(through[62.7]).toBeLessThan(through[57]);
-    expect((await seek(page, 64)).active.smoke ?? 0).toBe(0);
+    // DURATION.smoke is 14.5 s (unit 50: the decoded cloud holds 11.2 s): gone after 64.5
+    expect((await seek(page, 65)).active.smoke ?? 0).toBe(0);
     expect(await depth()).toBe(0);
     for (const t of [53, 50.3]) expect((await seek(page, t)).checksum, `seek back to ${t}`).toBe(sums[t]);
     await snap(page, 'smoke-50.3-after-seek-back');

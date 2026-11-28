@@ -113,6 +113,10 @@ test('mock: procedural fallback without a library; impact puffs differ by surfac
     expect(s0.atlasDone).toBe(true);
     expect(s0.sprites.source).toBe('procedural');
 
+    // the mock round's own impacts still live at these times (DURATION.impactPuff 1.6 s since unit 50)
+    const own: Record<string, number> = {};
+    for (const t of [50.03, 50.08, 50.2]) own[t] = (await seek(page, t)).active.impactPuff ?? 0;
+
     // one impact per surface family, in a row on the 1F floor, normals up
     await hook(
       page,
@@ -130,7 +134,7 @@ test('mock: procedural fallback without a library; impact puffs differ by surfac
     for (const t of [50.03, 50.08, 50.2]) {
       const s = await seek(page, t);
       sums[t] = s.checksum;
-      expect(s.active.impactPuff, `t=${t}`).toBe(SURFACES.length);
+      expect(s.active.impactPuff, `t=${t}`).toBe(SURFACES.length + own[t]);
       await snap(page, `impacts-procedural-${t.toFixed(2)}`);
     }
     // metal adds spark layers: more particles than the same impacts without metal
