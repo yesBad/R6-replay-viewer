@@ -8,14 +8,14 @@ and `engine/post/`.
 
 Summary:
 
-| Data                                             | Status                                                                                    |
-| ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| Local lights (point, spot)                       | **decoded**: position, direction, colour, lumens, range, cone, source radius, clip box    |
-| Baked GI (DDGI probe volumes, blob `0xDA9D16FF`) | **decoded**: irradiance, visibility (distance), probe offsets / states, grid placement    |
-| Sun, sky ambient, haze colour                    | **decoded** (unit 47): sky-settings resource `0xC0B4A68F` named by the GI manager         |
-| Tone curve, colour-grading LUT                   | **decoded** (unit 47): post-settings resource `0x06D0D040` (Hable curve, 16³ LUT)        |
-| Exposure / adaptation, fog density               | raw floats kept; meaning not decoded                                                      |
-| Reflection probes                                | **not found**; reflections come from the GI inside volumes and a sky env map outside      |
+| Data                                             | Status                                                                                 |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| Local lights (point, spot)                       | **decoded**: position, direction, colour, lumens, range, cone, source radius, clip box |
+| Baked GI (DDGI probe volumes, blob `0xDA9D16FF`) | **decoded**: irradiance, visibility (distance), probe offsets / states, grid placement |
+| Sun, sky ambient, haze colour                    | **decoded** (unit 47): sky-settings resource `0xC0B4A68F` named by the GI manager      |
+| Tone curve, colour-grading LUT                   | **decoded** (unit 47): post-settings resource `0x06D0D040` (Hable curve, 16³ LUT)      |
+| Exposure / adaptation, fog density               | raw floats kept; meaning not decoded                                                   |
+| Reflection probes                                | **not found**; reflections come from the GI inside volumes and a sky env map outside   |
 
 ## Frames and conventions
 
@@ -152,14 +152,14 @@ Chalet has two local GI managers (the lower uid is the original map).
 
 **Sky settings `0xC0B4A68F`** (1,004 B; a few maps 1 MB). Offsets from the payload start (the kind):
 
-| Offset | Type   | Meaning                                                                                       |
-| ------ | ------ | --------------------------------------------------------------------------------------------- |
-| @4     | f32    | sun compass azimuth, degrees; replay-frame azimuth (0 = +X, CCW) = 90° − az                   |
-| @8     | f32    | sun elevation, degrees (Outback 50, Clubhouse 45, Villa 4, Border 4, Kafe 1.2, Tower −20)     |
-| @12    | f32 ×3 | sun colour at the ground, linear: reddened as the sun gets low (Villa (0.31, 0.11, 0.02))     |
-| @24…32 | f32 ×3 | unknown (@28 0.05–0.9, @32 2⁻⁶-like)                                                          |
-| @48    | f32 ×3 | sun colour above the atmosphere (same red as @12)                                             |
-| @60…68 | f32 ×3 | 1, 90 (Bank 40), 5–45: unknown                                                                |
+| Offset | Type   | Meaning                                                                                   |
+| ------ | ------ | ----------------------------------------------------------------------------------------- |
+| @4     | f32    | sun compass azimuth, degrees; replay-frame azimuth (0 = +X, CCW) = 90° − az               |
+| @8     | f32    | sun elevation, degrees (Outback 50, Clubhouse 45, Villa 4, Border 4, Kafe 1.2, Tower −20) |
+| @12    | f32 ×3 | sun colour at the ground, linear: reddened as the sun gets low (Villa (0.31, 0.11, 0.02)) |
+| @24…32 | f32 ×3 | unknown (@28 0.05–0.9, @32 2⁻⁶-like)                                                      |
+| @48    | f32 ×3 | sun colour above the atmosphere (same red as @12)                                         |
+| @60…68 | f32 ×3 | 1, 90 (Bank 40), 5–45: unknown                                                            |
 
 Components (`u16 seq, u16 0xFBF8, u32 0, u32 class`):
 

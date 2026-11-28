@@ -4,6 +4,7 @@
  *   R6_REAL=1 R6_47_ROUND=<.rec> R6_47_CACHE=<copy of an asset cache> [R6_47_OUT=<dir>]
  *   [R6_47_TIMES=30.04,60,90] [R6_47_VIEWS=follow3p,fpv,overhead] [R6_47_FOLLOW=<player index>]
  *   [R6_47_ART=<map art png>] [R6_47_POSE='{"eye":[x,y,z],"target":[x,y,z],"fovDeg":40,"t":5}']
+ *   [R6_47_ART_CROP=0.6] (compare only the central part of the art)
  *   [R6_47_BENCH=1] [R6_47_VARIANTS='{"name":{"dataTone":0,…}}'] (R6_47_TIMES=none: no shots)
  *   bun run --cwd apps/desktop e2e 47-lighting-match.spec.ts
  *
@@ -53,6 +54,25 @@ async function hook<T = unknown>(page: Page, name: string, ...args: unknown[]): 
   ) as Promise<T>;
 }
 
+/**
+ * Waits until the eye adaptation has settled: `lighting.adapt` changes by < 2 % over 0.7 s (at least
+ * `minMs` first, at most 20 s). Frames stall after a seek (streaming, programs), and a fixed wait then
+ * catches the exposure half way.
+ */
+async function settle(page: Page, minMs: number): Promise<number> {
+  await page.waitForTimeout(minMs);
+  const adapt = async () =>
+    (await hook<{ lighting: { adapt: number } }>(page, 'engine.lighting')).lighting.adapt;
+  let a = await adapt();
+  for (let i = 0; i < 28; i++) {
+    await page.waitForTimeout(700);
+    const b = await adapt();
+    if (Math.abs(Math.log(b / a)) < 0.02) return b;
+    a = b;
+  }
+  return a;
+}
+
 /** Canvas pixels only: every element that neither is nor holds the engine canvas is hidden meanwhile. */
 async function canvasShot(page: Page, file: string): Promise<Buffer> {
   const style = await page.addStyleTag({
@@ -61,7 +81,7 @@ async function canvasShot(page: Page, file: string): Promise<Buffer> {
   });
   await page.waitForTimeout(300);
   const png = await page.locator('[data-testid="engine-canvas"]').screenshot({ path: file });
-  await style.evaluate((n) => n.remove());
+  await style.evaluate((n) => (n as HTMLElement).remove());
   return png;
 }
 
@@ -69,17 +89,41 @@ async function canvasShot(page: Page, file: string): Promise<Buffer> {
  * Registers `shot` to `art` and measures both (runs in the page: canvas decoding, no dependencies).
  * Transform: shot = c + s · M · (art − artCentre), M one of 8 rotations / mirrors (+ a small angle at
  * the fine level), searched on gradient magnitudes of log luminance (coarse 64 px, then 256 px wide).
+ * `crop` < 1 keeps the central part of the art (the playable core) and drops its surroundings.
  */
-async function compareInPage(page: Page, artB64: string, shotB64: string) {
+async function compareInPage(page: Page, artB64: string, shotB64: string, crop = 1) {
   return page.evaluate(
-    async ({ artB64, shotB64 }) => {
+    async ({ artB64, shotB64, crop }) => {
       const load = async (b64: string) => {
         const img = new Image();
         img.src = `data:image/png;base64,${b64}`;
         await img.decode();
         return img;
       };
-      const [artImg, shotImg] = await Promise.all([load(artB64), load(shotB64)]);
+      const cropped = async (img: HTMLImageElement) => {
+        if (!(crop > 0 && crop < 1)) return img;
+        const c = document.createElement('canvas');
+        c.width = Math.round(img.width * crop);
+        c.height = Math.round(img.height * crop);
+        const g = c.getContext('2d');
+        if (!g) throw new Error('no 2d context');
+        g.drawImage(
+          img,
+          (img.width - c.width) / 2,
+          (img.height - c.height) / 2,
+          c.width,
+          c.height,
+          0,
+          0,
+          c.width,
+          c.height,
+        );
+        const out = new Image();
+        out.src = c.toDataURL('image/png');
+        await out.decode();
+        return out;
+      };
+      const [artImg, shotImg] = await Promise.all([load(artB64).then(cropped), load(shotB64)]);
       const pixels = (img: HTMLImageElement, w: number) => {
         const h = Math.round((img.height / img.width) * w);
         const c = document.createElement('canvas');
@@ -384,7 +428,7 @@ async function compareInPage(page: Page, artB64: string, shotB64: string) {
       g.putImageData(new ImageData(aligned, art.w, art.h), art.w, 0);
       return { metrics, png: c.toDataURL('image/png').split(',')[1] };
     },
-    { artB64, shotB64 },
+    { artB64, shotB64, crop },
   );
 }
 
@@ -460,7 +504,7 @@ test('map environment vs unit-38 estimates on real data', async () => {
         );
         for (const [name, tune] of Object.entries(VARIANTS)) {
           await hook(page, 'engine.tune', tune);
-          await page.waitForTimeout(2500); // adaptation settles (≈ 1 s time constant)
+          await settle(page, 1500);
           await page.screenshot({ path: path.join(out, `t${t}-${v}-${name}.png`) });
           perShot[`t${t}-${v}-${name}`] = await hook(page, 'engine.lighting');
         }
@@ -481,9 +525,14 @@ test('map environment vs unit-38 estimates on real data', async () => {
       const compare: Record<string, unknown> = {};
       for (const [name, tune] of Object.entries(VARIANTS)) {
         await hook(page, 'engine.tune', { ...tune, fog: 0 });
-        await page.waitForTimeout(6000);
+        await settle(page, 3000);
         const png = await canvasShot(page, path.join(out, `pose-${name}.png`));
-        const r = await compareInPage(page, artB64, png.toString('base64'));
+        const r = await compareInPage(
+          page,
+          artB64,
+          png.toString('base64'),
+          Number(process.env.R6_47_ART_CROP ?? 1),
+        );
         fs.writeFileSync(path.join(out, `compare-${name}.png`), Buffer.from(r.png, 'base64'));
         compare[name] = { ...r.metrics, lighting: await hook(page, 'engine.lighting') };
       }
