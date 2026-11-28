@@ -2,7 +2,8 @@
  * Settings persistence (unit 18). File `<userData>/settings.json`:
  *   { "schemaVersion": 1, "settings": DeepPartial<Settings>, "meta": SettingsMeta }
  * Schema v0 (the scaffold) stored a bare Settings object; `migrateSettingsFile` upgrades it.
- * Loading merges the file over `defaultSettings()` (new keys get defaults) and sanitises every leaf.
+ * Loading merges the file over `defaultSettings()` (new keys get defaults), sanitises every leaf and
+ * normalises a stored `archiveEnabled: true` without an `archiveDir` to false (`normalizeLoadedSettings`).
  * Writes are atomic and coalesced; a corrupt file is moved aside to `settings.json.corrupt-<ts>`.
  * Without a file (R6_MOCK) everything stays in memory.
  *
@@ -180,6 +181,27 @@ function deleteAt<T>(obj: T, p: string[]): T {
   return copy as T;
 }
 
+/**
+ * Load-time normalisation of stored settings. Archiving is opt-in and only effective with a folder
+ * (`library/service.ts` `autoArchiveEnabled`), but before the default became `false` every written file
+ * stored `archiveEnabled: true`: without an `archiveDir` that is turned off so the stored value matches
+ * the Settings toggle. Conversely a file that names an `archiveDir` but omits `archiveEnabled` (v0 / hand
+ * edited) archived under the old default and keeps doing so. Not part of `sanitizeSettings`, so a patch may
+ * still set the flag before the folder. `stored` is the file's raw settings; returns true when `s` changed.
+ */
+export function normalizeLoadedSettings(s: Settings, stored?: unknown): boolean {
+  const lib = isPlainObject(stored) && isPlainObject(stored.library) ? stored.library : {};
+  if (s.library.archiveDir && typeof lib.archiveEnabled !== 'boolean' && !s.library.archiveEnabled) {
+    s.library.archiveEnabled = true;
+    return true;
+  }
+  if (s.library.archiveEnabled && !s.library.archiveDir) {
+    s.library.archiveEnabled = false;
+    return true;
+  }
+  return false;
+}
+
 export function applySettingsPatch(base: Settings, patch: unknown): Settings {
   const resets: string[][] = [];
   const merge = splitPatch(patch, [], resets);
@@ -240,6 +262,10 @@ export class SettingsStore {
           const { file, fromVersion, extra } = migrateSettingsFile(JSON.parse(text.replace(/^﻿/, '')));
           loadedSchema = fromVersion;
           settings = sanitizeSettings(mergeSettings(settings, file.settings));
+          // Normalise and write back, but leave a newer file's semantics alone (a downgraded app reads it
+          // best-effort and its later writes would carry the change); the service still needs a folder.
+          if (fromVersion <= SETTINGS_SCHEMA_VERSION && normalizeLoadedSettings(settings, file.settings))
+            needsWrite = true;
           meta = file.meta;
           this.fileVersion = file.schemaVersion;
           this.extra = extra;

@@ -51,7 +51,8 @@ export function registerLibrary(ctx: MainContext): void {
   const service = new LibraryService({
     mock: ctx.mock,
     // Opt-in: auto-archive (≈75 MB per match) only runs once the user picked settings.library.archiveDir;
-    // `archiveEnabled` (default true) is the on/off switch. Manual archiveMatch uses <userData>/archive.
+    // `archiveEnabled` (default false) is the on/off switch; both are needed (turning the toggle on
+    // asks for a folder and sets both). Manual archiveMatch uses <userData>/archive.
     autoArchiveDefault: false,
     dataCache: ctx.paths.dataCache,
     defaultArchiveDir: path.join(ctx.paths.userData, 'archive'),
