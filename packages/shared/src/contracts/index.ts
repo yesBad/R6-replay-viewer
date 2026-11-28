@@ -2,6 +2,7 @@ export * from './assets';
 export * from './camera';
 export * from './character';
 export * from './common';
+export * from './decals';
 export * from './destruction';
 export * from './gadget';
 export * from './hotkeys';

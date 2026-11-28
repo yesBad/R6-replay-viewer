@@ -9,6 +9,8 @@
 import { assetCodeVersion } from '@r6/forge';
 import type { MainContext } from '../context';
 import { WorkerClient } from '../workers/client';
+import { DecalLibraryService, installFingerprint } from './decals';
+import createDecalWorker from './decals.worker?nodeWorker';
 import { mockExecutor, workerExecutor } from './executors';
 import { workerOodleBackend } from './oodle';
 import createOodleWorker from './oodle.worker?nodeWorker';
@@ -46,7 +48,28 @@ export function registerAssets(ctx: MainContext): void {
     codeVersion: assetCodeVersion,
   });
 
-  ctx.provide('assets', { ensureMapScene: (worldId) => service.ensureMapScene(worldId) });
+  // unit 41: decal library (own cache dir `decals/`, built in its own worker after a map scene is ensured)
+  const decalWorker = new WorkerClient('decals', (options) => {
+    const w = createDecalWorker(options);
+    w.unref();
+    return w;
+  });
+  const decals = new DecalLibraryService({
+    mock: ctx.mock,
+    cacheDir: () => ctx.paths.cacheDir(),
+    canExtract: () => service.canExtract(),
+    indexFresh: async () => (await service.indexInfo()).state === 'fresh',
+    fingerprint: installFingerprint,
+    build: (env) => decalWorker.call('build', [env]),
+    log: (msg) => ctx.log('assets', msg),
+  });
+  const ensureMapScene = async (worldId: string) => {
+    const ref = await service.ensureMapScene(worldId);
+    void decals.ensure();
+    return ref;
+  };
+
+  ctx.provide('assets', { ensureMapScene });
   ctx.provide('assetService', service);
   ctx.handle('assets', {
     'assets:getStatus': () => service.status(),
@@ -55,11 +78,12 @@ export function registerAssets(ctx: MainContext): void {
     'assets:setOodlePath': (p) => service.setOodlePath(p),
     'assets:startJob': (req) => service.startJob(req),
     'assets:cancelJob': (jobId) => service.cancelJob(jobId),
-    'assets:ensureMapScene': (worldId) => service.ensureMapScene(worldId),
+    'assets:ensureMapScene': ensureMapScene,
     'assets:ensureCharacters': (heroNames) => service.ensureCharacters(heroNames),
     'assets:ensureGadgets': (assetUids) => service.ensureGadgets(assetUids),
     'assets:getSoundMap': () => service.getSoundMap(),
     'assets:clearCache': (what) => service.clearCache(what),
   });
   service.start();
+  if (!ctx.e2e) setTimeout(() => void decals.ensure(), 5000).unref();
 }
