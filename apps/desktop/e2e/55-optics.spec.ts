@@ -137,10 +137,13 @@ test('optics: real attachments, first and third person (real data)', async () =>
         await page.waitForTimeout(2500);
         const file = `p${p}-${pick.op}-${name}-${on ? 'after' : 'before'}.png`.replace(/[^\w.-]/g, '_');
         await page.screenshot({ path: path.join(out, file) });
-        const vm = await page.evaluate(
-          () => (window.__r6test?.call('optics') as { viewmodel?: unknown })?.viewmodel,
+        const vm = await page.evaluate(() => ({
+          vm: (window.__r6test?.call('optics') as { viewmodel?: unknown })?.viewmodel,
+          engine: window.__r6test?.call('engine') as { drawCalls?: number; triangles?: number },
+        }));
+        log(
+          `  ${file} t=${t} draws ${vm.engine?.drawCalls} tris ${vm.engine?.triangles} viewmodel ${JSON.stringify(vm.vm)}`,
         );
-        log(`  ${file} t=${t} viewmodel ${JSON.stringify(vm)}`);
       }
     }
     // third-person close-up of the weapon at the ADS (else hip) moment, real attachments on
@@ -191,6 +194,43 @@ test('optics: real attachments, first and third person (real data)', async () =>
       const set = window.__r6test?.hooks['engine.setCamera'] as ((p: unknown) => unknown) | undefined;
       return set?.(null);
     });
+  }
+  // whole-team A/B: a free camera over the alive players' centroid, attachments on / off (draws, triangles)
+  const tA = Number(process.env.R6_OPTICS_AB_TIME ?? 50);
+  const centre = await page.evaluate((tt) => {
+    const c = window.__r6test?.call('playbackControl') as {
+      sceneAt: (t: number) => { players: { alive: boolean; present: boolean; pos: number[] }[] } | null;
+    };
+    const ps = (c.sceneAt(tt)?.players ?? []).filter((p) => p.alive && p.present);
+    const n = ps.length || 1;
+    return [0, 1, 2].map((i) => ps.reduce((s, p) => s + p.pos[i], 0) / n) as V;
+  }, tA);
+  for (const on of [true, false, true, false]) {
+    await page.evaluate(
+      async ([tt, cc, enabled]) => {
+        (window.__r6test?.hooks['optics.enabled'] as ((on: boolean) => unknown) | undefined)?.(
+          enabled as boolean,
+        );
+        const c = window.__r6test?.call('playbackControl') as Record<string, (...a: unknown[]) => void>;
+        c.pause();
+        c.seek(tt as number);
+        c.setCameraMode('free' as never);
+        const p = cc as number[];
+        const set = window.__r6test?.hooks['engine.setCamera'] as (p: unknown) => unknown;
+        await set({ eye: [p[0] + 14, p[1] - 14, p[2] + 12], target: p, fovDeg: 60 });
+      },
+      [tA, centre, on] as const,
+    );
+    await page.waitForTimeout(3000);
+    const e = (await page.evaluate(() => window.__r6test?.call('engine'))) as {
+      drawCalls: number;
+      triangles: number;
+      fps: number;
+    };
+    log(
+      `A/B overview t=${tA} optics ${on ? 'on ' : 'off'}: draws ${e.drawCalls} tris ${e.triangles} fps ${e.fps.toFixed(1)}`,
+    );
+    if (on) await page.screenshot({ path: path.join(out, 'overview-after.png') });
   }
   const engine = await page.evaluate(() => window.__r6test?.call('engine'));
   log(`engine ${JSON.stringify(engine).slice(0, 2000)}`);
