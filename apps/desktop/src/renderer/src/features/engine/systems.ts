@@ -7,6 +7,7 @@ import { register as registerCamera } from '../camera';
 import { register as registerCharacters } from '../characters';
 import { register as registerDecals } from '../decals';
 import { register as registerDestruction } from '../destruction';
+import { register as registerFx } from '../fx';
 import { register as registerTactical } from '../tactical';
 import { register as registerMap } from './mapSystem';
 
@@ -20,5 +21,6 @@ export function registerAllSystems(): void {
   registerCamera();
   registerTactical();
   registerCharacters();
+  registerFx();
   registerAudio();
 }

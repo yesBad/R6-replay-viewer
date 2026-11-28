@@ -218,6 +218,10 @@
         "apps/desktop/src/main/assets/**"
       ]
     },
+    "42": {
+      "slug": "fx",
+      "paths": ["apps/desktop/src/renderer/src/features/fx/**", "packages/forge/src/fx/**"]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
