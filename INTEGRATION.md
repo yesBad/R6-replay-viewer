@@ -229,13 +229,16 @@ Goal: the replay should look like the game's own Match Replay, walls, hatches an
 
 ### Real-data check (merged main)
 
-`e2e/real-shots.spec.ts` on Outback R02 (`R6_REAL=1`, a copy of the asset cache), all 15 units merged:
+`e2e/real-shots.spec.ts` on Outback R02 (`R6_REAL=1`, a copy of the asset cache). First with units 32–46 merged, then again with units 47–50 (a warm-up run rebuilds lighting v2, characters v7 and fx v2, then the measured run):
 
 - **Loading screen:** from the first frame, the map art, round, teams and a stage list with live progress (replay data 0.4 s, map scene from the cache 2.0 s, map textures counted 413 / 1,609, 9 operators, renderer, sound) and an overall bar. The scene fades in only when the map, the round and the renderer are ready. With a warm asset cache the map is ready after 41 s: 8.8 s fetching buffers, 5.0 s of textures, 3.0 s merging, 8.6 s compiling programs in parallel, and a 6.1 s first frame. Before the compile fix it was 96–109 s.
 - **Destruction:** 533 events, of which 5 are unresolved (wall reinforcements, which the destructible data does not cover). 39 resolve by position. By 1:49, 31 surfaces have holes, 11 are partly broken and 11 broken. The black cabinet breach shows its ragged hole and the shotgun rotation opens through the wall. Barricades take 20 and 22 bullet holes before they break into planks that fall to the floor. The nitro cell blows the hatch: pieces fly and land, with the game's dust sprites.
 - **Melee:** both swings in this round (0:16, player 0) hit reinforcements, so no hole opens. Unit 45's real-data e2e shows the third-person model playing the game's knife stab into a barricade at the impact time. Unit 40's sound map has `melee.hit` per material (12).
-- **Lighting and materials:** layered, tinted and vertex-painted walls; the party room is lit by its own coloured lamps over the GI bake.
-- **Shaders:** no shader errors after the fragment texture unit fix (see above).
+- **Lighting and materials:** layered, tinted and vertex-painted walls; the party room is lit by its own coloured lamps over the GI bake. With unit 47 the shutter at 0:16 is no longer blue.
+- **Characters and effects (units 48–50):** eyes have irises and catchlights. Operators run, crouch-walk and die with the game's clips (clip layer 0.84 ms per 10 characters), and blood hits show the game's red spray and droplets.
+- **Exposure after a cut:** exposure adapts at most 0.25 s per frame and does not snap on a seek or view switch. A shot 2.5 s after a seek into a dark room (t60 follow3p) is still nearly black; settled, it matches unit 47's evidence.
+- **Load with units 47–50:** map ready after 52.7 s, of which 18.8 s was spent fetching buffers while the game ran on the same machine (8.8 s in the earlier run).
+- **Shaders:** no shader errors after the fragment texture unit fix (see above). One run of seven logged twelve `GL_INVALID_VALUE: glGetProgramiv: Program object expected` warnings during the load, and unit 47's runs logged them too. A probe that logs a stack when a deleted program is polled caught nothing in four more runs, so the source is not known.
 
 ### Frame cost (unit 46)
 
