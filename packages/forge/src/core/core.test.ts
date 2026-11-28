@@ -6,7 +6,7 @@ import { loadIndex } from './forgeIndex';
 import { loadOodle } from './oodle';
 import { renderPreview } from './preview';
 import { ForgeReader } from './reader';
-import { decodeTextureRgba, parseTexturePayload } from './texture';
+import { decodeTextureRgba, parseTexturePayload, STRIP_PIXELS, type TexturePayload } from './texture';
 
 function storedContainer(payload: Uint8Array): Uint8Array {
   const out = new Uint8Array(19 + 8 + 4 + payload.length);
@@ -83,6 +83,132 @@ describe('forge containers', () => {
   });
 });
 
+/** Compiled texture payload (magic, size, 7, data, 48-byte trailer with w/h/format). */
+function texturePayload(formatCode: number, w: number, h: number, data: Uint8Array): Uint8Array {
+  const p = new Uint8Array(12 + data.length + 48);
+  const dv = new DataView(p.buffer);
+  p.set([0x3d, 0x4b, 0x0c, 0xc3], 0);
+  dv.setUint32(4, data.length + 4, true);
+  dv.setUint32(8, 7, true);
+  p.set(data, 12);
+  const tr = 12 + data.length;
+  dv.setUint32(tr, w, true);
+  dv.setUint32(tr + 4, h, true);
+  dv.setUint32(tr + 32, formatCode, true);
+  return p;
+}
+
+/** Deterministic pseudo-random bytes (any byte string is a valid BC1 block stream). */
+function noise(n: number, seed = 12345): Uint8Array {
+  const data = new Uint8Array(n);
+  let s = seed;
+  for (let i = 0; i < n; i++) {
+    s = (s * 1103515245 + 12345) >>> 0;
+    data[i] = s >>> 24;
+  }
+  return data;
+}
+
+function bc1Payload(w: number, h: number, data: Uint8Array, formatCode = 2): TexturePayload {
+  return {
+    format: 'bc1',
+    formatCode,
+    rawWidth: w,
+    rawHeight: h,
+    mipShift: 0,
+    width: w,
+    height: h,
+    texType: 0,
+    data,
+    mips: [{ offset: 0, byteLength: data.length, width: w, height: h }],
+  };
+}
+
+describe('texture formats', () => {
+  it('decodes format code 0 as BGRA8 with its mip chain', async () => {
+    // 2×2 + 1×1 chain
+    const data = Uint8Array.from([10, 20, 30, 255, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 50, 60, 70, 80]);
+    const t = parseTexturePayload(texturePayload(0, 2, 2, data));
+    expect(t?.format).toBe('bgra8');
+    expect(t?.mips.map((m) => [m.width, m.byteLength])).toEqual([
+      [2, 16],
+      [1, 4],
+    ]);
+    const tex = t as TexturePayload;
+    const img = await decodeTextureRgba(tex);
+    expect(Array.from(img?.rgba ?? [])).toEqual([30, 20, 10, 255, 3, 2, 1, 4, 7, 6, 5, 8, 11, 10, 9, 12]);
+    expect(Array.from((await decodeTextureRgba(tex, 1))?.rgba ?? [])).toEqual([70, 60, 50, 80]);
+    // decode never touches the payload
+    expect(Array.from(tex.data.subarray(0, 4))).toEqual([10, 20, 30, 255]);
+    // too short for one 4 B/px mip → no mips
+    expect(parseTexturePayload(texturePayload(0, 2, 2, data.subarray(0, 8)))?.mips).toEqual([]);
+  });
+
+  it('infers RGBA16F (8 B/px) or BC6H (1 B/px) for format code 15', () => {
+    expect(parseTexturePayload(texturePayload(15, 8, 8, new Uint8Array(8 * 8 * 8)))?.format).toBe('rgba16f');
+    const bc6 = parseTexturePayload(texturePayload(15, 8, 8, new Uint8Array(8 * 8)));
+    expect(bc6?.format).toBe('bc6h');
+    expect(bc6?.mips[0]).toEqual({ offset: 0, byteLength: 64, width: 8, height: 8 });
+    // longer than a full BC6H chain but short of RGBA16F: not guessed
+    const odd = parseTexturePayload(texturePayload(15, 8, 8, new Uint8Array(200)));
+    expect([odd?.format, odd?.mips.length]).toEqual(['unknown', 0]);
+  });
+
+  it('decodes BCn by format, not by format code (placeholder code 0)', async () => {
+    const red = Uint8Array.from([0x00, 0xf8, 0, 0, 0, 0, 0, 0]);
+    const img = await decodeTextureRgba(bc1Payload(4, 4, red, 0));
+    expect(Array.from(img?.rgba.subarray(0, 4) ?? [])).toEqual([255, 0, 0, 255]);
+  });
+
+  it('returns undefined for truncated block data', async () => {
+    expect(await decodeTextureRgba(bc1Payload(8, 8, new Uint8Array(16)))).toBeUndefined();
+  });
+});
+
+describe('strip decoding', () => {
+  it('matches per-block-row decodes for textures above the strip size', async () => {
+    const w = 1024;
+    const h = 1030; // > STRIP_PIXELS and not block aligned
+    expect(w * h).toBeGreaterThan(STRIP_PIXELS);
+    const rowBytes = (w / 4) * 8;
+    const data = noise(rowBytes * Math.ceil(h / 4));
+    const full = await decodeTextureRgba(bc1Payload(w, h, data));
+    expect(full?.width).toBe(w);
+    expect(full?.height).toBe(h);
+    // reference: each block row decoded on its own (one small decoder call each)
+    for (const by of [0, 1, 63, 64, 128, 255, 257]) {
+      const rows = Math.min(4, h - by * 4);
+      const row = await decodeTextureRgba(
+        bc1Payload(w, rows, data.subarray(by * rowBytes, (by + 1) * rowBytes)),
+      );
+      const got = full?.rgba.subarray(by * 4 * w * 4, (by * 4 + rows) * w * 4) ?? [];
+      expect(Buffer.from(got).equals(Buffer.from(row?.rgba ?? [1]))).toBe(true);
+    }
+  });
+
+  it('decodes a 4096² BC1 texture and leaves the decoder healthy', async () => {
+    // a single decoder call this size needs 64 MB of output (WASM heap: 16 MB) and used to abort
+    const w = 4096;
+    const red = [0x00, 0xf8, 0, 0, 0, 0, 0, 0];
+    const blue = [0x1f, 0x00, 0, 0, 0, 0, 0, 0];
+    const bw = w / 4;
+    const data = new Uint8Array(bw * bw * 8);
+    for (let by = 0; by < bw; by++)
+      for (let bx = 0; bx < bw; bx++) data.set(by < bw / 2 ? red : blue, (by * bw + bx) * 8);
+    const big = await decodeTextureRgba(bc1Payload(w, w, data));
+    expect(big?.width).toBe(w);
+    const px = (x: number, y: number) =>
+      Array.from(big?.rgba.subarray((y * w + x) * 4, (y * w + x) * 4 + 4) ?? []);
+    expect(px(0, 0)).toEqual([255, 0, 0, 255]);
+    expect(px(w - 1, w / 2 - 1)).toEqual([255, 0, 0, 255]);
+    expect(px(0, w / 2)).toEqual([0, 0, 255, 255]);
+    expect(px(w - 1, w - 1)).toEqual([0, 0, 255, 255]);
+    // a following decode still works
+    const small = await decodeTextureRgba(bc1Payload(4, 4, Uint8Array.from(red)));
+    expect(Array.from(small?.rgba.subarray(0, 4) ?? [])).toEqual([255, 0, 0, 255]);
+  });
+});
+
 const env = testEnv();
 describe.skipIf(!env.real || !env.hasOodle || !env.hasForgeIndex)('real forge', () => {
   it('resolves the Thermite-style roleimage chain to a 192 px BC7 icon', async () => {
@@ -99,6 +225,27 @@ describe.skipIf(!env.real || !env.hasOodle || !env.hasForgeIndex)('real forge', 
     expect(r.read(407193663917n)?.kind).toBe(0xb4f9751b);
     r.close();
   });
+  it('decodes real BGRA8, BC6H and 4096² textures in one process', async () => {
+    const idx = loadIndex(env.forgeIndex, env.gameDir);
+    const r = new ForgeReader(idx as NonNullable<typeof idx>, await loadOodle(env.oodleDll));
+    const tex = (uid: bigint) => parseTexturePayload(r.read(uid)?.payload as Uint8Array) as TexturePayload;
+    // code 0: GUI 1-up mushroom (stored bottom-up); its face is tan only with the B/R swap
+    const mush = tex(357397358966n);
+    expect([mush.format, mush.formatCode, mush.width]).toEqual(['bgra8', 0, 256]);
+    const m = await decodeTextureRgba(mush);
+    const face = m?.rgba.subarray((60 * 256 + 128) * 4, (60 * 256 + 128) * 4 + 4) ?? [];
+    expect(face[0] - face[2]).toBeGreaterThan(30);
+    // code 15 at 1 B/px: BC6H GUI background, 1392×1056
+    const hdr = tex(431312594274n);
+    expect([hdr.format, hdr.formatCode, hdr.width, hdr.height]).toEqual(['bc6h', 15, 1392, 1056]);
+    expect((await decodeTextureRgba(hdr))?.rgba.length).toBe(1392 * 1056 * 4);
+    // 4096² BC7 (one decoder call this size used to abort the WASM decoder for the process)
+    const big = tex(30438945138n);
+    expect([big.format, big.width, big.height]).toEqual(['bc7', 4096, 4096]);
+    expect((await decodeTextureRgba(big))?.width).toBe(4096);
+    expect((await decodeTextureRgba(mush))?.rgba).toEqual(m?.rgba);
+    r.close();
+  }, 120_000);
   it('index file exists', () => {
     expect(fs.statSync(env.forgeIndex).size).toBeGreaterThan(10_000_000);
   });

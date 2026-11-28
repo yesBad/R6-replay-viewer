@@ -20,6 +20,8 @@ export interface FormatInfo {
   name: string;
   confidence: 'verified' | 'likely' | 'unknown';
   note: string;
+  /** Stored as BGRA: `resolveTextureMap` swaps B and R so `TextureData` holds the contract's RGBA. */
+  bgra?: boolean;
 }
 
 const T: FormatInfo[] = [
@@ -28,9 +30,10 @@ const T: FormatInfo[] = [
     format: 'rgba8',
     layout: 'pixel',
     bytes: 4,
-    name: 'RGBA8',
-    confidence: 'likely',
-    note: '4 B/px incl. full chains (16×16 → 1,364 B); GUI/engine textures; channel order unverified',
+    name: 'BGRA8',
+    confidence: 'verified',
+    bgra: true,
+    note: '4 B/px incl. full chains (16×16 → 1,364 B); GUI/engine textures and 256×16 colour-grading LUTs; stored BGRA (B/R swap verified by colour on GUI 357397358966 and the LUTs), returned as rgba8',
   },
   {
     code: 2,
@@ -133,7 +136,7 @@ const T: FormatInfo[] = [
     bytes: 8,
     name: 'RGBA16F',
     confidence: 'likely',
-    note: '8 B/px for 254/270 samples (GUI/HDR); the other 16 do not match and are reported',
+    note: '8 B/px for 254/270 samples (GUI/HDR); the other 16 do not match and are reported. Those are BC6H at 1 B/px: over all texture forges, 95 of 2,766 code-15 textures are one BC6H mip or a full BC6H chain (verified by decoding GUI tiers 431312594273/274; core decodes them). TextureData has no BC6H format',
   },
   {
     code: 16,

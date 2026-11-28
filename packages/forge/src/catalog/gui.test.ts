@@ -1,11 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { toUid } from '../core/bytes';
 import type { Forge } from '../core/forge';
-import { decodeTextureRgba, type TexturePayload } from '../core/texture';
+import type { TexturePayload } from '../core/texture';
 import {
   decodeGuiImage,
   decodeTextureSafe,
-  decodeUncompressed,
   flipRowsInPlace,
   KIND_GUI_DESCRIPTOR,
   KIND_GUI_IMAGE,
@@ -14,7 +13,6 @@ import {
   parseGuiDescriptor,
   parseGuiImageObject,
   resolveGuiImage,
-  STRIP_PIXELS,
 } from './gui';
 
 const RED = [0x00, 0xf8, 0x00, 0x00, 0, 0, 0, 0]; // BC1 block, colour0 = red 565, all indices 0
@@ -198,54 +196,31 @@ describe('GUI image resolve + decode', () => {
   });
 });
 
-describe('uncompressed tiers', () => {
-  it('decodes format code 0 as BGRA8', () => {
-    const tex: TexturePayload = {
-      format: 'unknown',
-      formatCode: 0,
-      rawWidth: 2,
-      rawHeight: 1,
-      mipShift: 0,
-      width: 2,
-      height: 1,
-      texType: 0,
-      data: Uint8Array.from([10, 20, 30, 255, 1, 2, 3, 4]),
-      mips: [],
-    };
-    expect(Array.from(decodeUncompressed(tex)?.rgba ?? [])).toEqual([30, 20, 10, 255, 3, 2, 1, 4]);
-    expect(decodeUncompressed({ ...tex, formatCode: 15 })).toBeUndefined();
-    expect(decodeUncompressed({ ...tex, data: tex.data.subarray(0, 4) })).toBeUndefined();
-  });
-});
+describe('decodeTextureSafe', () => {
+  // 2×2 + 1×1 BGRA8 chain (format code 0); strip decoding and B/R swap are tested in core.
+  const tex: TexturePayload = {
+    format: 'bgra8',
+    formatCode: 0,
+    rawWidth: 2,
+    rawHeight: 2,
+    mipShift: 0,
+    width: 2,
+    height: 2,
+    texType: 0,
+    data: Uint8Array.from([...new Array(16).fill(1), 10, 20, 30, 40]),
+    mips: [
+      { offset: 0, byteLength: 16, width: 2, height: 2 },
+      { offset: 16, byteLength: 4, width: 1, height: 1 },
+    ],
+  };
 
-describe('strip decoding', () => {
-  it('matches a direct decode for textures above the strip size', async () => {
-    const w = 1024;
-    const h = 1030; // > STRIP_PIXELS and not block aligned
-    expect(w * h).toBeGreaterThan(STRIP_PIXELS);
-    const blocks = Math.ceil(w / 4) * Math.ceil(h / 4);
-    const data = new Uint8Array(blocks * 8);
-    let s = 12345;
-    for (let i = 0; i < data.length; i++) {
-      s = (s * 1103515245 + 12345) >>> 0;
-      data[i] = s >>> 24;
-    }
-    const tex: TexturePayload = {
-      format: 'bc1',
-      formatCode: 2,
-      rawWidth: w,
-      rawHeight: h,
-      mipShift: 0,
-      width: w,
-      height: h,
-      texType: 0,
-      data,
-      mips: [{ offset: 0, byteLength: data.length, width: w, height: h }],
-    };
-    const strips = await decodeTextureSafe(tex);
-    const direct = await decodeTextureRgba(tex, 0);
-    expect(strips?.width).toBe(w);
-    expect(strips?.height).toBe(h);
-    expect(Buffer.from(strips?.rgba ?? []).equals(Buffer.from(direct?.rgba ?? [1]))).toBe(true);
+  it('picks the largest mip within the max width and delegates to core', async () => {
+    expect((await decodeTextureSafe(tex))?.width).toBe(2);
+    expect((await decodeTextureSafe(tex, 2))?.width).toBe(2);
+    const small = await decodeTextureSafe(tex, 1);
+    expect(small?.width).toBe(1);
+    expect(Array.from(small?.rgba ?? [])).toEqual([30, 20, 10, 40]);
+    expect((await decodeTextureSafe(tex, 0))?.width).toBe(1); // nothing fits → smallest
+    expect(await decodeTextureSafe({ ...tex, mips: [] })).toBeUndefined();
   });
 });
