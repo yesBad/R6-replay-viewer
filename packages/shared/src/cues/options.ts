@@ -37,6 +37,12 @@ export interface CueTuning {
   roundResultDelay: number;
   /** Priority bonus for cues of the perspective player (1P). */
   perspectiveBoost: number;
+  /** Impacts / destruction hits on one target closer than this (s) and this radius (m) merge into one cue. */
+  impactMergeGap: number;
+  impactMergeRadius: number;
+  /** At most this many impact cues start in any `impactWindow` seconds, round-wide. */
+  impactMaxPerWindow: number;
+  impactWindow: number;
 }
 
 export const DEFAULT_CUE_TUNING: Readonly<CueTuning> = {
@@ -59,6 +65,10 @@ export const DEFAULT_CUE_TUNING: Readonly<CueTuning> = {
   countdownBeeps: 5,
   roundResultDelay: 0.5,
   perspectiveBoost: 10,
+  impactMergeGap: 0.06,
+  impactMergeRadius: 1.5,
+  impactMaxPerWindow: 4,
+  impactWindow: 0.1,
 };
 
 /** Weapon identity passed to `CueOptions.isSilenced`. */
@@ -88,5 +98,7 @@ export interface CueOptions {
   footsteps?: boolean;
   /** Map ambience loop (`ambience.map`) for the whole round as a loopStart/loopStop pair (default false). */
   ambience?: boolean;
+  /** Impacts, destruction, melee and barricade cues (unit 40; default true). */
+  destruction?: boolean;
   tuning?: Partial<CueTuning>;
 }

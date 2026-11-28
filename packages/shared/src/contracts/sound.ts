@@ -76,6 +76,10 @@ export interface SoundRecipe {
   };
   /** Primary category (for weapon recipes: `shot.generic` / `reload.generic`). */
   category?: SoundCategory;
+  /** Unit 40 category (melee / barricade / breakable / reinforcement recipes; `category` stays unset). */
+  destructionCategory?: DestructionSoundCategory;
+  /** Material state (Wwise switch state id) a per-material recipe was resolved for (unit 40). */
+  materialState?: number;
   /** Human-readable label for the Sound Lab. */
   label?: string;
 }
@@ -121,6 +125,24 @@ export type SoundCategory =
   | 'bullet.impact'
   | 'ambience.map';
 
+/**
+ * Unit 40 (destruction sound) categories: melee, barricades, breakables, reinforcements. Kept out of
+ * `SoundCategory` on purpose: the Sound Lab and the mock soundmap keep exhaustive records over that union,
+ * so they can join it once their owners list them. Their recipes live in `SoundMap.destruction`.
+ */
+export type DestructionSoundCategory =
+  | 'melee.swing'
+  | 'melee.hit'
+  | 'melee.hitPlayer'
+  | 'barricade.deploy'
+  | 'barricade.hit'
+  | 'barricade.break'
+  | 'destruction.hit'
+  | 'destruction.break'
+  | 'destruction.destroy'
+  | 'reinforcement.deploy'
+  | 'reinforcement.destroy';
+
 export interface WeaponSound {
   weaponKey: string;
   bankId?: number;
@@ -157,6 +179,24 @@ export interface SoundMapStats {
   };
   categories: { covered: number; total: number; missing: SoundCategory[] };
   recipes: number;
+  /** Unit 40: destruction categories, surface materials and object sounds. */
+  destruction?: {
+    /** Own recipes (fallbacks excluded) per unit-40 category. */
+    byCategory: Partial<Record<DestructionSoundCategory, number>>;
+    /** Unit-40 categories with no recipe at all (not even a fallback). */
+    missing: DestructionSoundCategory[];
+    /** Impact decal types mapped to a material state, and the distinct states. */
+    impactTypes: number;
+    materialStates: number;
+    /** Per-material recipes by category. */
+    materialRecipes: Partial<Record<SoundCategory | DestructionSoundCategory, number>>;
+    /** Object sound sets and the map entities that use them. */
+    objectSets: number;
+    objectEntities: number;
+    gadgets: number;
+    /** Banks the destruction rules took events from. */
+    banks: string[];
+  };
 }
 
 export interface SoundMap {
@@ -172,6 +212,50 @@ export interface SoundMap {
   /** Map key (lower snake, e.g. `clubhouse`) → `ambience.map` recipe id. */
   ambienceByMap?: Record<string, string>;
   stats?: SoundMapStats;
+  /** Unit 40: melee / barricade / breakable / reinforcement recipes, surface materials, object sounds. */
+  destruction?: SoundDestruction;
+}
+
+/** Unit 40 part of the SoundMap. Recipe ids point into `SoundMap.recipes`. */
+export interface SoundDestruction {
+  categories: Partial<Record<DestructionSoundCategory, string[]>>;
+  /** Surface materials: replay impact decal type → Wwise material state → per-material recipes. */
+  surfaces?: SoundSurfaces;
+  /** Per-object destruction sounds: map entity uid → the object's own hit/break/destroy recipes. */
+  objects?: SoundObjects;
+  /** Gadget deploy/destroy recipes by gadget key (lower-case alphanumerics of the game name, e.g. `dazzler`). */
+  gadgets?: Record<string, { deploy?: string; destroy?: string }>;
+}
+
+/**
+ * Surface material switch (unit 40). A replay `impact` decal (`MiscObject.data.type`, 8 hex digits) names the
+ * decal type the game drew; the game's impact FX table ties that decal to a state of one Wwise switch group
+ * (the surface material). Material-switched events (bullet impacts, melee hits) are resolved once per state.
+ */
+export interface SoundSurfaces {
+  /** Wwise switch group id of the surface material. */
+  groupId: number;
+  /** Impact decal type (upper-case 8-hex, as in `MiscObject.data.type`) → material state id. */
+  byImpactType: Record<string, number>;
+  /**
+   * Category → material state (decimal string) → recipe id. A state without an entry plays the category's
+   * own (default-state) recipe.
+   */
+  recipes: Partial<Record<SoundCategory | DestructionSoundCategory, Record<string, string>>>;
+}
+
+/** The destruction sounds of one object (one set of object sound components) (unit 40). */
+export interface SoundObjectSounds {
+  hit?: string;
+  break?: string;
+  destroy?: string;
+}
+
+/** Map entity → object sound components (unit 40), from the game's world entities. */
+export interface SoundObjects {
+  sets: SoundObjectSounds[];
+  /** Map entity uid (decimal, = `MapBreakable.entityUid` / impact decal target) → index into `sets`. */
+  entities: Record<U64, number>;
 }
 
 export type SoundCueKind =
@@ -189,7 +273,11 @@ export type SoundCueKind =
   | 'loopStop'
   | 'defuser'
   | 'round'
-  | 'ui';
+  | 'ui'
+  // unit 40
+  | 'impact'
+  | 'melee'
+  | 'destruction';
 
 export interface SoundCue {
   t: number;

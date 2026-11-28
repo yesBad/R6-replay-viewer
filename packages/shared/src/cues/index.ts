@@ -13,11 +13,14 @@
  *    loops (`loopStart`/`loopStop`, `followEntity`) + hops
  *  - defuser plant / disable start + complete (+ `loopStop` on cancel) and the post-plant beep cadence
  *  - round countdown beeps, start, end, win / loss; optional map ambience loop (`opts.ambience`)
+ *  - unit 40 (`opts.destruction`, default on): surface impacts by material (merged + rate-capped), destruction
+ *    events (object sounds / barricades / breakables), melee swings + hits, barricade despawns
  * Output is sorted by (t, kind rank, playerIndex) with a stable sort → deterministic for a given input.
  */
 import type { RoundData } from '../contracts/replay';
 import type { SoundCue, SoundMap } from '../contracts/sound';
 import { compareCues, createContext } from './context';
+import { buildDestructionCues } from './destruction';
 import { buildFootstepCues } from './footsteps';
 import type { CueOptions } from './options';
 import { buildReloadCues, buildShotCues, createWeaponResolver } from './weapons';
@@ -30,6 +33,14 @@ import {
   buildRoundCues,
 } from './world';
 
+export {
+  buildDestructionCues,
+  destructionRecipe,
+  gadgetRecipe,
+  impactState,
+  materialRecipe,
+  objectSoundsOf,
+} from './destruction';
 export { detectFootPlants, type FootPlant, type FootPlantOptions } from './footsteps';
 export { type CueOptions, type CueTuning, type CueWeaponRef, DEFAULT_CUE_TUNING } from './options';
 
@@ -45,5 +56,6 @@ export function buildSoundCues(round: RoundData, map: SoundMap, opts: CueOptions
   buildDroneCues(ctx);
   buildDefuserCues(ctx);
   if (opts.footsteps !== false) buildFootstepCues(ctx);
+  if (opts.destruction !== false) buildDestructionCues(ctx);
   return ctx.out.sort(compareCues);
 }

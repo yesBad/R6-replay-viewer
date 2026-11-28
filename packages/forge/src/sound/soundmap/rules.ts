@@ -3,7 +3,7 @@
  * attenuation defaults. Named events are looked up by FNV-1 id (no wwnames list needed); unnamed banks
  * (Global_Foley, PlantBomb_Diffuser, Bullets, ambience) are picked by structure.
  */
-import type { SoundBus, SoundCategory, SoundLayer, SoundRecipe } from '@r6/shared';
+import type { DestructionSoundCategory, SoundBus, SoundCategory, SoundLayer, SoundRecipe } from '@r6/shared';
 
 export const ALL_CATEGORIES: SoundCategory[] = [
   'ui.click',
@@ -422,3 +422,94 @@ export const FALLBACKS: Record<SoundCategory, SoundCategory[]> = {
   'bullet.impact': ['damage.npc', 'footstep.land'],
   'ambience.map': [],
 };
+
+// ─────────────── unit 40: melee, barricades, breakables, reinforcements ───────────────
+
+export const DESTRUCTION_CATEGORIES: DestructionSoundCategory[] = [
+  'melee.swing',
+  'melee.hit',
+  'melee.hitPlayer',
+  'barricade.deploy',
+  'barricade.hit',
+  'barricade.break',
+  'destruction.hit',
+  'destruction.break',
+  'destruction.destroy',
+  'reinforcement.deploy',
+  'reinforcement.destroy',
+];
+
+/** Any category the builder fills (the contract's `SoundCategory` plus unit 40's). */
+export type AnySoundCategory = SoundCategory | DestructionSoundCategory;
+
+/** Banks the destruction rules read (names of the current install; ids = FNV-1 of the lower-case name). */
+export const DESTRUCTION_BANKS = {
+  /** Shared melee bank: one surface-material-switched hit event + two swing events. */
+  melee: 'BNK_F_G_Jordan_Melee',
+  barricade: 'BNK_G_Barricade',
+  armoredBarricade: 'BNK_G_ArmoredBarricade',
+  reinforcement: 'BNK_G_Reinforcement',
+  /** Per-object destruction events (unnamed), played by object sound components. */
+  object: 'BNK_S_Object',
+} as const;
+
+const DEBRIS = {
+  maxDistance: 60,
+  curve: [
+    [0, 0],
+    [8, -6],
+    [25, -18],
+    [60, -44],
+  ],
+} satisfies NonNullable<SoundRecipe['attenuation']>;
+
+export const DESTRUCTION_DEFAULTS: Record<DestructionSoundCategory, CategoryDefaults> = {
+  'melee.swing': { bus: 'foley', priority: 45, spatial: true, attenuation: CURVES.foley },
+  'melee.hit': { bus: 'foley', priority: 62, spatial: true, attenuation: CURVES.impact },
+  'melee.hitPlayer': { bus: 'foley', priority: 64, spatial: true, attenuation: CURVES.impact },
+  'barricade.deploy': { bus: 'gadgets', priority: 40, spatial: true, attenuation: CURVES.gadget },
+  'barricade.hit': { bus: 'gadgets', priority: 50, spatial: true, attenuation: CURVES.impact },
+  'barricade.break': { bus: 'gadgets', priority: 60, spatial: true, attenuation: DEBRIS },
+  'destruction.hit': { bus: 'foley', priority: 38, spatial: true, attenuation: CURVES.impact },
+  'destruction.break': { bus: 'foley', priority: 58, spatial: true, attenuation: DEBRIS },
+  'destruction.destroy': { bus: 'foley', priority: 66, spatial: true, attenuation: DEBRIS },
+  'reinforcement.deploy': { bus: 'gadgets', priority: 45, spatial: true, attenuation: CURVES.gadget },
+  'reinforcement.destroy': { bus: 'gadgets', priority: 66, spatial: true, attenuation: DEBRIS },
+};
+
+/** Named events per unit-40 category, best first (all present in the current install's banks). */
+export const DESTRUCTION_NAMED_RULES: Partial<Record<DestructionSoundCategory, string[]>> = {
+  'barricade.deploy': [
+    'Play_F_G_Barricade_Deploy_Rumble',
+    'Play_F_G_Barricade_NailGun',
+    'Play_F_G_ArmoredBarricade_Deploy_Rumble',
+  ],
+  'barricade.hit': ['Play_F_G_Barricade_Hit'],
+  'barricade.break': ['Play_F_G_Barricade_Remove', 'Play_F_G_Barricade_Remove_Rumble'],
+};
+
+/** Unit-40 fallbacks (borrowed recipes are marked `fallback:` with low confidence). */
+export const DESTRUCTION_FALLBACKS: Record<DestructionSoundCategory, AnySoundCategory[]> = {
+  'melee.swing': [],
+  'melee.hit': ['bullet.impact'],
+  'melee.hitPlayer': ['damage.npc', 'damage.player'],
+  'barricade.deploy': ['gadget.deploy'],
+  'barricade.hit': ['destruction.hit', 'melee.hit'],
+  'barricade.break': ['destruction.break'],
+  'destruction.hit': ['bullet.impact'],
+  'destruction.break': ['destruction.destroy'],
+  'destruction.destroy': ['destruction.break'],
+  'reinforcement.deploy': ['gadget.deploy'],
+  'reinforcement.destroy': ['destruction.destroy'],
+};
+
+export function categoryDefaults(cat: AnySoundCategory): CategoryDefaults {
+  return (
+    (CATEGORY_DEFAULTS as Record<string, CategoryDefaults>)[cat] ??
+    DESTRUCTION_DEFAULTS[cat as DestructionSoundCategory]
+  );
+}
+
+export function isDestructionCategory(cat: string): cat is DestructionSoundCategory {
+  return (DESTRUCTION_CATEGORIES as string[]).includes(cat);
+}

@@ -6,6 +6,7 @@ import type { TeamIndex, Vec3 } from '../contracts/common';
 import type { DeviceTrack, GameEvent, PlantEvent } from '../contracts/replay';
 import type { SoundCategory } from '../contracts/sound';
 import { type CueContext, catRecipe, devicePos, emit, firstRecipe, ownBoost, playerPos } from './context';
+import { gadgetRecipe } from './destruction';
 
 const dist = (a: Vec3, b: Vec3) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 
@@ -126,7 +127,8 @@ export function buildGadgetCues(ctx: CueContext): void {
   const gadgetEvents = round.events.filter((e) => e.kind === 'gadget');
   for (const e of gadgetEvents) {
     const cat = GADGET_CAT[e.action];
-    const recipe = cat && catRecipe(ctx, cat);
+    // unit 40: the gadget's own deploy / destroy sound when the soundmap names it
+    const recipe = gadgetRecipe(ctx, e) ?? (cat && catRecipe(ctx, cat));
     if (!recipe) continue;
     const pos =
       e.pos ??

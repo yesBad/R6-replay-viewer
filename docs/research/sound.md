@@ -143,3 +143,55 @@ Engine (29): seek leaves no lingering voices; voice caps hold; listener tracks c
 ## 8. Licences
 
 Game audio stays local (decode at runtime, cache in the user profile, never ship). ww2ogg BSD-3 (keep notices); ww2ogg-ts BSD-3; @tootallnate MIT; node-wwriff ISC; vgmstream ISC-style; wwiser/wwiser-utils no licence (reference only, download names at runtime); replay-tool unlicensed except MIT `dissect/`; Oodle proprietary (user's DLL only); koffi MIT.
+
+## 9. Surfaces, melee and destruction (unit 40)
+
+Facts from the Y11S3 install (build 10048442) and Outback rounds of `Match-2026-11-26_20-04-49-3440`.
+
+**Surface material switch.** One Wwise switch group, **477349753** (93 states, unnamed: neither the group
+nor any state matches a wwnames entry), drives every surface-dependent sound. 84 events in 34 banks use
+it: 36 `BNK_Global_Foley` footsteps, `BNK_S_W_Bullets` #1802166320 (bullet impact: material switch → random
+of 8 at −10 dB, a plugin layer with no media, and a random of 10 at −6 dB), `BNK_F_G_Jordan_Melee` /
+`BNK_F_G_Skopos` #4056870248 (melee hit: material switch → random of 4 + random of 10, 0.45–0.78 s),
+`Play_F_G_Sledgehammer_Hit`, and the grenade / gadget `_Bounce` / `_Impact` / `_Stick` events. The bank
+`BNK_F_G_Jordan_Melee` also holds two unswitched events #547609054 and #1341386386 (random of 5,
+1.09–1.16 s, +2 dB), taken as the swing (guess).
+
+**Impact decal → material (game data).** A replay `impact` decal (`misc.data.type`, rec-format) is the low
+32 bits of a decal type uid (`0x2_4D7F_5F44` → `4D7F5F44`). The impact FX table ties it to a state:
+
+| Class      | Size      | Layout                                                                                         |
+| ---------- | --------- | ---------------------------------------------------------------------------------------------- |
+| `2FDE1A62` | 40–56 B   | impact FX entry: `@4` u64 sound switch, `@12` particle, `@20` decal set, `@28` params, …       |
+| `4414BA06` | 36 B      | decal set: `u32` kind + 4 × u64 decal type uids (class `65F6B5B2`)                             |
+| `1AF9DE1C` | 92 B      | sound switch: Wwise ids after the marker `0x7D437CC0`: [state, group 477349753, 0, 0]          |
+| `3DD03AA5` | 330–797 B | object sound component: slots (`u16 slot, F8 FB` header) each with a marker + Play event       |
+| `DA478345` | 45–119 B  | component set: u64 refs to `3DD03AA5`                                                          |
+| `3ADFCF6C` | —         | world entity (the uid impact decals and `MapBreakable.entityUid` use): refs a component or set |
+
+The marker `0x7D437CC0` precedes Wwise ids throughout game data. Scanning `datapc64.forge` + the 22
+`datapc64_pvp*_mod` forges + tdm + menu world (25 files, 3.7–4.3 s) finds 115 FX entries, 72 sound switches,
+42 decal sets → **94 decal types → 24 states**; Outback R01–R04 decals map 100 % (347/394/348/330). Blood
+decals (`F51CEB4C`) are not in the table (no flesh state). The on-demand forges are not needed.
+
+**Object sounds.** 318 components, 6,597 component sets, 342,207 entities scanned → **31,058 entities with
+object sounds** (27,941 with one component, 3,117 with 2–4). Their events live in `BNK_S_Object` (321
+unnamed events with their own switches, e.g. #3905554899 / #3137658703) and a few in
+`BNK_Global_Foley_Weapon`. Slot roles are not named in the data: in 797-byte components slot 1 (median
+1.63 s, −8 dB) / slot 3 (2.21 s) / slot 5 (0.68 s, −22 dB) look like break / destroy / hit; 330-byte
+components have one quiet slot (0.71 s, −20 dB). The builder assigns roles by structure (short and quiet
+= hit, first other = break, a longer later one = destroy). 9 of 67 Outback impact targets that are map
+entities reach a component (the destructible ones); walls reach impact FX entries (their material).
+
+**Barricades, reinforcements.** `BNK_G_Barricade` names `Play_F_G_Barricade_{Hit, Remove, Remove_Rumble,
+NailGun, Attach, Roll, Deploy_Rumble}` (a perspective switch #2890242236 with 4 identical packages);
+`BNK_G_ArmoredBarricade` likewise. The deployable barricade archetype (`406076330092`, class `39FF90CE`) chains
+through `7FE5F877` → `E261EA92` → `3ADFCF6C` → `3DD03AA5` (on-demand forges) to `BNK_S_Object` #1169569710
+(layered break) / #290478373 / #3810051258 (hit, −25 dB); walking 3,227 archetypes this way takes ~100 s, so
+the builder uses the named events. `BNK_G_Reinforcement` is unnamed: #2303763315 (random of 2, 3.3–3.9 s)
+and two 3.9–4.3 s singles match the deploy time; families 1311046928–35 and 770238024–27 are unknown. No
+reinforcement-destroy event was found. Named gadget events `Play_[FS]_G_<Name>_(Destroyed|Destruction|Plant|
+Deployed|…)` give per-gadget recipes when names are known.
+
+**Replay inputs today.** Outback R02: 394 impact decals (1 at t = 0, 138 within 20 ms of the previous one),
+21 barricades (1 despawn at 20.1 s), 12 explosions; no `destruction` / `melee` events yet (unit 33).
