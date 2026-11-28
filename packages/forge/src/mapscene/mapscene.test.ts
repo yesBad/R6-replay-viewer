@@ -342,8 +342,10 @@ describe('mapscene builder (synthetic input)', () => {
   it('keeps breakables instanced with their groups and uses a fallback material', async () => {
     const { manifest, report } = await buildInMemory();
     const br = manifest.placements.filter((p) => p.kind === 'breakable');
-    expect(new Set(br.map((p) => p.breakableGroup))).toEqual(new Set([1, 2]));
-    expect(br.filter((p) => p.breakableGroup === 1).reduce((s, p) => s + p.count, 0)).toBe(2);
+    // legacy source (no breakables table): objects from breakableGroup 1 / 2 → MapBreakable ids 0 / 1
+    expect(manifest.breakables?.map((b) => b.intact.length / 2)).toEqual([2, 1]);
+    expect(br.reduce((s, p) => s + p.count, 0)).toBe(3);
+    for (const p of br) if (p.breakableGroup !== undefined) expect([0, 1]).toContain(p.breakableGroup);
     for (const p of br) expect(p.entityUids).toHaveLength(p.count);
     const fb = manifest.materials.find((m) => m.hint === 'unresolved');
     expect(fb).toBeDefined();

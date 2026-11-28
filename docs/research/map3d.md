@@ -12,7 +12,7 @@ Conventions: `at` = offset of the `kind` field in a sub-file (`u16 nameLen, u16 
 | `0xB4F9751B`                                                     | World                                         | 1 per map forge                                          | uid == replay `worldid` (Clubhouse 407193663917, Villa 409325881472). Depgraph root.                                                                                                                                                                                                          |
 | `0x3ADFCF6C`                                                     | Entity                                        | map forges (Clubhouse 13,747 unique; 335,290 across all) | at+16: 16 × f32, row-vector form `p' = [x,y,z,1]·M`, translation in floats 12–14 (== three.js column-major `Matrix4.elements`). Replay frame. 0/13,747 failed sanity. Components follow: `03 01 <u64>`, `0xFBF8xxxx` markers.                                                                 |
 | `0x7DFEB735`                                                     | Mesh wrapper                                  | map forges (48k), shared between maps                    | at+33 u64 mesh uid; at+41 u32 material count n; at+45 n × u64 material uids (some < 2³²). n == max island material index + 1 (1,853/1,853). 9 wrappers use another layout (find mesh by reference scan). One mesh per wrapper. **Also used for character skin bindings** (see characters.md). |
-| `0xADBF7FFE`                                                     | Breakable group                               | map forges (Clubhouse 189)                               | 78/189 reference meshes directly; rest via `0x2FDE1A62`, `0x4A27C837`, `0x4E057822`, `0xDFD34A17` …                                                                                                                                                                                           |
+| `0xADBF7FFE`                                                     | Breakable group                               | map forges (Clubhouse 189)                               | Inline mesh wrappers = pre-fractured pieces; payload+4 u32 bodies = pieces + 1; runtime-cut surfaces as `0xFBF8` components; refs to impact profiles `0x2FDE1A62`. See §8.                                                                                                                    |
 | `0xABEB2DFB`                                                     | CompiledMeshObject                            | `*_bnk_*mesh.forge`: 20 files, 82,689 entries            | see §2                                                                                                                                                                                                                                                                                        |
 | `0x505A2021`                                                     | Material                                      | map forges                                               | at+16 u64 shader (`0xD01611C7` ShaderDefines). Texture slots: 28-byte records `u64 selId, u32 0x3B9A54D9 (TextureSelector), u32 0, u32 slot, u64 specUid`.                                                                                                                                    |
 | `0x87CE3D94`                                                     | TextureMapSpec                                | map forges                                               | at+16 u32 role; at+23 (unaligned) u64 TextureMap uid. Role counts 0:4476, 2:3910, 1:3641, 3:972, 5:726, 6:544.                                                                                                                                                                                |
@@ -55,7 +55,7 @@ Strides 0x24/0x28/0x2C = float positions (+ vertex colour / skinning); 0x18/0x1C
 2. Container walker with size mask + packed TOC heads; persistent uid index. ✔ (`forge/src/core`)
 3. Choose the map: World resource uid == replay `worldid`. ✔
 4. Decode every map forge (+ `datapc64`/`ondemand`) to build the wrapper & material catalogue. ✔
-5. Entities → world matrix; collect wrapper / group refs (structured or reference scan). ✔ wrappers, partial breakables.
+5. Entities → world matrix; collect wrapper / group refs (structured or reference scan). ✔ wrappers, ✔ breakables (intact visual + hidden pre-fractured pieces + runtime-cut surfaces, §8).
 6. Meshes → LOD0 (+ optional LODs) positions/normals/tangents/UVs, one submesh per island with its material slot. ✔ stride 24; partial 28/36/40.
 7. Materials → spec (role) → TextureMap → tier uid (cap) → BCn surface. ✔ chain; roles partial; shader params unknown.
 8. Frame: keep replay frame (Z up); renderer converts with `worldToThree` (x,y,z)→(x,z,−y) which keeps winding. **Check mirroring** (readable signs) and **V flip**.
@@ -69,10 +69,43 @@ Strides 0x24/0x28/0x2C = float positions (+ vertex colour / skinning); 0x18/0x1C
 
 ## 6. Risks
 
-Patches change ids/layouts (RainbowForge's 2022 ids already obsolete) → reference scanning + per-patch regression tests. Breakable indirect paths (111/189). Material semantics for roles 2/3/5/6, tints, decals, glass, foliage alpha. Handedness + V orientation. Oodle must be user-supplied.
+Patches change ids/layouts (RainbowForge's 2022 ids already obsolete) → reference scanning + per-patch regression tests. Breakable group component classes (§8) are measured, not documented anywhere; `R6_REAL=1` tests in `mapscene/breakables.real.test.ts` catch layout drift. Material semantics for roles 2/3/5/6, tints, decals, glass, foliage alpha. Handedness + V orientation. Oodle must be user-supplied.
 
 ## 7. Prior art / licences
 
 - Holdi601/3DHeat-Ext-R6-Maps (`heat3d_ext_r6maps/{forge,level,mapexport,alignment,unpack}.py`, `docs/map.md`): **MIT** © 2026 Holdi601. Geometry-only glb per map in replay frame; `check` reports player foot-to-floor distance. Output personal/non-commercial.
 - TrueShadow01/R6-Extractor (`mesh.py`, `material.py`, `texture.py`): **GPL-3.0** — facts only, never copy. Its format table (15 = BC7) is wrong for this build.
 - RainbowForge `Magic.cs`: no licence — names only.
+
+## 8. Breakables and destruction (unit 34, Y11S3; Clubhouse / Villa / Outback)
+
+An entity is breakable when it references a visual list `0x49191185` (the **intact** visual: wrappers) and/or breakable groups `0xADBF7FFE`. Breakable pieces use the entity matrix.
+
+**Breakable group payload.** `payload+4` u32 = bodies = pieces + 1 on every group measured. **Inline mesh wrappers** are the pre-fractured **pieces**; they fill the intact visual's space (median IoU 1.0), so a renderer must hide them until the object breaks. Components are `u16 seq, u16 0xFBF8, u32 0, u32 class, data…`:
+
+| Class        | Meaning                                                                                                                                                                                       |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0x210BB142` | Runtime-cut surface header: u32 N = **facets** (1 = flat; 2 = drywall bent under a roof slope; 10+ = faceted round objects). N × (frame, bounds) follow.                                      |
+| `0x2F899C17` | Facet frame, 128 bytes; the first 64 are a 4×4 f32 column-major plane → entity-local matrix (cols u, v, normal, a point of the mid-plane).                                                    |
+| `0x273A7978` | Right after each frame: (minU, minV, maxU, maxV) of that facet in one unfolded (u, v) space. Later records (25/29 bytes) describe polygon cells.                                              |
+| `0x8D5A7E1D` | 4-byte form: u32 outline vertex count (4 = rectangle; hundreds for floors around stairs). 24-byte form after the faces: f32[2] = **0.01** = half thickness (2 cm slab) on > 90 % of surfaces. |
+| `0x6322C5F4` | One outline vertex: f32 u, v, u, v relative to the centre line, colour 1,1,1,1.                                                                                                               |
+| `0xAF1A5A05` | One triangle (10-byte form): u16 i0, i1, i2, u16 3, u16 0.                                                                                                                                    |
+| `0x33D216F3` | Half-edge adjacency. `0x58F8ADA7` = boundary edges (start, end, outward normal, length). Also seen, unread: `0xB6CB356D`, `0xB253CE1B`, `0xE95F7EAC`.                                         |
+
+Group refs to **`0x2FDE1A62`** are per-material impact profiles: sound `0x1AF9DE1C`, particle set `0x37D814C2`, decal types `0x4414BA06` → `0x65F6B5B2` (low 32 bits = the replay decal `type` hash `0x4D7F5Fxx`), physics `0x1ED263F9`, decal materials `0xA8BC4BED`.
+
+**What the maps hold** (MapScene build 5, no textures):
+
+| Map       | Breakables | wall / floor / hatch / window / glass / prop / other | Procedural (runtime-cut) | Pieces | Authored surfaces |
+| --------- | ---------- | ---------------------------------------------------- | ------------------------ | ------ | ----------------- |
+| Clubhouse | 1,997      | 179 / 58 / 7 / 12 / 66 / 1,654 / 21                  | 394                      | 16,247 | 1,252             |
+| Villa     | 2,487      | 203 / 100 / 7 / 36 / 39 / 2,006 / 96                 | 706                      | 25,364 | 3,976             |
+| Outback   | 1,429      | 141 / 64 / 3 / 17 / 16 / 1,168 / 20                  | 358                      | 11,484 | 1,972             |
+
+- **Soft walls** are three kinds of entity, not one: pieceless 2 cm drywall faces (one authored surface each, shaped outlines for openings), stud-frame entities (3.0 m × 0.17 m, 21–33 pre-fractured studs), and pieceless baseboard strips (about 4.8 × 0.1 m). Nothing in the data links the faces of one wall to its studs.
+- **Floors** are flat authored surfaces with shaped outlines. **Hatches** are a 2.18 m frame plus two 1.97 m boards; each board is a piece with its own flat surface.
+- **Windows** are glass whose surface sits on the pane piece. **Furniture** carries authored panel surfaces on its pieces.
+- **Barricades** are not map data. They are runtime gadgets whose replay misc objects carry their own asset uids.
+- **Replay join**: misc `impact` / `decal` / `blood` `entityId` = the hit map entity, and it equals the breakable's entity uid. Numbers are in `docs/units/34-destruction-map.md`.
+- **Pieces in a MapScene**: emitting them as hidden `fragment: true` groups costs (Clubhouse) +4,957 placements, +2,294 meshes, +2.7 M triangles and +14 MiB of geometry.

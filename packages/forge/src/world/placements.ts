@@ -11,6 +11,7 @@
  * Z up). Breakable pieces and visual-list wrappers use the owning entity's matrix.
  */
 import type { MapPlacements, PlacementInstance } from '../contracts';
+import { type BreakableGroupEvidence, type BreakableSurfaceInfo, parseBreakableGroup } from './breakables';
 import { COMPONENT, ENTITY_COMPONENTS_AT, KIND } from './kinds';
 import {
   type Box,
@@ -39,6 +40,15 @@ export interface BreakableInfo {
   intact: number[];
   /** Fragment placements (indices into `instances`). */
   fragments: number[];
+  /**
+   * Runtime-cut surfaces authored in the groups (entity-local frame; see `world/breakables.ts`). Absent
+   * for objects that only swap to pieces.
+   */
+  surfaces?: BreakableSurfaceInfo[];
+  /** Impact profiles (0x2FDE1A62) referenced by the groups. */
+  surfaceTypes?: bigint[];
+  /** Sum of the groups' body counts (u32 at group payload+4; = pieces + 1 per group). */
+  bodies?: number;
 }
 
 export interface MapPlacementDetail {
@@ -106,7 +116,7 @@ declare module '../contracts' {
  * Version of the placement walker's output. Bump it whenever the same forge data would yield different
  * placements, so caches keyed on it (unit 12's MapScene) are rebuilt.
  */
-export const MAP_PLACEMENTS_VERSION = 2;
+export const MAP_PLACEMENTS_VERSION = 3; // 3: BreakableInfo surfaces / surfaceTypes / bodies (unit 34)
 
 export interface ReadPlacementsOptions {
   /**
@@ -218,6 +228,7 @@ export function buildPlacements(
   };
   const listCache = new Map<bigint, bigint[]>();
   const groupCache = new Map<bigint, (WrapperInfo & { at: number })[]>();
+  const evidenceCache = new Map<bigint, BreakableGroupEvidence>();
 
   const instances: PlacementInstance[] = [];
   const breakables: BreakableInfo[] = [];
@@ -342,6 +353,20 @@ export function buildPlacements(
         const gr = src.read(gu);
         pieces = gr ? inlineWrappers(src, gr.payload) : [];
         groupCache.set(gu, pieces);
+        if (gr) {
+          const refs = scanUids(src, gr.payload, { from: 4, exclude: gu }).map((x) => x.uid);
+          evidenceCache.set(gu, parseBreakableGroup(src, gu, gr.payload, refs));
+        }
+      }
+      const ev = evidenceCache.get(gu);
+      if (info && ev) {
+        if (ev.surfaces.length) info.surfaces = [...(info.surfaces ?? []), ...ev.surfaces];
+        if (ev.surfaceTypes.length) {
+          const types = info.surfaceTypes ?? [];
+          for (const t of ev.surfaceTypes) if (!types.includes(t)) types.push(t);
+          info.surfaceTypes = types;
+        }
+        if (ev.bodies !== undefined) info.bodies = (info.bodies ?? 0) + ev.bodies;
       }
       if (!groupUids.has(gu)) {
         groupUids.add(gu);

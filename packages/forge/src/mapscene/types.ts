@@ -1,6 +1,7 @@
 /** MapScene builder: input provider, options and build report (local to unit 12). */
 import type { Box3, FloorInfo } from '@r6/shared';
 import type { DecodedMesh, MapPlacements, MaterialDef, TextureData } from '../contracts';
+import type { BreakableStats } from './breakables';
 
 export interface ForgeStat {
   size: number;
@@ -149,6 +150,8 @@ export interface MapSceneBuildReport {
   prunedLods: number;
   cells: number;
   playableBounds: Box3;
+  /** Breakable objects (`manifest.breakables`) by kind, surfaces and pieces (unit 34). */
+  breakables?: BreakableStats;
   forges: string[];
   timingsMs: Record<string, number>;
   warnings: string[];

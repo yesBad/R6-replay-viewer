@@ -23,6 +23,7 @@ import type {
   MapTexture,
 } from '@r6/shared';
 import type { MaterialDef, PlacementInstance } from '../contracts';
+import { buildBreakables, collectBreakableObjects } from './breakables';
 import {
   computeStamp,
   forgeSetHash,
@@ -100,6 +101,8 @@ interface Inst {
   aabb: Box3;
   kind: Kind;
   breakableGroup?: number;
+  /** Pre-fractured breakable piece (unit 34): own `fragment: true` groups, never merged. */
+  fragment: boolean;
   baseLod: number;
   materials: number[];
   cellKey: string;
@@ -111,7 +114,7 @@ interface Group {
   flip: boolean;
   baseLod: number;
   kind: Kind;
-  breakableGroup?: number;
+  fragment: boolean;
   cellKey: string;
   materials: number[];
 }
@@ -119,6 +122,8 @@ interface Group {
 interface PendingPlacement {
   p: MapPlacementGroup;
   cellKey: string;
+  /** Breakable groups: the instances in buffer order (→ `MapBreakable` pairs). */
+  insts?: Inst[];
 }
 
 const yieldNow = () => new Promise<void>((r) => setImmediate(r));
@@ -308,6 +313,7 @@ export async function buildSceneData(
       aabb: transformBox(mesh.bounds, src.matrix),
       kind: KINDS.includes(src.kind) ? src.kind : 'static',
       breakableGroup: src.kind === 'breakable' ? src.breakableGroup : undefined,
+      fragment: src.kind === 'breakable' && src.fragment === true,
       baseLod: 0,
       materials: [],
       cellKey: '',
@@ -464,14 +470,15 @@ export async function buildSceneData(
   }
   report.materials = materials.length;
 
-  // ── 5. groups: cell × kind × breakable group × mesh variant × materials ──
+  // ── 5. groups: cell × kind × intact/fragment × mesh variant × materials ──
+  // (breakables are instanced across objects; each object addresses its instances by pair, unit 34)
   const groups = new Map<string, Group>();
   for (const it of insts) {
     const flip = it.det < 0;
     const key = [
       it.cellKey,
       it.kind,
-      it.breakableGroup ?? '',
+      it.fragment ? 'f' : '',
       it.mesh.key,
       flip ? 1 : 0,
       it.baseLod,
@@ -485,7 +492,7 @@ export async function buildSceneData(
         flip,
         baseLod: it.baseLod,
         kind: it.kind,
-        breakableGroup: it.breakableGroup,
+        fragment: it.fragment,
         cellKey: it.cellKey,
         materials: it.materials,
       };
@@ -561,9 +568,9 @@ export async function buildSceneData(
       kind: g.kind,
       bounds: finiteBox(bounds),
     };
-    if (g.breakableGroup !== undefined) p.breakableGroup = g.breakableGroup;
+    if (g.fragment) p.fragment = true;
     if (o.entityUids) p.entityUids = g.insts.map((it) => it.src.entityUid.toString());
-    pending.push({ p, cellKey: g.cellKey });
+    pending.push({ p, cellKey: g.cellKey, insts: g.kind === 'breakable' ? g.insts : undefined });
     report.instancedGroups++;
   }
   let identity: MapPlacementGroup['instances'] | undefined;
@@ -627,6 +634,25 @@ export async function buildSceneData(
   for (const c of cells) c.bounds = finiteBox(c.bounds);
   report.cells = cells.length;
 
+  // ── 7b. breakable objects: pairs into the final placements (unit 34, breakables.ts) ──
+  const br = buildBreakables(
+    collectBreakableObjects(
+      placements,
+      pending.map((x) => x.insts),
+      materials,
+    ),
+  );
+  report.breakables = br.stats;
+  for (const { p, insts: gi } of pending) {
+    const owner = gi?.length ? gi[0].breakableGroup : undefined;
+    const id =
+      owner !== undefined && gi?.every((it) => it.breakableGroup === owner)
+        ? br.idByKey.get(owner)
+        : undefined;
+    if (id !== undefined) p.breakableGroup = id;
+  }
+  endPhase('breakables');
+
   // ── 8. buffers ──
   for (const b of bs.buffers) writer.write(b.uri, b.chunks);
   endPhase('write');
@@ -678,6 +704,7 @@ export async function buildSceneData(
   const name = info?.name ?? placements.packageName;
   if (name) manifest.name = name;
   if (floors?.length) manifest.floors = floors.map((f) => ({ ...f }));
+  if (placements.breakables || br.breakables.length) manifest.breakables = br.breakables;
   const cacheInfo: MapSceneCacheInfo | undefined =
     cacheable && stamps
       ? {

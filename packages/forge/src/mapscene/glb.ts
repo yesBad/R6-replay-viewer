@@ -37,6 +37,8 @@ export interface GlbExportOptions {
   maxTextureSize?: number;
   /** Placement kinds to include (default all). */
   kinds?: MapSceneManifest['placements'][number]['kind'][];
+  /** Include the hidden pre-fractured `fragment` groups (default false: the intact scene). */
+  fragments?: boolean;
 }
 
 const SQRT1_2 = Math.SQRT1_2;
@@ -196,7 +198,7 @@ export async function exportMapSceneGlb(
     .setExtras({ worldId: manifest.worldId, frame: 'replay-zup→gltf-yup' });
   const meshById = new Map(manifest.meshes.map((m) => [m.id, m]));
   manifest.placements.forEach((p, pi) => {
-    if (!kinds.has(p.kind)) return;
+    if (!kinds.has(p.kind) || (p.fragment && !opts.fragments)) return;
     const mesh = meshById.get(p.mesh);
     if (!mesh) return;
     const mats = decodeInstances(buffers, p);
