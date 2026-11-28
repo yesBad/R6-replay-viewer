@@ -374,6 +374,23 @@
         "docs/research/attachments.md"
       ]
     },
+    "56": {
+      "slug": "ads-polish",
+      "paths": [
+        "packages/forge/src/attachment/**",
+        "packages/forge/src/character/**",
+        "packages/forge/src/animation/**",
+        "packages/forge/src/assetVersions.ts",
+        "apps/desktop/src/main/assets/{attach*,anim*}.ts",
+        "apps/desktop/src/renderer/src/features/optics/**",
+        "apps/desktop/src/renderer/src/features/characters/**",
+        "apps/desktop/src/renderer/src/features/hud/**",
+        "apps/desktop/src/renderer/src/features/camera/fov.ts",
+        "packages/shared/src/contracts/{attachments,animation}.ts",
+        "apps/desktop/e2e/{26,54,55,56}-*.ts",
+        "docs/research/{attachments,animation}.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
