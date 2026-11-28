@@ -51,6 +51,9 @@ export async function run(args: string[], ctx: CliContext): Promise<number> {
     `assets: ${x.bankAssets} bank, ${x.mediaAssets} media (${x.prefetchHeads} prefetch heads, ${x.rejectedMedia} rejected); RIFF unique ${x.riffUnique}, unreferenced ${x.unreferencedRiffs}`,
   );
   console.log(
+    `prefetch heads ${x.prefetchHeads}: linked by cacheID ${x.prefetchLinked} (size mismatch ${x.prefetchSizeMismatch}, hash mismatch ${x.prefetchHashMismatch}), by own hash32 ${x.prefetchHeadsByHash}, unresolved ${x.prefetchHeadsUnresolved}`,
+  );
+  console.log(
     `entries ${idx.media.length}: vorbis ${x.kind_vorbis ?? 0}, pcm ${x.kind_pcm ?? 0}, plug ${x.kind_plug ?? 0}`,
   );
   console.log(

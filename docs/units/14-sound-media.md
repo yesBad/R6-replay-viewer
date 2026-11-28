@@ -132,3 +132,29 @@ None.
 - The sound worker loads the media index once per backend. If the sound job rewrites `media-index.json` while the app is running, the worker keeps its in-memory copy. The content is identical unless the sound forges changed, and a forge change alters the cache key, so the next backend rebuilds.
 - `bun run lint` fails on the scaffold's own `docs/units/BRIEF.md` formatting. That error is already present at the base (coordinator-owned); my files are lint-clean.
 - A stray `npx biome` early on downloaded and ran an unrelated npm package named "biome" (deprecated, not the formatter). It changed nothing in the repo. All formatting then used `./node_modules/.bin/biome.exe`.
+
+## Follow-up: prefetch heads resolve to the full file (integration item 5a)
+
+Open item: "1,878 in-memory media are only the prefetch part of a streamed sound; look up the full file by `hash32` (unit 15)."
+
+- **What changed in `buildMediaIndex`** (`MEDIA_INDEX_REVISION` 2 → 3, so old caches rebuild):
+  - **Size check.** When a streamed or prefetch source links to a soundmedia RIFF by `cacheID == hash32` and an in-memory prefetch head exists for its `sourceID`, the RIFF's declared size is compared with the head's declared RIFF size. New `extra` counters: `prefetchLinked` (sizes agree), `prefetchSizeMismatch`, and `prefetchHashMismatch` (the head's own `hash32` differs from the source's `cacheID`, so no size comparison is made). On a mismatch the bank's `cacheID` still wins, because the RIFF is a complete, self-consistent file on its own (no case occurs on real data).
+  - **Heads that no bank links** now resolve by their own `hash32` to a soundmedia RIFF, but only when its declared size equals the head's (`extra.prefetchHeadsByHash`). They get `source: 'prefetch'`, `resourceUid: '0'`. A head that a bank source does link never takes this path; its source's `cacheID` decides. A head that ends up with no entry is still left out (`prefetchHeadsUnresolved`, counted after all linking, so 404).
+  - **`memByHash`** (the complete in-memory copy by hash, used as a fallback) now prefers a complete copy over a newer prefetch head with the same hash. This changes nothing on real data.
+  - **`opts.onPrefetchHead(head, entry)`** reports every head (`PrefetchHead`: id, hash32, declared size, blob offset and bytes present, forge, resource uid) with the entry its id resolved to. Passing it forces a cold build; the rebuilt index is still saved to `cachePath`. The real test uses it.
+  - The CLI prints `prefetch heads N: linked by cacheID … (size mismatch …, hash mismatch …), by own hash32 …, unresolved …`. A mismatch does not change its exit code, because the index is still playable; the real test asserts 0.
+- **Real numbers** (`cli sound-index --force`):
+
+| Metric                                                          | Count                                                                                                              |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Prefetch heads (unique ids; unit 15's 1,878 counts every asset) | **1,853**                                                                                                          |
+| Linked by bank `cacheID` to a same-size RIFF                    | **1,846** (all are `prefetch` sources; head `hash32 == cacheID` and HIRC `inMemSize == blob length` for every one) |
+| Size mismatches                                                 | **0**                                                                                                              |
+| Resolved by their own `hash32` (no bank links them)             | **7**                                                                                                              |
+| Unresolved (still 404)                                          | **0**                                                                                                              |
+| Entries                                                         | 100,892 (was 100,885): Vorbis 98,499, PCM 1,878, PLUG 515                                                          |
+
+- **The 7 heads that were "unresolved".** The original note above ("7 prefetch heads have no stream copy") was wrong. All 7 have a soundmedia RIFF with the same `hash32` and declared size (5 Vorbis, 2 PCM, in the `playgo`, `playgo_000000005` and `mtx` forges). They were left out because no source in the 654 newest banks references their `sourceID`s; they are most likely leftovers of older bank versions. Six of the RIFFs are also indexed under `id = hash32` as unreferenced; one is reached through another source's `cacheID`. Both ids stay, so the Sound Lab ids do not change. No event can schedule these 7 ids, so the change only stops a direct `r6snd://media/<id>` request from returning 404.
+- **1,319 prefetch sources** (3,165 − 1,846) have no separate in-memory head resource and link straight to their RIFF.
+- **Real test** (`media.real.test.ts`): asserts the counts above. It checks that every `source === 'prefetch'` entry has `resourceUid === '0'`, and that every head resolves to a `prefetch` entry whose `length` equals the head's declared RIFF size and whose `hash32` equals the head's. For every 10th head (186), the head blob is byte-for-byte the first bytes of the RIFF.
+- **Synthetic test** (`media.test.ts`): a head linked to a same-size RIFF (`prefetchLinked`), a head whose RIFF has another size (`prefetchSizeMismatch`, and the RIFF still wins), a head that no bank links resolved by `hash32`, a head with no full copy (unresolved), and the `onPrefetchHead` callback.

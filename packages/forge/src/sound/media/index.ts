@@ -8,7 +8,8 @@
  *  - Newest forge (file mtime) wins for duplicate banks, media ids and RIFF hashes.
  *
  * `media` holds one entry per id (the complete copy: a prefetch source maps to its stream RIFF, not the
- * in-memory head). Soundmedia RIFFs no bank references are kept with `id = hash32`.
+ * in-memory head; a head no bank links resolves by its own hash32 when the declared sizes agree).
+ * Soundmedia RIFFs no bank references are kept with `id = hash32`.
  *
  * Entry addressing (`readMediaBytes`):
  *  - `resourceUid !== '0'`: bytes `[offset, offset+length)` of that resource's payload in `forge`;
@@ -34,7 +35,7 @@ export type { MediaIndexMeta, MediaIndexWithMeta } from './cache';
 export const SOUNDBANK_FORGE_RE = /_soundbank(?:_[\w-]+)?\.forge$/i;
 export const SOUNDMEDIA_FORGE_RE = /_soundmedia(?:_[\w-]+)?\.forge$/i;
 /** Bump when the indexing rules change: part of the cache key, so old caches rebuild. */
-export const MEDIA_INDEX_REVISION = 2;
+export const MEDIA_INDEX_REVISION = 3;
 
 export interface MediaIndexProgress {
   phase: 'cache' | 'banks' | 'soundmedia' | 'link' | 'done';
@@ -49,7 +50,24 @@ export interface BuildMediaIndexOptions {
   /** Ignore an existing cache. */
   force?: boolean;
   onProgress?: (p: MediaIndexProgress) => void;
+  /** Every in-memory prefetch head and the entry its id resolved to (if any); forces a cold build. */
+  onPrefetchHead?: (head: PrefetchHead, entry: MediaIndexEntry | undefined) => void;
   signal?: AbortSignal;
+}
+
+/** An in-memory media blob shorter than the RIFF size it declares (a Wwise prefetch head). */
+export interface PrefetchHead {
+  /** Wwise media id (== HIRC sourceID). */
+  id: number;
+  hash32?: number;
+  /** Declared size of the whole file (8 + RIFF size field). */
+  size: number;
+  /** Blob offset in the resource payload. */
+  offset: number;
+  /** Bytes present. */
+  length: number;
+  forge: string;
+  resourceUid: string;
 }
 
 /** Bank row with the extra fields this builder fills (structurally a `MediaIndex['banks']` row). */
@@ -159,7 +177,8 @@ function checkAbort(signal?: AbortSignal): void {
 export async function buildMediaIndex(forge: Forge, opts: BuildMediaIndexOptions = {}): Promise<MediaIndex> {
   const t0 = performance.now();
   const sf = soundForges(forge.gameDir);
-  if (opts.cachePath && !opts.force) {
+  // onPrefetchHead needs the build itself, so it bypasses the cache (the rebuilt index is still saved)
+  if (opts.cachePath && !opts.force && !opts.onPrefetchHead) {
     opts.onProgress?.({ phase: 'cache', done: 0, total: 1 });
     const cached = loadMediaIndex(opts.cachePath);
     if (cached && cached.key === sf.key) {
@@ -269,7 +288,11 @@ export async function buildMediaIndex(forge: Forge, opts: BuildMediaIndexOptions
             if (info.size > blobLen) extra.prefetchHeads++;
             const m: MemMedia = { id: wwiseId, uid: s.uid, forge: f.name, length: blobLen, info };
             mem.set(wwiseId, m);
-            if (info.hash32 !== undefined && !memByHash.has(info.hash32)) memByHash.set(info.hash32, m);
+            if (info.hash32 !== undefined) {
+              // newest copy per hash, but a complete copy beats a prefetch head
+              const cur = memByHash.get(info.hash32);
+              if (!cur || (cur.length < cur.info.size && blobLen >= info.size)) memByHash.set(info.hash32, m);
+            }
           } else extra.otherAssets++;
         }
         doneAssets++;
@@ -340,12 +363,23 @@ export async function buildMediaIndex(forge: Forge, opts: BuildMediaIndexOptions
   extra.prefetchResolved = 0;
   extra.streamResolvedInMemory = 0;
   extra.musicTrackStreamed = 0;
+  extra.prefetchLinked = 0;
+  extra.prefetchSizeMismatch = 0;
+  extra.prefetchHashMismatch = 0;
   for (const s of streamed.values()) {
     const isPrefetch = s.streamType === 'prefetch';
     if (isPrefetch) extra.prefetchTotal++;
     else extra.streamTotal++;
     if (s.objectType === HIRC_MUSIC_TRACK) extra.musicTrackStreamed++;
     const r = riffs.get(s.cacheId);
+    const head = mem.get(s.sourceId);
+    if (r && head && !complete(head)) {
+      // the full file of a prefetch head has the same hash32 and declared RIFF size (unit 15). On a
+      // mismatch the bank's cacheID still wins: the RIFF is a complete file on its own (0 on real data).
+      if (head.info.hash32 !== s.cacheId) extra.prefetchHashMismatch++;
+      else if (r.info.size === head.info.size) extra.prefetchLinked++;
+      else extra.prefetchSizeMismatch++;
+    }
     let e: MediaIndexEntry | undefined;
     if (r) e = riffEntry(r, s.sourceId, s.streamType, sourceBank.get(s.sourceId));
     else {
@@ -362,11 +396,18 @@ export async function buildMediaIndex(forge: Forge, opts: BuildMediaIndexOptions
     else extra.streamResolved++;
     entries.set(s.sourceId, e);
   }
-  extra.prefetchHeadsUnresolved = 0;
+  extra.prefetchHeadsByHash = 0;
   for (const m of mem.values()) {
     if (entries.has(m.id)) continue; // complete stream copy wins over a prefetch head
     if (!complete(m)) {
-      extra.prefetchHeadsUnresolved++; // a truncated head alone does not play
+      // a truncated head alone does not play. One no bank source links (its sourceID left the current
+      // banks) resolves to its full file by its own hash32, only when the declared sizes agree.
+      if (sourceBank.has(m.id)) continue;
+      const r = m.info.hash32 !== undefined ? riffs.get(m.info.hash32) : undefined;
+      if (r && r.info.size === m.info.size) {
+        entries.set(m.id, riffEntry(r, m.id, 'prefetch', undefined));
+        extra.prefetchHeadsByHash++;
+      }
       continue;
     }
     entries.set(m.id, memEntry(m, m.id, sourceBank.get(m.id)));
@@ -392,6 +433,23 @@ export async function buildMediaIndex(forge: Forge, opts: BuildMediaIndexOptions
     if (referencedHashes.has(h)) continue;
     extra.unreferencedRiffs++;
     if (!entries.has(h)) entries.set(h, riffEntry(r, h, 'stream', undefined));
+  }
+  extra.prefetchHeadsUnresolved = 0;
+  for (const m of mem.values()) {
+    if (complete(m)) continue;
+    const e = entries.get(m.id);
+    if (!e) extra.prefetchHeadsUnresolved++;
+    if (!opts.onPrefetchHead) continue;
+    const h: PrefetchHead = {
+      id: m.id,
+      size: m.info.size,
+      offset: BLOB_AT,
+      length: m.length,
+      forge: m.forge,
+      resourceUid: m.uid.toString(),
+    };
+    if (m.info.hash32 !== undefined) h.hash32 = m.info.hash32;
+    opts.onPrefetchHead(h, e);
   }
   const media = [...entries.values()].sort((a, b) => a.id - b.id);
   for (const e of media) extra[`kind_${e.kind}`] = (extra[`kind_${e.kind}`] ?? 0) + 1;

@@ -4,7 +4,13 @@ import { scratchDir, testEnv } from '@r6/shared/node';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { MediaIndexEntry } from '../../contracts';
 import { type Forge, openForge } from '../../core/forge';
-import { buildMediaIndex, type MediaIndexWithMeta, mediaLookup, readMediaBytes } from './index';
+import {
+  buildMediaIndex,
+  type MediaIndexWithMeta,
+  mediaLookup,
+  type PrefetchHead,
+  readMediaBytes,
+} from './index';
 import { parseMediaHeader } from './riff';
 
 const env = testEnv();
@@ -13,11 +19,16 @@ const run = env.real && env.hasOodle && env.hasForgeIndex;
 describe.runIf(run)('media index (real install)', () => {
   let forge: Forge;
   let idx: MediaIndexWithMeta;
+  const heads: [PrefetchHead, MediaIndexEntry | undefined][] = [];
   const cachePath = path.join(scratchDir('14'), 'media-index.real-test.bin');
 
   beforeAll(async () => {
     forge = await openForge({ gameDir: env.gameDir, indexPath: env.forgeIndex, oodlePath: env.oodleDll });
-    idx = (await buildMediaIndex(forge, { cachePath, force: true })) as MediaIndexWithMeta;
+    idx = (await buildMediaIndex(forge, {
+      cachePath,
+      force: true,
+      onPrefetchHead: (h, e) => heads.push([h, e]),
+    })) as MediaIndexWithMeta;
   }, 300_000);
 
   afterAll(() => forge?.close());
@@ -75,6 +86,45 @@ describe.runIf(run)('media index (real install)', () => {
         expect(info.hash32).toBe(e.hash32);
         expect(info.size).toBe(e.length);
       }
+  });
+
+  it('resolves every prefetch head to its full soundmedia file by hash32 (unit 15: 1,878 heads)', () => {
+    const x = idx.extra ?? {};
+    // 1,853 unique ids (unit 15's 1,878 also counts cross-forge duplicates)
+    expect(heads.length).toBe(1853);
+    expect(x.prefetchHeads).toBe(heads.length);
+    expect(x.prefetchLinked).toBe(1846);
+    expect(x.prefetchSizeMismatch).toBe(0);
+    expect(x.prefetchHashMismatch).toBe(0);
+    // 7 heads whose sourceIDs no current bank references, resolved by their own hash32
+    expect(x.prefetchHeadsByHash).toBe(7);
+    expect(x.prefetchHeadsUnresolved).toBe(0);
+    for (const e of idx.media) if (e.source === 'prefetch') expect(e.resourceUid, `media ${e.id}`).toBe('0');
+    for (const [h, e] of heads) {
+      expect(e, `head ${h.id}`).toBeDefined();
+      expect(e).toMatchObject({
+        id: h.id,
+        source: 'prefetch',
+        resourceUid: '0',
+        length: h.size,
+        hash32: h.hash32,
+      });
+    }
+    // the head is byte-for-byte the start of the full file (every 10th head)
+    for (let i = 0; i < heads.length; i += 10) {
+      const [h, e] = heads[i] as [PrefetchHead, MediaIndexEntry];
+      const head = readMediaBytes(forge, {
+        ...e,
+        forge: h.forge,
+        resourceUid: h.resourceUid,
+        offset: h.offset,
+        length: h.length,
+      });
+      const full = readMediaBytes(forge, { ...e, length: h.length });
+      expect(head, `head ${h.id}`).toBeDefined();
+      expect(full, `head ${h.id}`).toBeDefined();
+      expect(Buffer.from(head as Uint8Array).equals(full as Uint8Array), `head ${h.id}`).toBe(true);
+    }
   });
 
   it('indexes the AK-12 NPC gunfire PLUG (sound.md §2.3)', () => {
