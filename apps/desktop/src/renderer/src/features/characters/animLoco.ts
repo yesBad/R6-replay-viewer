@@ -32,6 +32,7 @@ import {
   sampleRotInto,
 } from './anim';
 import type { DriveState } from './drive';
+import { isMockRound } from './mockMelee';
 import {
   clamp,
   type Delta,
@@ -733,12 +734,67 @@ export function animatePose(
   ctx: LocoContext,
   info?: LocoInfo,
 ): RigPose | null {
+  if (!locoStats.enabled) return null;
   if (!ctx.store.ready || !ctx.store.lib?.locomotion?.length || !clipSkeleton(sk)) return null;
-  if (inp.deadFor !== undefined) {
-    return deathPose(sk, inp, ctx, (alive) => locoPose(sk, alive, ctx) ?? solveRig(sk, alive));
+  const t0 = performance.now();
+  let pose: RigPose | null;
+  if (inp.deadFor !== undefined)
+    pose = deathPose(sk, inp, ctx, (alive) => locoPose(sk, alive, ctx) ?? solveRig(sk, alive));
+  else {
+    pose = locoPose(sk, inp, ctx, info);
+    if (pose && inp.dbno > 0.001) pose = blendPose(pose, solveDbnoPose(sk, inp), clamp(inp.dbno, 0, 1));
   }
-  let pose = locoPose(sk, inp, ctx, info);
-  if (!pose) return null;
-  if (inp.dbno > 0.001) pose = blendPose(pose, solveDbnoPose(sk, inp), clamp(inp.dbno, 0, 1));
+  locoStats.calls++;
+  locoStats.ms += performance.now() - t0;
   return pose;
+}
+
+/** A / B switch and cost counters (e2e hook `characters.animLoco`). */
+export const locoStats = { enabled: true, calls: 0, ms: 0 };
+
+/** `characters.animLoco(on?)`: set the switch (off → procedural rig everywhere); returns and resets the counters. */
+export function animLocoHook(on?: boolean): { enabled: boolean; calls: number; ms: number } {
+  if (typeof on === 'boolean') locoStats.enabled = on;
+  const r = { ...locoStats };
+  locoStats.calls = 0;
+  locoStats.ms = 0;
+  return r;
+}
+
+// ── library fetch for locomotion ──
+
+/** Library fetches per real round for clip locomotion; each fetch of a missing file is one console 404. */
+export const LOCO_LIBRARY_ATTEMPTS = 3;
+
+/**
+ * Fetches the animation library for clip locomotion on a real round (unit 45 fetches it only for rounds
+ * with melee events). The main process builds the library right after it ensures the round's characters,
+ * so the first fetch waits until they are loaded. A missing library is a 404 that Chromium logs as a
+ * console error, so the fetches are bounded per round, `retryMs` apart. A library without locomotion
+ * (built before version 2; the main process rebuilds it) is re-read the same way. Mock rounds never
+ * fetch here: the mock library has no locomotion.
+ */
+export class LocoLibraryPoll {
+  private round: RoundData | null = null;
+  private tries = 0;
+  private last = Number.NEGATIVE_INFINITY;
+
+  constructor(
+    private readonly attempts = LOCO_LIBRARY_ATTEMPTS,
+    private readonly retryMs = 20_000,
+  ) {}
+
+  poll(store: AnimLibraryStore, round: RoundData | null, charactersLoaded: boolean, now = Date.now()): void {
+    if (round !== this.round) {
+      this.round = round;
+      this.tries = 0;
+      this.last = Number.NEGATIVE_INFINITY;
+    }
+    if (!round || isMockRound(round) || !charactersLoaded || store.state === 'loading') return;
+    if (store.ready && store.lib?.locomotion?.length) return;
+    if (this.tries >= this.attempts || now - this.last < this.retryMs) return;
+    this.tries++;
+    this.last = now;
+    store.poll(now, true);
+  }
 }

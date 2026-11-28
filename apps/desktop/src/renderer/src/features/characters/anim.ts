@@ -93,25 +93,29 @@ export class AnimLibraryStore {
     return this.state === 'ready';
   }
 
-  /** Start loading (or retry a missing library after `retryMs`); never throws. */
-  poll(now = Date.now()): void {
-    if (this.state === 'ready' || this.inflight) return;
-    if (this.state === 'missing' && now - this.lastTry < this.retryMs) return;
+  /**
+   * Start loading (or retry a missing library after `retryMs`); never throws. `force` (unit 49) skips the
+   * retry wait and re-reads a ready library too, which stays in use unless a valid one replaces it.
+   */
+  poll(now = Date.now(), force = false): void {
+    if (this.inflight || (this.state === 'ready' && !force)) return;
+    if (!force && this.state === 'missing' && now - this.lastTry < this.retryMs) return;
     this.lastTry = now;
-    this.state = 'loading';
-    this.inflight = this.load().finally(() => {
+    const keep = this.state === 'ready';
+    if (!keep) this.state = 'loading';
+    this.inflight = this.load(keep).finally(() => {
       this.inflight = null;
     });
   }
 
-  /** Load the manifest and clip file; resolves true when ready. */
-  async load(): Promise<boolean> {
+  /** Load the manifest and clip file; resolves true when ready. `keep`: a failure keeps the current library. */
+  async load(keep = false): Promise<boolean> {
     try {
       const m = await this.fetchBytes(animLibraryUrl());
       const lib = m ? parseAnimLibrary(JSON.parse(new TextDecoder().decode(m))) : null;
       const bin = lib ? await this.fetchBytes(animLibraryUrl(lib.bin)) : null;
       if (!lib || !bin) {
-        this.state = 'missing';
+        if (!keep) this.state = 'missing';
         return false;
       }
       this.lib = lib;
@@ -121,7 +125,7 @@ export class AnimLibraryStore {
       return true;
     } catch (e) {
       console.warn('[characters] animation library unreadable', e);
-      this.state = 'missing';
+      if (!keep) this.state = 'missing';
       return false;
     }
   }

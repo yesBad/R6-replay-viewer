@@ -21,6 +21,7 @@ import {
   directionWeights,
   footMarks,
   footPhase,
+  LocoLibraryPoll,
   locoPose,
   setBlend,
   sizeRatio,
@@ -93,9 +94,10 @@ function bindClip(duration: number, swing = 0): Uint8Array {
     for (let i = 0; i < 4; i++) u8(dv.getUint8(i));
   };
   const tracks = sk.bones.map((b) => {
-    const q0 = bindLocal(b.name);
-    const legs = /UpLeg$/.test(b.name) && swing;
-    const keys = legs ? [q0, qmul(q0, qx(b.name.startsWith('Left') ? swing : -swing)), q0] : [q0];
+    const name = b.name ?? '';
+    const q0 = bindLocal(name);
+    const legs = /UpLeg$/.test(name) && swing;
+    const keys = legs ? [q0, qmul(q0, qx(name.startsWith('Left') ? swing : -swing)), q0] : [q0];
     return {
       bone: b.hash >>> 0,
       ticks: legs ? [0, Math.round(60 * duration), Math.round(120 * duration)] : [0],
@@ -297,5 +299,52 @@ describe('locomotion pose', () => {
     const down = animatePose(sk, input({ dbno: 1 }), { store, time: 0, phase: 0 });
     expect(up && down).toBeTruthy();
     expect(down?.deltas[B.Hips].p[2] ?? 9).toBeLessThan((up?.deltas[B.Hips].p[2] ?? 0) - 0.3);
+  });
+});
+
+describe('library fetch for locomotion', () => {
+  it('real rounds only, once the characters are loaded, bounded, and re-reads a library without locomotion', async () => {
+    const real = { ...createMockRound(1), file: 'C:/replays/r.rec' };
+    const mock = createMockRound(1);
+    let fetches = 0;
+    let json: AnimLibrary | null = null;
+    const store = new AnimLibraryStore(async (url) => {
+      fetches++;
+      if (!json) return null;
+      return url.endsWith('library.json')
+        ? new TextEncoder().encode(JSON.stringify(json)).buffer
+        : new ArrayBuffer(8);
+    });
+    const poll = new LocoLibraryPoll(3, 1000);
+    poll.poll(store, mock, true, 0);
+    poll.poll(store, real, false, 0);
+    expect(fetches).toBe(0);
+    expect(store.state).toBe('idle');
+    // missing: three fetches 1 s apart, then no more for this round
+    for (let now = 0; now <= 10_000; now += 500) {
+      poll.poll(store, real, true, now);
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    expect(fetches).toBe(3);
+    expect(store.state).toBe('missing');
+    // a library built before version 2 (no locomotion) is re-read on the next round until one has it
+    const lib = library().lib as AnimLibrary;
+    json = { ...lib, version: 1, locomotion: undefined };
+    const next = { ...real };
+    poll.poll(store, next, true, 20_000);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.ready).toBe(true);
+    expect(store.lib?.locomotion).toBeUndefined();
+    json = lib;
+    poll.poll(store, next, true, 20_500);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.ready).toBe(true);
+    expect(store.lib?.locomotion).toBeUndefined();
+    poll.poll(store, next, true, 21_000);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.lib?.locomotion?.length).toBe(4);
+    const n = fetches;
+    poll.poll(store, next, true, 60_000);
+    expect(fetches).toBe(n);
   });
 });

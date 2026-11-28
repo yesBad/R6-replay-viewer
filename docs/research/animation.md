@@ -209,14 +209,85 @@ Library selection on this build: 22 entries over 21 distinct clips. Every clip i
 0.64 m at 0.25 s, just after the 0.233 s impact. The right hand lowers the gun. The blend-out starts at
 0.83 s (tick 100).
 
+### Locomotion, death and aim (unit 49)
+
+**The locomotion graph.** The third-person locomotion state machine is `0x3962EA2216` (`datapc64.forge`,
+253 clip references, almost none named). Its blend trees list the directional cycles as runs of
+`0A <uid>` 52 bytes apart. A run often starts and ends on the same clip, which closes the 0 → 360° circle.
+The blend parameters (speed and direction thresholds, sync groups) are reflection-serialised objects with
+type hashes and GUIDs. They are not decoded, so the clips cannot be placed in a blend from the graph alone.
+
+**Measured instead.** Locomotion clips are authored in place: the Hips do not travel. Each clip referenced
+by the machine was sampled on Thermite's rig. Travel speed and direction come from the slide of the planted
+foot (frames within 2.5 cm of the foot's lowest point, sliding opposite to travel). Hips height, head
+height and loop error separate the stance sets and the cycles from transitions. Direction convention:
+0° = forward (+Y), +90° = right (+X).
+
+| Set    | Gait   | Clips (uid)                                                                                                 | Speed (m/s) | Cycle      |
+| ------ | ------ | ----------------------------------------------------------------------------------------------------------- | ----------- | ---------- |
+| stand  | idle   | `0x62D431EAEC` (single frame, rifle at the chest)                                                           | 0           | 0.03 s     |
+| stand  | walk   | `0xBFCB16A1` 0°, `…B5` 90°, `…95` 180°, `…B1` −90°                                                          | 0.93–1.02   | 1.07 s     |
+| stand  | run    | `0xD8A733405` 0°, `…346` 90°, `…355` 180°, `…341` −90°                                                      | 2.13–2.25   | 0.67–0.8 s |
+| stand  | sprint | `0x2D32C41EC6` 0° only                                                                                      | 3.92        | 0.67 s     |
+| crouch | idle   | `0x29C0FCB672` (squat, rifle up; machine `0x3257C56486`)                                                    | 0           | 3.83 s     |
+| crouch | walk   | `0x29C0FCB679` 0°, `…695` 45°, `…6A3` 90°, `…680` 135°, `…68E` 180°, `…687` −135°, `…6AA` −90°, `…69C` −45° | 0.65–1.41   | 1.0 s      |
+| prone  | idle   | `0x962D3E58` (state `Moving` of `0x3B3626D781`, no foot slide)                                              | 0           | 1.0 s      |
+| prone  | crawl  | `0x2D32C5F6B1` 0°, `…6B8` 90°, `…6C6` 180°, `…6BF` −90°                                                     | 0.33–0.54   | 1.0 s      |
+
+- Speeds are re-measured at build time on the reference rig (`anim loco` prints them). The measured
+  directions are within 3° of the nominal ones except the forward crawl (−9°).
+- The machine also holds variants that were not picked: a second right / left run (`0xD8A733350`,
+  `0xD8A73334B`), low-motion runs (`0xD8A73333C`, `0xD8A733337`, feet barely lifted), a fast left walk
+  (`0xBFCB16AD`, 1.34 m/s), other sprints (`0x2D4273B788`, `0x55F06B5BDE`, `0x1A855855FC`, 3.6–4.2 m/s),
+  slow 3–4 s walks (`0x20FD990…`, `0x20446FBC…`, 0.45–1.16 m/s; shield or ADS walk, unidentified) and
+  turn-in-place steps (`0x3257C562BC` …).
+- The crawl clips sit about 0.25 m lower in their root than the prone idle. The library raises each cycle
+  (`lift`): standing and crouched clips put their lowest joint where the standing idle has it; crawl
+  cycles take the prone idle's Hips height.
+- `0x2D32C5F951` (machine `0x3465067C3E`) looked like a crouch idle by height but is a one-knee kneel.
+- **Foot phase.** Each cycle's `lead` is the normalised time where the left foot is furthest ahead along
+  the travel direction. The replay's foot IK targets (`IkTrack`, the game's own foot positions) give the
+  same event in replay time, so the renderer syncs every blended cycle to the game's actual steps.
+
+**Death machine `0xBD168A539`.**
+
+- `DefaultDeath` (`0x6C3254DD`, 0.67 s) is a stagger: the knees give and the torso folds forward, and it
+  ends crouched. The game hands over to its ragdoll here, and so does the viewer (procedural fall from the
+  clip's last pose).
+- Directional pairs follow it: Back `0x68711C05/09`, Front `0x68711BF9/FD`, Right `0x68711BE1/E5`, Left
+  `0x68711BED/F1`, plus `0x9897492D`, `0xA9E9A99C` …, 1.6–2.7 s, ending on the ground. Hit-location
+  variants (Head / Leg / Chest / Arm, Fast / Slow, `UpperBody_Randomized` …) and special deaths (Freeze,
+  Seated, Ladders, `Aussie`) are also present. What selects them is in the graph parameters (not decoded),
+  so only `DefaultDeath` is used.
+- `Prone` (`0x524CA2084`) and `Prone_Back` (`0x6DA5AC41A`) are the lying deaths. The replay's stance does
+  not tell belly from back, so lying deaths stay procedural.
+
+**DBNO.** The prone machine `0x3B3626D781` and `0x28C22BBC6A` / `0x3F38DBCE75` hold the revive states
+(`Incap_Solo_Revive`, `Incap_Distant_Revive`, `Incapacitated_Revive_Master/Slave`). The down-and-crawl
+cycles were not identified.
+
+**Aim.**
+
+- `MasterPitchSweep_Ready_Default_Handgrips` (`0x224C47D2FF`, machine `0x5EB9FAC77A`; 0.667 s): frame 0 is
+  a level reference pose, and ticks 4–80 raise the arms monotonically from about −52° to +76°. It is an
+  additive pitch sweep.
+- Per-weapon sweeps (`0x23541Bxxxx`, 288 in total) are listed by the weapon appearance records
+  (`0x7FE5F877`, e.g. `0x2CEAAA817` @370) and the anim-set records (`0x4E940857`).
+- `0x224C47CAAE` (machine `0x28C22BBC69`) covers only about 18° of hand elevation and moves the hips.
+- Unit 45's "Stand_AimFromHips" `0xD448AA3A` is a reload (left arm out and back). It is in the reload
+  machine `0x3465065302`, whose states are named after the aim posture.
+- No standing lean clips are named. The prone machine `0x2BA06426E5` has `ProneBelly/BackLean*` and lying
+  throws.
+
 ## 4. Packed library (`anims/`, contract `packages/shared/src/contracts/animation.ts`)
 
 - **`library.json`** (`AnimLibrary`):
-  - `format: 'r6-anims'`, `version` (`ANIM_LIBRARY_VERSION` = 1), `builtAt`, `fingerprint`;
+  - `format: 'r6-anims'`, `version` (`ANIM_LIBRARY_VERSION` = 2 since unit 49), `builtAt`, `fingerprint`;
   - `bin: 'clips.bin'`;
   - `clips[]` (`AnimClipInfo`: uid, state name, duration, offset and length in the bin, track count,
     phase times);
   - `melee[]` (`AnimMeleeClip`: kind × posture × outcome → clip index);
+  - `locomotion[]` (`AnimLocoClip`: set, gait, direction, measured speed, `lead` phase, `lift` → clip index), `actions[]` (`death` → clip index) and `reference` (bind Hips height of the measuring rig, 1.01 m) — unit 49;
   - `stats`.
 - **`clips.bin`**: packed clips back to back. Each clip is:
 
@@ -228,7 +299,8 @@ per track: u32 bone · u8 kind (0 rot, 1 pos, 2 scalar) · u8 0 · u16 K
 
 - Key → value maps and shared sets are expanded, so every track carries its own ticks.
 - u8 and u64 tracks are dropped; the phases live in `library.json`.
-- This build: 21 clips, 776,972 bytes, built in about 0.2 s from a fresh forge index.
+- This build: 21 clips, 776,972 bytes, built in about 0.2 s from a fresh forge index (version 1). Version 2
+  (unit 49): 46 clips, 1,666,868 bytes, about 1 s (the reference rig and the measurements).
 
 ## 5. Open questions
 
@@ -238,5 +310,7 @@ per track: u32 bone · u8 kind (0 rot, 1 pos, 2 scalar) · u8 0 · u16 K
   field.
 - The u64 event words (`0xFFFFFFA0` / `A1` / `C0` / `D2`) and most scalar curves.
 - The rate field (0.95 in 430 clips).
-- The parameters of blend-tree nodes (locomotion speed and direction, aim pitch). Without them the
-  locomotion and aim clips can't be placed in a blend.
+- The parameters of blend-tree nodes (locomotion speed and direction, aim pitch, death selection). Unit 49
+  picks the locomotion cycles by measured foot slide instead; the thresholds the game uses between walk,
+  run and sprint are still unknown.
+- The DBNO crawl cycles, the first-person melee arms clips and the sweep tick ↔ pitch mapping.
