@@ -1,0 +1,539 @@
+/**
+ * Game animation clips on the operator rig (unit 45). The animation library (`anims/library.json` +
+ * `clips.bin` in the asset cache, built from the game's animation graphs by the main process; format in
+ * @r6/shared contracts/animation.ts) holds the game's melee clips per move × posture × outcome.
+ *
+ * A clip is sampled on the character's own skeleton by forward kinematics: every bone starts from its
+ * bind-local transform (from the manifest inverse binds) and takes the clip's local rotation /
+ * translation where the clip has a track. The model-space result becomes the 23 canonical deltas the
+ * SkinnedRig consumes (fingers and twist bones keep following their canonical driver).
+ *
+ * Melee (`meleeLayer`): standing / crouched swings replace the upper body (Spine and up, re-rooted on the
+ * procedural spine and turned to the aim yaw) over the procedural legs, so replay foot IK keeps working;
+ * prone swings replace the whole body. The clip's impact phase (phase marker 2) is aligned with the
+ * replay melee event time, so the pose is a pure function of replay time (seek-exact). The held weapon
+ * stays rigidly attached to the right hand through the swing.
+ */
+import type { Quat, Vec3 } from '@r6/shared';
+// TODO(integration): '@r6/shared' once contracts/index.ts exports contracts/animation.
+import {
+  type AnimClipData,
+  type AnimClipInfo,
+  type AnimLibrary,
+  type AnimMeleeKind,
+  type AnimMeleeOutcome,
+  type AnimPosture,
+  type AnimTrackData,
+  animLibraryUrl,
+  decodeAnimClip,
+} from '../../../../../../../packages/shared/src/contracts/animation';
+import { clamp, type Delta, deltaApply, deltaBlend, deltaChild, smoothstep } from './math3';
+import type { RigPose } from './rig';
+import { B, CANON, CANON_PARENT, type RigSkeleton } from './skeleton';
+
+// ── library ──
+
+export type FetchBytes = (url: string) => Promise<ArrayBuffer | null>;
+
+const defaultFetch: FetchBytes = async (url) => {
+  try {
+    const r = await fetch(url);
+    return r.ok ? await r.arrayBuffer() : null;
+  } catch {
+    return null;
+  }
+};
+
+export function parseAnimLibrary(json: unknown): AnimLibrary | null {
+  const l = json as Partial<AnimLibrary> | null;
+  if (
+    l?.format !== 'r6-anims' ||
+    !Array.isArray(l.clips) ||
+    !Array.isArray(l.melee) ||
+    typeof l.bin !== 'string'
+  )
+    return null;
+  return l as AnimLibrary;
+}
+
+export interface MeleeClip {
+  index: number;
+  info: AnimClipInfo;
+  data: AnimClipData;
+  posture: AnimPosture;
+  /** Seconds from the clip start to the impact (aligned with the replay melee event time). */
+  impact: number;
+}
+
+export type AnimLibraryState = 'idle' | 'loading' | 'ready' | 'missing';
+
+/** The cached animation library (loaded once; a missing library is retried every `retryMs`). */
+export class AnimLibraryStore {
+  lib: AnimLibrary | null = null;
+  state: AnimLibraryState = 'idle';
+  private bin: Uint8Array | null = null;
+  private readonly clips = new Map<number, AnimClipData | null>();
+  private inflight: Promise<boolean> | null = null;
+  private lastTry = Number.NEGATIVE_INFINITY;
+
+  constructor(
+    private readonly fetchBytes: FetchBytes = defaultFetch,
+    private readonly retryMs = 20_000,
+  ) {}
+
+  /** Use an in-memory library (tests, mock). */
+  static from(lib: AnimLibrary, bin: Uint8Array): AnimLibraryStore {
+    const s = new AnimLibraryStore(async () => null);
+    s.lib = lib;
+    s.bin = bin;
+    s.state = 'ready';
+    return s;
+  }
+
+  get ready(): boolean {
+    return this.state === 'ready';
+  }
+
+  /** Start loading (or retry a missing library after `retryMs`); never throws. */
+  poll(now = Date.now()): void {
+    if (this.state === 'ready' || this.inflight) return;
+    if (this.state === 'missing' && now - this.lastTry < this.retryMs) return;
+    this.lastTry = now;
+    this.state = 'loading';
+    this.inflight = this.load().finally(() => {
+      this.inflight = null;
+    });
+  }
+
+  /** Load the manifest and clip file; resolves true when ready. */
+  async load(): Promise<boolean> {
+    try {
+      const m = await this.fetchBytes(animLibraryUrl());
+      const lib = m ? parseAnimLibrary(JSON.parse(new TextDecoder().decode(m))) : null;
+      const bin = lib ? await this.fetchBytes(animLibraryUrl(lib.bin)) : null;
+      if (!lib || !bin) {
+        this.state = 'missing';
+        return false;
+      }
+      this.lib = lib;
+      this.bin = new Uint8Array(bin);
+      this.clips.clear();
+      this.state = 'ready';
+      return true;
+    } catch (e) {
+      console.warn('[characters] animation library unreadable', e);
+      this.state = 'missing';
+      return false;
+    }
+  }
+
+  /** Decoded clip by library index (cached; undefined when out of range or corrupt). */
+  clip(index: number): AnimClipData | undefined {
+    const lib = this.lib;
+    const bin = this.bin;
+    if (!lib || !bin) return undefined;
+    let c = this.clips.get(index);
+    if (c === undefined) {
+      const info = lib.clips[index];
+      c =
+        info && info.offset >= 0 && info.offset + info.length <= bin.length
+          ? (decodeAnimClip(bin.subarray(info.offset, info.offset + info.length)) ?? null)
+          : null;
+      this.clips.set(index, c);
+    }
+    return c ?? undefined;
+  }
+
+  /**
+   * Melee clip for a move, posture and outcome. Falls back to the other outcome, then to the knife, then
+   * (crouch / unknown) to standing.
+   */
+  melee(kind: AnimMeleeKind, posture: AnimPosture, outcome: AnimMeleeOutcome): MeleeClip | undefined {
+    const lib = this.lib;
+    if (!lib) return undefined;
+    const other: AnimMeleeOutcome = outcome === 'hit' ? 'miss' : 'hit';
+    const tries: [AnimMeleeKind, AnimPosture, AnimMeleeOutcome][] = [
+      [kind, posture, outcome],
+      [kind, posture, other],
+      ['knife', posture, outcome],
+      ['knife', posture, other],
+    ];
+    for (const [k, p, o] of tries) {
+      const e = lib.melee.find((m) => m.kind === k && m.posture === p && m.outcome === o);
+      if (!e) continue;
+      const info = lib.clips[e.clip];
+      const data = this.clip(e.clip);
+      if (!info || !data) continue;
+      const impact = info.phases[1] ?? Math.min(0.25, data.duration / 3);
+      return { index: e.clip, info, data, posture: p, impact };
+    }
+    return undefined;
+  }
+}
+
+/** The app-wide library (served from the asset cache by r6asset://). */
+export const animLibrary = new AnimLibraryStore();
+
+// ── skeleton binding ──
+
+interface Binding {
+  rot: Int16Array;
+  pos: Int16Array;
+}
+
+/** Bind data of a RigSkeleton for clip FK (model frame). */
+export interface ClipSkeleton {
+  n: number;
+  parent: Int16Array;
+  /** World bind orientation / position per bone. */
+  bindQ: Float64Array;
+  bindP: Float64Array;
+  /** Bind-local transform per bone (relative to the parent bone). */
+  localQ: Float64Array;
+  localT: Float64Array;
+  /** CANON index → bone index (−1: not in the skeleton). */
+  canonBone: Int16Array;
+  hashIndex: Map<number, number>;
+  bindings: Map<AnimClipData, Binding>;
+}
+
+const skCache = new WeakMap<RigSkeleton, ClipSkeleton | null>();
+
+function qmulInto(
+  o: Float64Array,
+  oi: number,
+  a: ArrayLike<number>,
+  ai: number,
+  b: ArrayLike<number>,
+  bi: number,
+) {
+  const ax = a[ai];
+  const ay = a[ai + 1];
+  const az = a[ai + 2];
+  const aw = a[ai + 3];
+  const bx = b[bi];
+  const by = b[bi + 1];
+  const bz = b[bi + 2];
+  const bw = b[bi + 3];
+  o[oi] = aw * bx + ax * bw + ay * bz - az * by;
+  o[oi + 1] = aw * by - ax * bz + ay * bw + az * bx;
+  o[oi + 2] = aw * bz + ax * by - ay * bx + az * bw;
+  o[oi + 3] = aw * bw - ax * bx - ay * by - az * bz;
+}
+
+/** o[oi..] = rotate(q[qi..], v) */
+function qrotInto(
+  o: Float64Array,
+  oi: number,
+  q: ArrayLike<number>,
+  qi: number,
+  vx: number,
+  vy: number,
+  vz: number,
+) {
+  const x = q[qi];
+  const y = q[qi + 1];
+  const z = q[qi + 2];
+  const w = q[qi + 3];
+  const tx = 2 * (y * vz - z * vy);
+  const ty = 2 * (z * vx - x * vz);
+  const tz = 2 * (x * vy - y * vx);
+  o[oi] = vx + w * tx + (y * tz - z * ty);
+  o[oi + 1] = vy + w * ty + (z * tx - x * tz);
+  o[oi + 2] = vz + w * tz + (x * ty - y * tx);
+}
+
+/** Clip binding data of a skeleton (null: no asset skeleton / insane bind heights → procedural only). */
+export function clipSkeleton(sk: RigSkeleton): ClipSkeleton | null {
+  let cs = skCache.get(sk);
+  if (cs !== undefined) return cs;
+  cs = null;
+  const n = sk.bones.length;
+  if (n && sk.fromAsset) {
+    const parent = new Int16Array(n);
+    const bindQ = new Float64Array(4 * n);
+    const bindP = new Float64Array(3 * n);
+    const localQ = new Float64Array(4 * n);
+    const localT = new Float64Array(3 * n);
+    const hashIndex = new Map<number, number>();
+    const tmp = new Float64Array(4);
+    for (let i = 0; i < n; i++) {
+      const b = sk.bones[i];
+      const p = b.parent >= 0 && b.parent < i ? b.parent : -1;
+      parent[i] = p;
+      bindQ.set(b.bindQ, 4 * i);
+      bindP.set(b.bind, 3 * i);
+      if (!hashIndex.has(b.hash >>> 0)) hashIndex.set(b.hash >>> 0, i);
+      if (p < 0) {
+        localQ.set(b.bindQ, 4 * i);
+        localT.set(b.bind, 3 * i);
+      } else {
+        const pc = [-bindQ[4 * p], -bindQ[4 * p + 1], -bindQ[4 * p + 2], bindQ[4 * p + 3]];
+        qmulInto(localQ, 4 * i, pc, 0, bindQ, 4 * i);
+        qrotInto(
+          tmp,
+          0,
+          pc,
+          0,
+          bindP[3 * i] - bindP[3 * p],
+          bindP[3 * i + 1] - bindP[3 * p + 1],
+          bindP[3 * i + 2] - bindP[3 * p + 2],
+        );
+        localT[3 * i] = tmp[0];
+        localT[3 * i + 1] = tmp[1];
+        localT[3 * i + 2] = tmp[2];
+      }
+    }
+    const canonBone = new Int16Array(CANON.length).fill(-1);
+    sk.bones.forEach((b, i) => {
+      if (b.canon >= 0 && canonBone[b.canon] < 0) canonBone[b.canon] = i;
+    });
+    if (canonBone[B.Hips] >= 0 && canonBone[B.Spine] >= 0 && canonBone[B.RightHand] >= 0)
+      cs = { n, parent, bindQ, bindP, localQ, localT, canonBone, hashIndex, bindings: new Map() };
+  }
+  skCache.set(sk, cs);
+  return cs;
+}
+
+function bindingOf(cs: ClipSkeleton, clip: AnimClipData): Binding {
+  let b = cs.bindings.get(clip);
+  if (!b) {
+    b = { rot: new Int16Array(cs.n).fill(-1), pos: new Int16Array(cs.n).fill(-1) };
+    clip.tracks.forEach((t, ti) => {
+      const i = cs.hashIndex.get(t.bone >>> 0);
+      if (i === undefined) return;
+      if (t.kind === 'rot') b!.rot[i] = ti;
+      else if (t.kind === 'pos') b!.pos[i] = ti;
+    });
+    cs.bindings.set(clip, b);
+  }
+  return b;
+}
+
+// ── sampling ──
+
+/** Key interval [i, j] and blend u of time `t` in a track. */
+function locate(times: Float32Array, t: number): [number, number, number] {
+  const n = times.length;
+  if (n === 1 || t <= times[0]) return [0, 0, 0];
+  if (t >= times[n - 1]) return [n - 1, n - 1, 0];
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (times[mid] <= t) lo = mid;
+    else hi = mid;
+  }
+  const a = times[lo];
+  const b = times[hi];
+  return [lo, hi, b > a ? (t - a) / (b - a) : 0];
+}
+
+function sampleRotInto(o: Float64Array, oi: number, tr: AnimTrackData, t: number) {
+  const [i, j, u] = locate(tr.times, t);
+  const v = tr.values;
+  let bx = v[4 * j];
+  let by = v[4 * j + 1];
+  let bz = v[4 * j + 2];
+  let bw = v[4 * j + 3];
+  const ax = v[4 * i];
+  const ay = v[4 * i + 1];
+  const az = v[4 * i + 2];
+  const aw = v[4 * i + 3];
+  if (ax * bx + ay * by + az * bz + aw * bw < 0) {
+    bx = -bx;
+    by = -by;
+    bz = -bz;
+    bw = -bw;
+  }
+  const x = ax + (bx - ax) * u;
+  const y = ay + (by - ay) * u;
+  const z = az + (bz - az) * u;
+  const w = aw + (bw - aw) * u;
+  const l = Math.hypot(x, y, z, w) || 1;
+  o[oi] = x / l;
+  o[oi + 1] = y / l;
+  o[oi + 2] = z / l;
+  o[oi + 3] = w / l;
+}
+
+function samplePosInto(o: Float64Array, oi: number, tr: AnimTrackData, t: number) {
+  const [i, j, u] = locate(tr.times, t);
+  const v = tr.values;
+  for (let c = 0; c < 3; c++) o[oi + c] = v[3 * i + c] + (v[3 * j + c] - v[3 * i + c]) * u;
+}
+
+/** Scalar curve value at t (undefined without the curve). */
+export function sampleCurve(clip: AnimClipData, id: number, t: number): number | undefined {
+  const tr = clip.tracks.find((x) => x.kind === 'scalar' && x.bone >>> 0 === id >>> 0);
+  if (!tr) return undefined;
+  const [i, j, u] = locate(tr.times, t);
+  return tr.values[i] + (tr.values[j] - tr.values[i]) * u;
+}
+
+export interface ClipWorldPose {
+  q: Float64Array;
+  p: Float64Array;
+}
+
+/** Model-space pose of every skeleton bone at `t` seconds into the clip. */
+export function sampleClipWorld(
+  cs: ClipSkeleton,
+  clip: AnimClipData,
+  t: number,
+  out?: ClipWorldPose,
+): ClipWorldPose {
+  const o = out ?? { q: new Float64Array(4 * cs.n), p: new Float64Array(3 * cs.n) };
+  const b = bindingOf(cs, clip);
+  const lq = new Float64Array(4);
+  const lt = new Float64Array(3);
+  const tmp = new Float64Array(3);
+  for (let i = 0; i < cs.n; i++) {
+    const rt = b.rot[i];
+    const pt = b.pos[i];
+    if (rt >= 0) sampleRotInto(lq, 0, clip.tracks[rt], t);
+    else lq.set(cs.localQ.subarray(4 * i, 4 * i + 4));
+    if (pt >= 0) samplePosInto(lt, 0, clip.tracks[pt], t);
+    else lt.set(cs.localT.subarray(3 * i, 3 * i + 3));
+    const p = cs.parent[i];
+    if (p < 0) {
+      o.q.set(lq, 4 * i);
+      o.p.set(lt, 3 * i);
+    } else {
+      qmulInto(o.q, 4 * i, o.q, 4 * p, lq, 0);
+      qrotInto(tmp, 0, o.q, 4 * p, lt[0], lt[1], lt[2]);
+      o.p[3 * i] = o.p[3 * p] + tmp[0];
+      o.p[3 * i + 1] = o.p[3 * p + 1] + tmp[1];
+      o.p[3 * i + 2] = o.p[3 * p + 2] + tmp[2];
+    }
+  }
+  return o;
+}
+
+/** Canonical deltas (CANON order) of a clip pose: q = posed · bind⁻¹ about the bone's bind pivot. */
+export function clipCanonDeltas(sk: RigSkeleton, cs: ClipSkeleton, w: ClipWorldPose): Delta[] {
+  const D: Delta[] = new Array(CANON.length);
+  const dq = new Float64Array(4);
+  for (let c = 0; c < CANON.length; c++) {
+    const i = cs.canonBone[c];
+    if (i < 0) {
+      const p = CANON_PARENT[c];
+      D[c] =
+        p >= 0
+          ? deltaChild(D[p], sk.canon[c])
+          : { q: [0, 0, 0, 1], p: [...sk.canon[c]] as Vec3, b: [...sk.canon[c]] as Vec3 };
+      continue;
+    }
+    const bq = [-cs.bindQ[4 * i], -cs.bindQ[4 * i + 1], -cs.bindQ[4 * i + 2], cs.bindQ[4 * i + 3]];
+    qmulInto(dq, 0, w.q, 4 * i, bq, 0);
+    D[c] = {
+      q: [dq[0], dq[1], dq[2], dq[3]],
+      p: [w.p[3 * i], w.p[3 * i + 1], w.p[3 * i + 2]],
+      b: [cs.bindP[3 * i], cs.bindP[3 * i + 1], cs.bindP[3 * i + 2]],
+    };
+  }
+  return D;
+}
+
+// ── melee layer ──
+
+/** Game curve that fades a melee clip in and out (1 = not playing). */
+export const CURVE_FADE = 0xffffff0c;
+const BLEND_IN = 0.1;
+const BLEND_OUT = 0.15;
+
+/** Canonical bones a standing / crouched swing replaces (Spine and everything above). */
+export const UPPER_BODY: readonly number[] = [
+  B.Spine,
+  B.Spine1,
+  B.Spine2,
+  B.Neck,
+  B.Head,
+  B.HeadTop_End,
+  B.LeftShoulder,
+  B.LeftArm,
+  B.LeftForeArm,
+  B.LeftHand,
+  B.RightShoulder,
+  B.RightArm,
+  B.RightForeArm,
+  B.RightHand,
+];
+
+/** Clip weight at t: the game's fade curve when present, with a short blend in / out from the rig. */
+export function clipWeight(clip: AnimClipData, t: number): number {
+  if (t < 0 || t > clip.duration) return 0;
+  const edge = smoothstep(0, BLEND_IN, t) * smoothstep(0, BLEND_OUT, clip.duration - t);
+  const fade = sampleCurve(clip, CURVE_FADE, t);
+  return clamp(Math.min(edge, fade === undefined ? 1 : 1 - fade), 0, 1);
+}
+
+export interface MeleePlay {
+  clip: MeleeClip;
+  /** Seconds into the clip. */
+  t: number;
+}
+
+const rotZ = (yaw: number): Quat => [0, 0, Math.sin(yaw / 2), Math.cos(yaw / 2)];
+
+function qmulQ(a: Readonly<Quat>, b: Readonly<Quat>): Quat {
+  const o = new Float64Array(4);
+  qmulInto(o, 0, a, 0, b, 0);
+  return [o[0], o[1], o[2], o[3]];
+}
+
+function qrotV(q: Readonly<Quat>, v: Readonly<Vec3>): Vec3 {
+  const o = new Float64Array(3);
+  qrotInto(o, 0, q, 0, v[0], v[1], v[2]);
+  return [o[0], o[1], o[2]];
+}
+
+const conj = (q: Readonly<Quat>): Quat => [-q[0], -q[1], -q[2], q[3]];
+
+/**
+ * Lay a melee clip over a procedural pose (body frame). Standing / crouched: upper body from the clip,
+ * re-rooted at the posed spine and turned by `aimYaw`; prone: the whole body. The weapon follows the
+ * right hand. Returns `pose` unchanged when the skeleton cannot play clips or the weight is 0.
+ */
+export function meleeLayer(sk: RigSkeleton, pose: RigPose, play: MeleePlay, aimYaw: number): RigPose {
+  const cs = clipSkeleton(sk);
+  const w = clipWeight(play.clip.data, play.t);
+  if (!cs || w <= 0) return pose;
+  const world = sampleClipWorld(cs, play.clip.data, play.t);
+  const C = clipCanonDeltas(sk, cs, world);
+  const base = pose.deltas;
+  const D = base.slice();
+  if (play.clip.posture === 'stand') {
+    const R = rotZ(clamp(aimYaw, -1.3, 1.3));
+    const from = C[B.Spine].p;
+    const to = base[B.Spine].p;
+    for (const c of UPPER_BODY) {
+      const d = C[c];
+      const r: Delta = { q: qmulQ(R, d.q), p: vaddV(qrotV(R, vsubV(d.p, from)), to), b: d.b };
+      D[c] = deltaBlend(base[c], r, w);
+    }
+  } else for (let c = 0; c < CANON.length; c++) D[c] = deltaBlend(base[c], C[c], w);
+
+  let weapon = pose.weapon;
+  if (weapon) {
+    const h0 = base[B.RightHand];
+    const h1 = D[B.RightHand];
+    const rel = qmulQ(h1.q, conj(h0.q));
+    weapon = { q: qmulQ(rel, weapon.q), p: vaddV(qrotV(rel, vsubV(weapon.p, h0.p)), h1.p) };
+  }
+  return {
+    deltas: D,
+    weapon,
+    eye: deltaApply(D[B.Head], sk.eye),
+    headTop: deltaApply(D[B.HeadTop_End], sk.canon[B.HeadTop_End]),
+    chest: deltaApply(D[B.Spine2], sk.canon[B.Spine2]),
+  };
+}
+
+const vaddV = (a: Readonly<Vec3>, b: Readonly<Vec3>): Vec3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const vsubV = (a: Readonly<Vec3>, b: Readonly<Vec3>): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+
+/** Posture of the melee clip for a rig input (crouch plays the standing swing over crouched legs). */
+export function meleePosture(prone: number): AnimPosture {
+  return prone > 0.5 ? 'prone' : 'stand';
+}

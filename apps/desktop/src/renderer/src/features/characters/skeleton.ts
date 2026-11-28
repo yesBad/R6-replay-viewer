@@ -6,7 +6,7 @@
  *
  * GLB joints are matched to manifest bones by NAME or HASH, never by index (unit 13 contract).
  */
-import { type BoneInfo, crc32, MOCK_SKELETON, type Vec3 } from '@r6/shared';
+import { type BoneInfo, crc32, MOCK_SKELETON, type Quat, type Vec3 } from '@r6/shared';
 import { vdist } from './math3';
 
 export const CANON = [
@@ -80,6 +80,8 @@ export interface RigBone {
   parent: number;
   /** Bind-pose position (model frame). */
   bind: Vec3;
+  /** Bind-pose orientation (model frame; identity without an inverse bind). Used by game clips (anim.ts). */
+  bindQ: Quat;
   /** Canonical index, or −1. */
   canon: number;
   /** Canonical bone whose delta moves this bone. */
@@ -134,6 +136,47 @@ export function inverseBindPosition(m: ArrayLike<number>): Vec3 {
   ];
 }
 
+/**
+ * Rotation of the inverse of a column-major affine inverse-bind matrix (= bind orientation of the bone),
+ * re-orthonormalised; identity for a degenerate matrix.
+ */
+export function inverseBindRotation(m: ArrayLike<number>): Quat {
+  // inverse of a rotation = transpose: rows of the IB 3×3 are the bind axes
+  const c0 = [m[0], m[4], m[8]];
+  const c1 = [m[1], m[5], m[9]];
+  const l0 = Math.hypot(c0[0], c0[1], c0[2]);
+  const l1 = Math.hypot(c1[0], c1[1], c1[2]);
+  if (l0 < 1e-9 || l1 < 1e-9) return [0, 0, 0, 1];
+  const x = [c0[0] / l0, c0[1] / l0, c0[2] / l0];
+  let y = [c1[0] / l1, c1[1] / l1, c1[2] / l1];
+  const d = x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+  y = [y[0] - d * x[0], y[1] - d * x[1], y[2] - d * x[2]];
+  const ly = Math.hypot(y[0], y[1], y[2]) || 1;
+  y = [y[0] / ly, y[1] / ly, y[2] / ly];
+  const z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+  // matrix with columns x, y, z → quaternion
+  const [m00, m10, m20] = x;
+  const [m01, m11, m21] = y;
+  const [m02, m12, m22] = z;
+  const tr = m00 + m11 + m22;
+  let q: Quat;
+  if (tr > 0) {
+    const s = Math.sqrt(tr + 1) * 2;
+    q = [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s];
+  } else if (m00 > m11 && m00 > m22) {
+    const s = Math.sqrt(1 + m00 - m11 - m22) * 2;
+    q = [0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s];
+  } else if (m11 > m22) {
+    const s = Math.sqrt(1 + m11 - m00 - m22) * 2;
+    q = [(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s];
+  } else {
+    const s = Math.sqrt(1 + m22 - m00 - m11) * 2;
+    q = [(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s];
+  }
+  const l = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+  return [q[0] / l, q[1] / l, q[2] / l, q[3] / l];
+}
+
 export function boneBindPosition(b: BoneInfo): Vec3 {
   if (b.bindPos) return [b.bindPos[0], b.bindPos[1], b.bindPos[2]];
   if (b.inverseBind?.length === 16) return inverseBindPosition(b.inverseBind);
@@ -175,6 +218,7 @@ export function resolveSkeleton(bones?: readonly BoneInfo[], eyeHeight?: number)
       hash: b.hash >>> 0,
       parent: b.parent,
       bind: boneBindPosition(b),
+      bindQ: b.inverseBind?.length === 16 ? inverseBindRotation(b.inverseBind) : [0, 0, 0, 1],
       canon,
       driver: canon,
     };

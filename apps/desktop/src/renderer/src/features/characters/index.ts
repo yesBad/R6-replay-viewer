@@ -9,7 +9,11 @@
  *   Overlays: aim indicator rays (`hud.elements.aimIndicators`), muzzle flashes, kill lines, name tags
  *   (`hud.elements.nameTags`), drone / gadget proxies from `snapshot.devices`.
  *   Melee (unit 39): wind-up + thrust on the rig and the viewmodel, victim flinch (timeline `meleeAt`).
- * The followed player's own body is hidden in fpv. Test hooks: `__r6test.call('characters')`;
+ *   Game animations (unit 45): with the animation library in the asset cache, T2 bodies play the game's
+ *   melee clips (move × posture × hit / miss) aligned on the replay melee events (anim.ts). The library
+ *   is fetched once a round has melee events.
+ * The followed player's own body is hidden in fpv. Test hooks: `__r6test.call('characters')`,
+ * `characters.animReload` (unit 45);
  * `characters.mockMelee` adds local mock melee events to a mock round (until unit 35's mock has them).
  */
 import {
@@ -26,6 +30,7 @@ import { markReady, registerTestHook } from '../../test/r6test';
 import { eyeHeight, sampleView } from '../camera';
 import type { EngineContext } from '../engine/context';
 import { registerSystem } from '../engine/registry';
+import { animLibrary, clipSkeleton, type MeleePlay, meleeLayer, meleePosture } from './anim';
 import { clearGltfCache, type LoadedCharacter, loadRoundCharacters } from './assets';
 import { CharacterView, disposeCapsuleGeometry, disposeSharedWeaponResources, showFlash } from './character';
 import { DeviceProxies } from './devices';
@@ -43,7 +48,7 @@ import { isBodyVisible, isSelfHidden, selectPoseKind, selectTier, stanceIndex, t
 import { solveRig, solveViewmodel, staticInput } from './rig';
 import { resolveSkeleton } from './skeleton';
 import { disposeSharedTextures } from './textures';
-import { buildTimeline, FLASH_TIME, flashAt, lastShot, type RoundTimeline } from './timeline';
+import { buildTimeline, FLASH_TIME, flashAt, lastShot, meleeClipAt, type RoundTimeline } from './timeline';
 import { Viewmodel } from './viewmodel';
 
 export { solveTwoBone } from './ik';
@@ -62,6 +67,9 @@ export interface CharactersStats {
   flashes: number;
   /** Drawn characters mid melee swing / flinching from a melee hit (unit 39). */
   melees: number;
+  /** Unit 45: animation library state and drawn characters playing a game clip this frame. */
+  animLibrary: string;
+  animClips: number;
   flinches: number;
   aimRays: number;
   killLines: number;
@@ -96,6 +104,9 @@ class CharacterSystem {
   private readonly defaultSkeleton = resolveSkeleton();
   private flashes = 0;
   private melees = 0;
+  private animClips = 0;
+  /** The round's own events have a melee (the animation library is fetched only then). */
+  private roundMelee = false;
   private flinches = 0;
   private tagCount = 0;
 
@@ -126,6 +137,8 @@ class CharacterSystem {
       }),
       registerTestHook('characters', () => this.stats()),
       registerTestHook('characters.mockMelee', () => this.injectMockMelee()),
+      // unit 45: re-read the animation library from the cache now (e2e before / after a library appears)
+      registerTestHook('characters.animReload', () => animLibrary.load()),
     );
     this.loadFonts();
     this.setRound(ctx.round);
@@ -146,6 +159,7 @@ class CharacterSystem {
   private setRound(round: RoundData | null) {
     const gen = ++this.gen;
     this.timeline = round ? buildTimeline(round) : null;
+    this.roundMelee = !!round?.events.some((e) => e.kind === 'melee');
     this.weapons = round ? weaponIndex(round) : new Map();
     this.drive = (round?.players ?? []).map(() => newDriveState());
     this.fp = null;
@@ -268,8 +282,12 @@ class CharacterSystem {
     this.fp = null;
     this.flashes = 0;
     this.melees = 0;
+    this.animClips = 0;
     this.flinches = 0;
     this.tagCount = 0;
+    // fetched only for a round with melee events (a missing library is a logged 404); the mock melees
+    // of `characters.mockMelee` don't count (`characters.animReload` loads explicitly)
+    if (this.roundMelee) animLibrary.poll();
 
     for (const p of snap.players) {
       const view = this.views[p.index];
@@ -304,9 +322,16 @@ class CharacterSystem {
           view.flash.visible = false;
         } else {
           view.setWeapon(d.weapon.kind, d.weapon.slot, d.weapon.itemUid);
-          if (view.tier === 2 && (d.input.weapon.melee ?? -1) >= 0) this.melees++;
+          // a game melee clip replaces the procedural swing (the rig solves the plain hold under it)
+          const play = view.tier === 2 ? this.meleePlay(view.skeleton, p, d, t) : null;
+          const input = play ? { ...d.input, weapon: { ...d.input.weapon, melee: -1 } } : d.input;
+          if (view.tier === 2 && ((d.input.weapon.melee ?? -1) >= 0 || play)) this.melees++;
           if (view.tier === 2 && d.input.flinch) this.flinches++;
-          const pose = solveRig(view.skeleton, view.tier === 1 ? staticInput(d.input) : d.input);
+          let pose = solveRig(view.skeleton, view.tier === 1 ? staticInput(input) : input);
+          if (play) {
+            pose = meleeLayer(view.skeleton, pose, play, input.aimYaw);
+            this.animClips++;
+          }
           view.applyPose(pose, d.pos, d.yaw);
           const fl = p.alive && pose.weapon && shots ? flashAt(shots, t) : null;
           if (fl && pose.weapon) {
@@ -372,6 +397,30 @@ class CharacterSystem {
       },
       hideDevice,
     );
+  }
+
+  /**
+   * Game melee clip for a player at t (unit 45): the latest swing's clip by posture and outcome, placed so
+   * its impact lands on the event time. Null without the library, a clip-capable skeleton or a swing.
+   */
+  private meleePlay(
+    sk: CharacterView['skeleton'],
+    p: PlayerSnapshot,
+    d: DriveResult,
+    t: number,
+  ): MeleePlay | null {
+    const pt = this.timeline?.players[p.index];
+    if (!pt?.melees.length || !animLibrary.ready || !p.alive) return null;
+    if (d.input.dbno > 0.5 || d.input.deadFor !== undefined || !clipSkeleton(sk)) return null;
+    const posture = meleePosture(d.input.prone);
+    const ref = animLibrary.melee('knife', posture, 'hit');
+    if (!ref) return null;
+    // every melee clip seen is 1 s with the impact at 0.233 s; the reference clip finds the swing
+    const at = meleeClipAt(pt.melees, t, ref.impact, ref.data.duration);
+    if (!at) return null;
+    const clip = animLibrary.melee('knife', posture, pt.meleeHit[at.index] === 0 ? 'miss' : 'hit') ?? ref;
+    const u = t - (pt.melees[at.index] - clip.impact);
+    return u >= 0 && u <= clip.data.duration ? { clip, t: u } : null;
   }
 
   /** Kill lines alive at t: killer eye → victim (head on headshots) at the kill time. */
@@ -452,6 +501,8 @@ class CharacterSystem {
       },
       flashes: this.flashes,
       melees: this.melees,
+      animLibrary: animLibrary.state,
+      animClips: this.animClips,
       flinches: this.flinches,
       aimRays: this.aim?.visibleCount ?? 0,
       killLines: this.kills.count,

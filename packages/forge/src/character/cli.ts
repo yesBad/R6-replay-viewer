@@ -7,10 +7,12 @@
  *   character look <heroName…>     build (cached) + textured GLB previews beside the game's full-body
  *                                   render: look_<hero>.png (front | back | game art), look_<hero>_fp.png
  *                                   (first-person body + weapons)
+ *   character anim …               animation clips / graphs / library (unit 45, animation/cli.ts)
  * heroName = replay header `heroname` (decimal or 0x hex), e.g. 423855929 (Thermite).
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { run as animCli } from '../animation/cli';
 import { hex } from '../core/bytes';
 import { type CliContext, takeFlag, takeOpt } from '../core/cliUtil';
 import { decodePng } from '../core/png';
@@ -20,6 +22,7 @@ import { buildCharacter, collectModel, operatorIndex, resolveOperator } from './
 import { hstack, type LookImage, loadGlbPrims, lookPng, renderLook, resizeToHeight } from './lookPreview';
 
 export async function run(args: string[], ctx: CliContext): Promise<number> {
+  if (args[0] === 'anim') return animCli(args.slice(1), ctx);
   const force = takeFlag(args, '--force');
   const noPreview = takeFlag(args, '--no-preview');
   const tierOpt = Number(takeOpt(args, '--tier') ?? 2);
