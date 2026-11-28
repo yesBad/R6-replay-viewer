@@ -1,6 +1,6 @@
 /**
- * Character animations (phase 4, unit 45): clip decoder (forge kind 0x47B2697D), animation-graph state
- * names, and the animation library extracted into `<cacheDir>/anims/` (format: @r6/shared
+ * Character animations (phase 4, units 45 / 49): clip decoder (forge kind 0x47B2697D), animation-graph state
+ * names, locomotion clip selection (unit 49), and the animation library extracted into `<cacheDir>/anims/` (format: @r6/shared
  * contracts/animation.ts). CLI: `cli character anim …` (./cli.ts).
  */
 export {
@@ -36,6 +36,7 @@ export {
   buildAnimLibrary,
   findMeleeMachine,
   forgeAnimSource,
+  heroPoseRig,
   hipsHeight,
   MELEE_STATE_MACHINE,
   type MeleeSelection,
@@ -43,8 +44,20 @@ export {
   type PackableClip,
   packClip,
   publishAnimLibrary,
+  REFERENCE_HERO,
   readAnimLibrary,
+  rigHipsHeight,
   selectMeleeClips,
   writeAnimLibraryDir,
 } from './library';
+export {
+  ACTION_TABLE,
+  DEATH_MACHINE,
+  LOCO_MACHINE,
+  LOCO_TABLE,
+  type LocoEntry,
+  type LocoMeasure,
+  measureLocoClip,
+  wrapDeg,
+} from './locomotion';
 export { clipPose, type PoseRig, poseRigFromNodes, renderPoseSheet } from './sheet';

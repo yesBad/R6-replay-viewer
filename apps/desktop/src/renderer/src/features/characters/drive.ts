@@ -39,6 +39,9 @@ export interface DriveState {
   prone: number;
   lean: number;
   gait: number;
+  /** Unit 49: clip locomotion cycle phase (0..1) and the replay dt of the last drive (s). */
+  phase: number;
+  dt: number;
   init: boolean;
 }
 
@@ -47,6 +50,8 @@ export const newDriveState = (): DriveState => ({
   prone: 0,
   lean: 0,
   gait: 0,
+  phase: 0,
+  dt: 0,
   init: false,
 });
 
@@ -184,6 +189,7 @@ export function drivePlayer(
   const pt = tl.players[i];
   const snap = o.snap || !st.init;
   const dt = snap ? 0 : clamp(o.dt, 0, 0.25);
+  st.dt = dt;
   st.init = true;
   const bodyYaw = yawPitchFromQuat(p.bodyQ).yaw;
   const view = yawPitchFromQuat(p.viewQ);

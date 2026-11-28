@@ -1,9 +1,10 @@
 /**
- * `cli character anim …` — OWNER: unit 45 (dispatched from character/cli.ts).
+ * `cli character anim …` — OWNER: unit 45, locomotion: unit 49 (dispatched from character/cli.ts).
  *   anim clip <uid…>                 header, tracks (bone names) and phase markers of clips
  *   anim graph <uid> [--all]         named clip states of an animation-graph record (--all: unnamed too)
  *   anim melee                       the melee clip selection (move × posture × outcome)
  *   anim render <uid…> [--hero <h>]  pose contact sheets anim_<uid>.png on a hero's rig (default Thermite)
+ *   anim loco                        the locomotion / death clips of the library build, as measured
  *   anim library                     build the library into `<out>/anims/` (library.json + clips.bin)
  *   anim scan [--all]                decode every clip of datapc64*.forge (--all: on-demand forges too)
  */
@@ -117,13 +118,31 @@ export async function run(args: string[], ctx: CliContext): Promise<number> {
       }
       return 0;
     }
+    case 'loco': {
+      const build = buildAnimLibrary(forgeAnimSource(forge));
+      const lib = build.library;
+      console.log(`reference ${JSON.stringify(lib.reference)} ${JSON.stringify(lib.stats)}`);
+      for (const l of lib.locomotion ?? []) {
+        const c = lib.clips[l.clip];
+        console.log(
+          `  ${l.set.padEnd(6)} ${l.gait.padEnd(6)} ${String(l.dir).padStart(4)}° ${hex(BigInt(c.uid)).padStart(12)} ${c.duration.toFixed(2)} s speed ${l.speed.toFixed(2)} lead ${l.lead.toFixed(2)} lift ${l.lift.toFixed(3)}`,
+        );
+      }
+      for (const a of lib.actions ?? []) {
+        const c = lib.clips[a.clip];
+        console.log(
+          `  ${a.action.padEnd(15)} ${hex(BigInt(c.uid)).padStart(12)} ${c.name} ${c.duration.toFixed(2)} s`,
+        );
+      }
+      return 0;
+    }
     case 'library': {
       const dir = path.join(ctx.out('45'), 'anims');
       const t0 = performance.now();
       const build = buildAnimLibrary(forgeAnimSource(forge));
       publishAnimLibrary(dir, build);
       console.log(
-        `anim library: ${build.library.clips.length} clips, ${build.library.melee.length} melee entries, ${build.bin.length} bytes in ${Math.round(performance.now() - t0)} ms → ${dir}`,
+        `anim library: ${build.library.clips.length} clips, ${build.library.melee.length} melee entries, ${build.library.locomotion?.length ?? 0} locomotion cycles, ${build.bin.length} bytes in ${Math.round(performance.now() - t0)} ms → ${dir}`,
       );
       return 0;
     }
@@ -150,7 +169,7 @@ export async function run(args: string[], ctx: CliContext): Promise<number> {
       return ok === total ? 0 : 1;
     }
     default:
-      console.error('usage: character anim clip|graph|melee|render|library|scan …');
+      console.error('usage: character anim clip|graph|melee|render|loco|library|scan …');
       return 2;
   }
 }
