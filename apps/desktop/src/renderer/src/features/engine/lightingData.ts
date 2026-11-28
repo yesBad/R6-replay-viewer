@@ -408,6 +408,50 @@ export interface LoadLightingOptions extends Omit<BuildGiOptions, 'maxTextureSiz
   gi: boolean;
 }
 
+interface LightingFiles {
+  data: MapLighting;
+  bin: Uint8Array;
+}
+
+async function fetchLightingFiles(
+  baseUrl: string,
+  uri: string,
+  signal?: AbortSignal,
+): Promise<LightingFiles> {
+  const get = async (u: string) => {
+    const r = await fetch(baseUrl + u, { signal, priority: 'high' });
+    if (!r.ok) throw new Error(`${u}: HTTP ${r.status}`);
+    return r;
+  };
+  const data = (await (await get(uri)).json()) as MapLighting;
+  if (data.format !== LIGHTING_FORMAT || data.version > SUPPORTED_LIGHTING_VERSION)
+    throw new Error(`unsupported lighting ${data.format} v${data.version}`);
+  let bin = new Uint8Array(0);
+  if (data.buffers[0] && data.gi.length)
+    bin = new Uint8Array(await (await get(data.buffers[0].uri)).arrayBuffer());
+  return { data, bin };
+}
+
+/** The one prefetch in flight (or done, not yet taken): scene url + lighting uri → files. */
+let prefetch: { key: string; files: Promise<LightingFiles> } | null = null;
+
+/**
+ * Start fetching a scene's lighting files now, alongside its geometry and textures, so they do not queue
+ * behind the texture stream on the asset protocol (they used to arrive 10–20 s after the map). The next
+ * `loadMapLighting` of the same scene takes the result; another scene's prefetch replaces it.
+ */
+export function prefetchMapLighting(manifest: { lighting?: { uri?: string } }, baseUrl: string): void {
+  const uri = manifest.lighting?.uri;
+  if (!uri) return;
+  const key = baseUrl + uri;
+  if (prefetch?.key === key) return;
+  const files = fetchLightingFiles(baseUrl, uri);
+  files.catch(() => {
+    if (prefetch?.files === files) prefetch = null; // loadMapLighting fetches again
+  });
+  prefetch = { key, files };
+}
+
 /** Fetch and prepare a map's lighting; null when the scene has none (old caches, mock scenes). */
 export async function loadMapLighting(
   map: LoadedMap,
@@ -416,11 +460,6 @@ export async function loadMapLighting(
   const ref = map.manifest.lighting;
   if (!ref?.uri) return null;
   const t0 = performance.now();
-  const get = async (uri: string) => {
-    const r = await fetch(map.baseUrl + uri, { signal: o.signal, priority: 'high' });
-    if (!r.ok) throw new Error(`${uri}: HTTP ${r.status}`);
-    return r;
-  };
   const timings: Record<string, number> = {};
   let tp = t0;
   const mark = (k: string) => {
@@ -428,15 +467,20 @@ export async function loadMapLighting(
     timings[k] = Math.round(now - tp);
     tp = now;
   };
-  const data = (await (await get(ref.uri)).json()) as MapLighting;
-  mark('json');
-  if (data.format !== LIGHTING_FORMAT || data.version > SUPPORTED_LIGHTING_VERSION)
-    throw new Error(`unsupported lighting ${data.format} v${data.version}`);
-  let bin = new Uint8Array(0);
-  if (data.buffers[0] && data.gi.length)
-    bin = new Uint8Array(await (await get(data.buffers[0].uri)).arrayBuffer());
+  const key = map.baseUrl + ref.uri;
+  let files: LightingFiles | null = null;
+  if (prefetch?.key === key) {
+    const pending = prefetch.files;
+    prefetch = null; // taken: a later reload (quality change) fetches again, the bin is not kept around
+    files = await pending.catch(() => null);
+    timings.prefetched = 1;
+  }
+  files ??= await fetchLightingFiles(map.baseUrl, ref.uri, o.signal);
+  const data = files.data;
+  let bin = files.bin;
+  files = null;
   o.signal?.throwIfAborted();
-  mark('bin');
+  mark('files');
   const vols = data.gi.filter((v) => v.irradiance.byteOffset + v.irradiance.byteLength <= bin.length);
   const cpu = cpuVolumes(vols, bin);
   mark('cpu');

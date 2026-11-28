@@ -15,6 +15,7 @@ import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext } from './context';
 import { buildGhost } from './ghost';
 import { getLightingRig } from './lighting';
+import { prefetchMapLighting } from './lightingData';
 import { buildMapMaterial } from './map/materials';
 import { loadMapSceneGroup, type MapLoadOptions, type MapSceneHandle } from './mapLoader';
 import { qualityOf } from './quality';
@@ -124,6 +125,8 @@ export function register(): void {
   const attach = async (ctx: EngineContext, src: SceneSource, ac: AbortController) => {
     const q = qualityOf(ctx.settings);
     loadedQuality = loadQualityKey(ctx);
+    // the lighting files stream alongside the textures (unit 38 takes them when the map event fires)
+    prefetchMapLighting(src.manifest, src.baseUrl);
     const res = await loadMapSceneGroup(src.manifest, {
       baseUrl: src.baseUrl,
       renderer: ctx.renderer,
