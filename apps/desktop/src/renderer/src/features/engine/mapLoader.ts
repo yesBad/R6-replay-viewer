@@ -369,6 +369,9 @@ export async function loadMapSceneGroup(
       const p = placementsSrc[pi];
       const pm = prepared.get(p.mesh);
       if (!pm || !(p.count > 0)) continue;
+      // pre-fractured pieces (MapScene v5) fill the same space as their intact object: hidden until the
+      // destruction system shows them (coordinator guard until unit 35's per-object breakables land)
+      if (p.fragment) continue;
       let matrices: Float32Array;
       try {
         const buf = viewBuffer(buffers, p.instances, p.count * 64, `placement ${pi} instances`);
