@@ -1,0 +1,238 @@
+/** GLSL for the post chain (unit 38). Full-screen passes share `FS_VERT`. */
+
+export const FS_VERT = /* glsl */ `
+varying vec2 vUv;
+void main() {
+	vUv = uv;
+	gl_Position = vec4( position.xy, 0.0, 1.0 );
+}`;
+
+/** View-space position from depth (works for perspective and orthographic projections). */
+const VIEW_POS = /* glsl */ `
+uniform sampler2D tDepth;
+uniform mat4 projInv;
+vec3 viewPos( vec2 uv ) {
+	float z = texture2D( tDepth, uv ).x;
+	vec4 v = projInv * vec4( uv * 2.0 - 1.0, z * 2.0 - 1.0, 1.0 );
+	return v.xyz / v.w;
+}`;
+
+/**
+ * Alchemy-style SSAO (McGuire et al. 2011): N spiral taps in a world-space disk, projected; normals
+ * from depth. Output: AO in r (1 = open), depth-sky = 1.
+ */
+export const SSAO_FRAG = /* glsl */ `
+${VIEW_POS}
+uniform vec2 texel;      // 1 / depth texture size
+uniform float radius;    // metres
+uniform float pxPerUnit; // projection scale: pixels per metre at 1 m (perspective) or absolute (ortho)
+uniform float ortho;
+uniform float intensity;
+varying vec2 vUv;
+#define TAPS 12
+float hash( vec2 p ) { return fract( sin( dot( p, vec2( 12.9898, 78.233 ) ) ) * 43758.5453 ); }
+void main() {
+	float z = texture2D( tDepth, vUv ).x;
+	if ( z >= 0.99999 ) { gl_FragColor = vec4( 1.0 ); return; }
+	vec3 P = viewPos( vUv );
+	vec3 px = viewPos( vUv + vec2( texel.x, 0.0 ) ) - P;
+	vec3 nx = P - viewPos( vUv - vec2( texel.x, 0.0 ) );
+	vec3 py = viewPos( vUv + vec2( 0.0, texel.y ) ) - P;
+	vec3 ny = P - viewPos( vUv - vec2( 0.0, texel.y ) );
+	vec3 dx = abs( px.z ) < abs( nx.z ) ? px : nx;
+	vec3 dy = abs( py.z ) < abs( ny.z ) ? py : ny;
+	vec3 N = normalize( cross( dx, dy ) );
+	float rpx = radius * pxPerUnit / ( ortho > 0.5 ? 1.0 : max( 0.1, -P.z ) );
+	rpx = min( rpx, 120.0 );
+	if ( rpx < 1.0 ) { gl_FragColor = vec4( 1.0 ); return; }
+	float a0 = hash( gl_FragCoord.xy ) * 6.2831853;
+	float sum = 0.0;
+	for ( int i = 0; i < TAPS; i ++ ) {
+		float t = ( float( i ) + 0.5 ) / float( TAPS );
+		float ang = a0 + t * 6.2831853 * 2.618;
+		vec2 off = vec2( cos( ang ), sin( ang ) ) * t * rpx * texel;
+		vec3 S = viewPos( vUv + off );
+		vec3 v = S - P;
+		float vv = dot( v, v );
+		float r2 = radius * radius;
+		if ( vv > r2 ) continue;
+		sum += max( 0.0, dot( v, N ) + P.z * 0.002 ) / ( vv + 0.01 ) * ( 1.0 - vv / r2 );
+	}
+	float ao = max( 0.0, 1.0 - intensity * 2.0 * radius * sum / float( TAPS ) );
+	gl_FragColor = vec4( ao, ao, ao, 1.0 );
+}`;
+
+/** 5×5 depth-aware blur of the AO term. */
+export const BLUR_FRAG = /* glsl */ `
+uniform sampler2D tAo;
+uniform sampler2D tDepth;
+uniform vec2 texel;
+uniform float near;
+uniform float far;
+uniform float ortho;
+varying vec2 vUv;
+float lin( float z ) {
+	if ( ortho > 0.5 ) return near + z * ( far - near );
+	return 2.0 * near * far / ( far + near - ( z * 2.0 - 1.0 ) * ( far - near ) );
+}
+void main() {
+	float d0 = lin( texture2D( tDepth, vUv ).x );
+	float sum = 0.0;
+	float wsum = 0.0;
+	for ( int y = -2; y <= 2; y ++ ) for ( int x = -2; x <= 2; x ++ ) {
+		vec2 uv = vUv + vec2( float( x ), float( y ) ) * texel;
+		float d = lin( texture2D( tDepth, uv ).x );
+		float w = 1.0 / ( 0.002 + abs( d - d0 ) / max( d0, 0.1 ) * 40.0 );
+		sum += texture2D( tAo, uv ).r * w;
+		wsum += w;
+	}
+	float ao = sum / wsum;
+	gl_FragColor = vec4( ao, ao, ao, 1.0 );
+}`;
+
+/** Bloom prefilter: soft-knee threshold on exposed luminance (13-tap-free 4-tap box). */
+export const BLOOM_PRE_FRAG = /* glsl */ `
+uniform sampler2D tColor;
+uniform vec2 texel;
+uniform float exposure;
+uniform float threshold;
+varying vec2 vUv;
+void main() {
+	vec3 c = 0.25 * (
+		texture2D( tColor, vUv + texel * vec2( -0.5, -0.5 ) ).rgb +
+		texture2D( tColor, vUv + texel * vec2( 0.5, -0.5 ) ).rgb +
+		texture2D( tColor, vUv + texel * vec2( -0.5, 0.5 ) ).rgb +
+		texture2D( tColor, vUv + texel * vec2( 0.5, 0.5 ) ).rgb );
+	c *= exposure;
+	float l = max( c.r, max( c.g, c.b ) );
+	float knee = threshold * 0.5;
+	float soft = clamp( l - threshold + knee, 0.0, 2.0 * knee );
+	soft = soft * soft / ( 4.0 * knee + 1e-4 );
+	float w = max( soft, l - threshold ) / max( l, 1e-4 );
+	gl_FragColor = vec4( min( c * w, vec3( 64.0 ) ), 1.0 );
+}`;
+
+/**
+ * Exposure meter, step 1: log2 luminance (centre-weighted) into a small mipmapped target. r = w·log2 L,
+ * g = w. The top mip then holds the weighted log-average.
+ */
+export const LUM_FRAG = /* glsl */ `
+uniform sampler2D tColor;
+uniform vec2 texel; // meter texel in uv
+varying vec2 vUv;
+void main() {
+	vec2 t = texel * 0.25;
+	vec3 c = 0.25 * (
+		texture2D( tColor, vUv + vec2( -t.x, -t.y ) ).rgb +
+		texture2D( tColor, vUv + vec2( t.x, -t.y ) ).rgb +
+		texture2D( tColor, vUv + vec2( -t.x, t.y ) ).rgb +
+		texture2D( tColor, vUv + vec2( t.x, t.y ) ).rgb );
+	float l = dot( c, vec3( 0.2126, 0.7152, 0.0722 ) );
+	float lg = clamp( log2( max( l, 1e-6 ) ), -20.0, 16.0 );
+	vec2 q = ( vUv - 0.5 ) * vec2( 1.6, 1.0 );
+	float w = 1.0 - 0.75 * smoothstep( 0.1, 0.75, length( q ) );
+	w *= 1.0 - 0.5 * smoothstep( 0.6, 1.0, vUv.y ); // the sky (top of frame) counts less
+	gl_FragColor = vec4( lg * w, w, 0.0, 1.0 );
+}`;
+
+/** Exposure meter, step 2: read the top mip into a 1×1 target: r = log2 average luminance. */
+export const METER_FRAG = /* glsl */ `
+uniform sampler2D tLum;
+uniform float level;
+varying vec2 vUv;
+void main() {
+	vec4 a = textureLod( tLum, vec2( 0.5 ), level );
+	gl_FragColor = vec4( a.r / max( a.g, 1e-6 ), a.g, 0.0, 1.0 );
+}`;
+
+/** 4-tap box downsample. */
+export const DOWN_FRAG = /* glsl */ `
+uniform sampler2D tSrc;
+uniform vec2 texel; // source texel
+varying vec2 vUv;
+void main() {
+	vec3 c = 0.25 * (
+		texture2D( tSrc, vUv + texel * vec2( -1.0, -1.0 ) ).rgb +
+		texture2D( tSrc, vUv + texel * vec2( 1.0, -1.0 ) ).rgb +
+		texture2D( tSrc, vUv + texel * vec2( -1.0, 1.0 ) ).rgb +
+		texture2D( tSrc, vUv + texel * vec2( 1.0, 1.0 ) ).rgb );
+	gl_FragColor = vec4( c, 1.0 );
+}`;
+
+/** 9-tap tent upsample of the smaller level, added to the current level. */
+export const UP_FRAG = /* glsl */ `
+uniform sampler2D tSrc;   // smaller level
+uniform sampler2D tBase;  // current level
+uniform vec2 texel;       // smaller level texel
+uniform float scatter;
+varying vec2 vUv;
+void main() {
+	vec3 s = vec3( 0.0 );
+	s += texture2D( tSrc, vUv + texel * vec2( -1.0, -1.0 ) ).rgb;
+	s += texture2D( tSrc, vUv + texel * vec2( 0.0, -1.0 ) ).rgb * 2.0;
+	s += texture2D( tSrc, vUv + texel * vec2( 1.0, -1.0 ) ).rgb;
+	s += texture2D( tSrc, vUv + texel * vec2( -1.0, 0.0 ) ).rgb * 2.0;
+	s += texture2D( tSrc, vUv ).rgb * 4.0;
+	s += texture2D( tSrc, vUv + texel * vec2( 1.0, 0.0 ) ).rgb * 2.0;
+	s += texture2D( tSrc, vUv + texel * vec2( -1.0, 1.0 ) ).rgb;
+	s += texture2D( tSrc, vUv + texel * vec2( 0.0, 1.0 ) ).rgb * 2.0;
+	s += texture2D( tSrc, vUv + texel * vec2( 1.0, 1.0 ) ).rgb;
+	gl_FragColor = vec4( texture2D( tBase, vUv ).rgb + s * ( scatter / 16.0 ), 1.0 );
+}`;
+
+/**
+ * Final composite: AO, exposure, bloom, filmic tone curve (ACES fit, Hill), grade, vignette, sRGB, dither.
+ */
+export const COMPOSITE_FRAG = /* glsl */ `
+uniform sampler2D tColor;
+uniform sampler2D tAo;
+uniform sampler2D tBloom;
+uniform float useAo;
+uniform float aoStrength;
+uniform float useBloom;
+uniform float bloomStrength;
+uniform float exposure;
+uniform float saturation;
+uniform float contrast;
+uniform vec3 lift;
+uniform vec3 gain;
+uniform float vignette;
+uniform vec2 resolution;
+varying vec2 vUv;
+
+// ACES fitted (Stephen Hill), sRGB → AP1 → RRT+ODT fit → sRGB
+const mat3 ACESIn = mat3( 0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777 );
+const mat3 ACESOut = mat3( 1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602 );
+vec3 RRTAndODTFit( vec3 v ) {
+	vec3 a = v * ( v + 0.0245786 ) - 0.000090537;
+	vec3 b = v * ( 0.983729 * v + 0.4329510 ) + 0.238081;
+	return a / b;
+}
+vec3 aces( vec3 c ) {
+	c = ACESIn * c;
+	c = RRTAndODTFit( c );
+	return clamp( ACESOut * c, 0.0, 1.0 );
+}
+vec3 toSRGB( vec3 c ) {
+	return mix( c * 12.92, 1.055 * pow( c, vec3( 1.0 / 2.4 ) ) - 0.055, step( 0.0031308, c ) );
+}
+float hash( vec2 p ) { return fract( sin( dot( p, vec2( 12.9898, 78.233 ) ) ) * 43758.5453 ); }
+
+void main() {
+	vec3 c = texture2D( tColor, vUv ).rgb;
+	if ( useAo > 0.5 ) c *= mix( 1.0, texture2D( tAo, vUv ).r, aoStrength );
+	c *= exposure;
+	if ( useBloom > 0.5 ) c += texture2D( tBloom, vUv ).rgb * bloomStrength;
+	c = aces( c / 0.6 ); // same pre-scale as three.js ACESFilmicToneMapping
+	// grade (display-referred): lift / gain, contrast around mid grey, saturation
+	c = c * gain + lift * ( 1.0 - c );
+	c = clamp( ( c - 0.18 ) * contrast + 0.18, 0.0, 1.0 );
+	float l = dot( c, vec3( 0.2126, 0.7152, 0.0722 ) );
+	c = mix( vec3( l ), c, saturation );
+	vec2 q = vUv - 0.5;
+	q.x *= resolution.x / resolution.y;
+	c *= 1.0 - vignette * smoothstep( 0.35, 1.1, length( q ) );
+	c = toSRGB( clamp( c, 0.0, 1.0 ) );
+	c += ( hash( gl_FragCoord.xy ) - 0.5 ) / 255.0;
+	gl_FragColor = vec4( c, 1.0 );
+}`;

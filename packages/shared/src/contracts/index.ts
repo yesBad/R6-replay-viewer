@@ -8,6 +8,7 @@ export * from './gadget';
 export * from './hotkeys';
 export * from './ipc';
 export * from './library';
+export * from './lighting';
 export * from './maps';
 export * from './mapscene';
 export * from './replay';

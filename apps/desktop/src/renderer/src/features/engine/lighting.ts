@@ -1,28 +1,112 @@
 /**
- * Siege-like lighting rig: cool hemisphere sky fill + warm low sun with an optional static shadow map
- * (fitted to the map core, refreshed only on demand), gradient sky dome, mild exponential haze, ACES
- * tone mapping (set on the renderer by the Engine). Fog and sky are disabled for orthographic cameras.
+ * Map lighting rig (unit 38). Sources, in the replay frame:
+ *  - baked DDGI irradiance from the map (lighting.json, see lightingData.ts / lightingShader.ts), which
+ *    lights every hooked map material and replaces three's ambient inside the probe volumes;
+ *  - a sun (directional, static shadow map fitted to the map core) whose azimuth and strength come from
+ *    the probes' view of the sky (MapLighting.sky; the forges hold no sun entity — elevation is a guess);
+ *  - the map's local lights, nearest N per frame (lightingPool.ts), clipped to the artists' boxes;
+ *  - a hemisphere light fed by the GI at the camera, for objects that do not run the GI shader;
+ *  - an analytic sky dome and exponential haze tinted by the GI sky.
+ *
+ * Eye adaptation: the GI is physically scaled (interiors ≈ 5–9 stops darker than the open sky), so the
+ * rig estimates the luminance around the camera from the probes and scales every light source by
+ * `adapt` (exposure folded into the lights). Unlit / emissive materials (markers, outlines, HUD-like
+ * meshes) therefore stay display-referred and never blow out. Overhead / orthographic views use the
+ * exterior level and an ambient floor so interiors seen through clipped floors stay readable.
  *
  * The shadow map is static (`shadowMap.autoUpdate = false`): the map system re-renders it with every
- * instance visible after a load / quality change. Dynamic objects should not rely on sun shadows.
+ * instance visible after a load / quality change (`shadowPending`).
  */
+import type { MapSkyEstimate, Vec3 } from '@r6/shared';
 import { worldToThree } from '@r6/shared';
 import * as THREE from 'three';
+import { markReady } from '../../test/r6test';
+import type { EngineContext, LoadedMap } from './context';
+import { loadMapLighting, type MapLightingState, type ProbeSummary } from './lightingData';
+import { LightPool, type PoolStats } from './lightingPool';
+import {
+  applyLightingHook,
+  hookedCount,
+  hookTree,
+  lightingShaderConfig,
+  lightingUniforms,
+  setLightingShaderConfig,
+} from './lightingShader';
+import type { MeterReading } from './post/PostPipeline';
+import type { QualityPreset } from './quality';
 
+/** Fallback palette (maps without lighting data, the ghost map): the pre-unit-38 look. */
 export const SKY = {
   zenith: new THREE.Color(0x4f6f96),
   horizon: new THREE.Color(0xb9c4cf),
-  // below the horizon: distant hazy terrain, not a void (maps without backdrop geometry end abruptly)
   ground: new THREE.Color(0x6b6c66),
   background: new THREE.Color(0x0c0f16),
 };
 
-/** Sun direction in the replay frame (towards the sun): elevation 50°, from the south-west. */
-export const SUN_DIR_REPLAY: [number, number, number] = (() => {
-  const el = THREE.MathUtils.degToRad(50);
-  const az = THREE.MathUtils.degToRad(-128);
-  return [Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el)];
-})();
+/** Default sun (replay frame, towards the sun): elevation 50°, from the south-west. */
+export const SUN_DIR_REPLAY: [number, number, number] = sunDirection(
+  (-128 * Math.PI) / 180,
+  (50 * Math.PI) / 180,
+);
+
+export function sunDirection(azimuth: number, elevation: number): [number, number, number] {
+  return [
+    Math.cos(elevation) * Math.cos(azimuth),
+    Math.cos(elevation) * Math.sin(azimuth),
+    Math.sin(elevation),
+  ];
+}
+
+const lum = (c: Readonly<Vec3>) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+
+/** Sun / sky derived from a GI sky estimate (all in GI units). */
+export interface SunSky {
+  azimuth: number;
+  elevation: number;
+  /** Sun illuminance (normal incidence) and colour (unit luminance). */
+  sunE: number;
+  sunColor: THREE.Color;
+  /** Irradiance of the open sky looking up / down (rgb). */
+  skyUp: THREE.Color;
+  skyDown: THREE.Color;
+  /** How the values were obtained. */
+  source: 'gi' | 'default';
+}
+
+/**
+ * Sun from the GI sky (docs/research/lighting.md §sun): azimuth = brightest low sky; strength from the
+ * sky asymmetry (≈1 overcast → weak sun, >3 → clear); elevation and colour from the sky tint (a red sky
+ * means a low sun). Estimates, not decoded values.
+ */
+export function sunFromSky(sky: MapSkyEstimate): SunSky {
+  const up = sky.up;
+  const L = Math.max(1e-6, lum(up));
+  const redness = up[0] / Math.max(1e-6, up[2]);
+  const elevation = (redness > 2.5 ? 18 : redness > 1.4 ? 32 : 50) * (Math.PI / 180);
+  const sunToSky = Math.max(0.4, Math.min(6, 1.5 * (sky.asymmetry - 1)));
+  const tint = new THREE.Color(up[0] / L, up[1] / L, up[2] / L);
+  const sunColor = new THREE.Color(1.0, 0.94, 0.86).lerp(tint, redness > 1.4 ? 0.55 : 0.15);
+  sunColor.multiplyScalar(1 / Math.max(1e-6, lum([sunColor.r, sunColor.g, sunColor.b])));
+  return {
+    azimuth: sky.sunAzimuth,
+    elevation,
+    sunE: L * sunToSky,
+    sunColor,
+    skyUp: new THREE.Color(up[0], up[1], up[2]),
+    skyDown: new THREE.Color(sky.down[0], sky.down[1], sky.down[2]),
+    source: 'gi',
+  };
+}
+
+const DEFAULT_SUNSKY: SunSky = {
+  azimuth: (-128 * Math.PI) / 180,
+  elevation: (50 * Math.PI) / 180,
+  sunE: 2.4,
+  sunColor: new THREE.Color(0xffefd9),
+  skyUp: new THREE.Color(0xc9d8ee).convertSRGBToLinear().multiplyScalar(1.5),
+  skyDown: new THREE.Color(0x8a7c6a).convertSRGBToLinear().multiplyScalar(1.5),
+  source: 'default',
+};
 
 const SKY_VS = /* glsl */ `
 varying vec3 vDir;
@@ -32,64 +116,162 @@ void main() {
 	gl_Position.z = gl_Position.w;
 }`;
 
+/** Analytic sky (three frame, +Y up): zenith → horizon gradient, haze band, sun disk + aureole. HDR. */
 const SKY_FS = /* glsl */ `
 uniform vec3 zenith;
 uniform vec3 horizon;
 uniform vec3 ground;
 uniform vec3 sunDir;
+uniform vec3 sunColor;
 varying vec3 vDir;
 void main() {
 	vec3 d = normalize( vDir );
 	float h = d.y;
-	vec3 c = h > 0.0 ? mix( horizon, zenith, pow( smoothstep( 0.0, 1.0, h ), 0.55 ) )
-		: mix( horizon, ground, smoothstep( 0.0, 0.4, -h ) );
+	vec3 c = h > 0.0 ? mix( horizon, zenith, pow( smoothstep( 0.0, 1.0, h ), 0.5 ) )
+		: mix( horizon, ground, smoothstep( 0.0, 0.25, -h ) );
 	float s = max( dot( d, sunDir ), 0.0 );
-	c += vec3( 1.0, 0.86, 0.66 ) * ( pow( s, 900.0 ) * 6.0 + pow( s, 12.0 ) * 0.18 );
+	c += sunColor * ( smoothstep( 0.99985, 0.99995, s ) * 40.0 + pow( s, 64.0 ) * 0.6 + pow( s, 6.0 ) * 0.12 ) * step( -0.02, h );
 	gl_FragColor = vec4( c, 1.0 );
 	#include <tonemapping_fragment>
 	#include <colorspace_fragment>
 }`;
 
+/** Look-dev parameters (engine.tune); defaults are the shipped look. */
+export interface LightingTune {
+  /** Exposure bias (stops). */
+  ev: number;
+  /** Multipliers: local lights, sun, baked GI (+ hemisphere), sky dome, haze density. */
+  lamps: number;
+  sun: number;
+  gi: number;
+  sky: number;
+  fog: number;
+  /** Zenith saturation relative to the probes' sky colour. */
+  skySat: number;
+  /** 0 = ignore the artists' light clip boxes (debug). */
+  clip: number;
+  /** Partial adaptation (0 = fixed exterior exposure, 1 = full) and mid-grey key. */
+  adapt: number;
+  key: number;
+  /** Ambient floor (fraction of the open-air irradiance) and key multiplier for orthographic views. */
+  floor: number;
+  orthoKey: number;
+  /** Sun overrides in degrees (NaN = estimate). */
+  elev: number;
+  az: number;
+}
+
+export const DEFAULT_TUNE: LightingTune = {
+  ev: 0,
+  lamps: 1,
+  sun: 1,
+  gi: 1,
+  sky: 1,
+  fog: 1,
+  skySat: 2,
+  clip: 1,
+  adapt: 0.82,
+  key: 0.2,
+  floor: 0.3,
+  orthoKey: 2,
+  elev: Number.NaN,
+  az: Number.NaN,
+};
+
+export interface LightingStats {
+  source: 'gi' | 'default';
+  loaded: boolean;
+  loadMs?: number;
+  timings?: Record<string, number>;
+  error?: string;
+  lights: number;
+  giVolumes: number;
+  giGpu: boolean;
+  giSkipped?: string;
+  giMB?: number;
+  hookedMaterials: number;
+  shader: { gi: number; lights: number };
+  sun: { azimuthDeg: number; elevationDeg: number; illuminance: number };
+  adapt: number;
+  /** Adaptation driven by the post chain's exposure meter (else GI-probe estimate). */
+  metered: boolean;
+  /**
+   * Scene luminance (GI units) behind the adaptation: `meter` (post chain), and the unmetered estimate
+   * `estimate` = `gi` (probes + sun) + `lamps` (realtime lights around the camera).
+   */
+  exposureL?: { meter?: number; estimate?: number; gi?: number; lamps?: number };
+  lampScale: number;
+  pool: PoolStats;
+  camera?: { inside: boolean; up?: number };
+  tune: LightingTune;
+}
+
 export class LightingRig {
   readonly hemi: THREE.HemisphereLight;
   readonly sun: THREE.DirectionalLight;
-  readonly fill: THREE.DirectionalLight;
   readonly sky: THREE.Mesh;
   readonly fog: THREE.FogExp2;
   /** Set when the static shadow map must be re-rendered (map system consumes it). */
   shadowPending = true;
-  private fogDensity = 0.0026;
+  /** Exposure the post chain applies on top of `adapt` (≈ 1: adaptation lives in the lights). */
+  exposure = 1;
+  /** Current adaptation factor applied to every light source. */
+  adapt = 1;
+  private baseSunSky: SunSky = DEFAULT_SUNSKY;
+  private sunSky: SunSky = DEFAULT_SUNSKY;
+  private tune: LightingTune = { ...DEFAULT_TUNE };
+  private sunDir = new THREE.Vector3(...SUN_DIR_REPLAY);
+  private fogDensity = 0.0016;
   private group = new THREE.Group();
+  private skyMat: THREE.ShaderMaterial;
+  private state: MapLightingState | null = null;
+  private map: LoadedMap | null = null;
+  private abort: AbortController | null = null;
+  private lastBox = new THREE.Box3(new THREE.Vector3(-40, -40, -10), new THREE.Vector3(40, 40, 20));
+  private quality: QualityPreset | null = null;
+  private pool = new LightPool();
+  private logAdapt = 0;
+  private adaptInit = false;
+  private exteriorL = 1;
+  private lampScale = 1;
+  private loadError?: string;
+  private cam: { inside: boolean; up?: number } | undefined;
+  private unsubs: (() => void)[] = [];
+  private world: THREE.Object3D | null = null;
+  private scanT = 0;
+  private pmrem: THREE.PMREMGenerator | null = null;
+  private envRT: THREE.WebGLRenderTarget | null = null;
+  private envDirty = true;
+  private metered = false;
+  private expo: { meter?: number; estimate?: number; gi?: number; lamps?: number } = {};
+  private tmpM = new THREE.Matrix4();
+  private tmpV = new THREE.Vector3();
 
   constructor(
     private scene: THREE.Scene,
     private renderer: THREE.WebGLRenderer,
   ) {
     this.group.name = 'lighting';
-    // warm bounce from below keeps ceilings and undersides readable (interiors are mostly indirect light)
-    this.hemi = new THREE.HemisphereLight(0xc9d8ee, 0x8a7c6a, 1.5);
-    this.sun = new THREE.DirectionalLight(0xffefd9, 2.4);
+    this.hemi = new THREE.HemisphereLight(0xffffff, 0xffffff, 1);
+    this.sun = new THREE.DirectionalLight(0xffffff, 1);
     this.sun.name = 'sun';
-    this.fill = new THREE.DirectionalLight(0xbfd2ff, 0.25); // soft bounce from the opposite side
-    const sd = worldToThree(SUN_DIR_REPLAY);
-    this.fill.position.set(-sd[0], 0.4, -sd[2]);
-    this.group.add(this.hemi, this.sun, this.sun.target, this.fill);
-    const sunThree = new THREE.Vector3(...sd).normalize();
-    const mat = new THREE.ShaderMaterial({
+    this.group.add(this.hemi, this.sun, this.sun.target);
+    this.skyMat = new THREE.ShaderMaterial({
       vertexShader: SKY_VS,
       fragmentShader: SKY_FS,
       uniforms: {
-        zenith: { value: SKY.zenith },
-        horizon: { value: SKY.horizon },
-        ground: { value: SKY.ground },
-        sunDir: { value: sunThree },
+        zenith: { value: new THREE.Color() },
+        horizon: { value: new THREE.Color() },
+        ground: { value: new THREE.Color() },
+        sunDir: { value: new THREE.Vector3(0, 1, 0) },
+        sunColor: { value: new THREE.Color() },
       },
       side: THREE.BackSide,
       depthWrite: false,
       depthTest: false,
       fog: false,
     });
-    this.sky = new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), mat);
+    this.sky = new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), this.skyMat);
     this.sky.name = 'sky';
     this.sky.frustumCulled = false;
     this.sky.renderOrder = -1000;
@@ -99,7 +281,123 @@ export class LightingRig {
     scene.fog = this.fog;
     scene.background = SKY.background;
     scene.add(this.group);
-    this.fitShadow(new THREE.Box3(new THREE.Vector3(-40, -40, -10), new THREE.Vector3(40, 40, 20)));
+    this.applySunSky(DEFAULT_SUNSKY);
+    this.fitShadow(this.lastBox);
+  }
+
+  /** Follow the engine's map (load / drop the map lighting). */
+  attach(ctx: EngineContext): void {
+    this.world = ctx.world;
+    this.unsubs.push(ctx.on('map', (m) => void this.onMap(m)));
+    if (ctx.map) void this.onMap(ctx.map);
+    else markReady('lighting');
+  }
+
+  /** Apply a quality preset (shader configuration, light pool, GI resolution). */
+  setQuality(q: QualityPreset): void {
+    const prev = this.quality;
+    this.quality = q;
+    const giOn = !!this.state?.gpu || !this.state;
+    setLightingShaderConfig({ gi: giOn ? q.gi : 0, lights: q.lights });
+    const reload =
+      prev && this.map && (prev.gi !== q.gi || (q.gi === 2 && prev.giDistTexels !== q.giDistTexels));
+    if (reload && this.map) void this.onMap(this.map);
+  }
+
+  private async onMap(map: LoadedMap | null): Promise<void> {
+    this.abort?.abort();
+    this.abort = null;
+    this.map = map;
+    this.dropState();
+    this.loadError = undefined;
+    if (map?.root) hookTree(map.root);
+    if (!map?.manifest.lighting) {
+      this.applySunSky(DEFAULT_SUNSKY);
+      markReady('lighting');
+      return;
+    }
+    markReady('lighting', false);
+    const ac = new AbortController();
+    this.abort = ac;
+    const q = this.quality;
+    try {
+      const st = await loadMapLighting(map, {
+        renderer: this.renderer,
+        signal: ac.signal,
+        gi: (q?.gi ?? 2) > 0,
+        distTexels: (q?.gi ?? 2) === 2 ? (q?.giDistTexels ?? 8) : 0,
+      });
+      if (ac.signal.aborted) {
+        st?.dispose();
+        return;
+      }
+      this.state = st;
+      if (st) this.applyState(st);
+    } catch (e) {
+      if (ac.signal.aborted) return;
+      this.loadError = (e as Error).message;
+      console.warn('[lighting] map lighting unavailable', e);
+      this.applySunSky(DEFAULT_SUNSKY);
+    }
+    if (!ac.signal.aborted) markReady('lighting');
+  }
+
+  private applyState(st: MapLightingState) {
+    const u = lightingUniforms;
+    const g = st.gpu;
+    u.r6GiIrr.value = g?.irr ?? null;
+    u.r6GiDist.value = g?.dist ?? null;
+    u.r6GiProbe.value = g?.probe ?? null;
+    u.r6GiVol.value = g?.vol ?? null;
+    u.r6GiCount.value = g?.count ?? 0;
+    if (g) {
+      u.r6GiAtlas.value.set(g.irrSize[0], g.irrSize[1], g.distSize[0], g.distSize[1]);
+      u.r6GiTexels.value.set(8, g.distTexels || 16);
+    }
+    const q = this.quality;
+    if (q) setLightingShaderConfig({ gi: g ? q.gi : 0, lights: q.lights });
+    this.applySunSky(st.sky ? sunFromSky(st.sky) : DEFAULT_SUNSKY);
+    this.lampScale = lampScaleOf(st);
+    this.pool.setLights(st.lights);
+    this.adaptInit = false;
+  }
+
+  private dropState() {
+    const u = lightingUniforms;
+    u.r6GiCount.value = 0;
+    u.r6GiIrr.value = u.r6GiDist.value = u.r6GiProbe.value = u.r6GiVol.value = null;
+    u.r6LightCount.value = 0;
+    this.pool.setLights([]);
+    this.state?.dispose();
+    this.state = null;
+    this.lampScale = 1;
+    this.adaptInit = false;
+  }
+
+  /** Look-dev overrides (engine.tune); unknown keys are ignored. */
+  setTune(p: Partial<Record<keyof LightingTune, number>>): void {
+    if ('reset' in p || (p as Record<string, number>).reset) this.tune = { ...DEFAULT_TUNE };
+    const t = this.tune as unknown as Record<string, number>;
+    for (const [k, v] of Object.entries(p)) if (k in t && typeof v === 'number') t[k] = v;
+    this.applySunSky(this.baseSunSky);
+  }
+
+  private applySunSky(base: SunSky) {
+    this.baseSunSky = base;
+    this.envDirty = true;
+    const t = this.tune;
+    const s: SunSky = {
+      ...base,
+      azimuth: Number.isNaN(t.az) ? base.azimuth : (t.az * Math.PI) / 180,
+      elevation: Number.isNaN(t.elev) ? base.elevation : (t.elev * Math.PI) / 180,
+    };
+    this.sunSky = s;
+    this.sunDir.set(...sunDirection(s.azimuth, s.elevation));
+    const up = s.skyUp;
+    // exterior reference luminance (albedo 0.25 under open sky + sun), used for adaptation
+    const sunH = s.sunE * Math.max(0.05, Math.sin(s.elevation));
+    this.exteriorL = (0.25 / Math.PI) * (lum([up.r, up.g, up.b]) + sunH * 0.6);
+    this.fitShadow(this.lastBox);
   }
 
   /** Enable/size the sun shadow (0 = off). Changing the enabled state recompiles lit programs. */
@@ -120,6 +418,7 @@ export class LightingRig {
 
   /** Fit the sun's orthographic shadow camera around replay-frame bounds (capped to ~260 m). */
   fitShadow(box: THREE.Box3): void {
+    this.lastBox.copy(box);
     const c = box.getCenter(new THREE.Vector3());
     const size = box.getSize(new THREE.Vector3());
     const cap = 260;
@@ -129,13 +428,13 @@ export class LightingRig {
       Math.min(size.z, 120) / 2,
     );
     const ct = new THREE.Vector3(...worldToThree([c.x, c.y, c.z]));
-    const dir = new THREE.Vector3(...worldToThree(SUN_DIR_REPLAY)).normalize();
+    const sd = this.sunDir;
+    const dir = new THREE.Vector3(...worldToThree([sd.x, sd.y, sd.z])).normalize();
     const radius = half.length();
     this.sun.position.copy(ct).addScaledVector(dir, radius + 50);
     this.sun.target.position.copy(ct);
     this.sun.updateMatrixWorld();
     this.sun.target.updateMatrixWorld();
-    // project the (capped) box corners into light view space (same basis three's shadow camera uses)
     const lv = new THREE.Matrix4()
       .lookAt(this.sun.position, ct, this.sun.shadow.camera.up)
       .setPosition(this.sun.position)
@@ -175,22 +474,289 @@ export class LightingRig {
     this.shadowPending = true;
   }
 
-  /** Per frame: sky follows the camera; ortho views get no sky or haze. */
-  update(camera: THREE.Camera): void {
+  /**
+   * Per frame: adaptation, light pool, GI transforms, sky / haze. `meter` is the post chain's metered
+   * frame luminance (tagged with the light scale it was rendered with); without it (low preset, first
+   * frames) the luminance is estimated from the GI probes around the camera.
+   */
+  update(camera: THREE.Camera, dt = 1 / 60, meter?: MeterReading | null): void {
     const ortho = (camera as THREE.OrthographicCamera).isOrthographicCamera === true;
+    this.scanT -= dt;
+    if (this.scanT <= 0) {
+      this.scanT = 0.1;
+      this.scanObjects();
+    }
     this.sky.visible = !ortho;
-    this.fog.density = ortho ? 0 : this.fogDensity;
+    camera.updateMatrixWorld();
     camera.getWorldPosition(this.sky.position);
     this.sky.updateMatrixWorld();
+    const world = this.world;
+    // camera → replay transform (shader) and camera position in the replay frame
+    let camReplay: Vec3 = [0, 0, 0];
+    if (world) {
+      world.updateMatrixWorld();
+      this.tmpM.copy(world.matrixWorld).invert().multiply(camera.matrixWorld);
+      lightingUniforms.r6ViewToReplay.value.copy(this.tmpM);
+      this.tmpV.setFromMatrixPosition(this.tmpM);
+      camReplay = [this.tmpV.x, this.tmpV.y, this.tmpV.z];
+    }
+    // adaptation
+    const s = this.sunSky;
+    const probe = this.state?.sample(camReplay) ?? null;
+    const fresh = meter && performance.now() - meter.at < 500 && meter.tag > 0 ? meter : null;
+    const lampE =
+      probe && !ortho && world ? this.pool.lampIlluminance(camReplay) * this.lampScale * this.tune.lamps : 0;
+    const target = this.adaptTarget(probe, ortho, fresh, lampE);
+    this.metered = !!fresh && !ortho;
+    const lt = Math.log(target);
+    if (!this.adaptInit) {
+      this.logAdapt = lt;
+      this.adaptInit = true;
+    } else {
+      const speed = lt > this.logAdapt ? 1.2 : 2.5; // dark adaptation is slower
+      this.logAdapt += (lt - this.logAdapt) * (1 - Math.exp(-Math.min(0.25, dt) * speed));
+    }
+    const a = Math.exp(this.logAdapt);
+    this.adapt = a;
+    const tn = this.tune;
+    this.exposure = 2 ** tn.ev;
+    // sources
+    this.sun.color.copy(s.sunColor);
+    // without a sun shadow map (low preset, shadows off) nothing stops the sun indoors, where it would
+    // land at interior exposure: fade it by how open the sky is above the camera (GI probes)
+    let sunVis = 1;
+    if (!this.sun.castShadow && probe && !ortho) {
+      const skyUpL = Math.max(1e-6, lum([s.skyUp.r, s.skyUp.g, s.skyUp.b]));
+      sunVis = THREE.MathUtils.smoothstep(lum(probe.up) / skyUpL, 0.05, 0.5);
+    }
+    this.sun.intensity = s.sunE * a * tn.sun * sunVis;
+    const amb = probe ?? {
+      up: [s.skyUp.r, s.skyUp.g, s.skyUp.b],
+      down: [s.skyDown.r, s.skyDown.g, s.skyDown.b],
+    };
+    this.hemi.color.setRGB(amb.up[0], amb.up[1], amb.up[2]);
+    this.hemi.groundColor.setRGB(amb.down[0], amb.down[1], amb.down[2]);
+    // the sky env map carries the open-sky diffuse when present; the hemisphere light is the fallback
+    this.hemi.intensity = this.envRT ? 0 : a * tn.gi;
+    this.scene.environmentIntensity = a * tn.gi;
+    lightingUniforms.r6GiScale.value = a * tn.gi;
+    // overhead / tactical: interiors seen through clipped floors get a floor of the open-air irradiance
+    const floor = ortho ? tn.floor : 0.0;
+    const extE = lum([s.skyUp.r, s.skyUp.g, s.skyUp.b]) + s.sunE * Math.max(0.05, Math.sin(s.elevation));
+    lightingUniforms.r6AmbientFloor.value.setRGB(1, 0.97, 0.92).multiplyScalar(extE * floor * a);
+    // sky dome / haze (three frame)
+    const sd = this.sunDir;
+    const st = worldToThree([sd.x, sd.y, sd.z]);
+    const su = this.skyMat.uniforms;
+    su.sunDir.value.set(st[0], st[1], st[2]).normalize();
+    this.skyColors(su, a * tn.sky, true);
+    this.fog.color.copy(su.horizon.value);
+    if (this.envDirty) this.buildEnv();
+    this.fog.density = ortho ? 0 : this.fogDensity * tn.fog;
+    // local lights
+    const lights = this.quality?.lights ?? 0;
+    if (world)
+      this.pool.update(
+        camera,
+        world,
+        camReplay,
+        Math.min(lights, lightingShaderConfig().lights),
+        this.lampScale * a * tn.lamps,
+        tn.clip !== 0,
+      );
+    this.cam = probe ? { inside: true, up: lum(probe.up) } : { inside: false };
+  }
+
+  /**
+   * Sky dome radiance (GI units × scale): zenith / horizon from the sky irradiance seen by the probes
+   * (radiance ≈ E/π, the horizon desaturated into haze), ground from the upward bounce.
+   */
+  private skyColors(u: Record<string, THREE.IUniform>, scale: number, sunDisk: boolean) {
+    const s = this.sunSky;
+    const up = s.skyUp;
+    const L = lum([up.r, up.g, up.b]);
+    // the probes see the sky's average colour; the zenith is deeper blue and the horizon whiter
+    u.zenith.value
+      .setRGB(L, L, L)
+      .lerp(up, this.tune.skySat)
+      .multiplyScalar((0.85 / Math.PI) * scale);
+    const z = u.zenith.value as THREE.Color;
+    z.setRGB(Math.max(0, z.r), Math.max(0, z.g), Math.max(0, z.b));
+    u.horizon.value
+      .copy(up)
+      .lerp(new THREE.Color(L, L, L), 0.45)
+      .multiplyScalar((1.35 / Math.PI) * scale);
+    u.ground.value.copy(s.skyDown).multiplyScalar((0.9 / Math.PI) * scale);
+    const h = u.horizon.value as THREE.Color;
+    u.sunColor.value.copy(s.sunColor).multiplyScalar(sunDisk ? lum([h.r, h.g, h.b]) * 6 : 0);
+  }
+
+  /** Prefiltered sky env map (reflections of the open sky; GI replaces it inside probe volumes). */
+  private buildEnv() {
+    this.envDirty = false;
+    const mat = this.skyMat.clone();
+    mat.uniforms.sunDir.value.copy(this.skyMat.uniforms.sunDir.value);
+    this.skyColors(mat.uniforms, this.tune.sky, false);
+    const envScene = new THREE.Scene();
+    envScene.add(new THREE.Mesh(this.sky.geometry, mat));
+    try {
+      this.pmrem ??= new THREE.PMREMGenerator(this.renderer);
+      const rt = this.pmrem.fromScene(envScene, 0, 0.1, 100);
+      this.envRT?.dispose();
+      this.envRT = rt;
+      this.scene.environment = rt.texture;
+    } catch (e) {
+      console.warn('[lighting] sky env map unavailable', e);
+    }
+    mat.dispose();
+  }
+
+  /**
+   * Hook lit materials of objects outside the map (characters, gadgets, viewmodel) and let them receive the
+   * sun shadow: under the adapted sun an unshadowed character indoors would be lit like it stood outside.
+   */
+  private scanObjects() {
+    const skip = this.map?.root;
+    const visit = (o: THREE.Object3D) => {
+      if (o === skip || o === this.group) return;
+      const m = (o as THREE.Mesh).material;
+      if (m && !o.userData.r6Lit) {
+        o.userData.r6Lit = true;
+        let lit = false;
+        for (const x of Array.isArray(m) ? m : [m]) lit = applyLightingHook(x) || lit;
+        if (lit) o.receiveShadow = true;
+      }
+      for (const c of o.children) visit(c);
+    };
+    visit(this.scene); // the world and camera-attached objects (first-person viewmodel)
+  }
+
+  /** Lights scale (exposure folded in): mid-grey for the metered (or estimated) scene luminance. */
+  private adaptTarget(
+    probe: ProbeSummary | null,
+    ortho: boolean,
+    meter: MeterReading | null,
+    lampE: number,
+  ): number {
+    const s = this.sunSky;
+    const ext = this.exteriorL;
+    this.expo = {};
+    if (s.source === 'default') return 1;
+    let L = ext;
+    if (probe && !ortho) {
+      // estimate: GI ambient + sun through the opening above + the lamps around the camera
+      const skyUpL = Math.max(1e-6, lum([s.skyUp.r, s.skyUp.g, s.skyUp.b]));
+      const open = Math.max(0, Math.min(1, lum(probe.up) / skyUpL));
+      const amb = (lum(probe.up) + lum(probe.down) + 2 * lum(probe.side)) / 4;
+      const sunH = s.sunE * Math.max(0.05, Math.sin(s.elevation));
+      const gi = (0.25 / Math.PI) * (amb + sunH * 0.6 * open * open);
+      const lamps = (0.25 / Math.PI) * LAMP_EST_K * lampE;
+      L = gi + lamps;
+      this.expo = { estimate: L, gi, lamps };
+    }
+    if (meter && !ortho) {
+      // rendered luminance / light scale = scene luminance in GI units
+      L = meter.luminance / meter.tag;
+      this.expo.meter = L;
+    }
+    // partial adaptation: interiors stay darker than the open map (as in the game)
+    const t = this.tune;
+    const ev = Math.log2(ext) + t.adapt * (Math.log2(Math.max(1e-9, L)) - Math.log2(ext));
+    const key = ortho ? t.key * t.orthoKey : t.key;
+    return key / 2 ** ev;
+  }
+
+  stats(): LightingStats {
+    const st = this.state;
+    const s = this.sunSky;
+    return {
+      source: s.source,
+      loaded: !!st,
+      loadMs: st?.loadMs,
+      timings: st?.timings,
+      error: this.loadError,
+      lights: st?.lights.length ?? 0,
+      giVolumes: st?.data.gi.length ?? 0,
+      giGpu: !!st?.gpu,
+      giSkipped: st?.giSkipped,
+      giMB: st?.gpu ? Math.round(st.gpu.bytes / 1e5) / 10 : undefined,
+      hookedMaterials: hookedCount(),
+      shader: { ...lightingShaderConfig() },
+      sun: {
+        azimuthDeg: Math.round((s.azimuth * 180) / Math.PI),
+        elevationDeg: Math.round((s.elevation * 180) / Math.PI),
+        illuminance: Math.round(s.sunE * 1e5) / 1e5,
+      },
+      adapt: Math.round(this.adapt * 1000) / 1000,
+      metered: this.metered,
+      exposureL: Object.fromEntries(
+        Object.entries(this.expo).map(([k, v]) => [k, Number((v as number).toPrecision(4))]),
+      ),
+      lampScale: this.lampScale,
+      pool: this.pool.stats,
+      camera: this.cam,
+      tune: { ...this.tune },
+    };
   }
 
   dispose(): void {
+    this.abort?.abort();
+    for (const u of this.unsubs) u();
+    this.unsubs = [];
+    this.dropState();
     this.scene.remove(this.group);
     if (this.scene.fog === this.fog) this.scene.fog = null;
     this.sky.geometry.dispose();
-    (this.sky.material as THREE.Material).dispose();
+    this.skyMat.dispose();
     this.sun.shadow.map?.dispose();
+    if (this.scene.environment === this.envRT?.texture) this.scene.environment = null;
+    this.envRT?.dispose();
+    this.pmrem?.dispose();
   }
+}
+
+/**
+ * Weight of the lamp illuminance around the camera in the unmetered (low preset) exposure estimate,
+ * fitted against the post chain's meter on real maps (docs/units/38-lighting.md).
+ */
+const LAMP_EST_K = 0.33;
+
+/**
+ * Lamp scale (GI units per lux): the forge gives lumens, the GI is in its own units and lamps are not
+ * in the bake (docs/research/lighting.md), so an 800 lm lamp at 2 m (16 lx) is set equal to the median
+ * interior probe irradiance. Tuned by eye against the game; 1 without GI.
+ */
+function lampScaleOf(st: MapLightingState): number {
+  const inner = st.data.gi.filter((v) => Math.min(...v.spacing) <= 1.5);
+  if (!inner.length || !st.data.gi.length) return st.sky ? Math.max(1e-6, lum(st.sky.up)) * 1.5e-3 : 1;
+  const vals: number[] = [];
+  for (const v of inner) {
+    const [nx, ny, nz] = v.counts;
+    const step = Math.max(1, Math.floor((nx * ny * nz) / 200));
+    for (let i = 0; i < nx * ny * nz; i += step) {
+      const k = i % nx;
+      const j = Math.floor(i / nx) % ny;
+      const l = Math.floor(i / (nx * ny));
+      const p = st.sample(gridPoint(v, k, j, l));
+      if (p) vals.push((lum(p.up) + lum(p.down) + 2 * lum(p.side)) / 4);
+    }
+  }
+  if (!vals.length) return 1;
+  vals.sort((a, b) => a - b);
+  return Math.max(1e-7, vals[vals.length >> 1] / 16);
+}
+
+function gridPoint(
+  v: { origin: Vec3; rotation: number[]; spacing: Vec3; counts: [number, number, number] },
+  i: number,
+  j: number,
+  k: number,
+): Vec3 {
+  const l = [i, j, k].map((q, a) => (q - (v.counts[a] - 1) / 2) * v.spacing[a]);
+  const R = v.rotation;
+  return [0, 1, 2].map(
+    (r) => v.origin[r] + R[r * 3] * l[0] + R[r * 3 + 1] * l[1] + R[r * 3 + 2] * l[2],
+  ) as Vec3;
 }
 
 const rigs = new WeakMap<THREE.Scene, LightingRig>();
