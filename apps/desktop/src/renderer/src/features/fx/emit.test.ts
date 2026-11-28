@@ -14,10 +14,13 @@ import {
   eventLight,
   FLAT_ENV,
   flashExposure,
+  flashView,
+  keyed,
   type Particle,
   type Sink,
 } from './emit';
-import { MUZZLE, recipeOf } from './recipes';
+import { MUZZLE, recipeOf, setDecodedRecipes } from './recipes';
+import { SpriteTable, setSprites } from './sprites';
 import { durationOf, type FxEvent } from './timeline';
 
 const FIELDS: (keyof Particle)[] = [
@@ -313,5 +316,116 @@ describe('muzzle', () => {
     const petal = a.data.slice(FIELDS.length, FIELDS.length * 2);
     expect(petal[14]).toBeGreaterThan(0.1); // sy (barrel along +y)
     expect(Math.abs(petal[13])).toBeLessThan(1e-9);
+  });
+});
+
+describe('keyed curves (unit 52)', () => {
+  it('interpolate linearly between keys and hold past the ends', () => {
+    const c = { t: [0, 0.1, 0.3], v: [0.5, 1, 0] };
+    expect(keyed(c, -1)).toBe(0.5);
+    expect(keyed(c, 0.05)).toBeCloseTo(0.75);
+    expect(keyed(c, 0.2)).toBeCloseTo(0.5);
+    expect(keyed(c, 5)).toBe(0);
+    expect(keyed({ t: [], v: [] }, 0)).toBe(0);
+  });
+});
+
+describe('mesh muzzle flash (unit 52)', () => {
+  const m = { pos: [1, 2, 3] as Vec3, fwd: [0, 1, 0] as Vec3 };
+  const sprite = (key: string, cell: number) => ({
+    key,
+    map: '1',
+    effect: '2',
+    verified: true,
+    mode: 'variants',
+    rgb: 'color',
+    cell,
+    count: 8,
+    grid: [1, 8],
+    gridSource: 'table',
+    sheetFrames: 8,
+    aspect: 1,
+    rotated: key === 'fx.muzzleSide',
+    format: 'bc3',
+    width: 256,
+    height: 1024,
+    tier: 1,
+    coverage: 'alpha',
+    lum: 0.5,
+    sat: 0.5,
+    mean: [0.9, 0.6, 0.3],
+  });
+  const lib = {
+    atlas: { uri: '', width: 2048, height: 2048, format: 'rgba8', cell: 128, grid: 16, reserved: 16, pad: 2 },
+    sprites: [sprite('fx.muzzleSide', 16), sprite('fx.muzzleMid', 24), sprite('fx.muzzleStar', 32)],
+  } as unknown as ConstructorParameters<typeof SpriteTable>[0];
+
+  it('draws the side flame from the muzzle along the barrel, the small flames and the star facing the camera', () => {
+    setSprites(new SpriteTable(lib));
+    try {
+      const a = new Rec();
+      expect(emitMuzzleFlash(m, 0.01, 4, a)).toBe(3);
+      const at = (k: number, f: keyof Particle) => a.data[k * FIELDS.length + FIELDS.indexOf(f)];
+      // side flame: centred half its length out, a streak of its full length along +y
+      expect(at(0, 'y')).toBeCloseTo(2 + MUZZLE.mesh.side[0] / 2);
+      expect(at(0, 'sy')).toBeCloseTo(MUZZLE.mesh.side[0]);
+      expect(at(0, 'w')).toBeCloseTo(MUZZLE.mesh.side[1]);
+      // the camera-facing parts: no streak, square, at their mesh offsets
+      expect(at(1, 'sy')).toBe(0);
+      expect(at(1, 'w')).toBeCloseTo(MUZZLE.mesh.mid);
+      expect(at(2, 'y')).toBeCloseTo(2 + MUZZLE.mesh.starAt);
+      for (let k = 0; k < 3; k++) {
+        expect(at(k, 'add')).toBe(1);
+        expect(at(k, 'lit')).toBe(0);
+      }
+      // one variant row per shot, the same for every part, and a pure function of the seed
+      const b = new Rec();
+      emitMuzzleFlash(m, 0.01, 4, b);
+      expect(b.data).toEqual(a.data);
+      expect(emitMuzzleFlash(m, MUZZLE.flash + 0.001, 4, new Rec())).toBe(0);
+      // unit 42's colours until the flash material is decoded, then its emission on every part
+      const rgb = (r: Rec, k: number) =>
+        ['r', 'g', 'b'].map((f) => r.data[k * FIELDS.length + FIELDS.indexOf(f as keyof Particle)]);
+      expect(rgb(a, 0)).toEqual(MUZZLE.petal);
+      expect(rgb(a, 1)).toEqual(MUZZLE.core);
+      setDecodedRecipes(new Map([['muzzle', { layers: [], scale: 1, tint: [0.9, 0.7, 0.19] }]]));
+      const c = new Rec();
+      emitMuzzleFlash(m, 0.01, 4, c);
+      for (let k = 0; k < 3; k++)
+        for (const [i, v] of [0.9, 0.7, 0.19].entries()) expect(rgb(c, k)[i]).toBeCloseTo(v);
+    } finally {
+      setDecodedRecipes(new Map());
+      setSprites(new SpriteTable(null));
+    }
+  });
+
+  it('shows the star plane from the front and the flame planes from the side', () => {
+    setSprites(new SpriteTable(lib));
+    try {
+      expect(flashView(m, [1, 10, 3])).toEqual({ across: 1, along: 0 });
+      const side = flashView(m, [6, 2, 3]);
+      expect(side.across).toBeCloseTo(0);
+      expect(side.along).toBeCloseTo(1);
+      const alpha = (eye: Vec3) => {
+        const r = new Rec();
+        const n = emitMuzzleFlash(m, 0.01, 4, r, eye);
+        const a = FIELDS.indexOf('a');
+        const w = FIELDS.indexOf('w');
+        return Array.from({ length: n }, (_, k) => [
+          r.data[k * FIELDS.length + w],
+          r.data[k * FIELDS.length + a],
+        ]);
+      };
+      // from the front: the side streak and the star; from the side: the side streak and the small flames
+      expect(alpha([1, 10, 3]).map(([w]) => w)).toEqual([MUZZLE.mesh.side[1], MUZZLE.mesh.star]);
+      expect(alpha([6, 2, 3]).map(([w]) => w)).toEqual([MUZZLE.mesh.side[1], MUZZLE.mesh.mid]);
+      // at 45°, both at ≈ 0.71 opacity
+      const oblique = alpha([6, 7, 3]);
+      expect(oblique).toHaveLength(3);
+      expect(oblique[1][1]).toBeCloseTo(Math.SQRT1_2, 3);
+      expect(oblique[2][1]).toBeCloseTo(Math.SQRT1_2, 3);
+    } finally {
+      setSprites(new SpriteTable(null));
+    }
   });
 });

@@ -2,25 +2,39 @@
  * Decoded game emitters → recipes (unit 50). The fx library (packages/forge/src/fx/emitters.ts) carries,
  * for every effect the renderer uses, the game's own emitter parameters: spawn count / rate / duration,
  * lifetime, speed and cone, acceleration, drag, size (or absolute size over the particle's age), roll
- * speed, colour over life and the sheet each emitter draws. Each visible emitter becomes one `Layer`; what
- * the effect resources do not hold (lights, the stun white-out, the smoke cloud's spread motion, the blend
- * mode) stays unit 42's estimate. docs/research/fx.md lists, per effect, what comes from where.
+ * speed, colour over life and the sheet each emitter draws. Each visible emitter becomes one `Layer`.
+ * Unit 52 adds the renderer flags (blend, emissive, distortion), the sub-emitter links (carrier and child
+ * layers) and the effect sets' lights. What the data does not give (the stun white-out, the smoke cloud's
+ * spread motion, the peak light intensity) stays unit 42's estimate. docs/research/fx.md lists, per effect,
+ * what comes from where.
  *
  * Interpretations (not stored as such in the data, documented in the research notes):
- *  - blend: sheets drawn additively are the bright ones unit 42 already drew additively (fireball, glows,
- *    stars, streak sparks, rings, specks); the renderer module's blend flag is not decoded;
+ *  - blend before v3 (no renderer flags): sheets drawn additively are the bright ones unit 42 already drew
+ *    additively (fireball, glows, stars, streak sparks, rings, specks);
  *  - an emitter without a lifetime module lives 1 s;
  *  - velocity mode 4 with no cone spreads from the spawn shape: all directions for gadgets, a cone of the
  *    shape's angle around the normal for surface hits;
- *  - the colour factor scales the colour of additive emitters (fireball 5, sparks 0.7 …);
+ *  - the colour factor scales the colour of emissive emitters (fireball 5, sparks 0.7 …);
  *  - size curves run on the particle's age in seconds (`sizeSpan`), colour tables on normalised life.
  */
-import type { FxEffectInfo, FxEmitterInfo, FxLibrary, FxLibrarySprite, FxRand } from '@r6/shared';
+import type {
+  FxEffectInfo,
+  FxEffectLight,
+  FxEmitterEvent,
+  FxEmitterInfo,
+  FxLibrary,
+  FxLibrarySprite,
+  FxMeshMaterial,
+  FxRand,
+} from '@r6/shared';
 import type { FxKind } from './catalog';
-import type { Dir, Layer, Range, Recipe } from './recipes';
-import { estimateOf, L, TILE } from './recipes';
+import type { Dir, Layer, LightSpec, Range, Recipe } from './recipes';
+import { estimateOf, L, MUZZLE_LIGHT, TILE } from './recipes';
 
-/** Sheets drawn additively (bright, emissive): the keys unit 42 drew with `add: 1`. */
+/**
+ * Sheets drawn additively (bright, emissive): the keys unit 42 drew with `add: 1`. Only used for emitters
+ * whose renderer flags are absent (libraries before v3); unit 52 reads the blend from the data.
+ */
 const ADDITIVE = new Set([
   'fireball',
   'glow',
@@ -121,6 +135,14 @@ function direction(e: FxEmitterInfo, role: string): { dir: Dir; spread: number }
   return { dir: axis, spread: 0.05 };
 }
 
+/** How an emitter takes part in a recipe besides drawing itself (unit 52). */
+export interface EmitterRole {
+  /** It is a sub-emitter, spawned by another emitter's particles through this event link. */
+  link?: FxEmitterEvent;
+  /** It draws nothing but spawns sub-emitters: kept as a hidden carrier layer. */
+  carrier?: boolean;
+}
+
 /** One layer from one emitter, or null when it draws nothing the renderer can show. */
 export function emitterLayer(
   e: FxEmitterInfo,
@@ -128,27 +150,36 @@ export function emitterLayer(
   effect: string,
   role: string,
   sprites: ReadonlyMap<string, FxLibrarySprite>,
+  part: EmitterRole = {},
 ): Layer | null {
-  if (e.child || !e.spawn || !e.sprite || !sprites.has(e.sprite)) return null;
+  const { link, carrier } = part;
+  // a sub-emitter is drawn only through its parent's link
+  if ((e.child || !e.spawn) && !link) return null;
+  if (carrier) return carrierLayer(e, index, effect, role, link);
+  if (!e.sprite || !sprites.has(e.sprite)) return null;
+  // the distortion pass (a refraction map or a red ring mask) bends the image behind; it is not a sprite
+  if (e.render?.distortion) return null;
   // a size curve over 93 s on an emitter with no lifetime or colour module (the frag-family flare
   // spawner; every other used curve spans ≤ 5 s): its own life is unknown, so it is not drawn
   if (e.sizeCurve && e.sizeCurve.t1 > MAX_CURVE_SPAN) return null;
-  const count = spawnCount(e);
+  const count = link ? link.count : spawnCount(e);
   if (count < 1 || peakAlpha(e) < 0.02) return null;
-  const add = ADDITIVE.has(e.sprite);
+  // unit 52: blend and lighting from the renderer module; before v3, the sheets unit 42 drew additively
+  const add = e.render ? e.render.additive : ADDITIVE.has(e.sprite);
+  const emissive = e.render ? e.render.emissive : add;
   const lr = e.life ? range(e.life) : ([DEFAULT_LIFE, DEFAULT_LIFE] as Range);
   const life: Range = [Math.max(0.02, lr[0]), Math.max(0.02, lr[0], lr[1])];
-  const { dir, spread } = direction(e, role);
+  const { dir, spread } = linkDirection(direction(e, role), link);
   const accel = e.accel ? e.accel[0][2] + e.accel[1][2] / 2 : 0;
   const spin = e.spin ? rad(Math.max(Math.abs(e.spin[0]), Math.abs(e.spin[0] + e.spin[1]))) : 0;
   const shape = e.shape && e.shape.type !== 0 ? Math.min(3, e.shape.radius) : 0;
-  const delay: Range = e.spawn.burst ? [0, 0] : [0, Math.max(0, e.spawn.duration)];
+  const delay: Range = !e.spawn || e.spawn.burst ? [0, 0] : [0, Math.max(0, e.spawn.duration)];
   const layer = L({
     tiles: tileOf(e.sprite),
     key: e.sprite,
     count,
     add: add ? 1 : 0,
-    lit: add ? 0 : 1,
+    lit: emissive ? 0 : 1,
     delay,
     life,
     speed: e.speed ? range(e.speed) : [0, 0],
@@ -185,7 +216,8 @@ export function emitterLayer(
     const lut = new Float32Array(n * 4);
     for (const [i, s] of e.color.samples.entries()) lut.set([s[0], s[1], s[2], s[3]], i * 4);
     layer.lut = lut;
-    layer.lutScale = add ? (e.colorFactor ?? 1) : 1;
+    // emissive emitters are drawn at colour × factor (fireball 5, sparks 0.7); lit ones take the scene light
+    layer.lutScale = emissive ? (e.colorFactor ?? 1) : 1;
     layer.color0 = [lut[1], lut[2], lut[3]];
     layer.color1 = [lut[(n - 1) * 4 + 1], lut[(n - 1) * 4 + 2], lut[(n - 1) * 4 + 3]];
   }
@@ -203,19 +235,111 @@ export function emitterLayer(
   }
   if (e.stretch !== undefined) layer.stretch = 0.035; // streak module: length scale not decoded (unit 42's)
   if (e.shape && Math.abs(e.shape.offset[2]) > 1e-3) layer.lift = e.shape.offset[2];
+  if (link) linkLayer(layer, e, link);
   return layer;
 }
 
-/** Layers of every visible emitter of an effect, in effect order. */
+/** A sub-emitter's cone is around its parent's direction (the `normal` the spawn passes in). */
+function linkDirection(d: { dir: Dir; spread: number }, link: FxEmitterEvent | undefined) {
+  if (!link || d.dir === 'sphere') return d;
+  return { dir: 'normal' as Dir, spread: d.spread };
+}
+
+/** Sub-emitter fields of a layer (the parent's layer index is set by `effectLayers`). */
+function linkLayer(layer: Layer, e: FxEmitterInfo, link: FxEmitterEvent): void {
+  layer.delay = [0, 0];
+  layer.emit = 'burst';
+  layer.lift = undefined;
+  layer.offset = [0, 0];
+  layer.parent = {
+    layer: -1,
+    type: link.type,
+    count: link.count,
+    interval: link.type === 2 ? Math.max(0, link.param?.[0] ?? 0) : 0,
+    // velocity mode 7: along the parent's direction (interpretation)
+    inherit: e.velocityMode === 7,
+  };
+}
+
+/** A carrier: an emitter with no sheet whose particles spawn sub-emitters (frag E4 / E10, nitro E6 / E9). */
+function carrierLayer(
+  e: FxEmitterInfo,
+  index: number,
+  effect: string,
+  role: string,
+  link: FxEmitterEvent | undefined,
+): Layer | null {
+  const count = link ? link.count : spawnCount(e);
+  if (count < 1) return null;
+  const lr = e.life ? range(e.life) : ([DEFAULT_LIFE, DEFAULT_LIFE] as Range);
+  const { dir, spread } = linkDirection(direction(e, role), link);
+  const accel = e.accel ? e.accel[0][2] + e.accel[1][2] / 2 : 0;
+  const shape = e.shape && e.shape.type !== 0 ? Math.min(3, e.shape.radius) : 0;
+  const layer = L({
+    tiles: TILE.smoke,
+    count,
+    delay: !e.spawn || e.spawn.burst ? [0, 0] : [0, Math.max(0, e.spawn.duration)],
+    life: [Math.max(0.02, lr[0]), Math.max(0.02, lr[0], lr[1])],
+    speed: e.speed ? range(e.speed) : [0, 0],
+    dir,
+    spread,
+    drag: Math.max(0, mean(e.drag)),
+    accel,
+    offset: [0, shape],
+    src: `${effect}/E${index}`,
+  });
+  layer.hidden = true;
+  if (e.shape && Math.abs(e.shape.offset[2]) > 1e-3) layer.lift = e.shape.offset[2];
+  if (link) linkLayer(layer, e, link);
+  return layer;
+}
+
+/**
+ * Layers of every visible emitter of an effect, in effect order, with the sub-emitters their particles
+ * spawn (unit 52): each linked child becomes a layer that names its parent's layer; a parent that draws
+ * nothing is kept as a hidden carrier. Children whose parent is neither drawn nor carried are dropped.
+ */
 export function effectLayers(
   eff: FxEffectInfo,
   role: string,
   sprites: ReadonlyMap<string, FxLibrarySprite>,
 ): Layer[] {
-  const out: Layer[] = [];
-  eff.emitters?.forEach((e, i) => {
-    const l = emitterLayer(e, i, eff.uid, role, sprites);
-    if (l) out.push(l);
+  const ems = eff.emitters ?? [];
+  // the first link naming an emitter makes it a sub-emitter of that parent
+  const linkOf = new Map<number, { parent: number; link: FxEmitterEvent }>();
+  ems.forEach((e, i) => {
+    for (const ev of e.events ?? [])
+      if (ev.child !== undefined && ev.child !== i && !linkOf.has(ev.child))
+        linkOf.set(ev.child, { parent: i, link: ev });
+  });
+  const layers = new Map<number, Layer>();
+  ems.forEach((e, i) => {
+    const link = linkOf.get(i)?.link;
+    let l = emitterLayer(e, i, eff.uid, role, sprites, { link });
+    if (!l && e.events?.some((v) => v.child !== undefined))
+      l = emitterLayer(e, i, eff.uid, role, sprites, { link, carrier: true });
+    if (l) layers.set(i, l);
+  });
+  // drop orphans and carriers nobody uses, until stable
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const [i, l] of layers) {
+      const lk = linkOf.get(i);
+      const orphan = !!l.parent && !(lk && layers.has(lk.parent));
+      const idle = l.hidden && ![...layers.keys()].some((j) => linkOf.get(j)?.parent === i);
+      if (orphan || idle) {
+        layers.delete(i);
+        changed = true;
+      }
+    }
+  }
+  const order = [...layers.keys()].sort((a, b) => a - b);
+  const at = new Map(order.map((i, k) => [i, k]));
+  const out = order.map((i) => layers.get(i) as Layer);
+  order.forEach((i, k) => {
+    const p = out[k].parent;
+    const lk = linkOf.get(i);
+    if (p && lk) p.layer = at.get(lk.parent) ?? -1;
   });
   return out;
 }
@@ -303,8 +427,44 @@ const ESTIMATE_ROLES = new Set(['gas']);
  */
 const SAME_EFFECT: Readonly<Record<string, string>> = { breachRound: 'frag' };
 
+/**
+ * A recipe light from an effect set's light (unit 52): colour, radius and the intensity curve's shape and
+ * length are the game's; the peak stays the estimate (`Light Intensity` has no known unit).
+ */
+export function decodedLight(l: FxEffectLight, base: LightSpec): LightSpec {
+  const out: LightSpec = { ...base, color: l.color, radius: l.radius, src: `${l.set}/${l.entity}` };
+  const c = l.curve;
+  const max = c ? Math.max(0, ...c.v) : 0;
+  if (c && max > 0 && c.t.length >= 2) {
+    const v = c.v.map((x) => Math.max(0, x) / max);
+    // the light is out at the first key after its last lit key
+    let last = -1;
+    for (let i = 0; i < v.length; i++) if (v[i] > 1e-3) last = i;
+    const end = c.t[Math.min(c.t.length - 1, last + 1)];
+    out.curve = { t: [...c.t], v };
+    out.dur = Math.max(1 / 120, end);
+    out.rise = 0;
+    out.flicker = 0;
+  }
+  return out;
+}
+
+/** Light roles the renderer takes from the library (others keep the estimate; see docs/research/fx.md). */
+export const DECODED_LIGHT_ROLES: readonly string[] = [
+  'frag',
+  'nitro',
+  'breach',
+  'hardBreach',
+  'stun',
+  'flashPop',
+  'emp',
+  'muzzle',
+];
+
 /** Decoded recipes by role from a loaded library (kinds whose effect is missing keep their estimate). */
-export function buildDecodedRecipes(lib: Pick<FxLibrary, 'effects' | 'sprites'>): Map<string, Recipe> {
+export function buildDecodedRecipes(
+  lib: Pick<FxLibrary, 'effects' | 'sprites'> & Pick<Partial<FxLibrary>, 'lights' | 'meshes'>,
+): Map<string, Recipe> {
   const sprites = new Map(lib.sprites.map((s) => [s.key as string, s]));
   const out = new Map<string, Recipe>();
   for (const eff of lib.effects) {
@@ -324,5 +484,46 @@ export function buildDecodedRecipes(lib: Pick<FxLibrary, 'effects' | 'sprites'>)
     const r = out.get(role);
     if (r?.layers.length) out.set(kind, { ...estimateOf(kind as FxKind), scale: 1, layers: r.layers });
   }
+  // unit 52: lights from the effect sets (the muzzle light under 'muzzle', read by the muzzle flashes)
+  for (const l of lib.lights ?? []) {
+    if (!DECODED_LIGHT_ROLES.includes(l.role)) continue;
+    if (l.role === 'muzzle') {
+      out.set('muzzle', { layers: [], scale: 1, light: decodedLight(l, MUZZLE_LIGHT) });
+      continue;
+    }
+    const r = out.get(l.role) ?? estimateOf(l.role as FxKind);
+    if (r.light) out.set(l.role, { ...r, light: decodedLight(l, r.light) });
+  }
+  // unit 52: the muzzle flash mesh's colour, from its material
+  const flash = lib.meshes?.find((m) => m.role === 'muzzle');
+  if (flash) out.set('muzzle', { ...(out.get('muzzle') ?? { layers: [], scale: 1 }), tint: meshTint(flash) });
   return out;
+}
+
+/**
+ * Emission of a mesh material (unit 52): its emissive colour (linear) × the intensity map materials get for
+ * its strength × the material colour's alpha, read as opacity as for glass. The flash: (0.96, 0.74, 0.21) ×
+ * 16 × 15/255 ≈ (0.9, 0.7, 0.19).
+ */
+export function meshTint(m: FxMeshMaterial): [number, number, number] {
+  const k = m.intensity * m.opacity;
+  return [m.color[0] * k, m.color[1] * k, m.color[2] * k];
+}
+
+/**
+ * Test A/B (unit 52): the library as unit 50 read it: no renderer flags (unit 42's additive sheets), no
+ * sub-emitter links (children are skipped) and no effect-set lights. The grown atlas stays.
+ */
+export function withoutUnit52<
+  T extends Pick<FxLibrary, 'effects'> & Pick<Partial<FxLibrary>, 'lights' | 'meshes'>,
+>(lib: T): T {
+  return {
+    ...lib,
+    lights: undefined,
+    meshes: undefined,
+    effects: lib.effects.map((e) => ({
+      ...e,
+      emitters: e.emitters?.map(({ render: _r, events: _e, ...m }) => m),
+    })),
+  };
 }

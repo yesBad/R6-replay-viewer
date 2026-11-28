@@ -144,7 +144,15 @@ describe('buildFxTimeline (device and event rules)', () => {
     const r = roundWith((r) => {
       r.events.push(
         { kind: 'destruction', t: 60, action: 'hole', pos: [1, 2, 1], dir: [2, 0, 0], cause: 'explosion' },
-        { kind: 'destruction', t: 61, action: 'damage', pos: [1, 2, 1], dir: [0, 1, 0], cause: 'bullet' },
+        {
+          kind: 'destruction',
+          t: 61,
+          action: 'damage',
+          pos: [1, 2, 1],
+          dir: [0, 1, 0],
+          cause: 'bullet',
+          target: '3867602270',
+        },
         { kind: 'destruction', t: 62, action: 'repair', pos: [1, 2, 1] },
         { kind: 'melee', t: 63, player: 1, pos: [4, 4, 1], hit: true },
         { kind: 'melee', t: 64, player: 1, victim: 2, pos: [4, 4, 1], hit: true },
@@ -157,6 +165,9 @@ describe('buildFxTimeline (device and event rules)', () => {
     const puffs = of(tl.events, 'impactPuff');
     expect(puffs.map((p) => p.source)).toEqual(['destruction', 'melee']);
     expect(puffs[0].normal).toEqual([-0, -1, -0]);
+    // unit 52: the breakable it hit, for its surface
+    expect(puffs[0].target).toBe('3867602270');
+    expect(puffs[0].surface).toBeUndefined();
   });
 
   it('bullet impacts from the misc channel become puffs along their normal', () => {

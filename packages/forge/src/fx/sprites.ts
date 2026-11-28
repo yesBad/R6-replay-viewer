@@ -38,8 +38,33 @@ export interface FxSpriteSpec {
    * where the emitter's own map holds no usable image).
    */
   stands?: bigint[];
+  /**
+   * Unit 52: cut the sheet from this part of the texture first, [u0, v0, u1, v1] (v from the top) — for
+   * textures that pack several sheets side by side (the muzzle-flash mesh maps three columns).
+   */
+  crop?: [number, number, number, number];
+  /**
+   * Unit 52: effect set whose mesh (binding 7DFEB735 → material 505A2021) maps the sheet: verified there
+   * instead of in `effect` (mesh-drawn parts such as the muzzle flash).
+   */
+  set?: bigint;
   note: string;
 }
+
+/**
+ * Surface family of a bullet-impact effect (unit 52): the `FX_IMPACT_EFFECTS` families plus the slot-0
+ * effects of the decal survey that share a family's look (docs/research/fx.md § How effects are reached).
+ */
+export function impactFamilyOf(effect: bigint): string | undefined {
+  for (const [k, v] of Object.entries(FX_IMPACT_EFFECTS)) if (v === effect) return k;
+  return FX_IMPACT_EXTRA[effect.toString()];
+}
+
+const FX_IMPACT_EXTRA: Readonly<Record<string, string>> = {
+  '27330764835': 'dust',
+  '27330806791': 'plaster',
+  '27330808890': 'wood',
+};
 
 /** Effects the gadget recipes come from (research data; see docs/research/fx.md). */
 export const FX_GADGET_EFFECTS = {
@@ -54,6 +79,34 @@ export const FX_GADGET_EFFECTS = {
   emp: 381724120543n,
   fire: 280337413708n,
   bounce: 243110757526n,
+} as const;
+
+/**
+ * Effect sets (kind 5903F0D0) whose light the renderer uses, by role (unit 52; chains in
+ * docs/research/fx.md § Effect lights): detonation D62F1595 → effect set → FX entity + light entity; the
+ * muzzle set is slot 0 of a weapon's muzzle table (weapon item → 7FE5F877 → E261EA92 → 3ADFCF6C →
+ * 4FD6E6D3 → A4E78159). Every weapon checked uses the same muzzle light entity (141709032485).
+ */
+export const FX_EFFECT_SETS: Readonly<Record<string, bigint>> = {
+  frag: 755139546n,
+  nitro: 13159102487n,
+  breach: 2439242220n,
+  hardBreach: 285380329407n,
+  breachRound: 6798395880n,
+  stun: 2439246751n,
+  flashPop: 53352485036n,
+  emp: 386515701681n,
+  fire: 244963865692n,
+  smoke: 27012166679n,
+  muzzle: 145062899709n,
+};
+
+/** The muzzle flash: a mesh (binding 141709239997 → mesh 141709239999) whose material maps this texture. */
+export const FX_MUZZLE = {
+  texture: 141709239972n,
+  mesh: 141709239999n,
+  /** Smoke puff effect of the same effect set (the texture is the mesh material's, not an effect's). */
+  effect: 145062924182n,
 } as const;
 
 /** Bullet-impact effect per surface family (slot 0 of the surface response's table). */
@@ -441,5 +494,96 @@ export const FX_SPRITE_TABLE: readonly FxSpriteSpec[] = [
     grid: [4, 4],
     max: 8,
     note: 'blue electric arcs, 4×4 played at 5 frames/s; the EMP arc emitter',
+  },
+  // ── unit 52: sheets the full atlas had no room for (sub-emitters, impact puffs) ──
+  {
+    key: 'fx.tendril',
+    map: 12136488728n,
+    effect: G.frag,
+    mode: 'flipbook',
+    rgb: 'grey',
+    grid: [3, 6],
+    note: 'smoke tendril, 3×6 flipbook; the trail smoke the frag and nitro carriers spawn (frag E14, nitro E17)',
+  },
+  {
+    key: 'fx.glassDust',
+    map: 365593146955n,
+    effect: I.glass,
+    mode: 'flipbook',
+    rgb: 'grey',
+    grid: [8, 4],
+    note: 'glass-hit dust, 8×4 flipbook (glass impact E2, E4)',
+  },
+  {
+    key: 'fx.glassPuff',
+    map: 365593146985n,
+    effect: I.glass,
+    mode: 'flipbook',
+    rgb: 'grey',
+    grid: [4, 4],
+    note: 'glass-hit puff, 4×4 flipbook (glass impact E3)',
+  },
+  {
+    key: 'fx.snowPuff',
+    map: 33126765107n,
+    effect: I.snow,
+    mode: 'flipbook',
+    rgb: 'grey',
+    grid: [6, 3],
+    note: 'snow-hit puff, 6×3 flipbook (snow impact E1)',
+  },
+  {
+    key: 'fx.snowDust',
+    map: 178419125n,
+    effect: I.snow,
+    mode: 'flipbook',
+    rgb: 'grey',
+    grid: [8, 4],
+    note: 'snow-hit dust, 8×4 flipbook (snow impact E3)',
+  },
+  {
+    key: 'fx.dirtSpeck',
+    map: 3232340712n,
+    effect: I.dirt,
+    mode: 'variants',
+    rgb: 'grey',
+    grid: [1, 1],
+    note: 'dirt-hit speck, one frame (dirt impact E1)',
+  },
+  // the muzzle-flash mesh's three parts, cut by the mesh's UVs: side flames (two crossed planes along the
+  // barrel, u 0–0.488), small flames (u 0.491–0.763) and the front star (u 0.736–0.977); 8 variant rows
+  {
+    key: 'fx.muzzleSide',
+    map: FX_MUZZLE.texture,
+    effect: FX_MUZZLE.effect,
+    set: FX_EFFECT_SETS.muzzle,
+    mode: 'variants',
+    rgb: 'color',
+    grid: [1, 8],
+    crop: [0, 0, 0.488, 1],
+    rotate: true,
+    note: 'muzzle flash side flame (mesh planes 0.70 × 0.48 m along the barrel), 8 variants',
+  },
+  {
+    key: 'fx.muzzleMid',
+    map: FX_MUZZLE.texture,
+    effect: FX_MUZZLE.effect,
+    set: FX_EFFECT_SETS.muzzle,
+    mode: 'variants',
+    rgb: 'color',
+    grid: [1, 8],
+    crop: [0.491, 0, 0.763, 1],
+    note: 'muzzle flash small flames (mesh planes ≈ 0.35 m), 8 variants',
+  },
+  {
+    key: 'fx.muzzleStar',
+    map: FX_MUZZLE.texture,
+    effect: FX_MUZZLE.effect,
+    set: FX_EFFECT_SETS.muzzle,
+    mode: 'variants',
+    rgb: 'color',
+    grid: [1, 8],
+    crop: [0.736, 0, 0.977, 1],
+    note: 'muzzle flash front star (mesh plane 0.59 m square across the barrel), 8 variants',
   },
 ];

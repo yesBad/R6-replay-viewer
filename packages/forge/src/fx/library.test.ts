@@ -2,9 +2,25 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { TextureData } from '../contracts';
+import type { MaterialDef, TextureData } from '../contracts';
+import '../material';
 import { KIND_TEXTURE_SPEC } from '../material/layout';
 import { effectLuts, effectTextureRefs, type FxSubFile, KIND_EFFECT, sampleLut } from './effect';
+import {
+  KIND_EFFECT_SET,
+  KIND_ENTITY,
+  KIND_MATERIAL,
+  KIND_MESH_BINDING,
+  KIND_RESPONSE_TABLE,
+  KIND_SURFACE_RESPONSE,
+} from './effectSet';
+import {
+  effectSetPayload,
+  lightEntityPayload,
+  refsPayload,
+  responsePayload,
+  responseTablePayload,
+} from './fixture';
 import {
   buildFxLibrary,
   FX_ATLAS_CELL,
@@ -16,7 +32,7 @@ import {
   writeFxLibraryDir,
 } from './library';
 import { coverageSource, cutFrame, detectGrid, type Rgba, subsample } from './sheet';
-import type { FxSpriteSpec } from './sprites';
+import { FX_IMPACT_EFFECTS, type FxSpriteSpec } from './sprites';
 
 /** A sheet of cols × rows frames; frame k is a disk whose colour encodes k (R = 10 + 10k). */
 function sheet(
@@ -88,7 +104,11 @@ function effectPayload(specs: bigint[], lut?: [number, number, number, number][]
   return p;
 }
 
-function source(records: Map<bigint, FxSubFile>, textures: Map<bigint, TextureData>): FxBuildSource {
+function source(
+  records: Map<bigint, FxSubFile>,
+  textures: Map<bigint, TextureData>,
+  responses?: [bigint, Uint8Array][],
+): FxBuildSource {
   return {
     has: (u) => records.has(u),
     read: (u, kind) => {
@@ -96,6 +116,7 @@ function source(records: Map<bigint, FxSubFile>, textures: Map<bigint, TextureDa
       return r && (kind === undefined || r.kind === kind) ? r : undefined;
     },
     texture: async (u) => textures.get(u),
+    ...(responses ? { responses: () => responses } : {}),
   };
 }
 
@@ -228,6 +249,160 @@ describe('fx library build', () => {
     expect(centre(20)).toEqual([255, 255, 255, 255]); // white variant
     expect(centre(0)[3]).toBe(0); // reserved cells stay empty
     expect(lib.effects[0].textures).toEqual([{ map: MAP_A.toString(), role: 3, at: 16 }]);
+  });
+
+  it('grows the atlas by rows so no sheet is dropped, and keeps only the rows in use (unit 52)', async () => {
+    // 31 flipbooks of 8 frames: 248 cells, more than a square atlas holds after its 16 reserved cells
+    const records = new Map<bigint, FxSubFile>([[EFFECT, { kind: KIND_EFFECT, payload: effectPayload([]) }]]);
+    const textures = new Map<bigint, TextureData>();
+    const many: FxSpriteSpec[] = [];
+    for (let i = 0; i < 31; i++) {
+      const map = 0x78_0000_0000n + BigInt(i);
+      textures.set(map, tex(map, sheet(4, 2)));
+      many.push({
+        key: `fx.s${i}`,
+        map,
+        effect: EFFECT,
+        mode: 'flipbook',
+        rgb: 'color',
+        grid: [4, 2],
+        note: '',
+      });
+    }
+    const square = await buildFxLibrary(source(records, textures), { table: many, maxRows: FX_ATLAS_GRID });
+    expect(square.lib.stats.missing).toEqual(['fx.s30']);
+    expect(square.lib.atlas.rows).toBe(FX_ATLAS_GRID);
+    const { lib, atlas } = await buildFxLibrary(source(records, textures), { table: many });
+    expect(lib.stats.missing).toEqual([]);
+    expect(lib.stats.cells).toBe(248);
+    // 264 cells in use = 17 rows → 20 (a multiple of 4)
+    expect(lib.atlas.rows).toBe(20);
+    expect(lib.atlas.height).toBe(20 * FX_ATLAS_CELL);
+    expect(atlas.length).toBe(lib.atlas.width * lib.atlas.height * 4);
+    expect(lib.sprites.at(-1)).toMatchObject({ key: 'fx.s30', cell: FX_ATLAS_RESERVED + 240, count: 8 });
+  });
+
+  it('cuts a sheet from its crop of the texture (unit 52)', async () => {
+    const MAP = 0x78_0000_0100n;
+    const records = new Map<bigint, FxSubFile>([[EFFECT, { kind: KIND_EFFECT, payload: effectPayload([]) }]]);
+    const textures = new Map([[MAP, tex(MAP, sheet(2, 1))]]);
+    const crop: FxSpriteSpec = {
+      key: 'fx.muzzleStar',
+      map: MAP,
+      effect: EFFECT,
+      mode: 'variants',
+      rgb: 'color',
+      grid: [1, 1],
+      crop: [0.5, 0, 1, 1],
+      note: '',
+    };
+    const { lib, atlas } = await buildFxLibrary(source(records, textures), { table: [crop] });
+    expect(lib.sprites[0]).toMatchObject({ key: 'fx.muzzleStar', count: 1, grid: [1, 1] });
+    const W = lib.atlas.width;
+    const k = FX_ATLAS_RESERVED;
+    const x = (k % FX_ATLAS_GRID) * FX_ATLAS_CELL + 64;
+    const y = Math.floor(k / FX_ATLAS_GRID) * FX_ATLAS_CELL + 64;
+    // the right half of the sheet: frame 1 (R = 20)
+    expect([...atlas.subarray((y * W + x) * 4, (y * W + x) * 4 + 4)]).toEqual([20, 100, 200, 255]);
+  });
+
+  it('records the effect-set lights and the surface families, and verifies mesh sheets (unit 52)', async () => {
+    const SET = 0x50_0000_0001n;
+    const LIGHT = 0x3a_0000_0001n;
+    const RESP = 0x2f_0000_0001n;
+    const TABLE = 0x37_0000_0001n;
+    const FX_SET = 0x50_0000_0010n;
+    const FX_ENT = 0x3a_0000_0010n;
+    const MSET = 0x50_0000_0020n;
+    const BINDING = 0x7d_0000_0001n;
+    const MAT = 0x50_5a00_0001n;
+    const SPEC_M = 0x2000_0002n;
+    const WOOD = FX_IMPACT_EFFECTS.wood;
+    const records = new Map<bigint, FxSubFile>([
+      [EFFECT, { kind: KIND_EFFECT, payload: effectPayload([]) }],
+      [
+        SET,
+        {
+          kind: KIND_EFFECT_SET,
+          payload: effectSetPayload({ params: [{ name: 'Light Radius', value: [5] }], refs: [LIGHT] }),
+        },
+      ],
+      [
+        LIGHT,
+        { kind: KIND_ENTITY, payload: lightEntityPayload({ color: [1, 0.5, 0.25], lumens: 100, range: 8 }) },
+      ],
+      [TABLE, { kind: KIND_RESPONSE_TABLE, payload: responseTablePayload(FX_SET) }],
+      [FX_SET, { kind: KIND_EFFECT_SET, payload: refsPayload(KIND_EFFECT_SET, [FX_ENT]) }],
+      [FX_ENT, { kind: KIND_ENTITY, payload: refsPayload(KIND_ENTITY, [WOOD]) }],
+      [WOOD, { kind: KIND_EFFECT, payload: effectPayload([]) }],
+      [MSET, { kind: KIND_EFFECT_SET, payload: refsPayload(KIND_EFFECT_SET, [BINDING]) }],
+      [BINDING, { kind: KIND_MESH_BINDING, payload: refsPayload(KIND_MESH_BINDING, [MAT]) }],
+      [MAT, { kind: KIND_MATERIAL, payload: refsPayload(KIND_MATERIAL, [SPEC_M]) }],
+      [SPEC_M, { kind: KIND_TEXTURE_SPEC, payload: specPayload(0, MAP_B) }],
+    ]);
+    const textures = new Map([[MAP_B, tex(MAP_B, sheet(2, 2))]]);
+    const responses: [bigint, Uint8Array][] = [
+      [RESP, responsePayload(TABLE)],
+      [0x2f_0000_0002n, responsePayload(0x37_0000_0099n)], // unresolved: left out
+    ];
+    const mesh: FxSpriteSpec = {
+      key: 'fx.muzzleSide',
+      map: MAP_B,
+      effect: EFFECT,
+      set: MSET,
+      mode: 'variants',
+      rgb: 'color',
+      grid: [2, 2],
+      note: '',
+    };
+    const opts = { table: [mesh], sets: { frag: SET, smoke: 0x50_0000_0099n } };
+    const { lib } = await buildFxLibrary(source(records, textures, responses), opts);
+    expect(lib.stats.unverified).toEqual([]); // the set's mesh material maps the sheet
+    expect(lib.lights?.map((l) => [l.role, l.radius, l.color])).toEqual([['frag', 5, [1, 0.5, 0.25]]]);
+    expect(lib.surfaces).toEqual({ [RESP.toString()]: 'wood' });
+    expect(KIND_SURFACE_RESPONSE).toBe(0x2fde1a62);
+    const off = await buildFxLibrary(source(records, textures, responses), { ...opts, responses: false });
+    expect(off.lib.surfaces).toEqual({});
+  });
+
+  it('records the emissive material of a set mesh, read with the material parser (unit 52)', async () => {
+    const MSET = 0x50_0000_0020n;
+    const BINDING = 0x7d_0000_0001n;
+    const MAT = 0x50_5a00_0001n;
+    const records = new Map<bigint, FxSubFile>([
+      [EFFECT, { kind: KIND_EFFECT, payload: effectPayload([]) }],
+      [MSET, { kind: KIND_EFFECT_SET, payload: refsPayload(KIND_EFFECT_SET, [BINDING]) }],
+      [BINDING, { kind: KIND_MESH_BINDING, payload: refsPayload(KIND_MESH_BINDING, [MAT]) }],
+      [MAT, { kind: KIND_MATERIAL, payload: refsPayload(KIND_MATERIAL, []) }],
+    ]);
+    const def: MaterialDef = {
+      uid: MAT,
+      color: [1, 1, 1, 15 / 255],
+      alphaMode: 'opaque',
+      emissive: MAP_B,
+      emissiveColor: [0.98, 0.8745, 0.4902],
+      emissiveStrength: 0.9229,
+    };
+    const src = { ...source(records, new Map()), material: (u: bigint) => (u === MAT ? def : undefined) };
+    const opts = { table: [], sets: { muzzle: MSET } };
+    const { lib } = await buildFxLibrary(src, opts);
+    expect(lib.meshes).toEqual([
+      {
+        role: 'muzzle',
+        set: MSET.toString(),
+        material: MAT.toString(),
+        map: MAP_B.toString(),
+        emissiveColor: [0.98, 0.8745, 0.4902],
+        color: [0.9551, 0.7379, 0.2051],
+        emissiveStrength: 0.9229,
+        intensity: 16, // 0.9229 / (24 / 1024) = 39.4, capped as map materials are
+        opacity: 0.0588,
+      },
+    ]);
+    // no material parser, or a material without emission: nothing recorded
+    expect((await buildFxLibrary(source(records, new Map()), opts)).lib.meshes).toEqual([]);
+    const plain = { ...src, material: () => ({ ...def, emissiveColor: undefined }) };
+    expect((await buildFxLibrary(plain, opts)).lib.meshes).toEqual([]);
   });
 
   it('writes fx/ atomically with the manifest and the atlas', async () => {

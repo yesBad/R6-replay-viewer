@@ -49,12 +49,13 @@ async function library(args: string[], ctx: CliContext): Promise<number> {
   });
   const dir = path.join(cache, 'fx');
   const W = lib.atlas.width;
+  const H = lib.atlas.height;
   const src = fs.readFileSync(path.join(dir, FX_ATLAS_FILE));
-  const img = new Uint8Array(W * W * 4);
-  for (let y = 0; y < W; y++) {
+  const img = new Uint8Array(W * H * 4);
+  for (let y = 0; y < H; y++) {
     // bottom-up → top-down, alpha over a dark checker
     for (let x = 0; x < W; x++) {
-      const s = ((W - 1 - y) * W + x) * 4;
+      const s = ((H - 1 - y) * W + x) * 4;
       const o = (y * W + x) * 4;
       const a = src[s + 3] / 255;
       const bg = ((x >> 4) + (y >> 4)) & 1 ? 48 : 24;
@@ -67,11 +68,22 @@ async function library(args: string[], ctx: CliContext): Promise<number> {
   for (const sp of lib.sprites) {
     const k = sp.cell;
     const x = (k % G) * C;
-    const y = W - (Math.floor(k / G) + 1) * C;
-    drawText({ rgba: img, width: W, height: W }, x + 2, y + 2, `${sp.key} ${sp.count}`, [255, 255, 0]);
+    const y = H - (Math.floor(k / G) + 1) * C;
+    drawText({ rgba: img, width: W, height: H }, x + 2, y + 2, `${sp.key} ${sp.count}`, [255, 255, 0]);
   }
-  writePng(path.join(dir, 'atlas.png'), img, W, W);
+  writePng(path.join(dir, 'atlas.png'), img, W, H);
   console.log(JSON.stringify(lib.stats));
+  console.log(
+    `atlas ${W}×${H} (${lib.atlas.rows ?? G} rows), ${((W * H * 4) / 2 ** 20).toFixed(1)} MiB RGBA8`,
+  );
+  for (const l of lib.lights ?? [])
+    console.log(
+      `light ${l.role.padEnd(11)} set ${l.set} entity ${l.entity} colour ${l.color.join(',')} radius ${l.radius} m ${l.lumens} lm params ${JSON.stringify(l.params)} curve ${l.curve ? `t [${l.curve.t.join(' ')}] v [${l.curve.v.join(' ')}]` : '-'}`,
+    );
+  for (const m of lib.meshes ?? [])
+    console.log(
+      `mesh  ${m.role.padEnd(11)} set ${m.set} material ${m.material} map ${m.map ?? '-'} emissive ${m.emissiveColor.join(',')} × ${m.emissiveStrength} → intensity ${m.intensity}, opacity ${m.opacity}`,
+    );
   for (const sp of lib.sprites)
     console.log(
       `${sp.key.padEnd(22)} map ${sp.map.padEnd(13)} effect ${sp.effect.padEnd(13)} ${sp.verified ? 'ok ' : '?? '} ${sp.format} ${sp.width}x${sp.height} t${sp.tier} grid ${sp.grid.join('x')} (${sp.gridSource}) ${sp.mode} ${sp.count}/${sp.sheetFrames} cells ${sp.cell}.. ${sp.coverage} lum ${sp.lum}`,
@@ -122,6 +134,16 @@ export function emitterLine(e: FxEmitterInfo, i: number): string {
     ? `sheet ${e.sheet.grid.join('×')} ${e.sheet.animated ? (e.sheet.overLife ? 'over-life' : `${rand(e.sheet.rate)}/s`) : 'variant'}`
     : '';
   const shape = e.shape ? `shape t${e.shape.type} r${e.shape.radius} @${e.shape.offset.join(',')}` : '';
+  const r = e.render;
+  const render = r
+    ? `blend ${r.blend}${r.additive ? ' add' : ''}${r.emissive ? ' emissive' : ' lit'}${r.distortion ? ' distortion' : ''}${r.soft ? ' soft' : ''}`
+    : '';
+  const events = (e.events ?? [])
+    .map(
+      (v) =>
+        `${v.type === 1 ? 'on-death' : 'event'} ${v.count}× → ${v.child !== undefined ? `E${v.child}` : v.childUid}${v.param ? ` p ${rand(v.param)}` : ''}`,
+    )
+    .join(', ');
   return [
     `E${i} ${e.sprite ?? e.map ?? '-'}`,
     spawn,
@@ -134,6 +156,8 @@ export function emitterLine(e: FxEmitterInfo, i: number): string {
     sheet,
     col,
     shape,
+    render,
+    events,
   ]
     .filter(Boolean)
     .join(' | ');

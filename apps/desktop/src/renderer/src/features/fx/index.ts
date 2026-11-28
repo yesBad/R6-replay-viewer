@@ -8,9 +8,10 @@
  * either way shows the right frame. Runs on the engine 'frame' event, after the camera controller and the
  * characters system (it reads their muzzle sprites), with one instanced draw for all particles, a fixed
  * pool of point lights and one full-screen overlay. Test hooks: `fx`, `fx.inject`, `fx.clear`,
- * `fx.opticalDepth`.
+ * `fx.opticalDepth`, `fx.decoded` (unit 50) and `fx.unit52` (A/B of unit 52's additions).
  */
 import {
+  type FxLibrary,
   lowerIndex,
   quatRotate,
   type RoundData,
@@ -25,7 +26,7 @@ import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext } from '../engine/context';
 import { registerSystem } from '../engine/registry';
 import type { FxKind, Surface } from './catalog';
-import { buildDecodedRecipes } from './decoded';
+import { buildDecodedRecipes, withoutUnit52 } from './decoded';
 import {
   blindAt,
   cloudDensityAt,
@@ -36,11 +37,14 @@ import {
   emitMuzzleWisp,
   eventLight,
   flashExposure,
+  keyed,
   type MuzzlePose,
+  meshMuzzleFlash,
+  setMeshMuzzleFlash,
 } from './emit';
 import { type LoadedFxLibrary, loadFxLibrary } from './library';
 import { CharacterMuzzles, muzzleAt, nearest } from './muzzle';
-import { decodedRecipes, MUZZLE, recipeOf, setDecodedRecipes } from './recipes';
+import { decodedRecipes, MUZZLE, muzzleLight, recipeOf, setDecodedRecipes } from './recipes';
 import {
   LightPool,
   ParticleBatch,
@@ -123,6 +127,12 @@ export function fxOpticalDepth(a: Readonly<Vec3>, b: Readonly<Vec3>): number {
 class FxSystem {
   private tl: FxTimeline = fromEvents([]);
   private base: FxTimeline = fromEvents([]);
+  /** The timeline whose destruction puffs carry their breakable's surface (unit 52). */
+  private surfacesFor: FxTimeline | null = null;
+  /** Puffs given their breakable's surface (cleared when unit 52 is switched off). */
+  private surfaced: FxEvent[] = [];
+  /** Test A/B: unit 52's additions on (default) or the unit 50 behaviour. */
+  private use52 = true;
   private injected: FxEvent[] = [];
   private readonly batch = new ParticleBatch(MAX_PARTICLES);
   private readonly pool = new LightPool();
@@ -199,7 +209,7 @@ class FxSystem {
       registerTestHook('fx.opticalDepth', ((a: Vec3, b: Vec3) =>
         this.opticalDepth(a, b)) as unknown as () => unknown),
       registerTestHook('fx.events', () =>
-        this.tl.events.map(({ id, kind, t, end, pos, span, source, player, surface }) => ({
+        this.tl.events.map(({ id, kind, t, end, pos, span, source, player, surface, target }) => ({
           id,
           kind,
           t,
@@ -209,11 +219,23 @@ class FxSystem {
           source,
           player,
           surface,
+          target,
         })),
       ),
+      // unit 52: fired-round times (the first `n` per player), for muzzle-flash shots
+      registerTestHook('fx.shots', ((n = 5) =>
+        this.tl.shots.flatMap((s, player) =>
+          [...s.slice(0, n)].map((t) => ({ player, t })),
+        )) as unknown as () => unknown),
+      // unit 52: this frame's particles (position, size, tile, streak) and where their ends land on screen
+      registerTestHook('fx.records', () => this.records()),
+      // unit 52: a player's estimated muzzle pose at t (replay frame), to frame flashes from the side
+      registerTestHook('fx.muzzlePose', ((player: number, t: number) =>
+        this.ctx.round ? muzzleAt(this.ctx.round, player, t) : null) as unknown as () => unknown),
       registerTestHook('fx.viewpoint', ((id: number, dist?: number) =>
         this.viewpoint(id, dist)) as unknown as () => unknown),
       registerTestHook('fx.decoded', ((on?: boolean) => this.decoded(on)) as unknown as () => unknown),
+      registerTestHook('fx.unit52', ((on?: boolean) => this.unit52(on)) as unknown as () => unknown),
     );
     this.setRound(ctx.round);
     invoke('app:getLaunchOptions').then(
@@ -254,7 +276,12 @@ class FxSystem {
         if (l) {
           this.library = l;
           this.libState = 'loaded';
-          this.batch.queueLibraryAtlas(l.atlas, l.lib.atlas.width, l.lib.atlas.grid);
+          this.batch.queueLibraryAtlas(
+            l.atlas,
+            l.lib.atlas.width,
+            l.lib.atlas.grid,
+            l.lib.atlas.rows ?? l.lib.atlas.grid,
+          );
           return;
         }
       }
@@ -265,6 +292,33 @@ class FxSystem {
   }
 
   // ── data ──
+
+  /**
+   * Unit 52: a bullet or melee hit on a breakable puffs with that object's surface: its first surface
+   * response (`MapBreakable.surfaceTypes`) the library resolved to a family (response → response table slot
+   * 0 → effect set → FX entity → effect). Hits without a resolved response keep the default. Runs once per
+   * timeline, after both the map and the library are in.
+   */
+  private applyBreakableSurfaces(): void {
+    const surfaces = this.library?.lib.surfaces;
+    const breakables = this.ctx.map?.manifest.breakables;
+    if (!this.use52 || this.surfacesFor === this.base) return;
+    if (!surfaces || !breakables || !this.base.events.length) return;
+    this.surfacesFor = this.base;
+    this.surfaced = [];
+    const byUid = new Map(breakables.map((b) => [b.entityUid, b]));
+    for (const ev of this.base.events) {
+      if (ev.kind !== 'impactPuff' || ev.surface || !ev.target) continue;
+      for (const r of byUid.get(ev.target)?.surfaceTypes ?? []) {
+        const s = surfaces[r] as Surface | undefined;
+        if (s) {
+          ev.surface = s;
+          this.surfaced.push(ev);
+          break;
+        }
+      }
+    }
+  }
 
   private setRound(round: RoundData | null): void {
     // the library is built in the background after the first map scene: look again for each round
@@ -376,8 +430,9 @@ class FxSystem {
     if (this.batch.buildAtlas() && this.library) {
       setSprites(new SpriteTable(this.library.lib));
       // unit 50: the game's decoded emitters replace the estimated recipes on the same frame
-      if (this.useDecoded) setDecodedRecipes(buildDecodedRecipes(this.library.lib));
+      if (this.useDecoded) setDecodedRecipes(buildDecodedRecipes(this.recipeLibrary(this.library.lib)));
     }
+    this.applyBreakableSurfaces();
     if (!this.ready && this.batch.atlasDone && this.libState !== 'loading' && !this.batch.libraryPending) {
       this.ready = true;
       markReady('fx');
@@ -452,6 +507,39 @@ class FxSystem {
     };
   }
 
+  /** Test (unit 52): the staged particles with the screen position (NDC) of their two ends. */
+  private records(): {
+    x: number;
+    y: number;
+    z: number;
+    w: number;
+    h: number;
+    tile: number;
+    a: number;
+    s: Vec3;
+    ndc: [number, number][];
+  }[] {
+    const cam = this.ctx.activeCamera;
+    const ndc = (x: number, y: number, z: number): [number, number] => {
+      const v = this.ctx.world.localToWorld(new THREE.Vector3(x, y, z)).project(cam);
+      return [Math.round(v.x * 1000) / 1000, Math.round(v.y * 1000) / 1000];
+    };
+    return this.batch.records().map((r) => ({
+      x: r[0],
+      y: r[1],
+      z: r[2],
+      w: r[4],
+      h: r[5],
+      tile: r[6],
+      a: r[11],
+      s: [r[12], r[13], r[14]],
+      ndc: [
+        ndc(r[0] - r[12] / 2, r[1] - r[13] / 2, r[2] - r[14] / 2),
+        ndc(r[0] + r[12] / 2, r[1] + r[13] / 2, r[2] + r[14] / 2),
+      ],
+    }));
+  }
+
   private threeDirToReplay(d: THREE.Vector3): THREE.Vector3 {
     // getWorldQuaternion updates only the world node and its parents (never the whole map below it)
     const q = this.ctx.world.getWorldQuaternion(new THREE.Quaternion()).invert();
@@ -481,7 +569,14 @@ class FxSystem {
     if (!round || !snap) return { flashes: 0, wisps: 0 };
     let flashes = 0;
     let wisps = 0;
+    // unit 52: with the game's flash mesh, fx draws the third-person flash itself, at the weapon model's
+    // muzzle (where the characters system's own sprite would be) when a model is shown
+    const mesh = meshMuzzleFlash();
+    this.muzzles.setHidden(mesh);
     const spots = this.muzzles.collect(this.ctx.world, performance.now(), this.flashSpots);
+    // unit 52: the weapon effect set's light (2.4 m, on for 6 of 120 ticks) when the library has it
+    const ml = muzzleLight();
+    const lightFor = Math.max(MUZZLE.flash, ml.dur);
     for (let p = 0; p < this.tl.shots.length; p++) {
       const shots = this.tl.shots[p];
       if (!shots?.length) continue;
@@ -496,30 +591,35 @@ class FxSystem {
       for (; i >= 0 && n < MUZZLE.maxWisps; i--, n++) {
         const age = t - shots[i];
         if (age > MUZZLE.wisp) break;
-        if (age <= MUZZLE.flash && ps.alive) {
+        if (age <= lightFor && ps.alive) {
           const m = muzzleAt(round, p, t);
           if (m) {
             const exact = self ? null : nearest(spots, m.pos, 1);
             const pose: MuzzlePose = exact ? { pos: exact, fwd: m.fwd } : m;
             // a visible characters sprite is already a flash at the weapon model's muzzle: fx adds only the
-            // light and wisp there, so the flash is not drawn twice
-            if (!self) {
-              if (!exact && emitMuzzleFlash(pose, age, p * 100_003 + i, this.batch) < 0)
+            // light and wisp there, so the flash is not drawn twice (with the game's mesh, fx hides the sprite
+            // and draws the mesh there instead)
+            if (!self && age <= MUZZLE.flash) {
+              if (
+                (mesh || !exact) &&
+                emitMuzzleFlash(pose, age, p * 100_003 + i, this.batch, this.camPos) < 0
+              )
                 return { flashes, wisps };
               flashes++;
             }
-            if (!lit && age <= MUZZLE.light.dur) {
+            if (!lit && age <= ml.dur) {
               lit = true;
-              const k = 1 - age / MUZZLE.light.dur;
               const lp: [number, number, number] = [pose.pos[0], pose.pos[1], pose.pos[2]];
-              const intensity = MUZZLE.light.peak * k;
-              lights.push({
-                pos: lp,
-                color: MUZZLE.light.color,
-                intensity,
-                radius: MUZZLE.light.radius,
-                weight: this.weight(intensity, lp),
-              });
+              const k = ml.curve ? Math.max(0, keyed(ml.curve, age)) : 1 - age / ml.dur;
+              const intensity = ml.peak * k;
+              if (intensity > 0.01)
+                lights.push({
+                  pos: lp,
+                  color: ml.color,
+                  intensity,
+                  radius: ml.radius,
+                  weight: this.weight(intensity, lp),
+                });
             }
           }
         }
@@ -623,12 +723,36 @@ class FxSystem {
     return flashExposure(spec, eye, fwd, to, los);
   }
 
+  private recipeLibrary(lib: FxLibrary): FxLibrary {
+    return this.use52 ? lib : withoutUnit52(lib);
+  }
+
+  /**
+   * Unit 52: switch its additions on / off (A/B against unit 50): renderer flags, sub-emitters and lights
+   * in the decoded recipes, the mesh muzzle flash and the breakables' surfaces.
+   */
+  unit52(on?: boolean): { on: boolean; surfaced: Record<string, number> } {
+    if (on !== undefined && on !== this.use52) {
+      this.use52 = on;
+      setMeshMuzzleFlash(on);
+      for (const ev of this.surfaced) ev.surface = undefined;
+      this.surfaced = [];
+      this.surfacesFor = null;
+      this.applyBreakableSurfaces();
+      const lib = sprites().library ? this.library?.lib : undefined;
+      if (this.useDecoded && lib) setDecodedRecipes(buildDecodedRecipes(this.recipeLibrary(lib)));
+    }
+    const surfaced: Record<string, number> = {};
+    for (const ev of this.surfaced) surfaced[ev.surface ?? '-'] = (surfaced[ev.surface ?? '-'] ?? 0) + 1;
+    return { on: this.use52, surfaced };
+  }
+
   /** Unit 50: switch the decoded recipes on / off (A/B against unit 42's estimates) and list them. */
   decoded(on?: boolean): FxDecodedInfo {
     if (on !== undefined && on !== this.useDecoded) {
       this.useDecoded = on;
       const lib = sprites().library ? this.library?.lib : undefined;
-      setDecodedRecipes(on && lib ? buildDecodedRecipes(lib) : new Map());
+      setDecodedRecipes(on && lib ? buildDecodedRecipes(this.recipeLibrary(lib)) : new Map());
     }
     const roles: FxDecodedInfo['roles'] = {};
     for (const [role, r] of decodedRecipes())
@@ -672,6 +796,7 @@ class FxSystem {
   }
 
   dispose(): void {
+    this.muzzles.release();
     this.libraryAbort?.abort();
     this.libraryAbort = null;
     this.libState = 'idle';

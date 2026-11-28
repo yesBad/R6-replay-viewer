@@ -3,11 +3,13 @@ import {
   curveAt,
   decodeEmitter,
   effectEmitters,
+  emitterEvents,
   FX_EMITTER_CLASS,
   FX_MODULE,
   FX_SUB,
   parseEffectGraph,
   readCurve,
+  renderFlags,
   specMaps,
 } from './emitters';
 
@@ -90,17 +92,21 @@ const EFFECT = 0x99_0000_0001n;
 const SPEC = 0x20_0000_0001n;
 const MAP = 0x77_0000_0001n;
 
-/** One burst emitter with every module the decoder reads, plus a sub-emitter without a spawn module. */
-function payload(): Uint8Array {
+/**
+ * One burst emitter with every module the decoder reads, plus a sub-emitter without a spawn module. `ext`
+ * (unit 52) gives the renderer module its full flag block and the first emitter an event module that
+ * spawns the second.
+ */
+function payload(ext = false): Uint8Array {
   const w = new W().u32(0x94329d73).u32(2).u32(2);
   const emitter = (uid: bigint, mods: number[]) => {
     w.u8(0).u64(uid).u32(FX_EMITTER_CLASS).u8(1, 1).u64(EFFECT).u32(mods.length);
     for (const m of mods) w.u8(2).id(m);
     for (let i = 0; i < 36; i++) w.u8(0); // tail
   };
-  emitter(1001n, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  emitter(1001n, ext ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   emitter(1002n, [11]);
-  w.u32(11);
+  w.u32(ext ? 12 : 11);
   // spawn: flag 1 (burst), count 12 + 4, rate 0, [1, duration 0.5], extra (1, 0)
   w.module(1, FX_MODULE.spawn).u32(1).rand(100, 12, 4, true).rand(101, 0, 0).f32(1, 0.5);
   w.rand(102, 0, 0).rand(103, 1, 0);
@@ -145,8 +151,28 @@ function payload(): Uint8Array {
   w.module(8, FX_MODULE.flipbook).u32(2).rand(111, 24, 0).f32(1).u32(4).u32(2);
   // accel (0, 0, −9.81), drag 2 + 1
   w.module(9, FX_MODULE.accel).u32(0).vec(112, [0, 0, -9.81], [0, 0, 0]);
-  w.module(10, FX_MODULE.renderer).u32(0).u64(SPEC).u32(0);
+  if (ext) {
+    // renderer flags: blend 4 (alpha) @63, emissive @79, soft @80
+    const r = new Uint8Array(96);
+    new DataView(r.buffer).setBigUint64(4, SPEC, true);
+    r[63] = 4;
+    r[79] = 1;
+    r[80] = 1;
+    w.module(10, FX_MODULE.renderer).u8(...r);
+  } else w.module(10, FX_MODULE.renderer).u32(0).u64(SPEC).u32(0);
   w.module(11, FX_MODULE.drag).u32(0).rand(113, 2, 1);
+  if (ext) {
+    // event: type 2 (during life), count 3 @5, event bit @17, child emitter uid @22, interval 0.05 s
+    const e = new Uint8Array(30);
+    const dv = new DataView(e.buffer);
+    dv.setUint32(0, 2, true);
+    e[5] = 3;
+    dv.setUint32(17, 1 << 4, true);
+    dv.setBigUint64(22, 1002n, true);
+    w.module(12, FX_MODULE.child)
+      .u8(...e)
+      .rand(114, 0.05, 0);
+  }
   for (let i = 0; i < 8; i++) w.u8(0); // trailer
   return w.bytes();
 }
@@ -212,6 +238,30 @@ describe('effect emitter graph', () => {
     expect(e.colorFactor).toBe(2);
     expect(e.sheet).toEqual({ animated: true, rate: [24, 0], grid: [4, 2], overLife: false });
     expect(e.shape).toEqual({ type: 3, radius: 0.25, angle: 30, offset: [0, 0, 0.1], axis: [0, 0, 1] });
+  });
+
+  it('reads the renderer flags (unit 52)', () => {
+    const [e] = effectEmitters(payload(true), [{ at: 0, spec: SPEC, role: 3, map: MAP }]);
+    expect(e.map).toBe(MAP.toString());
+    expect(e.render).toEqual({ blend: 4, additive: false, emissive: true, distortion: false, soft: true });
+    // a renderer module too short for the flag block has none
+    expect(effectEmitters(payload())[0].render).toBeUndefined();
+    const g = parseEffectGraph(payload(true));
+    expect(renderFlags(g?.emitters[0].modules.find((m) => m.cls === FX_MODULE.renderer))?.blend).toBe(4);
+    expect(renderFlags(undefined)).toBeUndefined();
+  });
+
+  it('links sub-emitters through event modules (unit 52)', () => {
+    const [parent, child] = effectEmitters(payload(true), []);
+    expect(parent.events).toEqual([{ type: 2, childUid: '1002', child: 1, count: 3, param: [0.05, 0] }]);
+    expect(parent.spawnsChild).toBe(true);
+    expect(child.child).toBe(true);
+    expect(child.events).toBeUndefined();
+    // without the uid index the link keeps its uid only
+    const g = parseEffectGraph(payload(true));
+    if (!g) throw new Error('no graph');
+    expect(emitterEvents(g.emitters[0])[0].child).toBeUndefined();
+    expect(effectEmitters(payload())[0].spawnsChild).toBeUndefined();
   });
 
   it('marks emitters without a spawn module as sub-emitters', () => {

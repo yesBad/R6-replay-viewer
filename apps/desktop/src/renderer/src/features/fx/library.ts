@@ -21,7 +21,7 @@ export const defaultFetchBytes: FetchBytes = async (url, signal) => {
 };
 
 /** Builder version this renderer understands (packages/forge/src/fx/library.ts FX_LIBRARY_VERSION). */
-export const FX_LIBRARY_READER_VERSION = 2;
+export const FX_LIBRARY_READER_VERSION = 3;
 
 /** r6asset URL of an fx library file (= contracts/fx.ts `fxLibraryUrl`). */
 export function fxUrl(file = 'library.json'): string {
@@ -34,10 +34,12 @@ export function parseFxLibrary(json: unknown): FxLibrary | null {
   if (l?.format !== 'r6-fx' || l.version !== FX_LIBRARY_READER_VERSION || !Array.isArray(l.sprites))
     return null;
   const a = l.atlas;
-  if (a?.format !== 'rgba8' || a.width !== a.grid * a.cell || a.height !== a.width) return null;
+  // unit 52: `grid` columns × `rows` (absent: square) cells
+  const rows = a?.rows ?? a?.grid ?? 0;
+  if (a?.format !== 'rgba8' || a.width !== a.grid * a.cell || a.height !== rows * a.cell) return null;
   // cells 0–15 hold the procedural 128 px tiles (atlas.ts TILE_PX)
-  if (a.reserved < 16 || a.cell !== 128) return null;
-  for (const s of l.sprites) if (s.cell < a.reserved || s.cell + s.count > a.grid * a.grid) return null;
+  if (a.reserved < 16 || a.cell !== 128 || rows < a.grid) return null;
+  for (const s of l.sprites) if (s.cell < a.reserved || s.cell + s.count > a.grid * rows) return null;
   return l as FxLibrary;
 }
 
