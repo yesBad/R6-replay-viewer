@@ -84,6 +84,9 @@ export function setLightingShaderConfig(c: LightingShaderConfig): void {
 
 const cacheKey = () => `r6lit-1|${config.gi}|${config.lights}`;
 
+/** Program cache-key derivations of hooked materials (three's getProgram; `engine.profile`). */
+export const programKeyCalls = { n: 0, names: null as Map<string, number> | null };
+
 const PARS = /* glsl */ `
 #ifndef R6_LIGHTING_PARS
 #define R6_LIGHTING_PARS
@@ -323,6 +326,12 @@ export function applyLightingHook(material: THREE.Material): boolean {
     patchLightingShader(shader);
   };
   material.customProgramCacheKey = function (this: THREE.Material) {
+    programKeyCalls.n++;
+    const names = programKeyCalls.names;
+    if (names) {
+      const k = `${this.name}|${this.id}|${(Object.getPrototypeOf(this) as THREE.Material | null)?.isMaterial ? 'variant' : ''}`;
+      names.set(k, (names.get(k) ?? 0) + 1);
+    }
     return `${prevKey.call(this)}|${cacheKey()}`;
   };
   material.userData.r6Lighting = true;
