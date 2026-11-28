@@ -6,6 +6,10 @@
  *
  * Intensity: the forge stores luminous flux (lm). Point and spot lights both use I = Φ / 4π (cd), the
  * Frostbite convention (a spot's cone does not change its brightness), times the rig's lamp scale.
+ * Colour (unit 47): the stored colour scales the power as is (`rawColor`, the engine's convention: the
+ * GI bake matches it and dim colours such as (0.12, 0.02, 0.03) at 1,000 lm exist), so a saturated lamp
+ * emits Φ · lum(colour). Unit 38 normalised every colour to unit luminance (`rawColor: false`), which
+ * made a 1,600 lm blue lamp 5.9× bluer than the game.
  */
 import type { MapLight, Vec3 } from '@r6/shared';
 import * as THREE from 'three';
@@ -39,11 +43,12 @@ interface PoolLight {
 
 const BIG = 1e6;
 
-function toPool(l: MapLight): PoolLight {
+function toPool(l: MapLight, rawColor: boolean): PoolLight {
   const [r, g, b] = l.color;
   const L = 0.2126 * r + 0.7152 * g + 0.0722 * b;
   const color = L > 1e-6 ? new THREE.Color(r / L, g / L, b / L) : new THREE.Color(1, 1, 1);
-  const intensity = Math.max(0, l.lumens) / (4 * Math.PI);
+  // unit-luminance colour × luminous intensity: raw = Φ·lum(colour) / 4π, normalised = Φ / 4π
+  const intensity = (Math.max(0, l.lumens) / (4 * Math.PI)) * (rawColor ? Math.max(0, L) : 1);
   // the forge's range is the artists' cut-off; fall back to where E drops under 0.02 lx
   const range = l.range > 0 ? l.range : Math.sqrt(intensity / 0.02);
   const spot = l.type === 'spot' && !!l.dir;
@@ -78,8 +83,9 @@ export class LightPool {
   private order: PoolLight[] = [];
   private lastT = performance.now();
 
-  setLights(lights: readonly MapLight[]): void {
-    this.lights = lights.filter((l) => l.lumens > 0).map(toPool);
+  /** `rawColor`: the stored colour scales the power (engine convention); false = unit-luminance colours. */
+  setLights(lights: readonly MapLight[], rawColor = true): void {
+    this.lights = lights.filter((l) => l.lumens > 0).map((l) => toPool(l, rawColor));
     this.stats = { total: this.lights.length, candidates: 0, active: 0 };
     lightingUniforms.r6LightCount.value = 0;
   }

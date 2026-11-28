@@ -2,6 +2,7 @@
  * Real-install lighting extraction (R6_REAL=1): lights and GI volumes per map, GI decode statistics and
  * a probe-placement check (floor heights seen by the coarse exterior volume and by the fine interior
  * volumes agree only when the grid frame is right). Writes a summary to %TEMP%\r6-e2e\38-test.
+ * Unit 47: the map environment (sun, tone curve, grading LUT) per corpus map.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -173,6 +174,76 @@ describe.skipIf(!env.real || !env.hasOodle || !env.hasForgeIndex)('real map ligh
     expect(pairs).toBeGreaterThan(100);
     expect(close / pairs).toBeGreaterThan(0.6);
   }, 300_000);
+});
+
+/** Unit 47: what each corpus map's environment settings hold (docs/research/lighting.md § Environment). */
+const ENV: Record<string, { elevationDeg: number; lut: boolean; hableA: number; azimuthDeg?: number }> = {
+  outback: { elevationDeg: 50, lut: true, hableA: 0.002, azimuthDeg: 37.1145 },
+  villa: { elevationDeg: 4, lut: true, hableA: 0.002 },
+  clubhouse: { elevationDeg: 45, lut: false, hableA: 0.22 },
+  border: { elevationDeg: 4, lut: false, hableA: 0.002 },
+  oregon: { elevationDeg: Number.NaN, lut: true, hableA: 0.002 },
+  chalet: { elevationDeg: 15, lut: true, hableA: 0.22 },
+  kafe: { elevationDeg: 1.2, lut: true, hableA: 0.22 },
+};
+
+describe.skipIf(!env.real || !env.hasOodle || !env.hasForgeIndex)('real map environment (unit 47)', () => {
+  let forge: Forge;
+  beforeAll(async () => {
+    forge = await openForge({
+      gameDir: env.gameDir,
+      indexPath: env.forgeIndex,
+      oodlePath: env.oodleDll,
+      refresh: false,
+    });
+  });
+  afterAll(() => forge?.close());
+
+  it.each(MAPS)(
+    '%s: sun, tone curve and LUT from the map settings',
+    async (name, worldId) => {
+      const want = ENV[name];
+      const b = await readMapLighting(forge, worldId);
+      const e = b.lighting.environment;
+      expect(e).toBeDefined();
+      if (!e) return;
+      const s = e.sun;
+      expect(s).toBeDefined();
+      if (!s) return;
+      expect(Math.hypot(...s.direction)).toBeCloseTo(1, 5);
+      if (Number.isFinite(want.elevationDeg)) expect(s.elevationDeg).toBeCloseTo(want.elevationDeg, 3);
+      if (want.azimuthDeg !== undefined) expect(s.azimuthDeg).toBeCloseTo(want.azimuthDeg, 3);
+      // the data sun and unit 38's GI estimate point the same way (Outback is the worst: 29°)
+      const sky = b.lighting.sky;
+      const replayAz = Math.atan2(s.direction[1], s.direction[0]);
+      const off = sky ? Math.abs(((replayAz - sky.sunAzimuth + 3 * Math.PI) % (2 * Math.PI)) - Math.PI) : 0;
+      expect((off * 180) / Math.PI).toBeLessThan(35);
+      expect(e.tone?.type).toBe(6);
+      expect(e.tone?.hable.a).toBeCloseTo(want.hableA, 6);
+      expect(e.tone?.hable.w).toBe(100);
+      expect(!!e.lut).toBe(want.lut);
+      if (e.lut) {
+        const bin = b.files[0].chunks[0];
+        const v = e.lut.data;
+        expect(v.byteLength).toBe(256 * 16 * 4);
+        const lut = bin.subarray(v.byteOffset, v.byteOffset + v.byteLength);
+        // the grey diagonal rises (a grade, not a remap)
+        let prev = -1;
+        for (let i = 0; i < 16; i++) {
+          const o = (i * 256 + i * 16 + i) * 4;
+          const y = 0.2126 * lut[o] + 0.7152 * lut[o + 1] + 0.0722 * lut[o + 2];
+          expect(y).toBeGreaterThan(prev);
+          prev = y;
+        }
+      }
+      console.log(
+        `[47] ${name} sun az ${s.azimuthDeg} el ${s.elevationDeg} colour ${s.color.map((c) => c.toFixed(3))}` +
+          ` (GI estimate off by ${((off * 180) / Math.PI).toFixed(1)}°) tone ${Object.values(e.tone?.hable ?? {})}` +
+          ` lut ${e.lut?.uid ?? '-'}`,
+      );
+    },
+    300_000,
+  );
 });
 
 function quantiles(xs: number[]): [number, number, number] | undefined {

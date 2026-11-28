@@ -198,7 +198,29 @@ uniform vec3 lift;
 uniform vec3 gain;
 uniform float vignette;
 uniform vec2 resolution;
+// map look (unit 47): Hable curve (a, b, c, d) + (e, f, 1 / f(W), exposure scale), grading LUT
+uniform float useHable;
+uniform vec4 hableA;
+uniform vec4 hableB;
+uniform float useLut;
+uniform sampler2D tLut;
 varying vec2 vUv;
+
+vec3 hableCurve( vec3 x ) {
+	float A = hableA.x, B = hableA.y, C = hableA.z, D = hableA.w, E = hableB.x, F = hableB.y;
+	return ( x * ( A * x + C * B ) + D * E ) / ( x * ( A * x + B ) + D * F ) - E / F;
+}
+// 16³ LUT as a 256×16 strip: column r + 16·g, row b (sRGB in, sRGB out). Hardware filtering covers r and
+// b; the two green tiles are mixed here.
+vec3 gradeLut( vec3 c ) {
+	c = clamp( c, 0.0, 1.0 ) * 15.0;
+	float g0 = min( floor( c.g ), 14.0 );
+	float t = c.g - g0;
+	float y = ( c.b + 0.5 ) / 16.0;
+	vec3 a = texture2D( tLut, vec2( ( g0 * 16.0 + c.r + 0.5 ) / 256.0, y ) ).rgb;
+	vec3 b = texture2D( tLut, vec2( ( ( g0 + 1.0 ) * 16.0 + c.r + 0.5 ) / 256.0, y ) ).rgb;
+	return mix( a, b, t );
+}
 
 // ACES fitted (Stephen Hill), sRGB → AP1 → RRT+ODT fit → sRGB
 const mat3 ACESIn = mat3( 0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777 );
@@ -223,16 +245,21 @@ void main() {
 	if ( useAo > 0.5 ) c *= mix( 1.0, texture2D( tAo, vUv ).r, aoStrength );
 	c *= exposure;
 	if ( useBloom > 0.5 ) c += texture2D( tBloom, vUv ).rgb * bloomStrength;
-	c = aces( c / 0.6 ); // same pre-scale as three.js ACESFilmicToneMapping
-	// grade (display-referred): lift / gain, contrast around mid grey, saturation
-	c = c * gain + lift * ( 1.0 - c );
-	c = clamp( ( c - 0.18 ) * contrast + 0.18, 0.0, 1.0 );
-	float l = dot( c, vec3( 0.2126, 0.7152, 0.0722 ) );
-	c = mix( vec3( l ), c, saturation );
+	if ( useHable > 0.5 ) {
+		c = clamp( hableCurve( max( c, vec3( 0.0 ) ) * hableB.w ) * hableB.z, 0.0, 1.0 );
+	} else {
+		c = aces( c / 0.6 ); // same pre-scale as three.js ACESFilmicToneMapping
+		// grade (display-referred): lift / gain, contrast around mid grey, saturation
+		c = c * gain + lift * ( 1.0 - c );
+		c = clamp( ( c - 0.18 ) * contrast + 0.18, 0.0, 1.0 );
+		float l = dot( c, vec3( 0.2126, 0.7152, 0.0722 ) );
+		c = mix( vec3( l ), c, saturation );
+	}
 	vec2 q = vUv - 0.5;
 	q.x *= resolution.x / resolution.y;
 	c *= 1.0 - vignette * smoothstep( 0.35, 1.1, length( q ) );
 	c = toSRGB( clamp( c, 0.0, 1.0 ) );
+	if ( useLut > 0.5 ) c = gradeLut( c );
 	c += ( hash( gl_FragCoord.xy ) - 0.5 ) / 255.0;
 	gl_FragColor = vec4( c, 1.0 );
 }`;

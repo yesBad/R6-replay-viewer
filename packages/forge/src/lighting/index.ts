@@ -1,5 +1,20 @@
 /** Map lighting extraction (unit 38): lights + DDGI volumes → `lighting.json` in the MapScene cache. */
 export { decodeBc6hBlock, decodeBc6hBlocks, floatToHalf, halfToFloat } from './bc6h';
+export {
+  ENV_LINK_TAG,
+  type EnvCandidate,
+  type EnvironmentBuild,
+  type EnvLink,
+  extractEnvironment,
+  POST_SETTINGS_KIND,
+  parseEnvLinks,
+  parsePostSettings,
+  parseSkySettings,
+  pickEnvLink,
+  readGradingLut,
+  SKY_SETTINGS_KIND,
+  sunDirectionFromCompass,
+} from './environment';
 export { extractLighting, type LightingBuild, readMapLighting, worldEntities } from './extract';
 export {
   GI_BLOB_KIND,
