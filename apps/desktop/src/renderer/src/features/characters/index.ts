@@ -1,91 +1,487 @@
 /**
- * Characters (SCAFFOLD; unit 26 owns): T0 capsules per player in team colour, oriented by bodyQ,
- * scaled by stance, hidden when absent, laid flat when dead. Hides the followed player in fpv.
+ * Characters (unit 26): tiered operator bodies, first-person viewmodel and aim overlays.
+ *
+ *   T0 capsule (team colour) · T1 static GLB mesh with stance poses · T2 procedural rig (GLB skinned mesh
+ *   or proxy mannequin): leg IK to replay foot targets / procedural gait, spine pitch + lean roll + head
+ *   look, weapon in the hands (RightHand/LeftHand IK), crouch / prone / DBNO crawl / death fall.
+ *   Team outlines: rim light + outline hull + x-ray through walls (`settings.render.outlines`).
+ *   First person (fpv): arms + weapon on the camera with bob, sway, recoil on shots, ADS, reload dip.
+ *   Overlays: aim indicator rays (`hud.elements.aimIndicators`), muzzle flashes, kill lines, name tags
+ *   (`hud.elements.nameTags`), drone / gadget proxies from `snapshot.devices`.
+ * The followed player's own body is hidden in fpv. Test hook: `__r6test.call('characters')`.
  */
+import {
+  type PlayerSnapshot,
+  type RoundData,
+  sampleStep,
+  sampleVec3,
+  type Vec3,
+  type WeaponTrack,
+  yawPitchFromQuat,
+} from '@r6/shared';
 import * as THREE from 'three';
-import { markReady } from '../../test/r6test';
-import { type EngineContext, setReplayPose } from '../engine/context';
+import { markReady, registerTestHook } from '../../test/r6test';
+import { eyeHeight, sampleView } from '../camera';
+import type { EngineContext } from '../engine/context';
 import { registerSystem } from '../engine/registry';
+import { clearGltfCache, type LoadedCharacter, loadRoundCharacters } from './assets';
+import { CharacterView, disposeCapsuleGeometry, disposeSharedWeaponResources, showFlash } from './character';
+import { DeviceProxies } from './devices';
+import { type DriveResult, type DriveState, drivePlayer, newDriveState, weaponIndex } from './drive';
+import { type AimEntry, AimIndicators, KILL_LINE_S, type KillLine, KillLines, NameTag } from './effects';
+import {
+  createTeamMaterials,
+  disposeTeamMaterials,
+  setOutlines,
+  setTeamColor,
+  type TeamMaterials,
+} from './materials';
+import { isBodyVisible, isSelfHidden, selectPoseKind, selectTier, stanceIndex, type Tier } from './pose';
+import { solveRig, solveViewmodel, staticInput } from './rig';
+import { resolveSkeleton } from './skeleton';
+import { disposeSharedTextures } from './textures';
+import { buildTimeline, FLASH_TIME, flashAt, lastShot, type RoundTimeline } from './timeline';
+import { Viewmodel } from './viewmodel';
 
-const HEIGHT = [1.8, 1.25, 0.5] as const;
+export { solveTwoBone } from './ik';
+export { selectPoseKind, selectTier } from './pose';
+
+const ASSET_READY_TIMEOUT_MS = 12_000;
+const TAG_FADE_NEAR = 45;
+const TAG_FADE_FAR = 65;
+
+export interface CharactersStats {
+  players: number;
+  tiers: Tier[];
+  visible: number;
+  poses: string[];
+  viewmodel: { visible: boolean; flash: number; weapon: string };
+  flashes: number;
+  aimRays: number;
+  killLines: number;
+  devices: number;
+  nameTags: number;
+  assets: number;
+}
+
+class CharacterSystem {
+  private readonly group = new THREE.Group();
+  private readonly overlay = new THREE.Group();
+  private views: CharacterView[] = [];
+  private tags: NameTag[] = [];
+  private drive: DriveState[] = [];
+  private timeline: RoundTimeline | null = null;
+  private weapons = new Map<string, WeaponTrack>();
+  /** Loaded characters by hero, kept across rounds (operators repeat within a match). */
+  private loaded = new Map<string, LoadedCharacter>();
+  private unavailable = new Set<string>();
+  private readonly team: [TeamMaterials, TeamMaterials];
+  private colours: string;
+  private quality: string;
+  private aim: AimIndicators | null = null;
+  private readonly kills = new KillLines();
+  private readonly devices = new DeviceProxies();
+  private readonly viewmodel = new Viewmodel();
+  private gen = 0;
+  private lastTime = Number.NaN;
+  private seeked = true;
+  private fp: { p: PlayerSnapshot; d: DriveResult } | null = null;
+  private offs: (() => void)[] = [];
+  private readonly defaultSkeleton = resolveSkeleton();
+  private flashes = 0;
+  private tagCount = 0;
+
+  constructor(private readonly ctx: EngineContext) {
+    this.group.name = 'characters';
+    this.overlay.name = 'character-overlays';
+    this.team = [createTeamMaterials(ctx.teamColors[0]), createTeamMaterials(ctx.teamColors[1])];
+    this.colours = ctx.teamColors.join();
+    this.quality = ctx.settings.render.quality;
+    this.overlay.add(this.kills.group, this.devices.group);
+    ctx.world.add(this.group, this.overlay);
+    ctx.scene.add(this.viewmodel.root, this.viewmodel.light);
+    this.offs.push(
+      ctx.on('round', (r) => this.setRound(r)),
+      ctx.on('seek', () => {
+        this.seeked = true;
+        this.aim?.invalidate();
+      }),
+      // everything runs after the camera controller so visibility, tags and device hiding use this
+      // frame's view and camera (systems update before the controller)
+      ctx.on('frame', () => {
+        try {
+          this.update();
+          this.frame();
+        } catch (e) {
+          console.error('[characters] frame', e);
+        }
+      }),
+      registerTestHook('characters', () => this.stats()),
+    );
+    this.loadFonts();
+    this.setRound(ctx.round);
+  }
+
+  private loadFonts() {
+    const fonts = typeof document !== 'undefined' ? document.fonts : undefined;
+    if (!fonts?.load) return;
+    Promise.all([fonts.load('700 50px "Barlow Condensed"'), fonts.load('600 30px "Barlow Condensed"')])
+      .then(() => {
+        for (const t of this.tags) t.refresh();
+      })
+      .catch(() => undefined);
+  }
+
+  // ── round / assets ──
+
+  private setRound(round: RoundData | null) {
+    const gen = ++this.gen;
+    this.timeline = round ? buildTimeline(round) : null;
+    this.weapons = round ? weaponIndex(round) : new Map();
+    this.drive = (round?.players ?? []).map(() => newDriveState());
+    this.fp = null;
+    this.seeked = true;
+    this.lastTime = Number.NaN;
+    this.devices.clear();
+    if (this.aim) {
+      this.overlay.remove(this.aim.group);
+      this.aim.dispose();
+    }
+    this.aim = round ? new AimIndicators(round.players.length) : null;
+    if (this.aim) this.overlay.add(this.aim.group);
+    for (const t of this.tags) {
+      this.overlay.remove(t.sprite);
+      t.dispose();
+    }
+    this.tags = (round?.players ?? []).map(() => {
+      const t = new NameTag();
+      this.overlay.add(t.sprite);
+      return t;
+    });
+    this.rebuildViews();
+    const heroes = round
+      ? [...new Set(round.players.map((p) => p.operator.heroName).filter((h): h is string => !!h))]
+      : [];
+    // only heroes not loaded (or known missing) yet; the views above already use the cached ones
+    const missing = heroes.filter((h) => !this.loaded.has(h) && !this.unavailable.has(h));
+    if (!missing.length) {
+      markReady('characters');
+      return;
+    }
+    markReady('characters', false);
+    const timer = setTimeout(() => gen === this.gen && markReady('characters'), ASSET_READY_TIMEOUT_MS);
+    loadRoundCharacters(missing)
+      .then((map) => {
+        for (const h of missing) if (!map.has(h)) this.unavailable.add(h);
+        for (const [h, c] of map) this.loaded.set(h, c);
+        if (gen === this.gen && map.size) this.rebuildViews();
+      })
+      .catch((e) => console.warn('[characters] asset load failed', e))
+      .finally(() => {
+        clearTimeout(timer);
+        if (gen === this.gen) markReady('characters');
+      });
+  }
+
+  private rebuildViews() {
+    for (const v of this.views) {
+      this.group.remove(v.root);
+      v.dispose();
+    }
+    this.views = [];
+    const quality = this.ctx.settings.render.quality;
+    this.quality = quality;
+    const round = this.ctx.round;
+    if (!round) return;
+    this.views = round.players.map((p) => {
+      const character = p.operator.heroName ? this.loaded.get(p.operator.heroName) : undefined;
+      const mats = this.team[p.teamIndex] ?? this.team[0];
+      const tier = selectTier(quality, { bodyGlb: !!character?.body });
+      let view: CharacterView;
+      try {
+        view = new CharacterView({
+          index: p.index,
+          tier,
+          mats,
+          character,
+          skeleton: character?.skeleton ?? this.defaultSkeleton,
+        });
+      } catch (e) {
+        console.warn(`[characters] rig for player ${p.index} failed, using a capsule`, e);
+        view = new CharacterView({ index: p.index, tier: 0, mats, skeleton: this.defaultSkeleton });
+      }
+      view.root.visible = false;
+      this.group.add(view.root);
+      return view;
+    });
+  }
+
+  // ── per frame ──
+
+  update() {
+    const ctx = this.ctx;
+    const snap = ctx.snapshot;
+    const round = ctx.round;
+    const tl = this.timeline;
+    if (ctx.teamColors.join() !== this.colours) {
+      this.colours = ctx.teamColors.join();
+      setTeamColor(this.team[0], ctx.teamColors[0]);
+      setTeamColor(this.team[1], ctx.teamColors[1]);
+    }
+    if (ctx.settings.render.quality !== this.quality) this.rebuildViews();
+    if (!snap || !round || !tl) {
+      this.hideAll();
+      return;
+    }
+    const t = ctx.time;
+    const dt = t - this.lastTime;
+    const snapState = this.seeked || !Number.isFinite(dt) || dt < 0 || dt > 0.5;
+    this.seeked = false;
+    this.lastTime = t;
+    const outlines = ctx.settings.render.outlines;
+    const aimOn = ctx.settings.hud.elements.aimIndicators;
+    const tagsOn = ctx.settings.hud.elements.nameTags;
+    const overhead = ctx.cameraMode === 'overhead';
+    for (const tm of this.team) setOutlines(tm, outlines, ctx.size.height);
+    const camera = ctx.activeCamera;
+    const camPos = camera.getWorldPosition(new THREE.Vector3());
+    const aims: AimEntry[] = [];
+    this.fp = null;
+    this.flashes = 0;
+    this.tagCount = 0;
+
+    for (const p of snap.players) {
+      const view = this.views[p.index];
+      const st = this.drive[p.index];
+      const tag = this.tags[p.index];
+      if (!view || !st) continue;
+      const selfHidden = isSelfHidden(p.index, ctx.followed, ctx.cameraMode, ctx.view);
+      const visible = isBodyVisible(p, selfHidden);
+      view.root.visible = visible;
+      const followed = p.index === ctx.followed;
+      const shots = tl.players[p.index]?.shots;
+      if (visible && view.tier === 0 && !followed) {
+        // capsules only need the snapshot pose; the smoothed rig state re-snaps if the tier changes
+        st.init = false;
+        const yaw = yawPitchFromQuat(p.bodyQ).yaw;
+        view.applyCapsule(stanceIndex(p.stance), p.alive, p.deadFor, p.pos, yaw);
+        view.flash.visible = false;
+      } else if (!visible && !(followed && p.present)) {
+        // not driven while hidden: snap the smoothed stance / lean / gait when the player reappears
+        st.init = false;
+        tag?.place([0, 0, 0], camera, ctx.size.height, 0);
+        continue;
+      } else {
+        const d = drivePlayer(round, tl, p, t, st, { dt, snap: snapState, weapons: this.weapons });
+        if (followed) this.fp = { p, d };
+        if (!visible) {
+          tag?.place([0, 0, 0], camera, ctx.size.height, 0);
+          continue;
+        }
+        if (view.tier === 0) {
+          view.applyCapsule(stanceIndex(p.stance), p.alive, p.deadFor, d.pos, d.yaw);
+          view.flash.visible = false;
+        } else {
+          view.setWeapon(d.weapon.kind, d.weapon.slot, d.weapon.itemUid);
+          const pose = solveRig(view.skeleton, view.tier === 1 ? staticInput(d.input) : d.input);
+          view.applyPose(pose, d.pos, d.yaw);
+          const fl = p.alive && pose.weapon && shots ? flashAt(shots, t) : null;
+          if (fl && pose.weapon) {
+            showFlash(
+              view.flash,
+              view.weapon.muzzle(pose.weapon),
+              fl.intensity,
+              fl.index + p.index * 101,
+              0.42,
+            );
+            this.flashes++;
+          } else view.flash.visible = false;
+        }
+      }
+      view.setOutline(outlines && p.alive, outlines && p.alive && !overhead);
+
+      // aim indicator
+      if (aimOn && p.alive && !p.dbno && p.present) {
+        const v = sampleView(ctx, p.index);
+        if (v) {
+          const ls = shots ? lastShot(shots, t) : null;
+          const shot = ls && ls.age < FLASH_TIME * 2 ? 1 - ls.age / (FLASH_TIME * 2) : 0;
+          aims.push({ index: p.index, eye: v.eye, q: p.viewQ, color: this.team[p.teamIndex].color, shot });
+        }
+      }
+
+      // name tag
+      if (tag) {
+        if (tagsOn && p.alive && p.present) {
+          tag.set({
+            name: p.name,
+            operator: p.operator.name,
+            color: ctx.teamColors[p.teamIndex] ?? '#FFFFFF',
+            state: p.dbno ? 'dbno' : 'alive',
+          });
+          const top = view.headTop();
+          const at: Vec3 = [top[0], top[1], top[2] + 0.28];
+          let opacity = 1;
+          if (!overhead) {
+            const w = this.ctx.world.localToWorld(new THREE.Vector3(at[0], at[1], at[2]));
+            const dist = w.distanceTo(camPos);
+            opacity = 1 - THREE.MathUtils.smoothstep(dist, TAG_FADE_NEAR, TAG_FADE_FAR);
+          }
+          tag.place(at, camera, ctx.size.height, opacity);
+          if (opacity > 0.01) this.tagCount++;
+        } else tag.place([0, 0, 0], camera, ctx.size.height, 0);
+      }
+    }
+
+    if (this.aim) {
+      if (aimOn && aims.length)
+        this.aim.update(aims, t, (o, dir, m) => ctx.raycast(o, dir, m), camera, ctx.size);
+      else this.aim.hide();
+    }
+    this.kills.update(this.killLines(round, tl, t), camera, ctx.size);
+    const hideDevice =
+      ctx.cameraMode === 'device' && ctx.view?.mode === 'device' ? ctx.view.viewing : undefined;
+    this.devices.update(
+      snap.devices,
+      (owner) => {
+        const team = owner !== undefined ? round.players[owner]?.teamIndex : undefined;
+        return team !== undefined ? this.team[team].color : AMBER;
+      },
+      hideDevice,
+    );
+  }
+
+  /** Kill lines alive at t: killer eye → victim (head on headshots) at the kill time. */
+  private killLines(round: RoundData, tl: RoundTimeline, t: number): KillLine[] {
+    const out: KillLine[] = [];
+    for (let i = tl.kills.length - 1; i >= 0; i--) {
+      const k = tl.kills[i];
+      const age = t - k.t;
+      if (age < 0) continue;
+      if (age > KILL_LINE_S) break;
+      if (k.killer === undefined || k.killer === k.victim) continue;
+      const from = eyeAt(round, k.killer, k.t);
+      const to = eyeAt(round, k.victim, k.t);
+      if (!from || !to) continue;
+      if (!k.headshot) to[2] -= 0.35;
+      const team = round.players[k.killer]?.teamIndex ?? 0;
+      out.push({ from, to, color: this.team[team].color, age });
+    }
+    return out;
+  }
+
+  /** After the camera controller: first-person viewmodel. */
+  private frame() {
+    const ctx = this.ctx;
+    const fp = this.fp;
+    const v = ctx.view;
+    // fpv, or device mode while the player is not on a device (the camera sits in the pawn eye)
+    if (
+      (ctx.cameraMode !== 'fpv' && ctx.cameraMode !== 'device') ||
+      !fp ||
+      !v ||
+      v.mode !== 'pawn' ||
+      v.playerIndex !== fp.p.index ||
+      !fp.p.alive ||
+      !fp.p.present ||
+      fp.d.weapon.kind === 'none' ||
+      !this.timeline
+    ) {
+      this.viewmodel.hide();
+      return;
+    }
+    const p = fp.p;
+    const hero = p.operator.heroName;
+    this.viewmodel.configure(hero ? this.loaded.get(hero) : undefined, this.team[p.teamIndex].color);
+    this.viewmodel.setWeapon(fp.d.weapon.kind, fp.d.weapon.slot, fp.d.weapon.itemUid);
+    const pose = solveViewmodel(
+      this.viewmodel.skeleton,
+      fp.d.input.weapon,
+      fp.d.motion,
+      this.viewmodel.sightHeight,
+    );
+    const shots = this.timeline.players[p.index]?.shots;
+    this.viewmodel.update(ctx.activeCamera, pose, shots ? flashAt(shots, ctx.time) : null);
+  }
+
+  private hideAll() {
+    for (const v of this.views) v.root.visible = false;
+    for (const t of this.tags) t.sprite.visible = false;
+    this.aim?.hide();
+    this.kills.hide();
+    this.devices.clear();
+    this.viewmodel.hide();
+    this.fp = null;
+  }
+
+  stats(): CharactersStats {
+    const snap = this.ctx.snapshot;
+    return {
+      players: this.views.length,
+      tiers: this.views.map((v) => v.tier),
+      visible: this.views.filter((v) => v.root.visible).length,
+      poses: (snap?.players ?? []).map((p) => selectPoseKind(p)),
+      viewmodel: {
+        visible: this.viewmodel.visible,
+        flash: this.viewmodel.flashIntensity,
+        weapon: this.fp?.d.weapon.kind ?? 'none',
+      },
+      flashes: this.flashes,
+      aimRays: this.aim?.visibleCount ?? 0,
+      killLines: this.kills.count,
+      devices: this.devices.count,
+      nameTags: this.tagCount,
+      assets: this.loaded.size,
+    };
+  }
+
+  dispose() {
+    this.gen++;
+    for (const o of this.offs) o();
+    this.offs = [];
+    for (const v of this.views) v.dispose();
+    for (const t of this.tags) t.dispose();
+    this.views = [];
+    this.tags = [];
+    this.aim?.dispose();
+    this.kills.dispose();
+    this.devices.dispose();
+    this.viewmodel.dispose();
+    this.ctx.world.remove(this.group, this.overlay);
+    this.ctx.scene.remove(this.viewmodel.root, this.viewmodel.light);
+    for (const tm of this.team) disposeTeamMaterials(tm);
+    disposeSharedWeaponResources();
+    disposeCapsuleGeometry();
+    disposeSharedTextures();
+    clearGltfCache();
+  }
+}
+
+const AMBER = new THREE.Color('#FFC113');
+
+/** Eye position of a player at time t from the round tracks (camera eye heights by stance). */
+function eyeAt(round: RoundData, player: number, t: number): Vec3 | null {
+  const tr = round.tracks[player];
+  if (!tr?.t.length) return null;
+  const p: Vec3 = [0, 0, 0];
+  sampleVec3(tr.t, tr.pos, t, p);
+  const stance = tr.view?.t.length ? (sampleStep(tr.view.t, tr.view.stance, t) ?? 0) : 0;
+  p[2] += eyeHeight(stance);
+  return p;
+}
 
 export function register(): void {
-  let group: THREE.Group | null = null;
-  let pawns: THREE.Mesh[] = [];
-  let mats: THREE.MeshStandardMaterial[] = [];
-  let colours = '';
-
-  const build = (ctx: EngineContext) => {
-    clear(ctx);
-    const round = ctx.round;
-    if (!round) return;
-    group = new THREE.Group();
-    group.name = 'characters';
-    const geo = new THREE.CapsuleGeometry(0.28, 1.24, 4, 12);
-    geo.rotateX(Math.PI / 2); // capsule axis Y → replay Z
-    geo.translate(0, 0, 0.9);
-    const nose = new THREE.ConeGeometry(0.08, 0.25, 8);
-    nose.rotateX(0); // cone axis Y = replay forward
-    nose.translate(0, 0.32, 1.55);
-    mats = [0, 1].map(
-      (t) => new THREE.MeshStandardMaterial({ color: new THREE.Color(ctx.teamColors[t]), roughness: 0.6 }),
-    );
-    colours = ctx.teamColors.join();
-    pawns = round.players.map((p) => {
-      const m = new THREE.Mesh(geo, mats[p.teamIndex]);
-      m.add(new THREE.Mesh(nose, mats[p.teamIndex]));
-      m.name = `pawn${p.index}`;
-      m.userData.playerIndex = p.index;
-      group?.add(m);
-      return m;
-    });
-    ctx.world.add(group);
-  };
-
-  const clear = (ctx: EngineContext) => {
-    if (group) {
-      ctx.world.remove(group);
-      group.traverse((o) => {
-        if (o instanceof THREE.Mesh) o.geometry.dispose();
-      });
-    }
-    for (const m of mats) m.dispose();
-    group = null;
-    pawns = [];
-    mats = [];
-  };
-
+  let sys: CharacterSystem | null = null;
   registerSystem({
     id: 'characters',
     order: 50,
     init(ctx) {
-      const off = ctx.on('round', () => build(ctx));
-      build(ctx);
-      markReady('characters');
+      sys = new CharacterSystem(ctx);
       return () => {
-        off();
-        clear(ctx);
+        sys?.dispose();
+        sys = null;
         markReady('characters', false);
       };
-    },
-    update(ctx) {
-      const snap = ctx.snapshot;
-      if (!snap) return;
-      if (colours !== ctx.teamColors.join()) {
-        for (let i = 0; i < mats.length; i++) mats[i].color.set(ctx.teamColors[i]);
-        colours = ctx.teamColors.join();
-      }
-      for (const p of snap.players) {
-        const m = pawns[p.index];
-        if (!m) continue;
-        const hideSelf =
-          p.index === ctx.followed && (ctx.cameraMode === 'fpv' || ctx.cameraMode === 'device');
-        m.visible = p.present && !hideSelf && (p.alive || (p.deadFor ?? 0) < 8);
-        if (!m.visible) continue;
-        setReplayPose(m, p.pos, p.bodyQ);
-        const s = HEIGHT[Math.max(0, Math.min(2, Math.round(p.stance)))] / HEIGHT[0];
-        m.scale.set(1, 1, p.alive ? s : 0.2);
-      }
     },
   });
 }

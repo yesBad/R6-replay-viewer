@@ -1,0 +1,509 @@
+/**
+ * three.js side of a character: a SkinnedRig (flat bones driven by the procedural deltas) wrapping either
+ * the game GLB parts (body + head re-bound by joint name) or the proxy mannequin, plus outline / x-ray
+ * siblings, the held weapon (GLB or proxy) and a muzzle flash. T0 is a team-coloured capsule.
+ *
+ * Bone matrix per joint = delta(driver) · bindWorld(joint), bindWorld = inverse(glTF inverse bind), so the
+ * skinning matrix reduces to the model-space delta whatever the bind orientations are.
+ */
+import type { Vec3 } from '@r6/shared';
+import * as THREE from 'three';
+import type { LoadedCharacter, LoadedPart, LoadedWeapon } from './assets';
+import { asViewmodelMaterial, cloneForCharacter, RENDER_ORDER, type TeamMaterials } from './materials';
+import { type Delta, deltaMatrix, qrot, qz, vadd } from './math3';
+import { deathCurves, type Tier } from './pose';
+import {
+  buildCapsule,
+  buildMannequin,
+  buildWeaponGeometry,
+  PROXY_WEAPON,
+  type WeaponModelInfo,
+} from './proxy';
+import type { RigPose, WeaponKind } from './rig';
+import { CANON, inverseBindPosition, jointDriver, nearestCanon, type RigSkeleton } from './skeleton';
+import { flashTexture } from './textures';
+
+interface SkinEntry {
+  meshes: THREE.SkinnedMesh[];
+  bones: THREE.Bone[];
+  drivers: Int16Array;
+  /** null → identity bind (proxy mannequin). */
+  bindWorld: THREE.Matrix4[] | null;
+  owned: THREE.Material[];
+}
+
+interface RigidEntry {
+  mesh: THREE.Mesh;
+  driver: number;
+  local: THREE.Matrix4;
+}
+
+export interface RigBuildOptions {
+  /** Outline / x-ray materials (3P only). */
+  outline?: TeamMaterials;
+  /** Material adapter for GLB materials (rim patch / viewmodel pass). */
+  material: (m: THREE.Material) => THREE.Material;
+  renderOrder: number;
+  castShadow?: boolean;
+}
+
+/** Flat-bone skinned rig shared by third-person characters and the first-person viewmodel. */
+export class SkinnedRig {
+  readonly group = new THREE.Group();
+  private entries: SkinEntry[] = [];
+  private rigid: RigidEntry[] = [];
+  private dm: THREE.Matrix4[] = CANON.map(() => new THREE.Matrix4());
+  private hull: THREE.Object3D[] = [];
+  private xray: THREE.Object3D[] = [];
+
+  constructor(
+    readonly skeleton: RigSkeleton,
+    private readonly opts: RigBuildOptions,
+  ) {
+    this.group.name = 'rig';
+  }
+
+  /** Proxy mannequin (identity binds, bone i = canonical i). */
+  addProxy(material: THREE.Material, only?: readonly number[]): void {
+    const geometry = buildMannequin(this.skeleton, only);
+    const bones = CANON.map(() => new THREE.Bone());
+    const drivers = Int16Array.from(CANON.map((_, i) => i));
+    this.addEntry(geometry, material, bones, drivers, null, [], true);
+  }
+
+  /** GLB part: skinned meshes re-bound to flat bones by joint name; rigid meshes follow a socket bone. */
+  addPart(part: LoadedPart, fallbackSocket: number): void {
+    for (const src of part.skinned) {
+      const bones = src.jointNames.map((n) => {
+        const b = new THREE.Bone();
+        b.name = n;
+        return b;
+      });
+      const drivers = Int16Array.from(
+        src.jointNames.map((n, j) => {
+          const d = jointDriver(this.skeleton, n);
+          if (d >= 0) return d;
+          const inv = src.boneInverses[j];
+          return inv ? nearestCanon(this.skeleton.canon, inverseBindPosition(inv.elements)) : fallbackSocket;
+        }),
+      );
+      const bindWorld = src.boneInverses.map((m) => m.clone().invert());
+      const mats = (Array.isArray(src.material) ? src.material : [src.material]).map((m) =>
+        this.opts.material(m),
+      );
+      this.addEntry(
+        src.geometry,
+        Array.isArray(src.material) ? mats : mats[0],
+        bones,
+        drivers,
+        bindWorld,
+        mats,
+        false,
+      );
+    }
+    for (const r of part.rigid) {
+      const mats = (Array.isArray(r.material) ? r.material : [r.material]).map((m) => this.opts.material(m));
+      const mesh = new THREE.Mesh(r.geometry, Array.isArray(r.material) ? mats : mats[0]);
+      mesh.matrixAutoUpdate = false;
+      mesh.renderOrder = this.opts.renderOrder;
+      mesh.castShadow = !!this.opts.castShadow;
+      mesh.frustumCulled = false;
+      const d = r.socket ? jointDriver(this.skeleton, r.socket) : -1;
+      this.rigid.push({ mesh, driver: d >= 0 ? d : fallbackSocket, local: r.matrix.clone() });
+      this.group.add(mesh);
+    }
+  }
+
+  private addEntry(
+    geometry: THREE.BufferGeometry,
+    material: THREE.Material | THREE.Material[],
+    bones: THREE.Bone[],
+    drivers: Int16Array,
+    bindWorld: THREE.Matrix4[] | null,
+    owned: THREE.Material[],
+    ownsGeometry: boolean,
+  ) {
+    for (const b of bones) {
+      b.matrixAutoUpdate = false;
+      this.group.add(b);
+    }
+    const inverses = bindWorld
+      ? bindWorld.map((m) => m.clone().invert())
+      : bones.map(() => new THREE.Matrix4());
+    const skeleton = new THREE.Skeleton(bones, inverses);
+    const make = (mat: THREE.Material | THREE.Material[], order: number) => {
+      const m = new THREE.SkinnedMesh(geometry, mat);
+      m.bind(skeleton, new THREE.Matrix4());
+      m.frustumCulled = false;
+      m.renderOrder = order;
+      this.group.add(m);
+      return m;
+    };
+    const body = make(material, this.opts.renderOrder);
+    body.castShadow = !!this.opts.castShadow;
+    body.userData.ownsGeometry = ownsGeometry;
+    const meshes = [body];
+    if (this.opts.outline) {
+      const hull = make(this.opts.outline.hull, RENDER_ORDER.body);
+      const xray = make(this.opts.outline.xray, RENDER_ORDER.xray);
+      this.hull.push(hull);
+      this.xray.push(xray);
+      meshes.push(hull, xray);
+    }
+    this.entries.push({ meshes, bones, drivers, bindWorld, owned });
+  }
+
+  setOutline(hull: boolean, xray: boolean): void {
+    for (const o of this.hull) o.visible = hull;
+    for (const o of this.xray) o.visible = xray;
+  }
+
+  /** Write bone matrices from the pose deltas; `hidden(driver)` collapses bones to `collapseAt`. */
+  apply(deltas: readonly Delta[], hidden?: (driver: number) => boolean, collapseAt?: Vec3): void {
+    for (let i = 0; i < CANON.length; i++) deltaMatrix(deltas[i], this.dm[i].elements);
+    for (const e of this.entries) {
+      for (let j = 0; j < e.bones.length; j++) {
+        const bone = e.bones[j];
+        const d = e.drivers[j];
+        if (hidden?.(d)) {
+          bone.matrix.makeScale(1e-4, 1e-4, 1e-4);
+          if (collapseAt) bone.matrix.setPosition(collapseAt[0], collapseAt[1], collapseAt[2]);
+        } else if (e.bindWorld) bone.matrix.multiplyMatrices(this.dm[d], e.bindWorld[j]);
+        else bone.matrix.copy(this.dm[d]);
+        bone.matrixWorldNeedsUpdate = true;
+      }
+    }
+    for (const r of this.rigid) {
+      r.mesh.visible = !hidden?.(r.driver);
+      r.mesh.matrix.multiplyMatrices(this.dm[r.driver], r.local);
+      r.mesh.matrixWorldNeedsUpdate = true;
+    }
+  }
+
+  dispose(): void {
+    for (const e of this.entries) {
+      for (const m of e.owned) m.dispose();
+      if (e.meshes[0]?.userData.ownsGeometry) e.meshes[0].geometry.dispose();
+      e.meshes[0]?.skeleton.dispose();
+    }
+    for (const r of this.rigid) {
+      const ms = Array.isArray(r.mesh.material) ? r.mesh.material : [r.mesh.material];
+      for (const m of ms) m.dispose();
+    }
+    this.entries = [];
+    this.rigid = [];
+    this.group.clear();
+  }
+}
+
+// ── weapons ──
+
+const proxyWeaponGeo = new Map<string, THREE.BufferGeometry>();
+let proxyWeaponMat: THREE.MeshStandardMaterial | null = null;
+let proxyWeaponMatVm: THREE.MeshStandardMaterial | null = null;
+
+function proxyWeaponMaterial(viewmodel: boolean): THREE.MeshStandardMaterial {
+  if (viewmodel) {
+    proxyWeaponMatVm ??= asViewmodelMaterial(
+      new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        metalness: 0.18,
+        roughness: 0.55,
+        emissive: 0x0e0f12,
+        name: 'r6-weapon-vm',
+      }),
+    );
+    return proxyWeaponMatVm;
+  }
+  proxyWeaponMat ??= new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    metalness: 0.18,
+    roughness: 0.58,
+    emissive: 0x0e0f12,
+    name: 'r6-weapon',
+  });
+  return proxyWeaponMat;
+}
+
+export function disposeSharedWeaponResources(): void {
+  for (const g of proxyWeaponGeo.values()) g.dispose();
+  proxyWeaponGeo.clear();
+  proxyWeaponMat?.dispose();
+  proxyWeaponMatVm?.dispose();
+  proxyWeaponMat = null;
+  proxyWeaponMatVm = null;
+}
+
+/** Choose the GLB weapon for a held weapon (item uid, then slot), if loaded. */
+export function pickWeapon(
+  character: LoadedCharacter | undefined,
+  slot: number | undefined,
+  itemUid: string | undefined,
+  kind: WeaponKind,
+): LoadedWeapon | undefined {
+  const list = character?.weapons;
+  if (!list?.length || kind === 'none') return undefined;
+  return (
+    (itemUid ? list.find((w) => w.itemUid === itemUid) : undefined) ??
+    (slot !== undefined ? list.find((w) => w.slot === slot) : undefined) ??
+    list.find((w) => w.slot === (kind === 'pistol' ? 3 : 2))
+  );
+}
+
+/** Weapon model holder: rebuilds its content when the held weapon changes. */
+export class WeaponHolder {
+  readonly group = new THREE.Group();
+  info: WeaponModelInfo = PROXY_WEAPON.rifle;
+  private key = '';
+  private owned: THREE.Material[] = [];
+
+  constructor(
+    private readonly viewmodel: boolean,
+    private readonly adapt: (m: THREE.Material) => THREE.Material,
+    private readonly renderOrder: number,
+  ) {
+    this.group.matrixAutoUpdate = false;
+    this.group.name = 'weapon';
+  }
+
+  set(kind: WeaponKind, glb?: LoadedWeapon): void {
+    const key = glb ? `glb:${glb.itemUid}:${glb.slot}` : kind;
+    if (key === this.key) return;
+    this.key = key;
+    this.clear();
+    if (kind === 'none') return;
+    if (glb) {
+      const offset = new THREE.Matrix4().makeTranslation(glb.offset[0], glb.offset[1], glb.offset[2]);
+      const srcs = [
+        ...glb.part.rigid.map((r) => ({
+          g: r.geometry,
+          m: r.material,
+          local: offset.clone().multiply(r.matrix),
+        })),
+        ...glb.part.skinned.map((s) => ({ g: s.geometry, m: s.material, local: offset.clone() })),
+      ];
+      for (const s of srcs) {
+        const mats = (Array.isArray(s.m) ? s.m : [s.m]).map((m) => this.adapt(m));
+        this.owned.push(...mats);
+        const mesh = new THREE.Mesh(s.g, Array.isArray(s.m) ? mats : mats[0]);
+        mesh.matrixAutoUpdate = false;
+        mesh.matrix.copy(s.local);
+        mesh.renderOrder = this.renderOrder;
+        mesh.frustumCulled = false;
+        this.group.add(mesh);
+      }
+      this.info = { muzzle: glb.muzzle, sightHeight: glb.sightHeight };
+      return;
+    }
+    let geo = proxyWeaponGeo.get(kind);
+    if (!geo) {
+      geo = buildWeaponGeometry(kind);
+      proxyWeaponGeo.set(kind, geo);
+    }
+    const mesh = new THREE.Mesh(geo, proxyWeaponMaterial(this.viewmodel));
+    mesh.renderOrder = this.renderOrder;
+    mesh.frustumCulled = false;
+    this.group.add(mesh);
+    this.info = PROXY_WEAPON[kind];
+  }
+
+  /** Place at a pose transform (grip origin, parent frame). */
+  place(w: RigPose['weapon']): void {
+    this.group.visible = !!w && this.group.children.length > 0;
+    if (!w) return;
+    this.group.matrix.compose(
+      new THREE.Vector3(w.p[0], w.p[1], w.p[2]),
+      new THREE.Quaternion(w.q[0], w.q[1], w.q[2], w.q[3]),
+      new THREE.Vector3(1, 1, 1),
+    );
+    this.group.matrixWorldNeedsUpdate = true;
+  }
+
+  /** Muzzle point in the parent frame for a pose. */
+  muzzle(w: NonNullable<RigPose['weapon']>): Vec3 {
+    return vadd(w.p, qrot(w.q, this.info.muzzle));
+  }
+
+  private clear() {
+    for (const m of this.owned) m.dispose();
+    this.owned = [];
+    this.group.clear();
+  }
+
+  dispose(): void {
+    this.clear();
+  }
+}
+
+// ── muzzle flash ──
+
+export function createFlashSprite(renderOrder: number, viewmodel: boolean): THREE.Sprite {
+  const mat = new THREE.SpriteMaterial({
+    map: flashTexture(),
+    color: 0xffd7a0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    depthTest: !viewmodel,
+    transparent: true,
+    toneMapped: false,
+  });
+  const s = new THREE.Sprite(mat);
+  s.renderOrder = renderOrder;
+  s.visible = false;
+  s.frustumCulled = false;
+  s.name = 'muzzle-flash';
+  return s;
+}
+
+/** Show a flash at `at` (parent frame) with a per-shot size/rotation variation. */
+export function showFlash(s: THREE.Sprite, at: Vec3, intensity: number, seed: number, size: number): void {
+  s.visible = intensity > 0;
+  if (!s.visible) return;
+  const r = Math.abs(Math.sin(seed * 12.9898) * 43758.5453) % 1;
+  const k = size * (0.75 + 0.5 * r) * (0.6 + 0.4 * intensity);
+  s.position.set(at[0], at[1], at[2]);
+  s.scale.set(k, k, k);
+  const m = s.material as THREE.SpriteMaterial;
+  m.rotation = r * Math.PI * 2;
+  m.opacity = Math.min(1, 0.35 + intensity);
+}
+
+// ── third-person character ──
+
+const CAPSULE_HEIGHT = [1.8, 1.25, 0.5] as const;
+let capsuleGeo: ReturnType<typeof buildCapsule> | null = null;
+
+export interface CharacterViewOptions {
+  index: number;
+  tier: Tier;
+  mats: TeamMaterials;
+  skeleton: RigSkeleton;
+  character?: LoadedCharacter;
+}
+
+export class CharacterView {
+  readonly root = new THREE.Group();
+  readonly tier: Tier;
+  readonly skeleton: RigSkeleton;
+  readonly character?: LoadedCharacter;
+  readonly flash: THREE.Sprite;
+  readonly weapon: WeaponHolder;
+  private rig?: SkinnedRig;
+  private capsule?: { inner: THREE.Group; hull: THREE.Mesh; xray: THREE.Mesh };
+  /** Last applied pose (body frame) and root transform. */
+  pose: RigPose | null = null;
+  yaw = 0;
+  pos: Vec3 = [0, 0, 0];
+
+  constructor(o: CharacterViewOptions) {
+    this.tier = o.tier;
+    this.skeleton = o.skeleton;
+    this.character = o.character;
+    this.root.name = `pawn${o.index}`;
+    this.root.userData.playerIndex = o.index;
+    const adapt = (m: THREE.Material) => cloneForCharacter(m, o.mats.rim);
+    this.weapon = new WeaponHolder(false, adapt, RENDER_ORDER.body);
+    this.flash = createFlashSprite(RENDER_ORDER.flash - 990, false);
+    if (o.tier === 0) {
+      capsuleGeo ??= buildCapsule();
+      const inner = new THREE.Group();
+      const body = new THREE.Mesh(capsuleGeo.body, o.mats.capsule);
+      body.add(new THREE.Mesh(capsuleGeo.nose, o.mats.capsule));
+      const hull = new THREE.Mesh(capsuleGeo.body, o.mats.hull);
+      const xray = new THREE.Mesh(capsuleGeo.body, o.mats.xray);
+      body.renderOrder = RENDER_ORDER.body;
+      hull.renderOrder = RENDER_ORDER.body;
+      xray.renderOrder = RENDER_ORDER.xray;
+      inner.add(body, hull, xray);
+      this.root.add(inner);
+      this.capsule = { inner, hull, xray };
+    } else {
+      const rig = new SkinnedRig(o.skeleton, {
+        outline: o.mats,
+        material: adapt,
+        renderOrder: RENDER_ORDER.body,
+        castShadow: true,
+      });
+      const c = o.character;
+      if (c?.body) {
+        rig.addPart(c.body, 0);
+        if (c.head) rig.addPart(c.head, 5);
+      } else rig.addProxy(o.mats.body);
+      this.rig = rig;
+      this.root.add(rig.group, this.weapon.group);
+    }
+    this.root.add(this.flash);
+  }
+
+  setOutline(hull: boolean, xray: boolean): void {
+    this.rig?.setOutline(hull, xray);
+    if (this.capsule) {
+      this.capsule.hull.visible = hull;
+      this.capsule.xray.visible = xray;
+    }
+  }
+
+  setWeapon(kind: WeaponKind, slot?: number, itemUid?: string): void {
+    if (this.tier === 0) return;
+    this.weapon.set(kind, pickWeapon(this.character, slot, itemUid, kind));
+  }
+
+  /** T1/T2: apply a rig pose at the root (feet position, body yaw). */
+  applyPose(pose: RigPose, pos: Vec3, yaw: number): void {
+    this.pose = pose;
+    this.pos = pos;
+    this.yaw = yaw;
+    this.root.position.set(pos[0], pos[1], pos[2]);
+    const q = qz(yaw);
+    this.root.quaternion.set(q[0], q[1], q[2], q[3]);
+    this.rig?.apply(pose.deltas);
+    this.weapon.place(pose.weapon);
+  }
+
+  /** T0: capsule scaled by stance, tipped over when dead. */
+  applyCapsule(stance: 0 | 1 | 2, alive: boolean, deadFor: number | undefined, pos: Vec3, yaw: number): void {
+    this.pos = pos;
+    this.yaw = yaw;
+    this.pose = null;
+    this.root.position.set(pos[0], pos[1], pos[2]);
+    this.root.rotation.set(0, 0, yaw);
+    const inner = this.capsule?.inner;
+    if (!inner) return;
+    if (alive) {
+      inner.rotation.set(0, 0, 0);
+      inner.position.set(0, 0, 0);
+      inner.scale.set(1, 1, CAPSULE_HEIGHT[stance] / CAPSULE_HEIGHT[0]);
+    } else {
+      const fall = deathCurves(deadFor ?? 10).fall;
+      inner.scale.set(1, 1, 1);
+      inner.rotation.set(fall * (Math.PI / 2 - 0.05), 0, 0);
+      inner.position.set(0, 0, 0.28 * fall);
+    }
+  }
+
+  /** Replay-frame point for a body-frame point. */
+  toWorld(p: Readonly<Vec3>): Vec3 {
+    const r = qrot(qz(this.yaw), p);
+    return [r[0] + this.pos[0], r[1] + this.pos[1], r[2] + this.pos[2]];
+  }
+
+  /** Head top (replay frame) for name tags. */
+  headTop(): Vec3 {
+    if (this.pose) return this.toWorld(this.pose.headTop);
+    const h = this.capsule?.inner.scale.z ?? 1;
+    return [this.pos[0], this.pos[1], this.pos[2] + 1.8 * h];
+  }
+
+  dispose(): void {
+    this.rig?.dispose();
+    this.weapon.dispose();
+    (this.flash.material as THREE.Material).dispose();
+    this.root.clear();
+  }
+}
+
+export function disposeCapsuleGeometry(): void {
+  capsuleGeo?.body.dispose();
+  capsuleGeo?.nose.dispose();
+  capsuleGeo = null;
+}
