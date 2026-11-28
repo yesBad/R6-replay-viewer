@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { type MediaIndex, type MediaIndexEntry, mediaLookup } from '@r6/forge';
 import { MOCK_PLUG_ID, type PlugInfo, type SoundCatalogItem } from '@r6/shared';
 import { describe, expect, it, vi } from 'vitest';
-import type { SoundBackend, SoundMediaResult } from './backend';
+import { resolveMedia, type SoundBackend, type SoundMediaResult, toPlayable } from './backend';
 import { decorate, mockCatalogItems, pageItems } from './catalog';
 import { pcmWemToWav, plugToWav, wavFromS16 } from './fallback';
-import { createSoundHandler } from './handler';
+import { createSoundHandler, TRUNCATED_HEADER } from './handler';
 import { ByteLru } from './lru';
 import { resolveSoundOptions } from './paths';
 import { createTagStore } from './tags';
@@ -249,6 +250,93 @@ describe('r6snd handler', () => {
     expect((await h(req('r6snd://media/45.ogg'))).status).toBe(404);
     expect((await h(req('r6snd://plug/46.json'))).status).toBe(404);
     expect(h.cache.size).toBe(3); // media/42, media/43, plug/43
+  });
+
+  it('marks truncated media with X-R6-Truncated (also on cache hits and Range) and logs it once', async () => {
+    const media = vi.fn(
+      async (id: number): Promise<SoundMediaResult | null> =>
+        id === 7
+          ? { mime: 'audio/ogg', bytes: new Uint8Array(16), truncated: true }
+          : { mime: 'audio/wav', bytes: new Uint8Array(16) },
+    );
+    const logs: string[] = [];
+    const h = createSoundHandler({
+      backend: { media, plug: async () => null },
+      cacheBytes: 64,
+      log: (m) => logs.push(m),
+    });
+    const r = await h(req('r6snd://media/7.ogg'));
+    expect(r.status).toBe(200);
+    expect(r.headers.get(TRUNCATED_HEADER)).toBe('1');
+    expect(r.headers.get('access-control-expose-headers')).toContain(TRUNCATED_HEADER);
+    const part = await h(req('r6snd://media/7.ogg', { headers: { Range: 'bytes=0-3' } }));
+    expect(part.status).toBe(206);
+    expect(part.headers.get(TRUNCATED_HEADER)).toBe('1');
+    expect(media).toHaveBeenCalledTimes(1);
+    const ok = await h(req('r6snd://media/8.wav'));
+    expect(ok.headers.get(TRUNCATED_HEADER)).toBeNull();
+    expect(ok.headers.get('access-control-expose-headers')).toContain(TRUNCATED_HEADER);
+    // evicted (16-byte items, 64-byte cap → 16 per item) and converted again: still one log line
+    h.cache.clear();
+    expect((await h(req('r6snd://media/7.ogg'))).headers.get(TRUNCATED_HEADER)).toBe('1');
+    expect(media).toHaveBeenCalledTimes(3);
+    expect(logs.filter((l) => l.includes('7') && l.includes('truncated'))).toHaveLength(1);
+    // mock media never carries the header
+    expect((await h(req('r6snd://media/900001.wav'))).headers.get(TRUNCATED_HEADER)).toBeNull();
+  });
+});
+
+describe('sound backend media resolution', () => {
+  const entry = (e: Partial<MediaIndexEntry> & Pick<MediaIndexEntry, 'id' | 'source'>): MediaIndexEntry => ({
+    kind: 'vorbis',
+    forge: 'x.forge',
+    resourceUid: '0',
+    offset: 0,
+    length: 100,
+    channels: 1,
+    rate: 48000,
+    ...e,
+  });
+  const index = (media: MediaIndexEntry[]): MediaIndex => ({
+    version: 1,
+    builtAt: '',
+    banks: [],
+    media,
+    stats: { banks: 0, inMemory: 0, riff: 0, streamedResolved: 0, streamedTotal: 0 },
+  });
+
+  it('prefers the complete (non-inmemory) copy of a repeated id, in either order', () => {
+    const head = entry({ id: 5, source: 'inmemory', length: 8192, samples: 1000 });
+    const full = entry({ id: 5, source: 'prefetch', length: 90_000, samples: 48000, hash32: 0xabc });
+    for (const media of [
+      [head, full],
+      [full, head],
+    ])
+      expect(resolveMedia(mediaLookup(index(media)), 5)).toBe(full);
+  });
+
+  it('falls back to hash32 (first entry wins) and misses cleanly', () => {
+    const a = entry({ id: 1, source: 'stream', hash32: 0x77 });
+    const b = entry({ id: 2, source: 'stream', hash32: 0x77 });
+    const l = mediaLookup(index([a, b]));
+    expect(resolveMedia(l, 0x77)).toBe(a);
+    expect(resolveMedia(l, 2)).toBe(b);
+    expect(resolveMedia(l, 3)).toBeUndefined();
+  });
+
+  it('carries truncation through toPlayable (PCM fallback: fewer frames than the index declares)', async () => {
+    // PCM RIFF whose data chunk declares 400 bytes but holds 200 (unit 15's codec or the fallback)
+    const pcm = new Uint8Array(200).fill(1);
+    const full = wavFromS16(pcm, 1, 48000);
+    const dv = new DataView(full.buffer);
+    const dataLenAt = full.length - pcm.length - 4;
+    dv.setUint32(dataLenAt, 400, true);
+    const e = entry({ id: 9, source: 'stream', kind: 'pcm', samples: 200 });
+    const r = await toPlayable(e, full);
+    expect(r?.mime).toBe('audio/wav');
+    expect(r?.truncated).toBe(true);
+    const complete = await toPlayable({ ...e, samples: 100 }, wavFromS16(pcm, 1, 48000));
+    expect(complete?.truncated).toBeUndefined();
   });
 });
 

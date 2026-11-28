@@ -5,6 +5,8 @@
  * Mock ids (`mockMediaWav` / `mockPlugInfo`, ≥ 900000) are always served from the synthetic tones;
  * everything else goes to the backend (sound worker). Converted bytes live in a byte-capped LRU;
  * Range requests are answered from it (`bytesResponse`). Concurrent requests share one conversion.
+ * Media the codecs could only partly recover carry `X-R6-Truncated: 1` (exposed to renderer fetches)
+ * and are logged once per id.
  */
 import { mockMediaWav, mockPlugInfo, type PlugInfo } from '@r6/shared';
 import { bytesResponse, CORS_HEADERS, notFound } from '../protocol/serveFile';
@@ -13,6 +15,9 @@ import { ByteLru, type CachedMedia } from './lru';
 
 export const SND_PATH_RE = /^(media|plug)\/(\d{1,10})\.(wav|ogg|json)$/;
 
+/** Response header on backend media whose source was cut short (`SoundMediaResult.truncated`). */
+export const TRUNCATED_HEADER = 'X-R6-Truncated';
+
 export interface SoundHandlerOptions {
   /** Real-data backend; undefined = mock-only (R6_MOCK). */
   backend?: Pick<SoundBackend, 'media' | 'plug'>;
@@ -20,12 +25,18 @@ export interface SoundHandlerOptions {
   log?: (msg: string) => void;
 }
 
+/** A cached conversion (the truncation flag survives cache hits). */
+export interface CachedSound extends CachedMedia {
+  truncated?: boolean;
+}
+
 export interface SoundHandler {
   (request: Request): Promise<Response>;
-  cache: ByteLru<CachedMedia>;
+  cache: ByteLru<CachedSound>;
 }
 
 const JSON_MIME = 'application/json';
+const EXPOSE_HEADERS = `${CORS_HEADERS['Access-Control-Expose-Headers']}, ${TRUNCATED_HEADER}`;
 
 function jsonBytes(v: unknown): Uint8Array {
   return new TextEncoder().encode(JSON.stringify(v));
@@ -36,14 +47,16 @@ function unavailable(msg: string): Response {
 }
 
 export function createSoundHandler(opts: SoundHandlerOptions = {}): SoundHandler {
-  const cache = new ByteLru<CachedMedia>(opts.cacheBytes ?? 256 << 20);
-  const inflight = new Map<string, Promise<CachedMedia | null>>();
+  const cache = new ByteLru<CachedSound>(opts.cacheBytes ?? 256 << 20);
+  const inflight = new Map<string, Promise<CachedSound | null>>();
+  /** Media ids already logged as truncated (once each, also across LRU evictions). */
+  const truncatedLogged = new Set<number>();
 
-  const fromBackend = (key: string, kind: 'media' | 'plug', id: number): Promise<CachedMedia | null> => {
+  const fromBackend = (key: string, kind: 'media' | 'plug', id: number): Promise<CachedSound | null> => {
     let p = inflight.get(key);
     if (p) return p;
     const backend = opts.backend as NonNullable<SoundHandlerOptions['backend']>;
-    p = (async (): Promise<CachedMedia | null> => {
+    p = (async (): Promise<CachedSound | null> => {
       if (kind === 'plug') {
         const info = await backend.plug(id);
         return info ? { mime: JSON_MIME, bytes: jsonBytes(info) } : null;
@@ -51,7 +64,12 @@ export function createSoundHandler(opts: SoundHandlerOptions = {}): SoundHandler
       const r = await backend.media(id);
       if (!r) return null;
       if (r.plug) cache.set(`plug/${id}`, { mime: JSON_MIME, bytes: jsonBytes(r.plug) });
-      return { mime: r.mime, bytes: r.bytes };
+      if (!r.truncated) return { mime: r.mime, bytes: r.bytes };
+      if (!truncatedLogged.has(id)) {
+        truncatedLogged.add(id);
+        opts.log?.(`r6snd media ${id}: truncated source (${r.mime}, ${r.bytes.length} bytes served)`);
+      }
+      return { mime: r.mime, bytes: r.bytes, truncated: true };
     })();
     inflight.set(key, p);
     const done = () => inflight.delete(key);
@@ -84,7 +102,7 @@ export function createSoundHandler(opts: SoundHandlerOptions = {}): SoundHandler
     const key = `${kind}/${id}`;
     let hit = cache.get(key);
     if (!hit) {
-      let r: CachedMedia | null;
+      let r: CachedSound | null;
       try {
         r = await fromBackend(key, kind, id);
       } catch (e) {
@@ -95,7 +113,13 @@ export function createSoundHandler(opts: SoundHandlerOptions = {}): SoundHandler
       cache.set(key, r);
       hit = r;
     }
-    return bytesResponse(hit.bytes, hit.mime, request);
+    const res = bytesResponse(hit.bytes, hit.mime, request);
+    if (kind === 'media') {
+      // exposed on every backend media response: a renderer fetch reads "absent" as complete, not hidden
+      res.headers.set('Access-Control-Expose-Headers', EXPOSE_HEADERS);
+      if (hit.truncated) res.headers.set(TRUNCATED_HEADER, '1');
+    }
+    return res;
   }) as SoundHandler;
   handle.cache = cache;
   return handle;

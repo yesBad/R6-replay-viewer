@@ -12,6 +12,7 @@ import {
   loadNames,
   type MediaIndex,
   type MediaIndexEntry,
+  mediaLookup,
   openForge,
   parseBank,
   plugToPlayable,
@@ -38,6 +39,11 @@ export interface SoundMediaResult {
   bytes: Uint8Array;
   /** Slice table when the media is a gunfire PLUG. */
   plug?: PlugInfo;
+  /**
+   * The source was cut short: unit 15's `PlayableAudio.truncated`, or (PCM fallbacks) fewer frames than
+   * the index entry declares. Absent when complete.
+   */
+  truncated?: boolean;
 }
 
 export interface SoundStatus {
@@ -64,27 +70,42 @@ export function mediaIndexPath(cacheDir: string): string {
   return path.join(cacheDir, 'sound', 'media-index.json');
 }
 
-interface State {
+type MediaLookup = ReturnType<typeof mediaLookup>;
+
+interface State extends MediaLookup {
   forge: Forge;
   index: MediaIndex;
-  byId: Map<number, MediaIndexEntry>;
-  byHash: Map<number, MediaIndexEntry>;
   bankName: Map<number, string>;
 }
+
+/** r6snd:// id → index entry: a Wwise media/source id first, else a soundmedia RIFF's hash32. */
+export function resolveMedia(l: MediaLookup, id: number): MediaIndexEntry | undefined {
+  return l.byId.get(id) ?? l.byHash.get(id);
+}
+
+/** `r` plus `truncated: true` when cut short (no key otherwise). */
+function marked(r: SoundMediaResult, truncated: boolean | undefined): SoundMediaResult {
+  return truncated ? { ...r, truncated: true } : r;
+}
+
+/** The PCM WEM fallback carries no flag: fewer frames than the index entry declares = truncated. */
+const shortOf = (e: MediaIndexEntry, samples: number): boolean =>
+  e.samples !== undefined && samples < e.samples;
 
 /** Convert raw media bytes (RIFF WEM / PLUG) to something Chromium decodes. */
 export async function toPlayable(e: MediaIndexEntry, raw: Uint8Array): Promise<SoundMediaResult | null> {
   if (e.kind === 'plug') {
     const r = await plugToPlayable(raw, e.id).catch(() => undefined);
-    if (r) return { mime: r.audio.mime, bytes: r.audio.bytes, plug: r.info };
+    if (r) return marked({ mime: r.audio.mime, bytes: r.audio.bytes, plug: r.info }, r.audio.truncated);
     const f = plugToWav(raw, e.id);
+    // plugToWav refuses a PLUG whose header sample count runs past its data chunk (no partial output)
     return f ? { mime: 'audio/wav', bytes: f.wav.bytes, plug: f.info } : null;
   }
   const r = await wemToPlayable(raw).catch(() => undefined);
-  if (r) return { mime: r.mime, bytes: r.bytes };
+  if (r) return marked({ mime: r.mime, bytes: r.bytes }, r.truncated);
   if (e.kind === 'pcm') {
     const w = pcmWemToWav(raw);
-    return w ? { mime: 'audio/wav', bytes: w.bytes } : null;
+    return w ? marked({ mime: 'audio/wav', bytes: w.bytes }, shortOf(e, w.samples)) : null;
   }
   return null;
 }
@@ -113,13 +134,8 @@ export function createForgeBackend(
         cacheBytes: 96 << 20,
       });
       const index = await buildMediaIndex(forge, { cachePath: mediaIndexPath(opts.cacheDir) });
-      const byId = new Map<number, MediaIndexEntry>();
-      const byHash = new Map<number, MediaIndexEntry>();
-      for (const e of index.media) {
-        const cur = byId.get(e.id);
-        if (!cur || (cur.source === 'inmemory' && e.source !== 'inmemory')) byId.set(e.id, e);
-        if (e.hash32 !== undefined && !byHash.has(e.hash32)) byHash.set(e.hash32, e);
-      }
+      // forge's shared lookup: a repeated id prefers its non-inmemory (complete) copy; hash32 = first entry
+      const { byId, byHash } = mediaLookup(index);
       const bankName = new Map<number, string>();
       for (const b of index.banks) if (b.name && !bankName.has(b.id)) bankName.set(b.id, b.name);
       log(
@@ -268,7 +284,7 @@ export function createForgeBackend(
   return {
     async media(id) {
       const s = await ready();
-      const e = s.byId.get(id) ?? s.byHash.get(id);
+      const e = resolveMedia(s, id);
       if (!e) return null;
       const raw = readMediaBytes(s.forge, e);
       if (!raw) return null;
@@ -276,7 +292,7 @@ export function createForgeBackend(
     },
     async plug(id) {
       const s = await ready();
-      const e = s.byId.get(id) ?? s.byHash.get(id);
+      const e = resolveMedia(s, id);
       if (e?.kind !== 'plug') return null;
       const raw = readMediaBytes(s.forge, e);
       const r = raw ? await toPlayable(e, raw) : null;

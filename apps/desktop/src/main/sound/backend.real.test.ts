@@ -8,7 +8,7 @@ import type { PlugInfo } from '@r6/shared';
 import { scratchDir, testEnv } from '@r6/shared/node';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createForgeBackend, mediaIndexPath, type SoundBackend } from './backend';
-import { createSoundHandler } from './handler';
+import { createSoundHandler, TRUNCATED_HEADER } from './handler';
 
 const env = testEnv();
 const run = env.real && env.hasOodle && env.hasForgeIndex;
@@ -37,11 +37,29 @@ function wavStats(b: Uint8Array) {
   };
 }
 
+/** Decoded frame count of an Ogg stream: the granule position of its last page. */
+function oggFrames(b: Uint8Array): number {
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  let p = 0;
+  let granule = -1;
+  while (p + 27 <= b.length && String.fromCharCode(...b.subarray(p, p + 4)) === 'OggS') {
+    const g = dv.getBigInt64(p + 6, true);
+    if (g >= 0n) granule = Number(g);
+    const segs = b[p + 26];
+    let body = 0;
+    for (let i = 0; i < segs; i++) body += b[p + 27 + i];
+    p += 27 + segs + body;
+  }
+  expect(p, 'Ogg pages cover the whole file').toBe(b.length);
+  return granule;
+}
+
 describe.runIf(run)('r6snd handler (real install)', () => {
   const cacheDir = path.join(scratchDir('14'), 'app-cache');
   let backend: SoundBackend;
   let pcm: MediaIndexEntry[] = [];
   let vorbis: MediaIndexEntry | undefined;
+  let prefetch: MediaIndexEntry[] = [];
 
   beforeAll(async () => {
     // pick real ids from the same media index the backend will load
@@ -54,6 +72,15 @@ describe.runIf(run)('r6snd handler (real install)', () => {
     pcm = idx.media.filter((e) => e.kind === 'pcm' && (e.samples ?? 0) > 1000).slice(0, 6);
     pcm.push(...idx.media.filter((e) => e.kind === 'pcm' && e.channels === 3).slice(0, 2));
     vorbis = idx.media.find((e) => e.kind === 'vorbis' && e.source === 'stream');
+    // prefetch sources (the bank holds only a head): Vorbis and PCM, the longest up to 20 s
+    const sec = (e: MediaIndexEntry) => (e.samples ?? 0) / e.rate;
+    const pre = idx.media
+      .filter((e) => e.source === 'prefetch' && e.kind !== 'plug' && sec(e) > 1 && sec(e) <= 20)
+      .sort((a, b) => sec(b) - sec(a));
+    prefetch = [
+      ...pre.filter((e) => e.kind === 'vorbis').slice(0, 3),
+      ...pre.filter((e) => e.kind === 'pcm').slice(0, 2),
+    ];
     forge.close();
     backend = createForgeBackend({
       gameDir: env.gameDir,
@@ -109,6 +136,24 @@ describe.runIf(run)('r6snd handler (real install)', () => {
     const r = await h(new Request(`r6snd://media/${vorbis?.id}.ogg`));
     expect([200, 404]).toContain(r.status);
     if (r.status === 200) expect(r.headers.get('content-type')).toBe('audio/ogg');
+  });
+
+  it('serves prefetch sources as the full stream file, not the in-memory head', async () => {
+    const h = createSoundHandler({ backend });
+    expect(prefetch.length).toBeGreaterThan(2);
+    for (const e of prefetch) {
+      // the index maps a prefetch source to its soundmedia RIFF (resourceUid 0), never the bank's head
+      expect(e.resourceUid, `media ${e.id}`).toBe('0');
+      const r = await backend.media(e.id);
+      expect(r, `media ${e.id}`).not.toBeNull();
+      expect(r?.truncated, `media ${e.id}`).toBeUndefined();
+      const frames = r?.mime === 'audio/ogg' ? oggFrames(r.bytes) : wavStats(r?.bytes as Uint8Array).frames;
+      // Vorbis: the last granule = decoded frames (unit 15 trims to the RIFF's sample count)
+      expect(Math.abs(frames - (e.samples as number)), `media ${e.id}`).toBeLessThanOrEqual(1);
+      const res = await h(new Request(`r6snd://media/${e.id}.${r?.mime === 'audio/ogg' ? 'ogg' : 'wav'}`));
+      expect(res.status).toBe(200);
+      expect(res.headers.get(TRUNCATED_HEADER)).toBeNull();
+    }
   });
 
   it('pages the real catalog', async () => {
