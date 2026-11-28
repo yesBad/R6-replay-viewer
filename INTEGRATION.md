@@ -186,6 +186,7 @@ Goal: the replay should look like the game's own Match Replay, walls, hatches an
 | 48  | characters-detail  | merged; the game's eye and eye-film shaders ported from the shader source in the data (irises, sclera, catchlight, wet film), layer detail normals baked, gear colour by the game's layer formula, texture cap per preset (512 / 1024 / 2048 / none); character build v7                                                                                                                                 |
 | 50  | fx-params          | merged; the particle emitters decoded (854 effects, 3,473 emitters: counts, lifetimes, speeds, cones, gravity, drag, size and colour over life, spawn shapes) and driving the recipes; the game's blood hit effect (1473888717) found through the flesh surface response; fx library v2                                                                                                                  |
 | 47  | lighting-match     | merged; sun direction, colour and strength, sky ambient, haze colour and the 16³ grading LUT from each map's environment data; lamps at one scale measured in the game's light bakes (1.0e-4 per lux) with their stored colours, which fixes the blue cast at the Outback shutter (unit 38 normalised colours and its lamp scale was 8.3× high); the map tone curve is decoded but off; lighting data v2 |
+| 51  | actions            | merged; deaths picked by the game's decoded death machine (cause, stance, speed, the shooter's side, headshot; 139 clips), DBNO down, lying idle and crawl (switching at ±45° / ±135°), and the revive get-up on the replay's revive event; animation library v3                                                                                                                                         |
 
 ### Coordinator fixes
 
@@ -226,6 +227,7 @@ Goal: the replay should look like the game's own Match Replay, walls, hatches an
 | 49          | `AnimLibrary.locomotion?` (`AnimLocoClip`: set, gait, direction, speed, lead, lift), `actions?` (`AnimActionClip`, death); library v2.            |
 | 50          | `contracts/fx.ts`: `FxRand`, `FxCurve`, `FxEmitterInfo`; `FxEffectInfo.role?`, `emitters?`; sprite keys `blood.*`, `fx.*`; fx library v2.         |
 | 47          | `MapLighting.environment?` (`MapEnvironment`, `MapSun`, `MapToneCurve`, `MapColorLut`); lighting data v2 (every cached map scene rebuilds once).  |
+| 51          | `contracts/animation.ts`: death / DBNO / revive clip tables and the death machine's inputs (additive); animation library v3 (v2 still loads).     |
 
 ### Real-data check (merged main)
 
@@ -247,7 +249,14 @@ After the lighting merge the stress scene (`24-engine`, ~20k instances, ~11M tri
 ### Open items
 
 - Lighting (unit 47): the sun, sky ambient, haze colour, grading LUT and lamp scale now come from data. Against the Outback map art, the region colour error dropped from 22.9 to 11.7 levels and saturation rose from 0.38 to 0.56, against 0.65 in the art. Still estimated: the exposure (the game's meter cannot be decoded in absolute units, so its tone curve stays off and ACES is used), fog density and falloff, and the sun strength convention (an inference). The data has no reflection probes. Local lights cast no shadows, and the sky panorama is not used. On Villa the 4° data sun leaves bright unshadowed streaks on the outer terrain. The low preset gets neither the LUT nor the curve.
-- Locomotion and the standing death play the game's clips (unit 49), but the blend tree is not decoded: walk / run / sprint thresholds come from each clip's measured foot speed. Aim and lean are still procedural layers on top; DBNO, deaths while prone, prone-on-back, reload, gadget throws, vaulting and the first-person melee stay procedural (units 45, 49).
+- Locomotion, deaths, DBNO and revive play the game's clips (units 49, 51). Still not from data:
+  - The blend tree's speed mapping is not decoded, so walk / run / sprint use the clips' measured foot speeds.
+  - The aim mapping is not decoded, so aim and lean stay procedural layers.
+  - Reload stays procedural: the weapon attachment during the clip is not solved.
+  - Throws have no clean replay trigger and vaulting has none.
+  - The first-person melee arms clips are not mapped.
+  - The game has no standing turn-step clips.
+  - Which matching death clip plays is a guess, the replay gives only head / not head for the hit zone, and an explosion's side comes from the killer's position.
 - Emitters are decoded (unit 50), but lights, the stun white-out, event durations, the smoke cloud's motion, gas, the flash pop, muzzle flashes, destruction debris and each emitter's blend and lighting mode are still unit 42's estimates. Sub-emitters are not drawn and the sprite atlas is full (240 / 240). The nitro fireball is lit like smoke. Size curves are read as running on particle age, which the data does not state. The reference round has no frag, smoke, stun, EMP, fire or breach charge, so those are checked by unit tests only.
 - Melee misses and non-lethal melee hits on players are not in the replay (unit 43).
 - Reinforcements and reinforcement breaches are not in the destructible data (unit 33). Pieces cast no shadows and do not collide (unit 35).
