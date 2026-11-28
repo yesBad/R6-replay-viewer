@@ -212,6 +212,56 @@ export function neutralTexture(kind: Neutral): THREE.DataTexture {
 const uvVec = (t: MapUvTransform | undefined) =>
   t ? new THREE.Vector4(t.scale[0], t.scale[1], t.offset[0], t.offset[1]) : new THREE.Vector4(1, 1, 0, 0);
 
+/**
+ * Fragment texture units a map material may use itself. WebGL2 guarantees 16 per fragment shader (and this
+ * is what ANGLE / D3D11 gives); the rest is kept for what other systems add to every map material: the sky
+ * environment map and the sun shadow map (three), the GI irradiance / probe / volume / distance textures
+ * (unit 38's lighting hook) and the hole atlas (unit 35's destruction variant).
+ */
+export const MATERIAL_SAMPLER_BUDGET = 16 - 7;
+
+/**
+ * Optional texture features a material keeps within MATERIAL_SAMPLER_BUDGET. The required ones (albedo,
+ * normal, spec, emissive, tint mask, the layer-2 albedo / normal / spec) always stay; over budget, the least
+ * visible extras go first: colour detail, detail normal, emissive mask, then the layer height maps (the
+ * blend falls back to the albedo alpha or a neutral height).
+ */
+export function materialSamplerPlan(m: MapMaterial, opts: Pick<MaterialBuildOptions, 'texture'>) {
+  const x = materialExtras(m);
+  const glass = hintHas(m, 'glass');
+  const glow = hintHas(m, 'emissive', 'light') || x.emissive !== undefined || !!x.emissiveColor;
+  const map = opts.texture(m.albedo);
+  const normalMap = opts.texture(m.normal);
+  const emap = glow ? (opts.texture(x.emissive) ?? (hintHas(m, 'emissive', 'light') ? map : null)) : null;
+  const l2 = x.layer2;
+  const layered = !!(l2 && map && opts.texture(l2.albedo) && x.blend);
+  let units =
+    Number(!!map) +
+    Number(!!normalMap) +
+    Number(!!opts.texture(m.spec) && !glass) +
+    Number(!!emap) +
+    Number(!!(x.tints?.length && map && opts.texture(m.mask))) +
+    (layered ? 3 : 0);
+  const want = {
+    heightA: layered && !!opts.texture(x.height),
+    heightB: layered && !!opts.texture(l2?.height),
+    emissiveMask: !!emap && !!opts.texture(x.emissiveMask),
+    detailNormal: !!normalMap && !!opts.texture(x.detailNormal),
+    detail: !!map && !!opts.texture(x.detail),
+  };
+  const keep = { heightA: false, heightB: false, emissiveMask: false, detailNormal: false, detail: false };
+  for (const k of ['heightA', 'heightB', 'emissiveMask', 'detailNormal', 'detail'] as const) {
+    if (!want[k] || units >= MATERIAL_SAMPLER_BUDGET) continue;
+    keep[k] = true;
+    units++;
+  }
+  return {
+    keep,
+    units,
+    dropped: (Object.keys(want) as (keyof typeof want)[]).filter((k) => want[k] && !keep[k]),
+  };
+}
+
 export function buildMapMaterial(m: MapMaterial, opts: MaterialBuildOptions): THREE.MeshStandardMaterial {
   const x = materialExtras(m);
   const decal = hintHas(m, 'decal');
@@ -222,7 +272,8 @@ export function buildMapMaterial(m: MapMaterial, opts: MaterialBuildOptions): TH
   const map = opts.texture(m.albedo);
   const normalMap = opts.texture(m.normal);
   const specMap = opts.texture(m.spec);
-  const detailMap = map ? opts.texture(x.detail) : null;
+  const plan = materialSamplerPlan(m, opts).keep;
+  const detailMap = map && plan.detail ? opts.texture(x.detail) : null;
   const [r, g, b, a] = m.color ?? [1, 1, 1, 1];
   const mat = new THREE.MeshStandardMaterial({
     color: new THREE.Color().setRGB(r, g, b, THREE.LinearSRGBColorSpace),
@@ -264,21 +315,27 @@ export function buildMapMaterial(m: MapMaterial, opts: MaterialBuildOptions): TH
     extra.r6AlbedoB = { value: albedoB };
     extra.r6NormalB = { value: opts.texture(l2.normal) ?? neutralTexture('normal') };
     extra.r6SpecB = { value: opts.texture(l2.spec) ?? specMap ?? neutralTexture('spec') };
-    extra.r6HeightA = { value: opts.texture(x.height) ?? neutralTexture('height') };
-    extra.r6HeightB = { value: opts.texture(l2.height) ?? neutralTexture('height') };
+    // a height map only when it has one (and the sampler budget allows); else no sampler at all
+    const heightA = plan.heightA ? opts.texture(x.height) : null;
+    const heightB = plan.heightB ? opts.texture(l2.height) : null;
+    if (heightA) {
+      defines.R6_HEIGHT_A_MAP = '';
+      extra.r6HeightA = { value: heightA };
+    }
+    if (heightB) {
+      defines.R6_HEIGHT_B_MAP = '';
+      extra.r6HeightB = { value: heightB };
+    }
     extra.r6Blend = { value: new THREE.Vector3(x.blend.sharpness, x.blend.bias, x.blend.scale) };
     extra.r6HeightAlpha = {
-      value: new THREE.Vector2(
-        x.heightInAlpha && x.height === undefined ? 1 : 0,
-        l2.heightInAlpha && l2.height === undefined ? 1 : 0,
-      ),
+      value: new THREE.Vector2(x.heightInAlpha && !heightA ? 1 : 0, l2.heightInAlpha && !heightB ? 1 : 0),
     };
     // meshes without a colour stream read the default: alpha 1 = unpainted (layer 1 only)
     (mat as THREE.Material & { defaultAttributeValues?: Record<string, number[]> }).defaultAttributeValues = {
       color: [1, 1, 1, 1],
     };
   }
-  const detailNormal = normalMap ? opts.texture(x.detailNormal) : null;
+  const detailNormal = normalMap && plan.detailNormal ? opts.texture(x.detailNormal) : null;
   if (detailNormal) {
     defines.R6_DETAIL_NORMAL = '';
     extra.r6DetailNormal = { value: detailNormal };
@@ -311,7 +368,7 @@ export function buildMapMaterial(m: MapMaterial, opts: MaterialBuildOptions): TH
     const ec = x.emissiveColor ?? (emap ? [1, 1, 1] : [r, g, b]);
     mat.emissive.setRGB(ec[0], ec[1], ec[2], THREE.LinearSRGBColorSpace);
     mat.emissiveIntensity = x.emissiveIntensity ?? (hintHas(m, 'light') ? 2.0 : 1.0);
-    const emask = emap ? opts.texture(x.emissiveMask) : null;
+    const emask = emap && plan.emissiveMask ? opts.texture(x.emissiveMask) : null;
     if (emask) {
       mat.defines = { ...mat.defines, R6_EMISSIVE_MASK: '' };
       extra.r6EmissiveMask = { value: emask };

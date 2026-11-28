@@ -2,7 +2,14 @@
 import type { MapMaterial } from '@r6/shared';
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { buildMapMaterial, materialExtras, materialKey, materialTextureIds } from './materials';
+import {
+  buildMapMaterial,
+  MATERIAL_SAMPLER_BUDGET,
+  materialExtras,
+  materialKey,
+  materialSamplerPlan,
+  materialTextureIds,
+} from './materials';
 import {
   AMBIENT_SPECULAR_CHUNK,
   BC5_NORMAL_CHUNK,
@@ -145,7 +152,15 @@ describe('buildMapMaterial (unit 37 features)', () => {
   it('wires a layered, tinted, detail-normal material: bounded defines, uniforms and the colour default', () => {
     const mat = buildMapMaterial(layered, { texture: all, msaa: true });
     const defs = Object.keys(mat.defines ?? {}).filter((d) => d.startsWith('R6_'));
-    expect(defs.sort()).toEqual(['R6_DETAIL_NORMAL', 'R6_LAYER2', 'R6_SPEC_PACK', 'R6_TINT', 'R6_TINT_MASK']);
+    // layer A height is in the albedo alpha (no sampler); layer B has its own height map
+    expect(defs.sort()).toEqual([
+      'R6_DETAIL_NORMAL',
+      'R6_HEIGHT_B_MAP',
+      'R6_LAYER2',
+      'R6_SPEC_PACK',
+      'R6_TINT',
+      'R6_TINT_MASK',
+    ]);
     for (const d of defs) expect(R6_DEFINES as readonly string[]).toContain(d);
     expect(
       (mat as unknown as { defaultAttributeValues: Record<string, number[]> }).defaultAttributeValues.color,
@@ -166,6 +181,30 @@ describe('buildMapMaterial (unit 37 features)', () => {
     expect((u.r6Tint2.value as THREE.Vector3).toArray()).toEqual([1, 1, 1]);
     expect(u.r6DetailNormalScale.value).toBe(5);
     expect(shader.vertexShader).toContain('vR6UvB');
+    expect(u.r6HeightA).toBeUndefined();
+    expect(shader.fragmentShader).toContain('#ifdef R6_HEIGHT_A_MAP');
+  });
+
+  it('keeps every map material within its sampler budget (16 units minus env, shadow, GI and hole atlas)', () => {
+    // albedo, normal, spec, emissive, tint mask, layer 2 ×3 = 8 required; 5 optional extras compete for 1
+    const heavy: MapMaterial = {
+      ...layered,
+      height: 10,
+      layer2: { ...(layered.layer2 as NonNullable<MapMaterial['layer2']>), height: 8 },
+      emissive: 11,
+      emissiveMask: 12,
+      detail: 13,
+    } as MapMaterial;
+    const plan = materialSamplerPlan(heavy, { texture: all });
+    expect(plan.units).toBe(MATERIAL_SAMPLER_BUDGET);
+    expect(plan.keep).toMatchObject({ heightA: true, heightB: false, detail: false });
+    expect(plan.dropped).toEqual(['heightB', 'emissiveMask', 'detailNormal', 'detail']);
+    const mat = buildMapMaterial(heavy, { texture: all, msaa: false });
+    expect(mat.defines?.R6_HEIGHT_A_MAP).toBe('');
+    expect(mat.defines?.R6_HEIGHT_B_MAP).toBeUndefined();
+    expect(mat.defines?.R6_DETAIL).toBeUndefined();
+    // the ordinary layered material fits with all its extras
+    expect(materialSamplerPlan(layered, { texture: all }).dropped).toEqual([]);
   });
 
   it('falls back gracefully: missing textures switch features off, neutral stand-ins fill layer-2 gaps', () => {
