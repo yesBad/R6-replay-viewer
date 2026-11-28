@@ -184,7 +184,11 @@ export function register(): void {
         drawnPieces: b.chunks.filter((c) => c.pieces && !c.rt.stateHidden).length,
       },
       patch: b.gpu.patchResult,
-      list: interesting.slice(0, 400),
+      // changed subjects first, so the cap never hides what the round did
+      list: [
+        ...interesting.filter((s) => s.state !== 'intact'),
+        ...interesting.filter((s) => s.state === 'intact'),
+      ].slice(0, 400),
       barricades: layer?.summary() ?? [],
     };
   }

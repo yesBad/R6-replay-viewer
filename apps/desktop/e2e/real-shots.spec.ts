@@ -90,6 +90,8 @@ test('real-data screenshots', async () => {
       await page.evaluate(
         ([tt, vv, ff]) => {
           const c = window.__r6test?.call('playbackControl') as Record<string, (...a: unknown[]) => void>;
+          // paused: the shot shows exactly time t (seek-exact), not t + the settle wait
+          c.pause();
           c.seek(tt as number);
           if (ff !== undefined && ff !== '') c.follow(Number(ff));
           c.setCameraMode(vv as never);
@@ -100,32 +102,43 @@ test('real-data screenshots', async () => {
       await page.screenshot({ path: path.join(out, `t${t}-${v}.png`) });
     }
   }
-  // R6_SHOTS_AT="name@x,y,z@t1,t2,…;…": free camera on a world point (e.g. a destruction event) at each
+  // R6_SHOTS_AT="name@x,y,z@t1,t2,…[@nx,ny,nz];…": free camera on a world point (e.g. a destruction event) at each
   // time; the eye is put 3.2 m away, 0.4 m up, in the horizontal direction with the longest clear ray
   for (const spec of (process.env.R6_SHOTS_AT ?? '').split(';').filter(Boolean)) {
-    const [name, xyz, ts] = spec.split('@');
+    const [name, xyz, ts, nrm] = spec.split('@');
     const target = xyz.split(',').map(Number) as [number, number, number];
-    const eye = await page.evaluate(async (tg) => {
-      const ray = window.__r6test?.hooks['engine.raycast'] as (
-        o: number[],
-        d: number[],
-        far: number,
-      ) => unknown;
-      let best: { e: number[]; free: number } | null = null;
-      for (let k = 0; k < 16; k++) {
-        const a = (k / 16) * Math.PI * 2;
-        const d = [Math.cos(a), Math.sin(a), 0.12];
-        const n = Math.hypot(d[0], d[1], d[2]);
-        const u = [d[0] / n, d[1] / n, d[2] / n];
-        // start just off the surface so the hit object itself does not block
-        const o = [tg[0] + u[0] * 0.25, tg[1] + u[1] * 0.25, tg[2] + u[2] * 0.25];
-        const h = (await ray(o, u, 3.2)) as { distance: number } | null;
-        const free = h ? h.distance : 3.2;
-        if (!best || free > best.free)
-          best = { e: [o[0] + u[0] * free * 0.9, o[1] + u[1] * free * 0.9, o[2] + u[2] * free * 0.9], free };
-      }
-      return best?.e ?? [tg[0] + 3, tg[1], tg[2] + 0.4];
-    }, target);
+    // optional surface normal (e.g. DestructionEvent.normal): look at the hit side from 2.6 m
+    const n = nrm ? (nrm.split(',').map(Number) as [number, number, number]) : null;
+    const eye = n
+      ? [
+          target[0] + n[0] * 2.6,
+          target[1] + n[1] * 2.6,
+          target[2] + n[2] * 2.6 + (Math.abs(n[2]) < 0.7 ? 0.25 : 0),
+        ]
+      : await page.evaluate(async (tg) => {
+          const ray = window.__r6test?.hooks['engine.raycast'] as (
+            o: number[],
+            d: number[],
+            far: number,
+          ) => unknown;
+          let best: { e: number[]; free: number } | null = null;
+          for (let k = 0; k < 16; k++) {
+            const a = (k / 16) * Math.PI * 2;
+            const d = [Math.cos(a), Math.sin(a), 0.12];
+            const n = Math.hypot(d[0], d[1], d[2]);
+            const u = [d[0] / n, d[1] / n, d[2] / n];
+            // start just off the surface so the hit object itself does not block
+            const o = [tg[0] + u[0] * 0.25, tg[1] + u[1] * 0.25, tg[2] + u[2] * 0.25];
+            const h = (await ray(o, u, 3.2)) as { distance: number } | null;
+            const free = h ? h.distance : 3.2;
+            if (!best || free > best.free)
+              best = {
+                e: [o[0] + u[0] * free * 0.9, o[1] + u[1] * free * 0.9, o[2] + u[2] * free * 0.9],
+                free,
+              };
+          }
+          return best?.e ?? [tg[0] + 3, tg[1], tg[2] + 0.4];
+        }, target);
     for (const t of ts.split(',').map(Number)) {
       await page.evaluate(
         async ([tt, e, tg]) => {
@@ -140,10 +153,24 @@ test('real-data screenshots', async () => {
       );
       await page.waitForTimeout(2500);
       await page.screenshot({ path: path.join(out, `at-${name}-t${t}.png`) });
-      const summary = await page.evaluate(() => {
-        const s = window.__r6test?.call('destruction') as { counts?: unknown; stats?: unknown } | undefined;
-        return s ? { counts: s.counts, stats: s.stats } : null;
-      });
+      const summary = await page.evaluate((tg) => {
+        type Sub = {
+          center: number[];
+          uid?: string;
+          entityId?: string;
+          kind: string;
+          state: string;
+          holes: number;
+        };
+        type S = { source?: string; counts?: unknown; events?: unknown; pieces?: unknown; list?: Sub[] };
+        const s = window.__r6test?.call('destruction') as S | undefined;
+        if (!s) return null;
+        // the subjects within 2.5 m of the point, as the destruction system sees them now
+        const near = (s.list ?? [])
+          .filter((x) => Math.hypot(x.center[0] - tg[0], x.center[1] - tg[1], x.center[2] - tg[2]) < 2.5)
+          .map((x) => `${x.uid ?? x.entityId}:${x.kind}:${x.state}:${x.holes}`);
+        return { source: s.source, counts: s.counts, events: s.events, pieces: s.pieces, near };
+      }, target);
       log(
         `at ${name} t=${t} eye=${eye.map((v) => v.toFixed(2)).join(',')} destruction=${JSON.stringify(summary)}`,
       );

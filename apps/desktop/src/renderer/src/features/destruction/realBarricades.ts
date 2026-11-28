@@ -69,8 +69,14 @@ export function planksFromModel(
   world.updateWorldMatrix(true, false);
   const toWorld = new THREE.Matrix4().copy(world.matrixWorld).invert().multiply(object.matrixWorld);
   const pieces: THREE.Object3D[] = [];
+  const geoms: THREE.BufferGeometry[] = [plank];
   for (let i = 0; i < PLANKS; i++) {
-    const m = new THREE.Mesh(plank, mat);
+    // each board shows its own horizontal slice of the barricade texture (rows bottom to top), not all of it
+    const g = plank.clone();
+    const uv = g.getAttribute('uv') as THREE.BufferAttribute;
+    for (let k = 0; k < uv.count; k++) uv.setY(k, (i + uv.getY(k)) / PLANKS);
+    geoms.push(g);
+    const m = new THREE.Mesh(g, mat);
     const tilt = (((i * 37) % 7) / 7 - 0.5) * 0.03;
     const local = new THREE.Matrix4().compose(
       new THREE.Vector3(center.x, box.min.y + h * (i + 0.5), center.z),
@@ -95,7 +101,7 @@ export function planksFromModel(
     object: proxy,
     pieces,
     dispose() {
-      plank.dispose();
+      for (const g of geoms) g.dispose();
       mat.dispose();
     },
   };

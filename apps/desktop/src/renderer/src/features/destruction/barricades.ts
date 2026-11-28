@@ -322,17 +322,28 @@ export class BarricadeLayer {
       s.rest.forEach((r, i) => {
         if (!r.motion) {
           const pos: Vec3 = [r.pos.x, r.pos.y, r.pos.z];
-          r.motion = pieceMotion({
+          const input = {
             pivot: pos,
-            half: [s.frame.width / 2, 0.02, s.frame.height / PLANKS / 2],
+            half: [s.frame.width / 2, 0.02, s.frame.height / PLANKS / 2] as Vec3,
             floorZ: s.frame.base[2],
-            kind: 'barricade',
+            kind: 'barricade' as const,
             cause: st.cause ?? 'melee',
             dir: st.dir,
             pos: st.pos,
             normal: s.frame.normal,
             seed: pieceSeed(100000 + s.b.subject, i),
-          });
+          };
+          const first = pieceMotion(input);
+          // the fitted floor is a window's sill: planks fall past it to the floor on the side they are
+          // pushed to (same seed → same push; only the landing height changes)
+          const hl = Math.hypot(first.v0[0], first.v0[1]);
+          if (hl > 1e-3) {
+            const ux = first.v0[0] / hl;
+            const uy = first.v0[1] / hl;
+            const down = this.ray([pos[0] + ux * 0.7, pos[1] + uy * 0.7, pos[2]], [0, 0, -1], 6);
+            if (down && down.point[2] < input.floorZ - 0.05) input.floorZ = down.point[2];
+          }
+          r.motion = input.floorZ === s.frame.base[2] ? first : pieceMotion(input);
         }
         const m = pieceOffset(r.motion, age);
         _axis.set(r.motion.axis[0], r.motion.axis[1], r.motion.axis[2]);
