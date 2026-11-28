@@ -260,6 +260,7 @@
         "apps/desktop/src/renderer/src/features/engine/{lighting,Engine,quality}*.ts",
         "apps/desktop/src/renderer/src/features/engine/post/**",
         "apps/desktop/src/renderer/src/features/tactical/minimap*.ts",
+        "apps/desktop/e2e/46-*.ts",
         "docs/research/lighting.md"
       ]
     },
