@@ -71,6 +71,14 @@ test('real-data screenshots', async () => {
   }
   log(`map ready: ${ready} after ${Date.now() - t0} ms`);
   expect(ready).toBe(true);
+  // characters build on first use (cold cache: tens of seconds); without them the shots show mannequins
+  const chars = await page
+    .waitForFunction(() => window.__r6test?.isReady('characters') ?? false, undefined, { timeout: 600_000 })
+    .then(
+      () => true,
+      () => false,
+    );
+  log(`characters ready: ${chars} after ${Date.now() - t0} ms`);
   await page.waitForTimeout(3000);
 
   const follow = process.env.R6_SHOTS_FOLLOW;
