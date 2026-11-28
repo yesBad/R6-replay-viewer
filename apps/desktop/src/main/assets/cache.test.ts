@@ -57,6 +57,19 @@ describe('stamps and freshness', () => {
     expect(assetState(cache, 'mapScene', '42', { fingerprint: 'A', textureTier: 3 })).toBe('stale');
     // unknown install (no fingerprint) → trust the stamp
     expect(assetState(cache, 'mapScene', '42', {})).toBe('fresh');
+    // a builder code version: an older stamp (none, or another version) is stale
+    expect(assetState(cache, 'mapScene', '42', { fingerprint: 'A', code: 'v2' })).toBe('stale');
+    writeStamp(dir, {
+      v: 1,
+      kind: 'mapScene',
+      key: '42',
+      jobId: 'j',
+      builtAt: '',
+      fingerprint: 'A',
+      code: 'v2',
+    });
+    expect(assetState(cache, 'mapScene', '42', { fingerprint: 'A', code: 'v2' })).toBe('fresh');
+    expect(assetState(cache, 'mapScene', '42', { fingerprint: 'A', code: 'v3' })).toBe('stale');
     removeStamp(dir);
     expect(assetState(cache, 'mapScene', '42', { fingerprint: 'A' })).toBe('stale');
   });

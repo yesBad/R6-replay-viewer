@@ -14,6 +14,7 @@ import {
   type Settings,
 } from '@r6/shared';
 import { afterEach, describe, expect, it } from 'vitest';
+import { STAMP_FILE } from './cache';
 import { type ExtractExecutor, type JobEnv, mockExecutor } from './executors';
 import type { RunnableJob, WorkerProgress } from './jobRunner';
 import type { OodleBackend } from './oodle';
@@ -247,6 +248,24 @@ describe('AssetService forge index', () => {
     expect((await svc.indexInfo()).state).toBe('stale');
     await svc.ensureMapScene(W);
     expect(exec.tags()).toEqual(['index', `mapScene:${W}`, 'index', `mapScene:${W}`]);
+  });
+
+  it('a builder code version change makes built assets stale → rebuilt on demand, stamped', async () => {
+    let code = 'v1';
+    const { svc, exec, cacheDir } = setup({ codeVersion: (k) => (k === 'mapScene' ? code : undefined) });
+    await svc.ensureMapScene(W);
+    await svc.ensureMapScene(W);
+    expect(exec.tags()).toEqual(['index', `mapScene:${W}`]);
+    const stampOf = () =>
+      JSON.parse(fs.readFileSync(path.join(cacheDir, 'mapscene', W, STAMP_FILE), 'utf8')) as {
+        code?: string;
+      };
+    expect(stampOf().code).toBe('v1');
+    code = 'v2';
+    expect((await svc.status()).mapScenes[W]).toMatchObject({ state: 'idle', message: 'out of date' });
+    await svc.ensureMapScene(W);
+    expect(exec.tags()).toEqual(['index', `mapScene:${W}`, `mapScene:${W}`]);
+    expect(stampOf().code).toBe('v2');
   });
 
   it('forced index rebuild drops the index file and resets the worker', async () => {

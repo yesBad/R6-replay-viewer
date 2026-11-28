@@ -11,7 +11,7 @@ import type { ForgeStat, MapSceneSource } from './types';
  * Version of what units 09–11 produce for the same forges. Part of the MapScene cache key: bump it
  * (or have those units export a version to fold in here) whenever their decoders change output.
  */
-export const FORGE_SOURCE_VERSION = 'forge-1';
+export const FORGE_SOURCE_VERSION = 'forge-2'; // 2: code-0 textures decoded as BGRA8 (core texture follow-up)
 
 export function forgeSource(forge: Forge): MapSceneSource {
   const stats = new Map<string, ForgeStat | undefined>();

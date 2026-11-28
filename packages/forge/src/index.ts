@@ -1,5 +1,6 @@
 /** @r6/forge — Siege `.forge` reader and asset extraction (Node: fs + koffi). */
 
+export { assetCodeVersion, UI_BUILD_VERSION } from './assetVersions';
 export { buildGuiCatalog, extractKnownIcons, type KnownIcons } from './catalog';
 export { buildCharacter } from './character';
 export * from './contracts';

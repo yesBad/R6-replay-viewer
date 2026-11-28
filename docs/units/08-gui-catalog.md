@@ -6,15 +6,15 @@ Branch `worktree-agent-a1cbc915c9c9d2d3d`. Verified against the installed Y11S3 
 
 All files are in `packages/forge/src/catalog/`.
 
-| File               | What it does                                                                                                                                                                                                                                                                                                                      |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `gui.ts`           | Resolves the GUI image chain: image object `0x87CE3D94` → descriptor `0x07CA0C90` → texture tiers. It decodes with a choice of tier (`smallest`, `largest` or a max width) and reads tiers lazily. It flips images upright and strip-decodes big textures (see the WASM OOM finding). It also decodes uncompressed format code 0. |
-| `pixelFont.ts`     | An original 3×5 bitmap font (digits, A–Z, symbols) for captions. No third-party font.                                                                                                                                                                                                                                             |
-| `sheet.ts`         | Contact sheets. It computes the grid layout, fits and resizes thumbnails (box filter), and classifies each image as glyph, alpha, opaque or empty. Thumbnails render over a dark checkerboard so white HUD glyphs stay visible.                                                                                                   |
-| `known.ts`         | The `KnownIconsFile` schema, `ICON_KEYS` (checked at compile time to cover every `IconKey`) and `validateKnownIcons`.                                                                                                                                                                                                             |
-| `known-icons.json` | Curated, uids only: all **23/23 IconKeys** and **24 map art** images keyed by worldId (27 after the follow-up at the end). Each entry carries an `alt` fallback list and a confidence note. `unresolved: []`.                                                                                                                     |
-| `index.ts`         | See the API list below.                                                                                                                                                                                                                                                                                                           |
-| `cli.ts`           | The `cli catalog` command (subcommands below).                                                                                                                                                                                                                                                                                    |
+| File               | What it does                                                                                                                                                                                                                                                                                                                        |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gui.ts`           | Resolves the GUI image chain: image object `0x87CE3D94` → descriptor `0x07CA0C90` → texture tiers. It decodes with a choice of tier (`smallest`, `largest` or a max width) and reads tiers lazily. It flips images upright. Strip decoding and format codes 0 / 15 now live in core `decodeTextureRgba` (see the WASM OOM finding). |
+| `pixelFont.ts`     | An original 3×5 bitmap font (digits, A–Z, symbols) for captions. No third-party font.                                                                                                                                                                                                                                               |
+| `sheet.ts`         | Contact sheets. It computes the grid layout, fits and resizes thumbnails (box filter), and classifies each image as glyph, alpha, opaque or empty. Thumbnails render over a dark checkerboard so white HUD glyphs stay visible.                                                                                                     |
+| `known.ts`         | The `KnownIconsFile` schema, `ICON_KEYS` (checked at compile time to cover every `IconKey`) and `validateKnownIcons`.                                                                                                                                                                                                               |
+| `known-icons.json` | Curated, uids only: all **23/23 IconKeys** and **24 map art** images keyed by worldId (27 after the follow-up at the end). Each entry carries an `alt` fallback list and a confidence note. `unresolved: []`.                                                                                                                       |
+| `index.ts`         | See the API list below.                                                                                                                                                                                                                                                                                                             |
+| `cli.ts`           | The `cli catalog` command (subcommands below).                                                                                                                                                                                                                                                                                      |
 
 `index.ts` exports:
 
@@ -86,12 +86,12 @@ Every texture reached through a descriptor must be flipped vertically, whatever 
 - The decoder aborts with `Aborted(OOM)` at about 2048² (16 MB output). After that, **every later decode in the process fails**.
 - 1536² works repeatedly.
 - My first catalog run had 1,725 failures after one 3960×2552 BC1.
-- `decodeTextureSafe` fixes this by decoding in strips of block rows of at most 1 M px each (BCn blocks are independent), and by picking a mip by max width.
+- `decodeTextureSafe` first fixed this locally, by decoding in strips of block rows of at most 1 M px each (BCn blocks are independent). **Follow-up:** core `decodeTextureRgba` now strip-decodes every block format (`STRIP_PIXELS`), so `decodeTextureSafe` only picks a mip by max width.
 
 ### Format codes not in core's `FORMAT_CODES`
 
-- **Code 0 is uncompressed BGRA8** (4 B/px, verified by colour on a 1-UP mushroom and an operator render). The catalog decodes it itself.
-- **Code 15 is 1 B/px in GUI tiers.** Core maps it to `rgba16f` (8 B/px), so it gets no mips and can't decode. Example: 431312594273/274 (1392×1056).
+- **Code 0 is uncompressed BGRA8** (4 B/px, verified by colour on a 1-UP mushroom and an operator render). **Follow-up:** core parses it as `bgra8` and swaps it to RGBA; material textures follow the same rule.
+- **Code 15 at 1 B/px is BC6H**, not a single-channel format. Core maps it to `rgba16f` (8 B/px) only when the data fits. Example: 431312594273/274 (1392×1056). **Follow-up:** core infers `bc6h` from the data length. Of 2,766 code-15 textures in the texture forges, 2,671 are RGBA16F and 95 are BC6H.
 
 ### Catalog numbers
 
@@ -165,13 +165,10 @@ Everything is under `%TEMP%\r6-e2e\08\`.
    - Call `extractKnownIcons(forge, cacheDir)` and copy `icons` and `mapArt` into the `AssetManifest`. Log `missing`, which is empty on Y11S3.
    - Operator role images are GUI descriptors too, so they are **stored bottom-up**. Decode them with `resolveGuiImage` + `decodeGuiImage` from `@r6/forge`, which flip them, or flip the rows yourself.
 2. **Core texture (`core/texture.ts`, coordinator)**:
-   - `decodeTextureRgba` should strip-decode as `catalog/gui.ts` `decodeTextureSafe` does (or call it). Today any texture of 2048² or more aborts the shared WASM decoder, and every later decode fails, for every unit (world and material textures included).
-   - Add format code `0` as `bgra8`.
-   - Re-check code `15`: it is 1 B/px in GUI tiers.
+   - Done in the follow-up: `decodeTextureRgba` strip-decodes, code `0` is `bgra8`, and 1 B/px code `15` is `bc6h`.
 3. **HUD, scoreboard and library units**:
    - Use `iconUrl(key)` and `mapArtUrl(worldId)`.
-   - The `roundWin.*` and `roundLoss.*` icons are the same glyphs; tint them with the team colour.
-   - Icons are white on transparent; tint with CSS (`mask-image`) or a canvas.
+   - The `roundWin.*` and `roundLoss.*` icons are the same glyphs; tint them with the team colour. Done in the follow-up: `Icon` draws extracted icons as a `currentColor` luminance mask (`docs/units/20-design-system.md`).
    - Map art was missing for clubhouse, oregon and close_quarter. The follow-up at the end adds it, but keep the fallback for maps that still have no art.
 4. **`docs/research/forge-format.md` §5** (coordinator) could take the descriptor layout, the tier kinds, the bottom-up storage and format code 0 from the findings above.
 
@@ -188,7 +185,7 @@ None. `pngjs` and `texture2ddecoder.js` were already dependencies of `@r6/forge`
 - **Medium-confidence icons**: `drone`, `headshot`, `gadget` (a generic frag; an operator's own gadget icon is better when known) and `reinforce`.
 - **Map art not found** for clubhouse, oregon and close_quarter: resolved, and house and yacht corrected. See the follow-up at the end.
 - **Medium-confidence map art**: kafe and calypso_casino.
-- **One GUI image fails to decode**: 431312594271, format code 15, which needs the core fix above.
+- **One GUI image failed to decode**: 431312594271, format code 15. It decodes as BC6H since the core follow-up.
 - **Build-specific uids.** The uids are only verified on Y11S3. After a game update, stale uids show up in `extractKnownIcons(...).missing` and in `cli catalog validate`/`extract`. Re-curate them with `cli catalog --uids …` and the contact sheets.
 - **Map art is aerial key art**, not an in-game minimap or blueprint.
 
@@ -225,4 +222,5 @@ Every pvp/tdm map forge (`datapc64_<package>.forge`, where the package comes fro
 - **Alts outside the map forges**: kanal 222837136514 and bank 1922856098 are older renders of the same maps (checked by eye). They stay as fallbacks.
 - **Onboarding forges have no aerial**: the shooting range and tutorial forges hold no 3840×2160 descriptor.
 - **Test**: `catalog.real.test.ts` now checks the forge-provenance rule for all 27 pvp/tdm maps. It lists each map whose curated uid does not resolve to the pixels of its forge's only 3840×2160 image. It also checks that every map art uid, alts included, is 3840×2160. It fails when a curated uid stops resolving to its map's aerial, for example after a game update. It also checks that the three new maps extract at 1920×1080.
-- **Primary worldId only**: art is keyed by the primary worldId. The corpus Clubhouse and Oregon matches use primary worldIds. A replay that reports a secondary worldId (clubhouse 837214085, oregon 231702797556) only gets art if the renderer maps it to the primary one.
+- **Primary worldId only**: art is keyed by the primary worldId. The corpus Clubhouse and Oregon matches use primary worldIds. A replay that reports a secondary worldId (clubhouse 837214085, oregon 231702797556) gets the primary one's art: `MapArt.tsx` `resolveMapArt` tries every worldId of the map.
+- **Existing caches**: the UI job's code version (`UI_BUILD_VERSION` in `packages/forge/src/assetVersions.ts`) was bumped, so the asset service re-extracts the UI once and picks up the new and corrected art.

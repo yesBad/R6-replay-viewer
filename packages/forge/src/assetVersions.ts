@@ -1,0 +1,33 @@
+/**
+ * Code version of each asset kind the extract jobs build. The asset service stamps it on every
+ * build and treats a cached asset with another version as stale, so a decoder change reaches
+ * existing caches even when the install did not change. Bump the owning constant, not this file.
+ */
+import type { JobKind } from '@r6/shared';
+import { CHARACTER_BUILD_VERSION } from './character';
+import { OPERATOR_CACHE_VERSION } from './extract';
+import { MAPSCENE_BUILD_VERSION } from './mapscene/cache';
+import { FORGE_SOURCE_VERSION } from './mapscene/source';
+import { MEDIA_INDEX_REVISION } from './sound/media';
+
+/**
+ * Version of the UI job's own output: curated icons and map art (`catalog/known-icons.json`) and GUI
+ * decoding. 2: map art for clubhouse/oregon/close_quarter, house/yacht corrected, core strip decode.
+ */
+export const UI_BUILD_VERSION = 2;
+
+/** `undefined` for kinds that track their own format (the forge index header). */
+export function assetCodeVersion(kind: JobKind): string | undefined {
+  switch (kind) {
+    case 'ui':
+      return `ui${UI_BUILD_VERSION}.op${OPERATOR_CACHE_VERSION}`;
+    case 'mapScene':
+      return `ms${MAPSCENE_BUILD_VERSION}.${FORGE_SOURCE_VERSION}`;
+    case 'characters':
+      return `ch${CHARACTER_BUILD_VERSION}`;
+    case 'sound':
+      return `media${MEDIA_INDEX_REVISION}`;
+    default:
+      return undefined;
+  }
+}

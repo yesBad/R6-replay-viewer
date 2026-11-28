@@ -44,6 +44,7 @@ import {
   dirJobKind,
   exists,
   type ForgeStat,
+  type Freshness,
   fingerprintOf,
   INDEX_REL,
   isU64,
@@ -96,6 +97,11 @@ export interface AssetServiceDeps {
   log(msg: string, ...rest: unknown[]): void;
   /** Dev: seed the cache's forge index from this file when the cache has none (R6_FORGE_INDEX). */
   devIndexPath?: string;
+  /**
+   * Builder code version per asset kind (@r6/forge `assetCodeVersion`). Stamped on every build; a
+   * cached asset from another version is stale, so decoder changes reach existing caches.
+   */
+  codeVersion?(kind: JobKind): string | undefined;
   /** After a failed on-demand build, don't retry it automatically for this long (default 60 s). */
   failureCooldownMs?: number;
   /** How long the install's forge listing (fingerprint / index freshness) is reused (default 10 s). */
@@ -208,13 +214,14 @@ export class AssetService {
     return this.forgeCache;
   }
 
-  private async freshness(kind: JobKind): Promise<{ fingerprint?: string; textureTier?: number }> {
+  private async freshness(kind: JobKind): Promise<Freshness> {
     if (this.d.mock) return {};
     const stats = await this.forgeStats();
     const tiered = kind === 'mapScene' || kind === 'characters';
     return {
       fingerprint: stats?.fingerprint,
       textureTier: tiered ? this.d.settings.get().assets.textureTier : undefined,
+      code: this.d.codeVersion?.(kind),
     };
   }
 
@@ -494,6 +501,7 @@ export class AssetService {
           builtAt: new Date().toISOString(),
           fingerprint: want.fingerprint,
           textureTier: want.textureTier,
+          code: want.code,
         };
         writeStamp(o.dir, s);
         n++;
@@ -739,7 +747,10 @@ export class AssetService {
 
     // one install listing for every freshness check below
     const wantUi = await this.freshness('ui');
-    const wantTier = this.d.mock ? {} : { ...wantUi, textureTier: this.d.settings.get().assets.textureTier };
+    // same install listing (cached), but each kind's own tier and builder code version
+    const wantSound = await this.freshness('sound');
+    const wantMap = await this.freshness('mapScene');
+    const wantChars = await this.freshness('characters');
     // mock ui jobs write nothing to the cache: like the index, their state is the job's own
     const uiJob = latest('ui');
     const ui =
@@ -748,7 +759,7 @@ export class AssetService {
         : this.combine(assetState(cacheDir, 'ui', undefined, wantUi), uiJob);
     const sound: JobState = this.d.mock
       ? { state: 'done', progress: 1 }
-      : this.combine(assetState(cacheDir, 'sound', undefined, wantUi), latest('sound'));
+      : this.combine(assetState(cacheDir, 'sound', undefined, wantSound), latest('sound'));
 
     const mapScenes: Record<string, JobState> = {};
     const worlds = new Set([
@@ -757,7 +768,7 @@ export class AssetService {
     ]);
     for (const w of worlds) {
       if (!isU64(w)) continue;
-      mapScenes[w] = this.combine(assetState(cacheDir, 'mapScene', w, wantTier), latest('mapScene', w));
+      mapScenes[w] = this.combine(assetState(cacheDir, 'mapScene', w, wantMap), latest('mapScene', w));
     }
 
     // characters jobs cover several heroes: the latest job containing the hero wins
@@ -772,7 +783,7 @@ export class AssetService {
     }
     for (const h of new Set([...listKeys(cacheDir, 'characters'), ...heroJob.keys()])) {
       if (!isU64(h)) continue;
-      characters[h] = this.combine(assetState(cacheDir, 'characters', h, wantTier), heroJob.get(h));
+      characters[h] = this.combine(assetState(cacheDir, 'characters', h, wantChars), heroJob.get(h));
     }
 
     const sizes = await this.cacheSizes().catch(() => undefined);

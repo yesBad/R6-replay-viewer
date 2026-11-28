@@ -6,6 +6,7 @@
  * through r6asset:// exactly like real assets, the mock soundmap is served from memory, and jobs run on a
  * mock executor that reports progress.
  */
+import { assetCodeVersion } from '@r6/forge';
 import type { MainContext } from '../context';
 import { WorkerClient } from '../workers/client';
 import { mockExecutor, workerExecutor } from './executors';
@@ -42,6 +43,7 @@ export function registerAssets(ctx: MainContext): void {
     emit: (event, payload) => ctx.emit(event, payload),
     log: (msg, ...rest) => ctx.log('assets', msg, ...rest),
     devIndexPath: process.env.R6_FORGE_INDEX || undefined,
+    codeVersion: assetCodeVersion,
   });
 
   ctx.provide('assets', { ensureMapScene: (worldId) => service.ensureMapScene(worldId) });

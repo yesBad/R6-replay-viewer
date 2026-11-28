@@ -82,6 +82,8 @@ export interface AssetStamp {
   /** Install fingerprint (forge names/sizes/mtimes) at build time. */
   fingerprint?: string;
   textureTier?: number;
+  /** Builder code version (`assetCodeVersion` in @r6/forge) at build time. */
+  code?: string;
 }
 
 export function readStamp(dir: string): AssetStamp | undefined {
@@ -106,6 +108,8 @@ export interface Freshness {
   fingerprint?: string;
   /** Required texture tier (meshes only). */
   textureTier?: number;
+  /** Required builder code version; a stamp from an older builder (or without one) is stale. */
+  code?: string;
 }
 
 /** 'fresh' = built for this install; 'stale' = built for another build/tier; 'missing' otherwise. */
@@ -122,6 +126,7 @@ export function assetState(
   // a stamp lacking a value we can now compare against counts as stale
   if (want.fingerprint !== undefined && st.fingerprint !== want.fingerprint) return 'stale';
   if (want.textureTier !== undefined && st.textureTier !== want.textureTier) return 'stale';
+  if (want.code !== undefined && st.code !== want.code) return 'stale';
   return 'fresh';
 }
 
