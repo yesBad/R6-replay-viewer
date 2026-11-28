@@ -31,6 +31,7 @@ import {
   samplePosInto,
   sampleRotInto,
 } from './anim';
+import { actionStats, type DeathInfo, type DownState, deathClipPose, downPose } from './animActions';
 import type { DriveState } from './drive';
 import {
   clamp,
@@ -205,10 +206,10 @@ const wrap = (d: number) => {
 };
 
 /** Directional weights of a gait at heading `dir` (deg); null when the gait has no clip near it. */
-export function directionWeights(
-  clips: readonly AnimLocoClip[],
+export function directionWeights<T extends { dir: number }>(
+  clips: readonly T[],
   dir: number,
-): [AnimLocoClip, number][] | null {
+): [T, number][] | null {
   if (!clips.length) return null;
   if (clips.length === 1) return Math.abs(wrap(dir - clips[0].dir)) <= 45 ? [[clips[0], 1]] : null;
   // the neighbours around dir on the circle
@@ -456,6 +457,10 @@ export interface LocoContext {
   /** Cycle phase from the replay feet (undefined: integrate `st.phase`). */
   phase?: number;
   st?: DriveState;
+  /** Unit 51: what the death machine sees at the player's kill (dead players). */
+  death?: DeathInfo | null;
+  /** Unit 51: the DBNO / revive state at `time`. */
+  down?: DownState | null;
 }
 
 export interface LocoInfo {
@@ -463,6 +468,11 @@ export interface LocoInfo {
   clips: number;
   /** Phase source. */
   phase: 'feet' | 'distance';
+}
+
+export interface LocoInfoAction {
+  /** Unit 51: the pose came from a death-machine / DBNO / revive clip. */
+  action?: 'death' | 'down';
 }
 
 function rotateSubtree(D: Delta[], root: number, R: Quat, pivot: Vec3) {
@@ -725,24 +735,38 @@ export function deathPose(
 // ── entry point ──
 
 /**
- * Pose of a third-person character from the game's clips (tier 2): death clip, locomotion, procedural
- * DBNO blended over. Null → the caller uses the procedural rig (`solveRig`).
+ * Pose of a third-person character from the game's clips (tier 2): the death machine's clip for the kill
+ * (unit 51; else DefaultDeath + the procedural fall), the DBNO entry / idle / crawl and revive clips (unit
+ * 51; else the procedural DBNO blended over), locomotion. Null → the caller uses the procedural rig
+ * (`solveRig`).
  */
 export function animatePose(
   sk: RigSkeleton,
   inp: RigInput,
   ctx: LocoContext,
-  info?: LocoInfo,
+  info?: LocoInfo & LocoInfoAction,
 ): RigPose | null {
   if (!locoStats.enabled) return null;
   if (!ctx.store.ready || !ctx.store.lib?.locomotion?.length || !clipSkeleton(sk)) return null;
   const t0 = performance.now();
-  let pose: RigPose | null;
-  if (inp.deadFor !== undefined)
-    pose = deathPose(sk, inp, ctx, (alive) => locoPose(sk, alive, ctx) ?? solveRig(sk, alive));
-  else {
-    pose = locoPose(sk, inp, ctx, info);
-    if (pose && inp.dbno > 0.001) pose = blendPose(pose, solveDbnoPose(sk, inp), clamp(inp.dbno, 0, 1));
+  const acts = actionStats.enabled;
+  const live = (a: RigInput) => locoPose(sk, a, ctx) ?? solveRig(sk, a);
+  let pose: RigPose | null = null;
+  if (info) info.action = undefined;
+  if (inp.deadFor !== undefined) {
+    // the live pose a death blends from: the DBNO clip when the player was finished while down
+    const before = (a: RigInput) =>
+      (acts && ctx.down ? downPose(sk, a, ctx, () => live({ ...a, dbno: 0 })) : null) ?? live(a);
+    pose = acts ? deathClipPose(sk, inp, ctx, before) : null;
+    if (pose && info) info.action = 'death';
+    pose ??= deathPose(sk, inp, ctx, live);
+  } else {
+    pose = acts && ctx.down ? downPose(sk, inp, ctx, () => live({ ...inp, dbno: 0 })) : null;
+    if (pose && info) info.action = 'down';
+    if (!pose) {
+      pose = locoPose(sk, inp, ctx, info);
+      if (pose && inp.dbno > 0.001) pose = blendPose(pose, solveDbnoPose(sk, inp), clamp(inp.dbno, 0, 1));
+    }
   }
   locoStats.calls++;
   locoStats.ms += performance.now() - t0;
@@ -791,7 +815,8 @@ export class LocoLibraryPoll {
       this.last = Number.NEGATIVE_INFINITY;
     }
     if (!round || isMockRound(round) || !charactersLoaded || store.state === 'loading') return;
-    if (store.ready && store.lib?.locomotion?.length) return;
+    // unit 51: a library without the death machine (version 2) is re-read too while the main process rebuilds it
+    if (store.ready && store.lib?.locomotion?.length && store.lib.deaths) return;
     if (this.tries >= this.attempts || now - this.last < this.retryMs) return;
     this.tries++;
     this.last = now;

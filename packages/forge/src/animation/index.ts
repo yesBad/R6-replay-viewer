@@ -4,6 +4,27 @@
  * contracts/animation.ts). CLI: `cli character anim …` (./cli.ts).
  */
 export {
+  classifyDbno,
+  classifyDeaths,
+  DBNO_MACHINE,
+  DBNO_NAMES,
+  type DbnoEntry,
+  DEATH_NAMES,
+  type DeathEntry,
+  deathParams,
+  findMachines,
+  floatConditions,
+  machineVariables,
+  measureFall,
+  REVIVE_MACHINE,
+  REVIVE_NAMES,
+  type StateGroup,
+  type StateName,
+  scopeOf,
+  stateGroups,
+  stateNames,
+} from './actions';
+export {
   type AnimClip,
   CLIP_TICK_RATE,
   type ClipHeader,

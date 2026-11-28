@@ -28,7 +28,7 @@ describe.skipIf(!env.real || !env.hasOodle || !env.hasForgeIndex)('locomotion cl
     const lib = build.library;
     expect(lib.reference?.hips).toBeCloseTo(1.01, 1);
     expect(lib.locomotion).toHaveLength(LOCO_TABLE.length);
-    expect(lib.actions?.map((a) => a.action)).toEqual(['death']);
+    expect(lib.actions?.filter((a) => a.action === 'death')).toHaveLength(1);
     for (const [i, l] of (lib.locomotion ?? []).entries()) {
       const e = LOCO_TABLE[i];
       const c = lib.clips[l.clip];

@@ -31,6 +31,7 @@ import { eyeHeight, sampleView } from '../camera';
 import type { EngineContext } from '../engine/context';
 import { registerSystem } from '../engine/registry';
 import { animLibrary, clipSkeleton, type MeleePlay, meleeLayer, meleePosture } from './anim';
+import { animActionsHook, deathInfo, downStateAt, reviveTail } from './animActions';
 import { animatePose, animLocoHook, footMarks, footPhase, LocoLibraryPoll } from './animLoco';
 import { clearGltfCache, type LoadedCharacter, loadRoundCharacters } from './assets';
 import { CharacterView, disposeCapsuleGeometry, disposeSharedWeaponResources, showFlash } from './character';
@@ -73,6 +74,8 @@ export interface CharactersStats {
   animClips: number;
   /** Unit 49: drawn characters posed by the game's locomotion / death clips this frame. */
   animLoco: number;
+  /** Unit 51: of those, posed by a death-machine clip / a DBNO or revive clip. */
+  animActions: { death: number; down: number };
   flinches: number;
   aimRays: number;
   killLines: number;
@@ -111,6 +114,8 @@ class CharacterSystem {
   /** The round's own events have a melee (the animation library is fetched only then). */
   private roundMelee = false;
   private animLoco = 0;
+  private animDeath = 0;
+  private animDown = 0;
   private readonly locoPoll = new LocoLibraryPoll();
   private flinches = 0;
   private tagCount = 0;
@@ -146,6 +151,12 @@ class CharacterSystem {
       registerTestHook('characters.animReload', () => animLibrary.load()),
       // unit 49: clip locomotion on / off (A/B shots) and its cost counters
       registerTestHook('characters.animLoco', animLocoHook),
+      // unit 51: death / DBNO / revive clips on / off (A/B shots) and the death clips chosen
+      registerTestHook('characters.animActions', (on?: boolean) => ({
+        ...animActionsHook(on),
+        version: animLibrary.lib?.version ?? 0,
+        deaths: animLibrary.lib?.deaths?.length ?? 0,
+      })),
     );
     this.loadFonts();
     this.setRound(ctx.round);
@@ -291,6 +302,8 @@ class CharacterSystem {
     this.melees = 0;
     this.animClips = 0;
     this.animLoco = 0;
+    this.animDeath = 0;
+    this.animDown = 0;
     this.flinches = 0;
     this.tagCount = 0;
     // fetched only for a round with melee events (a missing library is a logged 404); the mock melees
@@ -337,17 +350,31 @@ class CharacterSystem {
           const input = play ? { ...d.input, weapon: { ...d.input.weapon, melee: -1 } } : d.input;
           if (view.tier === 2 && ((d.input.weapon.melee ?? -1) >= 0 || play)) this.melees++;
           if (view.tier === 2 && d.input.flinch) this.flinches++;
-          // unit 49: the game's locomotion / death clips on tier 2, else the procedural rig
+          // unit 49: the game's locomotion / death clips on tier 2, else the procedural rig; unit 51: the
+          // death machine's clip for the kill, DBNO entry / idle / crawl and revive clips
+          const info: { clips: number; phase: 'feet' | 'distance'; action?: 'death' | 'down' } = {
+            clips: 0,
+            phase: 'feet',
+          };
           const clipPose =
             view.tier === 2
-              ? animatePose(view.skeleton, input, {
-                  store: animLibrary,
-                  time: t,
-                  phase: footPhase(footMarks(round, p.index), t),
-                  st,
-                })
+              ? animatePose(
+                  view.skeleton,
+                  input,
+                  {
+                    store: animLibrary,
+                    time: t,
+                    phase: footPhase(footMarks(round, p.index), t),
+                    st,
+                    death: p.alive ? null : deathInfo(round, tl, p.index),
+                    down: downStateAt(round, tl, p.index, t, reviveTail(animLibrary.lib)),
+                  },
+                  info,
+                )
               : null;
           if (clipPose) this.animLoco++;
+          if (clipPose && info.action === 'death') this.animDeath++;
+          if (clipPose && info.action === 'down') this.animDown++;
           let pose = clipPose ?? solveRig(view.skeleton, view.tier === 1 ? staticInput(input) : input);
           if (play) {
             pose = meleeLayer(view.skeleton, pose, play, input.aimYaw);
@@ -525,6 +552,7 @@ class CharacterSystem {
       animLibrary: animLibrary.state,
       animClips: this.animClips,
       animLoco: this.animLoco,
+      animActions: { death: this.animDeath, down: this.animDown },
       flinches: this.flinches,
       aimRays: this.aim?.visibleCount ?? 0,
       killLines: this.kills.count,
