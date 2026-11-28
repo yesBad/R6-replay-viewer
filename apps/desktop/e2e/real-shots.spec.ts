@@ -4,13 +4,14 @@
  *
  *   R6_REAL=1 R6_SHOTS_ROUND=<.rec> [R6_SHOTS_CACHE=<asset cache dir>] [R6_SHOTS_OUT=<dir>]
  *   [R6_SHOTS_TIMES=60,120] [R6_SHOTS_VIEWS=fpv,follow3p,overhead,free] [R6_SHOTS_FOLLOW=<player index>]
- *   [R6_SHOTS_TIER=0..4] [R6_SHOTS_SIZE=1600x900]
+ *   [R6_SHOTS_TIER=0..4] [R6_SHOTS_SIZE=1600x900] [R6_SHOTS_AT=name@x,y,z@t1,t2;…]
  *   bun run --cwd apps/desktop e2e real-shots.spec.ts
  *
  * R6_SHOTS_CACHE points the asset cache (forge index, map scenes, characters, sound) at an existing folder
  * so a cached map loads in seconds; it is written to like any asset cache (stale entries are rebuilt).
  * Default: a fresh temp cache (cold build). Output: R6_SHOTS_OUT or %TEMP%\r6-e2e\real-shots\<round>\:
- * `load-NN.png` every 1.5 s until the map is ready, `t<time>-<view>.png`, and `console.txt`.
+ * `load-NN.png` every 1.5 s until the map is ready, `t<time>-<view>.png`, `at-<name>-t<time>.png` (paused,
+ * free camera aimed at the point from its clearest side; the destruction state is logged), and `console.txt`.
  * `window.__r6shots` is not used; the spec only drives the e2e hooks (`playbackControl`).
  */
 import fs from 'node:fs';
@@ -98,6 +99,56 @@ test('real-data screenshots', async () => {
       await page.waitForTimeout(2500);
       await page.screenshot({ path: path.join(out, `t${t}-${v}.png`) });
     }
+  }
+  // R6_SHOTS_AT="name@x,y,z@t1,t2,…;…": free camera on a world point (e.g. a destruction event) at each
+  // time; the eye is put 3.2 m away, 0.4 m up, in the horizontal direction with the longest clear ray
+  for (const spec of (process.env.R6_SHOTS_AT ?? '').split(';').filter(Boolean)) {
+    const [name, xyz, ts] = spec.split('@');
+    const target = xyz.split(',').map(Number) as [number, number, number];
+    const eye = await page.evaluate(async (tg) => {
+      const ray = window.__r6test?.hooks['engine.raycast'] as (
+        o: number[],
+        d: number[],
+        far: number,
+      ) => unknown;
+      let best: { e: number[]; free: number } | null = null;
+      for (let k = 0; k < 16; k++) {
+        const a = (k / 16) * Math.PI * 2;
+        const d = [Math.cos(a), Math.sin(a), 0.12];
+        const n = Math.hypot(d[0], d[1], d[2]);
+        const u = [d[0] / n, d[1] / n, d[2] / n];
+        // start just off the surface so the hit object itself does not block
+        const o = [tg[0] + u[0] * 0.25, tg[1] + u[1] * 0.25, tg[2] + u[2] * 0.25];
+        const h = (await ray(o, u, 3.2)) as { distance: number } | null;
+        const free = h ? h.distance : 3.2;
+        if (!best || free > best.free)
+          best = { e: [o[0] + u[0] * free * 0.9, o[1] + u[1] * free * 0.9, o[2] + u[2] * free * 0.9], free };
+      }
+      return best?.e ?? [tg[0] + 3, tg[1], tg[2] + 0.4];
+    }, target);
+    for (const t of ts.split(',').map(Number)) {
+      await page.evaluate(
+        async ([tt, e, tg]) => {
+          const c = window.__r6test?.call('playbackControl') as Record<string, (...a: unknown[]) => void>;
+          c.pause();
+          c.seek(tt as number);
+          c.setCameraMode('free' as never);
+          const set = window.__r6test?.hooks['engine.setCamera'] as (p: unknown) => unknown;
+          await set({ eye: e, target: tg, fovDeg: 70 });
+        },
+        [t, eye, target] as const,
+      );
+      await page.waitForTimeout(2500);
+      await page.screenshot({ path: path.join(out, `at-${name}-t${t}.png`) });
+      const summary = await page.evaluate(() => {
+        const s = window.__r6test?.call('destruction') as { counts?: unknown; stats?: unknown } | undefined;
+        return s ? { counts: s.counts, stats: s.stats } : null;
+      });
+      log(
+        `at ${name} t=${t} eye=${eye.map((v) => v.toFixed(2)).join(',')} destruction=${JSON.stringify(summary)}`,
+      );
+    }
+    await page.evaluate(() => (window.__r6test?.hooks['engine.setCamera'] as (p: unknown) => unknown)(null));
   }
   log(`shots in ${out}`);
   await app.close();
