@@ -5,6 +5,7 @@
  * result; the shared entity maps in the context are rolled back to their state before the decoder ran.
  */
 import type { DecoderReport } from '@r6/shared';
+import { decodeDestruction } from '../channels/destruction';
 import { decodeDevices } from '../channels/devices';
 import { decodePawns } from '../channels/entities';
 import { decodeHealth } from '../channels/health';
@@ -16,6 +17,7 @@ import { decodeWeapons } from '../channels/weapons';
 import type {
   DecodeContext,
   DecoderName,
+  DestructionResult,
   DevicesResult,
   HealthResult,
   LoadoutsResult,
@@ -37,13 +39,14 @@ export interface DecoderResults {
   health: HealthResult;
   loadouts: LoadoutsResult;
   misc: MiscResult;
+  destruction: DestructionResult;
 }
 
 export type DecoderTable = {
   [K in DecoderName]: (ps: PacketStream, ctx: DecodeContext) => DecoderResults[K];
 };
 
-/** Dependency order: possession → pawns → matchEvents → weapons → devices / health / loadouts / misc. */
+/** Dependency order: possession → pawns → matchEvents → weapons → devices / health / loadouts / misc → destruction. */
 export const DECODER_ORDER: readonly DecoderName[] = [
   'possession',
   'pawns',
@@ -53,6 +56,7 @@ export const DECODER_ORDER: readonly DecoderName[] = [
   'health',
   'loadouts',
   'misc',
+  'destruction',
 ];
 
 export const DEFAULT_DECODERS: DecoderTable = {
@@ -64,6 +68,7 @@ export const DEFAULT_DECODERS: DecoderTable = {
   health: decodeHealth,
   loadouts: decodeLoadouts,
   misc: decodeMisc,
+  destruction: decodeDestruction,
 };
 
 export function emptyResults(): DecoderResults {
@@ -76,6 +81,7 @@ export function emptyResults(): DecoderResults {
     health: { health: [], events: [] },
     loadouts: { loadouts: [] },
     misc: { misc: [] },
+    destruction: { events: [] },
   };
 }
 
@@ -89,6 +95,7 @@ const SHAPE: { [K in DecoderName]: { arrays: string[]; records: string[] } } = {
   health: { arrays: ['health', 'events'], records: [] },
   loadouts: { arrays: ['loadouts'], records: [] },
   misc: { arrays: ['misc'], records: [] },
+  destruction: { arrays: ['events'], records: [] },
 };
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -124,6 +131,16 @@ function describe(name: DecoderName, r: DecoderResults[DecoderName]): string {
   const o = r as unknown as Record<string, unknown>;
   if (name === 'possession') add('pawns', o.pawnToPlayer);
   else for (const f of SHAPE[name].arrays) add(f, o[f]);
+  if (name === 'destruction' && Array.isArray(o.events)) {
+    const n = (k: string, a?: string) =>
+      (o.events as { kind?: string; action?: string }[]).filter((e) => e.kind === k && (!a || e.action === a))
+        .length;
+    parts.push(
+      `holes ${n('destruction', 'hole')}`,
+      `breaks ${n('destruction', 'break')}`,
+      `melee ${n('melee')}`,
+    );
+  }
   if (name === 'matchEvents') {
     if (o.clock) parts.push('clock');
     if (o.phases) parts.push('phases');

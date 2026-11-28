@@ -38,6 +38,7 @@ import type {
 import { attackerTeamOf } from '../core/summary';
 import type { DecoderResults } from './decoders';
 import { emptyResults, round1 } from './decoders';
+import { assembleDestruction } from './destruction';
 import { roundWinner } from './outcome';
 import { plainify } from './plain';
 
@@ -401,6 +402,7 @@ const REQUIRED_FIELD: Partial<Record<string, (typeof PLAYER_FIELDS)[number]>> = 
   revive: 'player',
   operatorSwap: 'player',
   weaponSwitch: 'player',
+  melee: 'player',
 };
 /** Events that can happen at most once per victim in a round. */
 const ONCE_PER_VICTIM = new Set(['kill', 'death']);
@@ -789,7 +791,13 @@ export function assembleRound(input: AssemblyInput): RoundData {
     : undefined;
 
   const events = sanitizeEvents(
-    [r.matchEvents.events, r.weapons.events, r.devices.events, r.health.events],
+    [
+      r.matchEvents.events,
+      r.weapons.events,
+      r.devices.events,
+      r.health.events,
+      assembleDestruction(r.destruction.events, devices, r.matchEvents.events),
+    ],
     players,
     duration,
     weaponOwner,

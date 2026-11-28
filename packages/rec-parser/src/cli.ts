@@ -19,6 +19,7 @@ import { likelyPawns, readRawTransforms } from './core/rawTransforms';
 import { headerFromKV } from './core/summary';
 import { zstdBackend } from './core/zstd';
 import {
+  decodeDestruction,
   decodeDevices,
   decodeHealth,
   decodeLoadouts,
@@ -80,6 +81,7 @@ const DECODERS: Record<DecoderName, (ps: PacketStream, ctx: DecodeContext) => un
   health: decodeHealth,
   loadouts: decodeLoadouts,
   misc: decodeMisc,
+  destruction: decodeDestruction,
 };
 
 async function dump(args: string[]): Promise<number> {
@@ -147,6 +149,9 @@ async function dump(args: string[]): Promise<number> {
       return 2;
     }
     if (decoder !== 'possession') Object.assign(ctx.pawnToPlayer, decodePossession(ps, ctx).pawnToPlayer);
+    if (decoder === 'destruction')
+      for (const tr of decodePawns(ps, ctx).tracks)
+        for (const s of tr.presence) if (s.pawnEntityId) ctx.pawnToPlayer[s.pawnEntityId] ??= tr.playerIndex;
     const t1 = performance.now();
     const res = fn(ps, ctx);
     const ms = Math.round(performance.now() - t1);

@@ -7,6 +7,7 @@
  *   3. decodeMatchEvents(01)  → kill feed, clock, phases, plant/defuse, scoreboard, operator swaps
  *   4. decodeWeapons    (02)  → weapon tracks + shot/reload/switch events
  *   5. decodeDevices / decodeHealth / decodeLoadouts / decodeMisc (04)
+ *   6. decodeDestruction (33)  → destruction / melee events
  * Decoders must never throw on odd data: push to ctx.warnings and return what they have.
  */
 import type {
@@ -92,6 +93,11 @@ export interface MiscResult {
   misc: MiscObject[];
 }
 
+export interface DestructionResult {
+  /** destruction / melee events */
+  events: GameEvent[];
+}
+
 export type Decoder<R> = (ps: PacketStream, ctx: DecodeContext) => R;
 
 export interface ParseOptions {
@@ -110,6 +116,7 @@ export type DecoderName =
   | 'devices'
   | 'health'
   | 'loadouts'
-  | 'misc';
+  | 'misc'
+  | 'destruction';
 
 export type ParseRound = (input: string | Uint8Array, opts?: ParseOptions) => Promise<RoundData>;

@@ -1,5 +1,6 @@
 /** @r6/rec-parser — Siege X `.rec` replay parser (Node; uses node:zlib / node:fs). */
 
+export { decodeDestruction, destructionEvents, scanDestruction } from './channels/destruction';
 export { decodeDevices } from './channels/devices';
 export { decodePawns } from './channels/entities';
 export { decodeHealth } from './channels/health';

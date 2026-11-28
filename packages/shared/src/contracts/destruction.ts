@@ -44,6 +44,17 @@ export interface DestructionEvent extends EventBase<'destruction'> {
   cause?: DestructionCause;
   /** Player index of whoever caused it, when attributed. */
   player?: number;
+  /**
+   * (unit 33) Further impact points of the same hit, besides `pos`: shotgun pellets, or the points where
+   * one shot crossed the object's faces / pieces. Each is a hole of `radius` like `pos`.
+   */
+  points?: Vec3[];
+  /** (unit 33) Surface normal at `pos` (unit, on the side that was hit). */
+  normal?: Vec3;
+  /** (unit 33) Replay entity that dealt the hit (pawn, projectile, gadget), when recorded. */
+  instigator?: U64;
+  /** (unit 33) Damage resource uid of the hit (see `damageByUid` in @r6/game-data). */
+  damageUid?: U64;
 }
 
 /** A melee swing (hit or miss). */

@@ -22,7 +22,7 @@ import type { RoundData } from '@r6/shared';
 
 const MAGIC = Uint8Array.from([0x52, 0x36, 0x52, 0x44]); // "R6RD"
 /** v1 = scaffold (node:v8 body); v2 = portable JSON + typed-array blob with a meta block. */
-export const ROUND_CACHE_VERSION = 2;
+export const ROUND_CACHE_VERSION = 3;
 const HEADER_BYTES = 24;
 
 export interface RoundCacheMeta {
