@@ -70,6 +70,12 @@ export interface MapMesh {
   /** lods[0] = full detail. */
   lods: MapMeshLod[];
   bounds: Box3;
+  /**
+   * Fraction (0..1) of lods[0]'s edges, after welding coincident positions, used by only one triangle:
+   * about 0 for closed solids (walls, props), high for open surfaces (leaf cards, tree canopies, planes).
+   * Absent in scenes built before it existed.
+   */
+  openEdges?: number;
 }
 
 export type TextureFormat = 'bc1' | 'bc3' | 'bc4' | 'bc5' | 'bc7' | 'rgba8' | 'rgba16f';

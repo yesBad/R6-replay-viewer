@@ -54,7 +54,9 @@ test.describe('real data', () => {
       await expect(rows.first()).toBeVisible();
       const list = (await app.page.evaluate(() => window.r6?.invoke('library:list'))) as MatchSummary[];
       expect(list.length).toBeGreaterThanOrEqual(25);
-      expect(await rows.count()).toBe(list.length);
+      // the list is virtualized (unit 21): every match is listed, only the visible rows are in the DOM
+      await expect(app.page.getByTestId('library')).toHaveAttribute('data-count', String(list.length));
+      expect(await rows.count()).toBeLessThanOrEqual(list.length);
       expect(list.every((m) => m.source === 'game' && m.mapName && !/^\d+$/.test(m.mapName))).toBe(true);
       for (const m of list)
         if (m.rounds.length > 1) expect(m.finalScore[0] + m.finalScore[1]).toBe(m.rounds.length);

@@ -335,6 +335,45 @@ export function emitVertexViews(bs: BufferSet, pm: PackedMesh): MapMesh['attribu
   return attrs;
 }
 
+/**
+ * Fraction of welded edges used by exactly one triangle (MapMesh.openEdges). Vertices split for
+ * normals / UVs are welded by position (0.1 mm grid), so seams do not count as open; degenerate
+ * triangles are skipped. 0 for no triangles.
+ */
+export function openEdgeFraction(position: Float32Array, indices: ArrayLike<number>[]): number {
+  const weld = new Map<string, number>();
+  const ids = new Int32Array(position.length / 3).fill(-1);
+  const wid = (v: number): number => {
+    let w = ids[v];
+    if (w >= 0) return w;
+    const k = `${Math.round(position[v * 3] * 1e4)},${Math.round(position[v * 3 + 1] * 1e4)},${Math.round(position[v * 3 + 2] * 1e4)}`;
+    w = weld.get(k) ?? weld.size;
+    weld.set(k, w);
+    ids[v] = w;
+    return w;
+  };
+  const edges = new Map<number, number>();
+  const n = ids.length + 1; // welded ids < n: x·n + y is exact while n² < 2^53
+  const edge = (x: number, y: number) => {
+    const k = x < y ? x * n + y : y * n + x;
+    edges.set(k, (edges.get(k) ?? 0) + 1);
+  };
+  for (const idx of indices)
+    for (let i = 0; i + 2 < idx.length; i += 3) {
+      const a = wid(idx[i]);
+      const b = wid(idx[i + 1]);
+      const c = wid(idx[i + 2]);
+      if (a === b || b === c || a === c) continue;
+      edge(a, b);
+      edge(b, c);
+      edge(c, a);
+    }
+  if (!edges.size) return 0;
+  let open = 0;
+  for (const n of edges.values()) if (n === 1) open++;
+  return open / edges.size;
+}
+
 export function lodTriangles(mesh: MapMesh, lod = 0): number {
   return (mesh.lods[lod]?.submeshes ?? []).reduce((s, sm) => s + sm.count / 3, 0);
 }
@@ -388,5 +427,12 @@ export function emitMeshVariant(
     bounds: { min: [...pm.bounds.min], max: [...pm.bounds.max] },
   };
   if (pm.uid !== undefined) mesh.uid = pm.uid.toString();
+  mesh.openEdges =
+    Math.round(
+      openEdgeFraction(
+        pm.position,
+        lods[0].parts.map((p) => p.indices),
+      ) * 1000,
+    ) / 1000;
   return mesh;
 }

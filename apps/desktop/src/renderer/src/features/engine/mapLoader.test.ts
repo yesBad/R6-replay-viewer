@@ -5,7 +5,7 @@
 import { createMockMapScene, type MapSceneManifest, MOCK_FLOOR_Z } from '@r6/shared';
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { loadMapSceneGroup, type MapLoadOptions } from './mapLoader';
+import { chunkOpenEdges, loadMapSceneGroup, type MapLoadOptions } from './mapLoader';
 import { createStressMapScene } from './testing/stressScene';
 
 function stubRenderer(exts: string[] = []): THREE.WebGLRenderer {
@@ -242,5 +242,21 @@ describe('stress scene', () => {
     expect(['manifest', 'grid', 'mixed']).toContain(h.stats.chunking.mode);
     expect(h.stats.chunking.draws).toBeLessThanOrEqual(700);
     h.dispose();
+  });
+});
+
+describe('chunkOpenEdges', () => {
+  const item = (mesh: number, tris: number) =>
+    ({ p: { mesh: { id: mesh } }, sub: { count: tris * 3 } }) as unknown as Parameters<
+      typeof chunkOpenEdges
+    >[0][number];
+  const meshes = [{ openEdges: 0.4 }, { openEdges: 0 }, {}] as unknown as Parameters<
+    typeof chunkOpenEdges
+  >[1];
+
+  it('weights parts by triangles; unknown when any part predates the field', () => {
+    expect(chunkOpenEdges([item(0, 300), item(1, 100)], meshes)).toBeCloseTo(0.3, 6);
+    expect(chunkOpenEdges([item(0, 10), item(2, 10)], meshes)).toBeUndefined();
+    expect(chunkOpenEdges([], meshes)).toBeUndefined();
   });
 });

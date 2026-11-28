@@ -232,6 +232,8 @@ export class Engine {
       registerTestHook('engine.bench', ((o?: { frames?: number }) =>
         this.bench(o?.frames)) as unknown as () => unknown),
       registerTestHook('engine.resetFps', () => this.resetFps()),
+      registerTestHook('engine.pick', ((x: number, y: number) =>
+        this.pick(x, y)) as unknown as () => unknown),
     );
 
     this.syncSystems();
@@ -386,6 +388,81 @@ export class Engine {
     if (!h) return null;
     const local = w.worldToLocal(h.point.clone());
     return { distance: h.distance, point: [local.x, local.y, local.z], object: h.object };
+  }
+
+  /**
+   * e2e/debug: which object drew canvas pixel (x, y) (CSS px), with the real materials and clip planes.
+   * Renders only that pixel and bisects the visible drawables (hiding the half that holds the front
+   * surface changes the pixel).
+   */
+  private pick(x: number, y: number) {
+    const { renderer, scene, activeCamera } = this.ctx;
+    const cam = activeCamera as THREE.PerspectiveCamera | THREE.OrthographicCamera;
+    const r = renderer.domElement.getBoundingClientRect();
+    const rt = new THREE.WebGLRenderTarget(1, 1);
+    const px = new Uint8Array(4);
+    cam.setViewOffset(r.width, r.height, Math.floor(x - r.left), Math.floor(y - r.top), 1, 1);
+    const read = (): string => {
+      renderer.setRenderTarget(rt);
+      renderer.render(scene, cam);
+      renderer.readRenderTargetPixels(rt, 0, 0, 1, 1, px);
+      renderer.setRenderTarget(null);
+      return px.join(',');
+    };
+    const shown = (o: THREE.Object3D | null): boolean => !o || (o.visible && shown(o.parent));
+    const drawn: THREE.Object3D[] = [];
+    scene.traverse((o) => {
+      if (((o as THREE.Mesh).isMesh || (o as THREE.Points).isPoints || (o as THREE.Line).isLine) && shown(o))
+        drawn.push(o);
+    });
+    // bisect: hiding the half that holds the front surface changes the pixel
+    const base = read();
+    let cand = drawn;
+    while (cand.length > 1) {
+      const half = cand.slice(0, cand.length >> 1);
+      for (const o of half) o.visible = false;
+      const changed = read() !== base;
+      for (const o of half) o.visible = true;
+      cand = changed ? half : cand.slice(half.length);
+    }
+    const hit = cand[0];
+    let front = false;
+    if (hit) {
+      hit.visible = false;
+      front = read() !== base;
+      hit.visible = true;
+    }
+    cam.clearViewOffset();
+    rt.dispose();
+    if (!hit || !front) return { pixel: base, hit: null };
+    const mesh = hit as THREE.Mesh;
+    const m = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as
+      | THREE.MeshStandardMaterial
+      | undefined;
+    const path: string[] = [];
+    for (let o: THREE.Object3D | null = hit; o && o !== scene; o = o.parent) path.push(o.name || o.type);
+    const img = m?.map?.image as { width?: number; height?: number } | undefined;
+    return {
+      pixel: base,
+      hit: {
+        path: path.join(' < '),
+        type: hit.type,
+        userData: hit.userData,
+        count: (hit as THREE.InstancedMesh).count,
+        material: m && {
+          type: m.type,
+          name: m.name,
+          color: m.color?.getHexString(),
+          map: img ? `${img.width}x${img.height}` : m.map ? 'pending' : undefined,
+          emissive: m.emissive?.getHexString(),
+          emissiveMap: !!m.emissiveMap,
+          side: m.side,
+          alphaTest: m.alphaTest,
+          transparent: m.transparent,
+          userData: m.userData,
+        },
+      },
+    };
   }
 
   private listenerPose(): ListenerPose {

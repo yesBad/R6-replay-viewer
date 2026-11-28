@@ -740,7 +740,12 @@ export class AssetService {
     // one install listing for every freshness check below
     const wantUi = await this.freshness('ui');
     const wantTier = this.d.mock ? {} : { ...wantUi, textureTier: this.d.settings.get().assets.textureTier };
-    const ui = this.combine(assetState(cacheDir, 'ui', undefined, wantUi), latest('ui'));
+    // mock ui jobs write nothing to the cache: like the index, their state is the job's own
+    const uiJob = latest('ui');
+    const ui =
+      this.d.mock && uiJob
+        ? this.jobState(uiJob)
+        : this.combine(assetState(cacheDir, 'ui', undefined, wantUi), uiJob);
     const sound: JobState = this.d.mock
       ? { state: 'done', progress: 1 }
       : this.combine(assetState(cacheDir, 'sound', undefined, wantUi), latest('sound'));

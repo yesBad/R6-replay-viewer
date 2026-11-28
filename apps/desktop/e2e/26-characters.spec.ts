@@ -116,7 +116,7 @@ test('first-person viewmodel fires with a muzzle flash; 3P shot, kill line and d
     expect(s.poses[6]).toBe('dead');
     await shot(app2.page, SLUG, '3p-kill');
     // follow the victim: the body lies where it fell (bodies persist after death)
-    await app2.page.getByTitle('MockGolf').click();
+    await app2.page.getByTestId('follow-6').click(); // MockGolf (the HUD also titles slots by name)
     await app2.page.waitForTimeout(500);
     expect(await canvasNonBlank(app2.page)).toBe(true);
     await shot(app2.page, SLUG, '3p-victim');

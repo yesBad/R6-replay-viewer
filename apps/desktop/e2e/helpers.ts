@@ -108,6 +108,8 @@ export async function launchApp(opts: LaunchOptions = {}): Promise<LaunchedApp> 
     consoleErrors,
     userDataDir,
     async close() {
+      // the process handle is unavailable once close() has disposed the connection: take it first
+      const proc = app.process();
       // a busy worker can keep the main process alive: give it 15 s, then kill the process tree
       const closed = await Promise.race([
         app.close().then(
@@ -118,7 +120,6 @@ export async function launchApp(opts: LaunchOptions = {}): Promise<LaunchedApp> 
       ]);
       // the main process can outlive close() (a worker stuck in a native call blocks teardown), which
       // makes Playwright's worker teardown time out: wait briefly for exit, then kill the whole tree
-      const proc = app.process();
       if (!closed || proc.exitCode === null) {
         const exited = await new Promise<boolean>((res) => {
           if (proc.exitCode !== null) return res(true);

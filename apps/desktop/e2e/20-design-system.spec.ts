@@ -134,7 +134,8 @@ test('first run: install → oodle → extract (progress) → ready → library'
     await expect(page.getByTestId('job-index')).toHaveAttribute('data-state', /done|error/, {
       timeout: 60_000,
     });
-    await expect(page.getByTestId('firstrun-extract')).toBeEnabled({ timeout: 60_000 });
+    // settled: "Start extraction" again after a failure, or disabled "Extracted" once everything is done
+    await expect(page.getByTestId('firstrun-extract')).not.toContainText('Extracting', { timeout: 60_000 });
     const indexState = await page.getByTestId('job-index').getAttribute('data-state');
     for (const k of ['ui', 'sound'])
       await expect(page.getByTestId(`job-${k}`)).toHaveAttribute(

@@ -55,7 +55,8 @@ test('tactical overhead floors, zoom and fpv minimap', async () => {
     await page.waitForTimeout(600);
     let st = await tactical(page);
     expect(st.active).toBe(true);
-    expect(st.capTwins).toBeGreaterThan(10);
+    // one twin per opaque map drawable (unit 24's batching merges the mock map into ~9 meshes)
+    expect(st.capTwins).toBeGreaterThan(5);
     // section cut 1.6 m above the 1F walking surface (z 0, estimated from player tracks)
     expect(st.clipZ).toBeCloseTo(1.6, 2);
     // followed player 0 is on 1F at (-5, 0); 2F defenders are dimmed

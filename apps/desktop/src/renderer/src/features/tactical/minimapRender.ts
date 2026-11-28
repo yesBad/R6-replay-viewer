@@ -144,8 +144,12 @@ export class MinimapRenderer {
   private last = Number.NEGATIVE_INFINITY;
   private gen = 0;
   frames = 0;
-  /** Minimum wall ms between renders. */
-  interval = 33;
+  /**
+   * Minimum wall ms between renders: 15 Hz. Each render draws the whole map scene a second time (≈10 ms
+   * for an 11M-triangle map), which at 30 Hz pulled the main view under 60 fps; the main view's frame
+   * rate matters more than the minimap's refresh.
+   */
+  interval = 66;
 
   /** True when a new minimap frame should be rendered now. */
   due(now: number): boolean {

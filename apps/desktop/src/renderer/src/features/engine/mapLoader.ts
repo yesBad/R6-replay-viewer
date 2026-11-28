@@ -32,6 +32,7 @@ import {
   det3,
   instanceAabb,
   type MergedChunkData,
+  type MergeItem,
   type MeshShape,
   mergeItems,
   type PlacementInfo,
@@ -177,6 +178,23 @@ function capMips<T extends { mips: { width: number; height: number }[] }>(t: T, 
   if (k === 0) return t;
   const mips = t.mips.slice(k);
   return { ...t, mips, width: mips[0].width, height: mips[0].height };
+}
+
+/**
+ * Triangle-weighted MapMesh.openEdges of a merged chunk's parts (undefined if any part lacks it: scene
+ * built before the field existed).
+ */
+export function chunkOpenEdges(items: readonly MergeItem[], meshes: readonly MapMesh[]): number | undefined {
+  let sum = 0;
+  let tris = 0;
+  for (const it of items) {
+    const o = meshes[it.p.mesh.id]?.openEdges;
+    if (o === undefined) return undefined;
+    const t = it.sub.count / 3;
+    sum += o * t;
+    tris += t;
+  }
+  return tris > 0 ? sum / tris : undefined;
 }
 
 /** Load a MapScene into a new Group (replay frame; add it under ctx.world). */
@@ -549,7 +567,12 @@ export async function loadMapSceneGroup(
               im.matrix.makeScale(-1, 1, 1);
             }
             im.name = `inst:p${p.index}:l${li}:s${si}`;
-            im.userData = { placement: p.index, kind: placementsSrc[p.index].kind, lod: li };
+            im.userData = {
+              placement: p.index,
+              kind: placementsSrc[p.index].kind,
+              lod: li,
+              openEdges: meshes[p.mesh.id]?.openEdges,
+            };
             root.add(im);
             instancedMeshes++;
             return im;
@@ -604,7 +627,12 @@ export async function loadMapSceneGroup(
         mesh.matrixAutoUpdate = false;
         mesh.raycast = () => {};
         mesh.name = `chunk:${data.key}`;
-        mesh.userData = { category: g.category, cell: g.cell, placements: data.placements };
+        mesh.userData = {
+          category: g.category,
+          cell: g.cell,
+          placements: data.placements,
+          openEdges: chunkOpenEdges(items, meshes),
+        };
         root.add(mesh);
         let cell: number;
         if (chunking.mode === 'manifest') cell = cellIndexById.get(g.cell) ?? -1;

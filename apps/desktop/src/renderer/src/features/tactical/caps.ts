@@ -24,9 +24,27 @@ export const SCAN_EVERY = 30;
 
 type Drawable = THREE.Mesh | THREE.InstancedMesh;
 
-function isOpaqueish(m: THREE.Material | THREE.Material[]): boolean {
+/**
+ * Open-edge fraction (MapMesh.openEdges, carried in the map meshes' userData) from which a mesh counts as
+ * an open surface. Walls and props measure below ~0.25; leaf cards and tree canopies 0.38 and up.
+ */
+export const OPEN_SURFACE = 0.3;
+
+/**
+ * Only closed solids get a twin: a cut through them shows their inside. Alpha-tested, double-sided and
+ * open surfaces (foliage, fences, cloth, cards, opaque tree canopies) have no inside, and their back
+ * faces are visible surfaces: a flat twin would paint over them (canopies cut by the clip plane drew as
+ * white blobs).
+ */
+function isCappable(mesh: Drawable): boolean {
+  const open = (mesh.userData as { openEdges?: number }).openEdges;
+  if (open !== undefined && open >= OPEN_SURFACE) return false;
+  const m = mesh.material;
   const list = Array.isArray(m) ? m : [m];
-  return list.some((x) => x.visible && !(x.transparent && x.opacity < 0.95 && x.alphaTest === 0));
+  return list.some(
+    (x) =>
+      x.visible && x.alphaTest === 0 && x.side !== THREE.DoubleSide && !(x.transparent && x.opacity < 0.95),
+  );
 }
 
 function visibleInTree(o: THREE.Object3D, stop: THREE.Object3D): boolean {
@@ -99,7 +117,7 @@ export class SectionCaps {
     const seen = new Set<Drawable>();
     root.traverse((o) => {
       const mesh = o as Drawable;
-      if (!(mesh as THREE.Mesh).isMesh || !mesh.geometry || !isOpaqueish(mesh.material)) return;
+      if (!(mesh as THREE.Mesh).isMesh || !mesh.geometry || !isCappable(mesh)) return;
       seen.add(mesh);
       let twin = this.twins.get(mesh);
       if (!twin) {
@@ -134,6 +152,7 @@ export class SectionCaps {
     twin.frustumCulled = mesh.frustumCulled;
     twin.raycast = () => undefined;
     twin.name = 'cap';
+    twin.userData.source = mesh.name; // debugging (engine.pick)
     return twin;
   }
 

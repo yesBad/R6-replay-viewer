@@ -14,22 +14,32 @@ function world(): THREE.Group {
 }
 
 describe('SectionCaps', () => {
-  it('twins opaque map meshes (shared geometry + instances), skips glass, never raycasts', () => {
+  it('twins opaque map meshes (shared geometry + instances), skips glass and cards, never raycasts', () => {
     const w = world();
     const root = new THREE.Group();
     const geo = new THREE.BoxGeometry(1, 1, 1);
     const wall = new THREE.InstancedMesh(geo, new THREE.MeshStandardMaterial(), 3);
     wall.position.set(2, 0, 0);
     const glass = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ transparent: true, opacity: 0.3 }));
+    // cards have no inside to cap, and their back faces are visible surfaces
     const fence = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ alphaTest: 0.5, transparent: true }));
-    root.add(wall, glass, fence);
+    const leaves = new THREE.Mesh(
+      geo,
+      new THREE.MeshStandardMaterial({ alphaTest: 0.5, side: THREE.DoubleSide }),
+    );
+    const sheet = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ side: THREE.DoubleSide }));
+    // opaque single-sided but open (MapMesh.openEdges from the loader): a tree canopy
+    const canopy = new THREE.Mesh(geo, new THREE.MeshStandardMaterial());
+    canopy.userData.openEdges = 0.42;
+    wall.userData.openEdges = 0.05;
+    root.add(wall, glass, fence, leaves, sheet, canopy);
     w.add(root);
     w.updateMatrixWorld(true);
 
     const caps = new SectionCaps();
     w.add(caps.group);
     caps.sync(root, w);
-    expect(caps.twinCount).toBe(2);
+    expect(caps.twinCount).toBe(1);
     const twins = caps.group.children.filter((o) => o.name === 'cap') as THREE.Mesh[];
     const iw = twins.find((t) => (t as THREE.InstancedMesh).isInstancedMesh) as THREE.InstancedMesh;
     expect(iw.geometry).toBe(geo);

@@ -41,7 +41,7 @@ import { buildMapSceneDetailed } from './index';
 import { isHelperMaterial } from './materials';
 import { boxContains, boxDistance, det3, normalMatrix } from './math';
 import { mergeParts } from './merge';
-import { BufferSet, emitMeshVariant, packDecodedMesh } from './pack';
+import { BufferSet, emitMeshVariant, openEdgeFraction, packDecodedMesh } from './pack';
 import { scenePreviewMeshes } from './preview';
 import { sanitizeTexture, TIER_MAX_PX } from './textures';
 import { type MapSceneBuildOptions, resolveBuildOptions } from './types';
@@ -874,3 +874,79 @@ describe('debug outputs', () => {
 });
 
 let loaderRan = false;
+
+describe('openEdgeFraction', () => {
+  /** Unit cube with split vertices per face (as exported: per-face normals / UVs). */
+  function cube(): { pos: Float32Array; idx: number[] } {
+    const pos: number[] = [];
+    const idx: number[] = [];
+    const faces = [
+      [
+        [0, 0, 0],
+        [0, 1, 0],
+        [1, 1, 0],
+        [1, 0, 0],
+      ],
+      [
+        [0, 0, 1],
+        [1, 0, 1],
+        [1, 1, 1],
+        [0, 1, 1],
+      ],
+      [
+        [0, 0, 0],
+        [1, 0, 0],
+        [1, 0, 1],
+        [0, 0, 1],
+      ],
+      [
+        [0, 1, 0],
+        [0, 1, 1],
+        [1, 1, 1],
+        [1, 1, 0],
+      ],
+      [
+        [0, 0, 0],
+        [0, 0, 1],
+        [0, 1, 1],
+        [0, 1, 0],
+      ],
+      [
+        [1, 0, 0],
+        [1, 1, 0],
+        [1, 1, 1],
+        [1, 0, 1],
+      ],
+    ];
+    for (const f of faces) {
+      const b = pos.length / 3;
+      for (const v of f) pos.push(...v);
+      idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+    }
+    return { pos: Float32Array.from(pos), idx };
+  }
+
+  it('closed solids measure 0 even with split vertices; open cards are mostly open', () => {
+    const c = cube();
+    expect(openEdgeFraction(c.pos, [c.idx])).toBe(0);
+    // one quad (two triangles): 4 of its 5 edges are borders
+    expect(openEdgeFraction(c.pos, [c.idx.slice(0, 6)])).toBeCloseTo(0.8, 6);
+    // a cube missing its top: the 4 rim edges are open
+    expect(openEdgeFraction(c.pos, [[...c.idx.slice(0, 6), ...c.idx.slice(12)]])).toBeCloseTo(4 / 17, 6);
+    expect(openEdgeFraction(new Float32Array(0), [[]])).toBe(0);
+  });
+
+  it('every emitted MapMesh carries it', () => {
+    const c = cube();
+    const bs = new BufferSet(1 << 20);
+    const pm = {
+      key: 'cube',
+      vertexCount: 24,
+      position: c.pos,
+      lods: [{ parts: [{ slot: 0, indices: Uint16Array.from(c.idx) }] }],
+      bounds: { min: [0, 0, 0], max: [1, 1, 1] },
+      slotCount: 1,
+    } as unknown as Parameters<typeof emitMeshVariant>[1];
+    expect(emitMeshVariant(bs, pm, 0, 0, false).openEdges).toBe(0);
+  });
+});

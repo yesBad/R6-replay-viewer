@@ -14,8 +14,11 @@ import { filesFromDir, readManifest } from './files';
 import type { ForgeStat, MapSceneBuildReport, MapSceneSource, ResolvedBuildOptions } from './types';
 import { validateMapScene } from './validate';
 
-/** Bump when the output changes for identical input (2: D3D-convention UVs, material render state; 3: helper volumes dropped). */
-export const MAPSCENE_BUILD_VERSION = 3;
+/**
+ * Bump when the output changes for identical input (2: D3D-convention UVs, material render state;
+ * 3: helper volumes dropped; 4: per-mesh openEdges).
+ */
+export const MAPSCENE_BUILD_VERSION = 4;
 export const CACHE_FILE = 'cache.json';
 
 export interface ForgeStamp extends ForgeStat {
