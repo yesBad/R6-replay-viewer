@@ -1,0 +1,488 @@
+/**
+ * Loading stage model (unit 32): pure function from the load signals (data/loading.ts), the round and the
+ * engine's readiness to the stages the loading screen shows and the weighted overall progress.
+ *
+ * Stages, in order:
+ *   round       library:getRound — cache lookup / parse worker steps / transfer           (gate)
+ *   build       assets:ensureMapScene — cached, or a forge index + map scene build job    (gate)
+ *   map         engine map system — textures, merge, shader compile; or the ghost map     (gate)
+ *   characters  operator models — extraction job, then GLB loads (readiness `characters`) (gate)
+ *   scene       first frames after everything else: waits until the renderer draws smoothly (shader
+ *               programs of new materials link synchronously on first use, e.g. 3 s for the minimap's
+ *               variants of a fresh map), so the screen never fades into a frozen frame              (gate)
+ *   sound       sound map (readiness `audio`, `sound` job)                                 (background)
+ *
+ * Every number shown comes from code doing the work (job / loader / worker progress); stages without a
+ * measurable fraction are indeterminate. Weights are fixed per stage kind; a stage that turns out to be a
+ * cache hit drops to a small weight at the moment it completes, which only moves the bar forward.
+ */
+import type { JobKind } from '@r6/shared';
+import type { JobSignal, MapLoadSignal, MapSceneSignal, RoundSignal } from '../../data';
+
+export type StageId = 'round' | 'build' | 'map' | 'characters' | 'scene' | 'sound';
+export type StageState = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+
+export interface Stage {
+  id: StageId;
+  label: string;
+  state: StageState;
+  /** 0..1 within the stage; undefined = indeterminate (running) or not started. */
+  progress?: number;
+  /** Current phase in words ("Decoding pawns", "Textures 120 / 860"). */
+  detail?: string;
+  /** Result note once finished ("From cache", "Built in 23 s", ghost map reason). */
+  note?: string;
+  error?: string;
+  /** Weight in the overall bar (0 for background stages). */
+  weight: number;
+  /** Must finish before the round is shown. */
+  gate: boolean;
+  background?: boolean;
+}
+
+export interface StageInput {
+  /** The round request finished: the round is in the renderer. */
+  roundLoaded: boolean;
+  roundError?: string;
+  roundSignal?: RoundSignal;
+  /** World id of the round (header), or of its match before the round arrived. */
+  worldId?: string;
+  /** Hero ids of the round's operators (characters stage). */
+  heroes: string[];
+  /** A 3D engine exists (WebGL available). */
+  engine: boolean;
+  /** The engine runs this round (playback.load happened; its systems saw the `round` event). */
+  attached: boolean;
+  mapScene?: MapSceneSignal;
+  map?: MapLoadSignal | null;
+  jobs: Record<string, JobSignal>;
+  /** Readiness flags (window.__r6test) — only meaningful once attached. */
+  charactersReady: boolean;
+  audioReady: boolean;
+  /** Session start (performance.now()); jobs older than this are history, not this load. */
+  since: number;
+  /**
+   * Frame pacing once every other gate is done (session.ts): `waiting` for smooth frames, `settled`, or
+   * `timeout` (gave up after SETTLE_CAP_MS). Undefined = not measured (treated as settled).
+   */
+  settle?: { state: 'waiting' | 'settled' | 'timeout'; ms?: number };
+  /**
+   * Stages that already finished in this session (done / failed), used as they are: a finished stage never
+   * goes back, e.g. when the engine reloads the map for a test scene or a quality change meanwhile.
+   */
+  latched?: Partial<Record<StageId, Stage>>;
+}
+
+export interface StageResult {
+  stages: Stage[];
+  /** Weighted overall progress (0..1), before the monotonic clamp of the session. */
+  overall: number;
+  /** All gate stages finished (done / skipped / failed-soft) and the round is loaded. */
+  ready: boolean;
+  /** Blocking failure: the round could not be loaded. */
+  fatal?: { stage: StageId; message: string };
+  /** A gate stage failed but the round can be watched anyway (ghost map). */
+  degraded?: { stage: StageId; message: string };
+  /** Hint line: what is happening right now. */
+  phaseText: string;
+}
+
+export const STAGE_LABEL: Record<StageId, string> = {
+  round: 'Replay data',
+  build: 'Map scene',
+  map: 'Map',
+  characters: 'Operators',
+  scene: 'Renderer',
+  sound: 'Sound',
+};
+
+/** Weights: a full parse vs a cold map build vs loading the scene on the GPU vs operator models. */
+export const WEIGHTS = {
+  round: 6,
+  build: 45,
+  buildCached: 3,
+  map: 40,
+  characters: 6,
+  charactersExtract: 20,
+  scene: 2,
+} as const;
+
+/**
+ * Map scene build phases (packages/forge mapscene builder `progress(phase, done, total)`) and the share
+ * of the build each takes. Calibrated on a cold Outback build (docs/units/32-loading.md).
+ */
+export const BUILD_PHASES: readonly [phase: string, share: number][] = [
+  ['placements', 0.13],
+  ['meshes', 0.07],
+  ['materials', 0.01],
+  ['textures', 0.65],
+  ['pack', 0.11],
+  ['validate', 0.03],
+];
+
+/**
+ * Renderer map load phases (engine/mapLoader `onProgress` + the map system's `compile`) and their share.
+ * Textures stream from the start (fetch + decode + upload, concurrent with buffers / meshes), then the
+ * merge of static geometry, then shader compilation. Calibrated on Outback (docs/units/32-loading.md).
+ */
+export const MAP_PHASES: readonly [phase: string, share: number][] = [
+  ['textures', 0.83],
+  ['merge', 0.13],
+  ['compile', 0.04],
+];
+
+const ACTIVE = new Set(['queued', 'running']);
+
+export function phaseFraction(
+  phases: readonly [string, number][],
+  phase: string,
+  done: number,
+  total: number,
+): number | undefined {
+  let acc = 0;
+  for (const [p, share] of phases) {
+    if (p === phase) return acc + share * (total > 0 ? Math.min(1, Math.max(0, done / total)) : 0);
+    acc += share;
+  }
+  return undefined;
+}
+
+const DECODER_LABEL: Record<string, string> = {
+  possession: 'possession',
+  pawns: 'player movement',
+  matchEvents: 'match events',
+  weapons: 'weapons',
+  devices: 'gadgets',
+  health: 'health',
+  loadouts: 'loadouts',
+  misc: 'map objects',
+};
+
+function mb(bytes: number | undefined): string {
+  return bytes ? ` (${(bytes / 1048576).toFixed(1)} MB)` : '';
+}
+
+function roundStage(i: StageInput): Stage {
+  const s: Stage = {
+    id: 'round',
+    label: STAGE_LABEL.round,
+    state: 'running',
+    weight: WEIGHTS.round,
+    gate: true,
+  };
+  const sig = i.roundSignal;
+  if (i.roundError) return { ...s, state: 'failed', error: i.roundError, progress: sig?.progress };
+  if (i.roundLoaded) {
+    const note =
+      sig?.source === 'memory'
+        ? 'Already in memory'
+        : sig?.source === 'disk'
+          ? 'From round cache'
+          : sig?.source === 'parse'
+            ? `Parsed${mb(sig.bytes)}`
+            : sig?.source === 'mock'
+              ? 'Mock round'
+              : 'Ready';
+    return { ...s, state: 'done', progress: 1, note };
+  }
+  if (!sig) return { ...s, progress: 0, detail: 'Opening replay' };
+  const detail =
+    sig.phase === 'queued'
+      ? 'Opening replay'
+      : sig.phase === 'cache'
+        ? sig.source === 'disk'
+          ? 'Reading round cache'
+          : 'Checking round cache'
+        : sig.phase === 'read'
+          ? `Reading replay${mb(sig.bytes)}`
+          : sig.phase === 'container'
+            ? 'Decompressing frames'
+            : sig.phase === 'decode'
+              ? `Decoding ${DECODER_LABEL[sig.step ?? ''] ?? sig.step ?? 'channels'}`
+              : sig.phase === 'assemble'
+                ? 'Assembling round'
+                : sig.phase === 'transfer'
+                  ? 'Receiving round data'
+                  : sig.phase === 'error'
+                    ? (sig.message ?? 'Failed')
+                    : 'Opening replay';
+  return { ...s, progress: sig.progress, detail };
+}
+
+/** Jobs of `kind` seen during this session (optionally for `key`). */
+function jobsOf(i: StageInput, kind: JobKind, match?: (key: string | undefined) => boolean): JobSignal[] {
+  return Object.values(i.jobs).filter((j) => j.kind === kind && j.at >= i.since && (!match || match(j.key)));
+}
+
+const JOB_LABEL: Record<JobKind, string> = {
+  index: 'game file index',
+  ui: 'menu art',
+  mapScene: 'another map',
+  characters: 'operator models',
+  sound: 'sound bank',
+};
+
+/** " (mapart 3 / 27)" / " (40%)": what the job ahead in the queue is doing. */
+function queueCounts(j: JobSignal): string {
+  const named = j.phase && j.phase !== j.kind && j.phase !== 'running';
+  if (named && j.total > 1) return ` (${j.phase} ${j.done} / ${j.total})`;
+  if (j.total > 0) return ` (${Math.round((100 * j.done) / j.total)}%)`;
+  return named ? ` (${j.phase})` : '';
+}
+
+function buildStage(i: StageInput): Stage {
+  const s: Stage = {
+    id: 'build',
+    label: STAGE_LABEL.build,
+    state: 'pending',
+    weight: WEIGHTS.build,
+    gate: true,
+  };
+  if (!i.engine) return { ...s, state: 'skipped', weight: 0, note: '3D view unavailable' };
+  if (!i.attached) return s;
+  if (!i.worldId)
+    return { ...s, state: 'skipped', weight: WEIGHTS.buildCached, note: 'No map id in this replay' };
+  const own = jobsOf(i, 'mapScene', (k) => k === i.worldId);
+  const index = jobsOf(i, 'index');
+  const built = own.find((j) => j.state !== 'cancelled' && j.phase !== 'cached');
+  const ms = i.mapScene;
+  const ensureOld = !ms || ms.startedAt < i.since;
+  const mapHere = i.map && i.map.worldId === i.worldId;
+  if (ensureOld) {
+    // the engine kept this world's map (same-map round switch): nothing to ensure
+    if (mapHere && i.map?.state !== 'loading')
+      return { ...s, state: 'done', progress: 1, weight: WEIGHTS.buildCached, note: 'Already loaded' };
+    if (mapHere && i.map?.phase !== 'ensure')
+      return { ...s, state: 'done', progress: 1, weight: WEIGHTS.buildCached, note: 'Already built' };
+    // an ensure from an earlier session says nothing about this load: wait for the map system's own
+    // (it resets the record's start), so a finished stage is never premature (finished stages latch)
+    return { ...s, state: 'running', detail: 'Checking map cache' };
+  }
+  if (ms && (ms.state === 'manifest' || ms.state === 'ready')) {
+    const secs = built ? Math.round((built.at - built.startedAt) / 1000) : 0;
+    return built
+      ? { ...s, state: 'done', progress: 1, note: secs >= 1 ? `Built in ${secs} s` : 'Built' }
+      : { ...s, state: 'done', progress: 1, weight: WEIGHTS.buildCached, note: 'From asset cache' };
+  }
+  if (ms?.state === 'unavailable') {
+    const failed = own.find((j) => j.state === 'error') ?? index.find((j) => j.state === 'error');
+    if (failed)
+      return {
+        ...s,
+        state: 'failed',
+        progress: 1,
+        error: `Map build failed: ${failed.message ?? 'unknown error'}`,
+        weight: built ? WEIGHTS.build : WEIGHTS.buildCached,
+      };
+    return {
+      ...s,
+      state: 'skipped',
+      progress: 1,
+      weight: WEIGHTS.buildCached,
+      note: 'Map scene not available',
+    };
+  }
+  if (ms?.state === 'error')
+    return { ...s, state: 'failed', progress: 1, error: ms.error ?? 'Map scene failed' };
+  // ensuring: a build may be queued or running behind the forge index
+  const idx = index.find((j) => ACTIVE.has(j.state));
+  const job = own.find((j) => ACTIVE.has(j.state)) ?? built;
+  const usedIndex = index.length > 0;
+  const idxShare = usedIndex ? 0.3 : 0;
+  if (idx && idx.state === 'running') {
+    const f = idx.total > 0 ? idx.done / idx.total : 0;
+    return {
+      ...s,
+      state: 'running',
+      progress: idxShare * f,
+      detail: `Indexing game files ${idx.done} / ${idx.total || '?'}`,
+    };
+  }
+  if (job && job.state === 'running') {
+    const f =
+      job.phase === 'cached' || job.phase === 'done'
+        ? 1
+        : (phaseFraction(BUILD_PHASES, job.phase, job.done, job.total) ?? 0);
+    const counts = job.total > 1 ? ` ${job.done} / ${job.total}` : '';
+    return {
+      ...s,
+      state: 'running',
+      progress: idxShare + (1 - idxShare) * f,
+      detail: job.phase === 'cached' ? 'Map scene cached' : `Building map scene: ${job.phase}${counts}`,
+    };
+  }
+  if (job && job.state === 'queued') {
+    // the job running now (the most recently updated one; the runner works through its queue in order)
+    const other = Object.values(i.jobs)
+      .filter((j) => j.state === 'running' && j.jobId !== job.jobId)
+      .sort((a, b) => b.at - a.at)[0];
+    return {
+      ...s,
+      state: 'running',
+      progress: 0,
+      detail: other ? `Queued behind ${JOB_LABEL[other.kind]}${queueCounts(other)}` : 'Queued',
+    };
+  }
+  return { ...s, state: 'running', detail: 'Checking map cache' };
+}
+
+function mapStage(i: StageInput, build: Stage): Stage {
+  const s: Stage = { id: 'map', label: STAGE_LABEL.map, state: 'pending', weight: WEIGHTS.map, gate: true };
+  if (!i.engine) return { ...s, state: 'skipped', weight: 0, note: '3D view unavailable' };
+  const m = i.map;
+  if (!i.attached || !m || m.worldId !== i.worldId) return s;
+  if (m.state === 'done')
+    return {
+      ...s,
+      state: 'done',
+      progress: 1,
+      note: build.note === 'Already loaded' ? 'Already loaded' : undefined,
+    };
+  if (m.state === 'ghost' || m.state === 'error') {
+    const why =
+      m.state === 'error'
+        ? `Map failed to load: ${m.error ?? 'unknown error'}`
+        : !i.worldId
+          ? 'No map id in this replay'
+          : build.error
+            ? build.error
+            : build.state === 'skipped'
+              ? 'Map scene not available (game files not extracted)'
+              : 'The map scene is empty';
+    return m.state === 'error'
+      ? { ...s, state: 'failed', progress: 1, error: why }
+      : { ...s, state: 'done', progress: 1, note: `Ghost map — ${why}` };
+  }
+  // loading: the ensure step belongs to the build stage
+  if (m.phase === 'ensure')
+    return build.state === 'done' ? { ...s, state: 'running', progress: 0, detail: 'Fetching map scene' } : s;
+  const f = phaseFraction(MAP_PHASES, m.phase, m.done, m.total) ?? 0;
+  const detail =
+    m.phase === 'textures'
+      ? `Textures ${m.done} / ${m.total}`
+      : m.phase === 'merge'
+        ? `Building geometry ${m.done} / ${m.total}`
+        : m.phase === 'compile'
+          ? 'Compiling shaders'
+          : m.phase;
+  return { ...s, state: 'running', progress: f, detail };
+}
+
+function charactersStage(i: StageInput): Stage {
+  const s: Stage = {
+    id: 'characters',
+    label: STAGE_LABEL.characters,
+    state: 'pending',
+    weight: WEIGHTS.characters,
+    gate: true,
+  };
+  if (!i.engine) return { ...s, state: 'skipped', weight: 0, note: '3D view unavailable' };
+  if (!i.attached) return s;
+  const n = i.heroes.length;
+  const jobs = jobsOf(i, 'characters', (k) => !!k && k.split(',').some((h) => i.heroes.includes(h)));
+  const extracting = jobs.some((j) => j.phase !== 'cached');
+  const weight = extracting ? WEIGHTS.charactersExtract : WEIGHTS.characters;
+  if (i.charactersReady)
+    return { ...s, state: 'done', progress: 1, weight, note: n ? `${n} operators` : undefined };
+  const job = jobs.find((j) => ACTIVE.has(j.state));
+  if (job && job.state === 'running' && job.total > 0)
+    return {
+      ...s,
+      state: 'running',
+      weight,
+      progress: 0.8 * (job.done / job.total),
+      detail: `Extracting operator models ${job.done} / ${job.total}`,
+    };
+  if (job) return { ...s, state: 'running', weight, progress: 0, detail: 'Operator models queued' };
+  return {
+    ...s,
+    state: 'running',
+    weight,
+    progress: extracting ? 0.8 : undefined,
+    detail: `Loading ${n || ''} operator models`.replace('  ', ' '),
+  };
+}
+
+function soundStage(i: StageInput): Stage {
+  const s: Stage = {
+    id: 'sound',
+    label: STAGE_LABEL.sound,
+    state: 'pending',
+    weight: 0,
+    gate: false,
+    background: true,
+  };
+  if (!i.engine) return { ...s, state: 'skipped', note: '3D view unavailable' };
+  if (!i.attached) return s;
+  if (i.audioReady) return { ...s, state: 'done', progress: 1 };
+  const job = Object.values(i.jobs).find((j) => j.kind === 'sound' && ACTIVE.has(j.state));
+  if (job?.state === 'running')
+    return {
+      ...s,
+      state: 'running',
+      progress: job.total > 0 ? job.done / job.total : undefined,
+      detail: `Extracting sound bank${job.total > 1 ? ` ${job.done} / ${job.total}` : ''}`,
+    };
+  return { ...s, state: 'running', detail: job ? 'Sound bank queued' : 'Loading sound map' };
+}
+
+const TERMINAL: ReadonlySet<StageState> = new Set(['done', 'failed', 'skipped']);
+
+/** The last gate: smooth frames once everything else is in place (see the header). */
+function sceneStage(i: StageInput, before: Stage[]): Stage {
+  const s: Stage = {
+    id: 'scene',
+    label: STAGE_LABEL.scene,
+    state: 'pending',
+    weight: WEIGHTS.scene,
+    gate: true,
+  };
+  if (!i.engine) return { ...s, state: 'skipped', weight: 0, note: '3D view unavailable' };
+  const othersDone = before.every((st) => !st.gate || TERMINAL.has(st.state));
+  if (!othersDone || !i.attached || before.some((st) => st.id === 'round' && st.state === 'failed')) return s;
+  const st = i.settle;
+  if (st?.state === 'waiting') return { ...s, state: 'running', detail: 'Compiling shaders' };
+  const secs = st?.ms !== undefined && st.ms >= 1000 ? ` after ${(st.ms / 1000).toFixed(1)} s` : '';
+  return {
+    ...s,
+    state: 'done',
+    progress: 1,
+    note: st?.state === 'timeout' ? `Still busy${secs}, continuing` : secs ? `Smooth${secs}` : undefined,
+  };
+}
+
+export function computeStages(i: StageInput): StageResult {
+  const pick = (id: StageId, make: () => Stage): Stage => i.latched?.[id] ?? make();
+  const round = pick('round', () => roundStage(i));
+  const build = pick('build', () => buildStage(i));
+  const map = pick('map', () => mapStage(i, build));
+  const characters = pick('characters', () => charactersStage(i));
+  const scene = pick('scene', () => sceneStage(i, [round, build, map, characters]));
+  const sound = soundStage(i);
+  const stages = [round, build, map, characters, scene, sound];
+  let num = 0;
+  let den = 0;
+  for (const st of stages) {
+    if (!st.weight) continue;
+    den += st.weight;
+    const p = TERMINAL.has(st.state) ? 1 : (st.progress ?? 0);
+    num += st.weight * p;
+  }
+  const overall = den > 0 ? num / den : 0;
+  const fatal =
+    round.state === 'failed' ? { stage: 'round' as const, message: round.error ?? 'Failed' } : undefined;
+  const failedGate = stages.find((st) => st.gate && st.state === 'failed' && st.id !== 'round');
+  const degraded = failedGate ? { stage: failedGate.id, message: failedGate.error ?? 'Failed' } : undefined;
+  const gatesDone = stages.every((st) => !st.gate || TERMINAL.has(st.state));
+  const ready = !fatal && i.roundLoaded && (!i.engine || i.attached) && gatesDone;
+  const current =
+    stages.find((st) => st.gate && st.state === 'running') ?? stages.find((st) => st.state === 'running');
+  const phaseText = fatal
+    ? fatal.message
+    : current
+      ? (current.detail ?? current.label)
+      : ready
+        ? 'Ready'
+        : 'Preparing the scene';
+  return { stages, overall: ready ? 1 : Math.min(overall, 0.995), ready, fatal, degraded, phaseText };
+}

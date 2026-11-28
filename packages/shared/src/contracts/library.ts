@@ -1,4 +1,4 @@
-import type { MatchId, TeamIndex, U64 } from './common';
+import type { MatchId, RoundRef, TeamIndex, U64 } from './common';
 import type { OperatorRef, PlayerInfo } from './replay';
 import type { MatchStats } from './stats';
 
@@ -48,4 +48,28 @@ export interface MatchSummary {
 
 export interface MatchDetail extends MatchSummary {
   stats?: MatchStats;
+}
+
+/**
+ * Progress of an interactive `library:getRound` (event `library:roundProgress`, unit 32): round cache
+ * lookups, the parse worker's steps and the hand-off to the renderer. `ref` is the request's ref exactly
+ * as passed to `library:getRound`, so the renderer matches it with its own key.
+ */
+export interface RoundLoadProgress {
+  ref: RoundRef | { mock: number };
+  /**
+   * `queued` (request accepted) · `cache` (memory / disk cache lookup) · `read` (file read) ·
+   * `container` (header + frame-stream decompression) · `decode` (channel decoders; `step` = decoder) ·
+   * `assemble` · `transfer` (sending the round to the renderer) · `done` · `error`.
+   */
+  phase: 'queued' | 'cache' | 'read' | 'container' | 'decode' | 'assemble' | 'transfer' | 'done' | 'error';
+  /** Sub-step, e.g. the decoder name during `decode`. */
+  step?: string;
+  /** Overall fraction of the round load (0..1, monotonic per request). */
+  progress: number;
+  /** Where the round comes from once known: memory LRU, disk cache, a fresh parse, or the mock. */
+  source?: 'memory' | 'disk' | 'parse' | 'mock';
+  /** Size of the `.rec` in bytes, when known. */
+  bytes?: number;
+  message?: string;
 }

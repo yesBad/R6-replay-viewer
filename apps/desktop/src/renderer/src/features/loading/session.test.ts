@@ -1,0 +1,319 @@
+import { createMockRound } from '@r6/shared';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mapLoadProgress, useLoadSignals } from '../../data';
+import { applyRoundProgress, resetLoadSignals, trackMapScene } from '../../data/loading';
+import {
+  appendSample,
+  beginLoading,
+  DEGRADED_CONTINUE_MS,
+  dismissLoading,
+  endLoading,
+  feedLoading,
+  loadingTestState,
+  resetLoadingEnv,
+  setLoadingEnv,
+  update,
+  useLoading,
+} from './session';
+
+/** Session clock, based on performance.now() like the load signals' timestamps. */
+let t0 = 0;
+let t = 0;
+let engineRound: unknown;
+/** End of the last long frame (frame pacing for the scene gate); frames are otherwise drawn "now". */
+let lastLongAt = Number.NEGATIVE_INFINITY;
+const ready: Record<string, boolean> = {};
+
+beforeEach(() => {
+  t0 = performance.now();
+  t = t0;
+  engineRound = undefined;
+  lastLongAt = Number.NEGATIVE_INFINITY;
+  for (const k of Object.keys(ready)) delete ready[k];
+  resetLoadSignals();
+  setLoadingEnv({
+    now: () => t,
+    engine: () => true,
+    engineRound: () => engineRound,
+    featureReady: (f) => !!ready[f],
+    frames: () => ({ lastFrameAt: t, lastLongAt }),
+    settleMs: 0,
+  });
+});
+afterEach(() => {
+  endLoading();
+  resetLoadingEnv();
+});
+
+const KEY = 'mock:1';
+const stage = (id: string) => useLoading.getState().stages.find((s) => s.id === id);
+
+/** Simulate the engine attaching the round and the map system loading `worldId`. */
+function attach(round: ReturnType<typeof createMockRound>) {
+  engineRound = round;
+  mapLoadProgress.begin(round.header.worldId);
+  trackMapScene(round.header.worldId, 'ensuring');
+}
+
+describe('loading session', () => {
+  it('runs from open to ready with stage timings and a monotonic bar', () => {
+    setLoadingEnv({ settleMs: 500 });
+    beginLoading(KEY);
+    expect(useLoading.getState()).toMatchObject({ key: KEY, active: true, ready: false });
+    t = t0 + 100;
+    applyRoundProgress({ ref: { mock: 1 }, phase: 'decode', step: 'pawns', progress: 0.5, source: 'parse' });
+    expect(stage('round')).toMatchObject({ state: 'running', progress: 0.5 });
+    const round = createMockRound(1);
+    t = t0 + 300;
+    feedLoading(KEY, { loaded: true, round, worldId: round.header.worldId, heroes: ['a', 'b'] });
+    expect(stage('round')).toMatchObject({ state: 'done', startedAt: t0, endedAt: t0 + 300 });
+    t = t0 + 400;
+    attach(round);
+    update();
+    expect(stage('build')?.state).toBe('running');
+    t = t0 + 500;
+    trackMapScene(round.header.worldId, 'ready');
+    mapLoadProgress.progress({ phase: 'textures', done: 5, total: 10 });
+    expect(stage('build')).toMatchObject({ state: 'done', note: 'From asset cache' });
+    expect(stage('map')).toMatchObject({ state: 'running', detail: 'Textures 5 / 10' });
+    mapLoadProgress.progress({ phase: 'compile', done: 0, total: 1 });
+    t = t0 + 1000;
+    mapLoadProgress.end(false);
+    expect(useLoading.getState().ready).toBe(false); // operators still loading
+    ready.characters = true;
+    t = t0 + 1100;
+    update();
+    // last gate: smooth frames. A 600 ms stall (shader linking) at 1300 → ready 500 ms after it
+    expect(stage('scene')).toMatchObject({
+      state: 'running',
+      detail: 'Compiling shaders',
+      startedAt: t0 + 1100,
+    });
+    expect(useLoading.getState()).toMatchObject({
+      ready: false,
+      active: true,
+      phaseText: 'Compiling shaders',
+    });
+    lastLongAt = t0 + 1300;
+    t = t0 + 1700;
+    update();
+    expect(useLoading.getState().ready).toBe(false);
+    t = t0 + 1800;
+    update();
+    const s = useLoading.getState();
+    expect(s).toMatchObject({ ready: true, active: false, overall: 1, readyAt: t0 + 1800 });
+    expect(stage('scene')).toMatchObject({ state: 'done', endedAt: t0 + 1800 });
+    expect(stage('build')).toMatchObject({ startedAt: t0 + 400, endedAt: t0 + 500 });
+    expect(stage('map')).toMatchObject({ startedAt: t0 + 500, endedAt: t0 + 1000 });
+    const log = s.log.map((l) => l.overall);
+    for (let i = 1; i < log.length; i++) expect(log[i]).toBeGreaterThanOrEqual(log[i - 1]);
+    const hook = loadingTestState();
+    expect(hook.stages.map((x) => [x.id, x.state])).toEqual([
+      ['round', 'done'],
+      ['build', 'done'],
+      ['map', 'done'],
+      ['characters', 'done'],
+      ['scene', 'done'],
+      ['sound', 'running'],
+    ]);
+    expect(hook.elapsedMs).toBe(1800);
+  });
+
+  it('the bar never moves back when a stage gains weight', () => {
+    beginLoading(KEY);
+    const round = createMockRound(1);
+    feedLoading(KEY, { loaded: true, round, worldId: round.header.worldId, heroes: ['1'] });
+    attach(round);
+    trackMapScene(round.header.worldId, 'ready');
+    mapLoadProgress.end(false);
+    update();
+    const before = useLoading.getState().overall;
+    // an operator extraction job appears: characters weigh more, the raw ratio drops
+    useLoadSignals.setState({
+      jobs: {
+        'characters:1': {
+          jobId: 'j',
+          kind: 'characters',
+          key: '1',
+          state: 'running',
+          phase: 'characters',
+          done: 0,
+          total: 4,
+          at: t + 1,
+          startedAt: t,
+        },
+      },
+    });
+    expect(useLoading.getState().overall).toBe(before);
+  });
+
+  it('a parse error keeps the overlay up (fatal)', () => {
+    beginLoading(KEY);
+    feedLoading(KEY, { loaded: false, error: 'Replay could not be read' });
+    expect(useLoading.getState()).toMatchObject({ active: true, ready: false });
+    expect(useLoading.getState().fatal?.message).toBe('Replay could not be read');
+  });
+
+  it('a degraded load waits for the user, then continues by itself', () => {
+    beginLoading(KEY);
+    const round = createMockRound(1);
+    feedLoading(KEY, { loaded: true, round, worldId: round.header.worldId, heroes: [] });
+    attach(round);
+    ready.characters = true;
+    trackMapScene(round.header.worldId, 'ready');
+    mapLoadProgress.fail(new Error('boom'));
+    mapLoadProgress.end(true);
+    expect(useLoading.getState()).toMatchObject({ ready: true, active: true });
+    expect(useLoading.getState().degraded?.message).toBe('Map failed to load: boom');
+    t += DEGRADED_CONTINUE_MS - 1;
+    update();
+    expect(useLoading.getState().active).toBe(true);
+    t += 2;
+    update();
+    expect(useLoading.getState().active).toBe(false);
+  });
+
+  it('continue dismisses a degraded load at once', () => {
+    beginLoading(KEY);
+    const round = createMockRound(1);
+    feedLoading(KEY, { loaded: true, round, worldId: round.header.worldId, heroes: [] });
+    attach(round);
+    ready.characters = true;
+    trackMapScene(round.header.worldId, 'ready');
+    mapLoadProgress.fail(new Error('boom'));
+    mapLoadProgress.end(true);
+    dismissLoading();
+    expect(useLoading.getState().active).toBe(false);
+  });
+
+  it('ignores feeds for another key and restarts on a new key', () => {
+    beginLoading(KEY);
+    feedLoading('mock:2', { loaded: true, round: {}, worldId: 'x' });
+    expect(stage('round')?.state).toBe('running');
+    beginLoading(KEY); // same key: kept (StrictMode re-run)
+    expect(useLoading.getState().key).toBe(KEY);
+    t = t0 + 4000;
+    beginLoading('mock:2');
+    expect(useLoading.getState()).toMatchObject({ key: 'mock:2', startedAt: t0 + 4000, overall: 0 });
+    endLoading('mock:1'); // stale end: ignored
+    expect(useLoading.getState().key).toBe('mock:2');
+    endLoading('mock:2');
+    expect(useLoading.getState().key).toBeNull();
+  });
+});
+
+describe('progress log', () => {
+  it('folds bursts of counter updates and keeps every phase change', () => {
+    let log = appendSample([], { t: 0, overall: 0, phase: 'Opening replay' });
+    // 400 texture counts in 400 ms: one sample per 250 ms window, newest kept
+    for (let i = 1; i <= 400; i++)
+      log = appendSample(log, { t: 1000 + i, overall: 0.2 + i / 1000, phase: `Textures ${i} / 400` });
+    log = appendSample(log, { t: 1500, overall: 0.7, phase: 'Compiling shaders' });
+    expect(log.map((s) => s.phase)).toEqual([
+      'Opening replay',
+      'Textures 1 / 400',
+      'Textures 250 / 400',
+      'Textures 400 / 400',
+      'Compiling shaders',
+    ]);
+    // slow counters keep one sample per step (>= 250 ms apart)
+    let slow = appendSample([], { t: 0, overall: 0, phase: 'Textures 0 / 9' });
+    for (let i = 1; i <= 9; i++)
+      slow = appendSample(slow, { t: i * 300, overall: i / 10, phase: `Textures ${i} / 9` });
+    expect(slow).toHaveLength(10);
+    expect(slow.at(-1)?.phase).toBe('Textures 9 / 9');
+    // unchanged samples are dropped
+    expect(appendSample(slow, { ...(slow.at(-1) as (typeof slow)[0]), t: 99_999 })).toBe(slow);
+  });
+});
+
+describe('scene gate', () => {
+  function toScene() {
+    beginLoading(KEY);
+    const round = createMockRound(1);
+    feedLoading(KEY, { loaded: true, round, worldId: round.header.worldId, heroes: [] });
+    attach(round);
+    ready.characters = true;
+    trackMapScene(round.header.worldId, 'ready');
+    mapLoadProgress.end(false);
+  }
+
+  it('a frame overdue right now counts as a stall (the timer can run before the next frame)', () => {
+    setLoadingEnv({
+      settleMs: 500,
+      frames: () => ({ lastFrameAt: t0, lastLongAt: Number.NEGATIVE_INFINITY }),
+    });
+    toScene();
+    t = t0 + 2000; // no frame since t0: the main thread was blocked
+    update();
+    expect(useLoading.getState().ready).toBe(false);
+  });
+
+  it('gives up waiting after the cap and says so', () => {
+    setLoadingEnv({ settleMs: 500 });
+    toScene();
+    for (let i = 1; i <= 90; i++) {
+      t = t0 + i * 100;
+      lastLongAt = t; // stalls all the time
+      update();
+    }
+    expect(useLoading.getState().ready).toBe(true);
+    expect(stage('scene')?.note).toMatch(/^Still busy after 8\.\d s, continuing$/);
+  });
+
+  it('no frame pacing (no engine loop) settles at once', () => {
+    setLoadingEnv({ settleMs: 500, frames: () => undefined });
+    toScene();
+    expect(useLoading.getState().ready).toBe(true);
+  });
+});
+
+describe('after the loading screen is gone', () => {
+  it('a later map reload (quality change, restored context, test hook) never brings it back', () => {
+    beginLoading(KEY);
+    const round = createMockRound(1);
+    feedLoading(KEY, { loaded: true, round, worldId: round.header.worldId, heroes: [] });
+    attach(round);
+    ready.characters = true;
+    ready.audio = true;
+    trackMapScene(round.header.worldId, 'ready');
+    mapLoadProgress.end(false);
+    update();
+    expect(useLoading.getState()).toMatchObject({ ready: true, active: false });
+    // the engine reloads the map (another world id for a test scene, or the same one)
+    mapLoadProgress.begin(`override:${round.header.worldId}`);
+    t = t0 + 5000;
+    update();
+    expect(useLoading.getState()).toMatchObject({
+      ready: true,
+      active: false,
+      overall: 1,
+      phaseText: 'Ready',
+    });
+    expect(stage('map')?.state).toBe('done');
+    mapLoadProgress.begin(round.header.worldId);
+    update();
+    expect(useLoading.getState().active).toBe(false);
+  });
+});
+
+describe('a map reload during the renderer gate', () => {
+  it('does not send the map stage back: the session still completes', () => {
+    setLoadingEnv({ settleMs: 500 });
+    beginLoading(KEY);
+    const round = createMockRound(1);
+    feedLoading(KEY, { loaded: true, round, worldId: round.header.worldId, heroes: [] });
+    attach(round);
+    ready.characters = true;
+    trackMapScene(round.header.worldId, 'ready');
+    mapLoadProgress.end(false);
+    update();
+    expect(stage('scene')?.state).toBe('running');
+    // e.g. engine.loadStress right after the `map` flag: a reload under another world id
+    mapLoadProgress.begin(`override:${round.header.worldId}`);
+    t = t0 + 600;
+    update();
+    expect(stage('map')?.state).toBe('done');
+    expect(useLoading.getState()).toMatchObject({ ready: true, active: false });
+  });
+});

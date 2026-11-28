@@ -3,6 +3,9 @@
  * (`<userData>/cache/rounds/<sha1>.r6rd`, unit 05's `encodeRound` format) → parse (in the worker).
  * Keys are path + size + mtime (+ app build id + ROUND_CACHE_VERSION for disk), so a changed file or a
  * new parser never serves stale data. The disk cache is size-capped (oldest files evicted).
+ *
+ * Progress (unit 32): `get(file, { onProgress })` reports the cache lookup, a disk hit and the parse
+ * worker's steps. Callers joining an in-flight load get its latest progress replayed, then follow it.
  */
 import { createHash } from 'node:crypto';
 import fsp from 'node:fs/promises';
@@ -19,8 +22,25 @@ export interface LoadedRound {
   from: 'memory' | 'disk' | 'parse';
 }
 
+/** One step of a round load through the cache (fractions of this load, 0..1, monotonic). */
+export interface RoundCacheProgress {
+  phase: 'cache' | 'read' | 'container' | 'decode' | 'assemble';
+  step?: string;
+  progress: number;
+  source?: LoadedRound['from'];
+  bytes?: number;
+}
+
+/** Parse step as reported by the parse worker (main/workers/parseProgress.ts `ParseStep`). */
+export interface ParseProgressStep {
+  phase?: string;
+  step?: string;
+  progress?: number;
+  bytes?: number;
+}
+
 export interface RoundCacheOptions {
-  parse(file: string): Promise<RoundData>;
+  parse(file: string, onProgress?: (p: ParseProgressStep) => void): Promise<RoundData>;
   /** Disk cache dir; undefined disables the disk layer. */
   dir?: string;
   buildId: string;
@@ -29,9 +49,17 @@ export interface RoundCacheOptions {
   log?(msg: string): void;
 }
 
+const PARSE_PHASES: ReadonlySet<string> = new Set(['read', 'container', 'decode', 'assemble']);
+
+interface Inflight {
+  promise: Promise<LoadedRound>;
+  listeners: Set<(p: RoundCacheProgress) => void>;
+  last?: RoundCacheProgress;
+}
+
 export class RoundCache {
   private readonly mem = new Map<string, LoadedRound>();
-  private readonly inflight = new Map<string, Promise<LoadedRound>>();
+  private readonly inflight = new Map<string, Inflight>();
   private evicting: Promise<void> | undefined;
   private readonly writes = new Set<Promise<void>>();
   /** Running size of the disk cache (undefined until the first eviction pass measured it). */
@@ -39,8 +67,16 @@ export class RoundCache {
 
   constructor(private readonly o: RoundCacheOptions) {}
 
-  /** `keep: false` (background warm-up) skips the memory LRU so it does not evict the user's rounds. */
-  async get(file: string, opts: { keep?: boolean } = {}): Promise<LoadedRound> {
+  /**
+   * `keep: false` (background warm-up) skips the memory LRU so it does not evict the user's rounds.
+   * `onProgress` follows this load (or the in-flight one it joins) until it settles.
+   */
+  async get(
+    file: string,
+    opts: { keep?: boolean; onProgress?: (p: RoundCacheProgress) => void } = {},
+  ): Promise<LoadedRound> {
+    const cb = opts.onProgress;
+    cb?.({ phase: 'cache', progress: 0 });
     const st = await fsp.stat(file);
     const size = st.size;
     const mtimeMs = Math.floor(st.mtimeMs);
@@ -49,16 +85,34 @@ export class RoundCache {
     if (hit) {
       this.mem.delete(key);
       this.mem.set(key, hit);
+      cb?.({ phase: 'cache', progress: 1, source: 'memory', bytes: size });
       return { ...hit, from: 'memory' };
     }
-    let p = this.inflight.get(key);
-    if (!p) {
-      p = this.load(file, key, size, mtimeMs).finally(() => this.inflight.delete(key));
-      this.inflight.set(key, p);
+    let f = this.inflight.get(key);
+    if (!f) {
+      const entry: Inflight = { listeners: new Set(), promise: Promise.resolve() as never };
+      const emit = (p: RoundCacheProgress) => {
+        entry.last = p;
+        for (const l of entry.listeners) {
+          try {
+            l(p);
+          } catch {
+            /* a listener's failure never breaks the load */
+          }
+        }
+      };
+      entry.promise = this.load(file, key, size, mtimeMs, emit).finally(() => this.inflight.delete(key));
+      this.inflight.set(key, entry);
+      f = entry;
+    } else if (cb && f.last) cb(f.last);
+    if (cb) f.listeners.add(cb);
+    try {
+      const r = await f.promise;
+      if (opts.keep !== false) this.remember(key, r);
+      return r;
+    } finally {
+      if (cb) f.listeners.delete(cb);
     }
-    const r = await p;
-    if (opts.keep !== false) this.remember(key, r);
-    return r;
   }
 
   clearMemory(): void {
@@ -81,11 +135,19 @@ export class RoundCache {
     return path.join(this.o.dir, `${h}.r6rd`);
   }
 
-  private async load(file: string, key: string, size: number, mtimeMs: number): Promise<LoadedRound> {
+  private async load(
+    file: string,
+    key: string,
+    size: number,
+    mtimeMs: number,
+    emit: (p: RoundCacheProgress) => void = () => undefined,
+  ): Promise<LoadedRound> {
     const disk = this.diskPath(key);
+    emit({ phase: 'cache', progress: 0.02, bytes: size });
     if (disk) {
       try {
         const b = await fsp.readFile(disk);
+        emit({ phase: 'cache', progress: 0.5, source: 'disk', bytes: size });
         const round = decodeRound(new Uint8Array(b.buffer, b.byteOffset, b.byteLength));
         const now = new Date();
         void fsp.utimes(disk, now, now).catch(() => undefined);
@@ -94,7 +156,17 @@ export class RoundCache {
         /* miss, stale format or corrupt → parse */
       }
     }
-    const round = await this.o.parse(file);
+    let last = 0.05;
+    emit({ phase: 'read', progress: last, source: 'parse', bytes: size });
+    const round = await this.o.parse(file, (s) => {
+      // worker steps are fractions of the parse; keep them monotonic within 0.05..1
+      const p = Math.max(last, 0.05 + 0.95 * Math.min(1, Math.max(0, Number(s?.progress) || 0)));
+      last = p;
+      const phase = PARSE_PHASES.has(s?.phase as string)
+        ? (s.phase as RoundCacheProgress['phase'])
+        : 'decode';
+      emit({ phase, step: s?.step, progress: p, source: 'parse', bytes: size });
+    });
     if (disk) {
       const w = this.store(disk, round).finally(() => this.writes.delete(w));
       this.writes.add(w);
