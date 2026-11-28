@@ -227,7 +227,7 @@ export const DEFAULT_SIGHT_HEIGHT = 0.135;
 export function gripOffsets(kind: WeaponKind, view: '3p' | '1p', sightHeight = DEFAULT_SIGHT_HEIGHT) {
   if (view === '1p') {
     return kind === 'pistol'
-      ? { hip: [0.1, 0.34, -0.13] as Vec3, ads: [0, 0.33, -0.065] as Vec3 }
+      ? { hip: [0.1, 0.34, -0.13] as Vec3, ads: [0, 0.33, -sightHeight] as Vec3 }
       : { hip: [0.13, 0.36, -0.15] as Vec3, ads: [0, 0.22, -sightHeight] as Vec3 };
   }
   return kind === 'pistol'

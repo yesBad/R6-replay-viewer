@@ -217,14 +217,37 @@ export function buildWeaponGeometry(kind: Exclude<WeaponKind, 'none'>): THREE.Bu
           coloured(box(0.028, 0.065, 0.15, [0, 0.11, -0.05], -0.25), COL.polymer),
           coloured(box(0.03, 0.04, 0.09, [0, -0.005, -0.035], 0.3), COL.polymer),
           coloured(box(0.04, 0.2, 0.07, [0, -0.18, 0.03]), COL.polymer),
-          // holo sight on a riser: an open window centred on the sight line, so ADS looks through it
-          coloured(box(0.03, 0.06, 0.02, [0, 0.06, 0.097]), COL.accent),
-          coloured(box(0.046, 0.05, 0.008, [0, 0.065, 0.111]), COL.polymer),
-          coloured(box(0.006, 0.012, 0.046, [-0.02, 0.075, 0.13]), COL.polymer),
-          coloured(box(0.006, 0.012, 0.046, [0.02, 0.075, 0.13]), COL.polymer),
-          coloured(box(0.046, 0.012, 0.006, [0, 0.075, 0.156]), COL.polymer),
-          coloured(box(0.0025, 0.002, 0.0025, [0, 0.08, RIFLE_SIGHT_HEIGHT]), COL.reticle),
+          ...opticParts(PROXY_RAIL_TOP, RIFLE_SIGHT_HEIGHT, 0.06),
         ];
+  const merged = mergeGeometries(parts, false);
+  for (const p of parts) p.dispose();
+  merged.computeBoundingSphere();
+  return merged;
+}
+
+/** Receiver top of the proxy rifle (the holo riser stands on it). */
+const PROXY_RAIL_TOP = 0.087;
+
+/**
+ * Holo sight on a riser (weapon frame): base on the rail at `railTop`, an open window centred on the sight
+ * line at `sightHeight` with a red dot, at `y` along the barrel, so ADS looks through it.
+ */
+function opticParts(railTop: number, sightHeight: number, y: number): THREE.BufferGeometry[] {
+  const S = sightHeight;
+  const riser = Math.max(0.004, S - 0.028 - railTop);
+  return [
+    coloured(box(0.03, 0.06, riser, [0, y, S - 0.028 - riser / 2]), COL.accent),
+    coloured(box(0.046, 0.05, 0.008, [0, y + 0.005, S - 0.024]), COL.polymer),
+    coloured(box(0.006, 0.012, 0.046, [-0.02, y + 0.015, S - 0.005]), COL.polymer),
+    coloured(box(0.006, 0.012, 0.046, [0.02, y + 0.015, S - 0.005]), COL.polymer),
+    coloured(box(0.046, 0.012, 0.006, [0, y + 0.015, S + 0.021]), COL.polymer),
+    coloured(box(0.0025, 0.002, 0.0025, [0, y + 0.02, S]), COL.reticle),
+  ];
+}
+
+/** The rail optic drawn on real weapon models (unit 13 exports them without attachments). */
+export function buildOpticGeometry(railTop: number, sightHeight: number, y: number): THREE.BufferGeometry {
+  const parts = opticParts(railTop, sightHeight, y);
   const merged = mergeGeometries(parts, false);
   for (const p of parts) p.dispose();
   merged.computeBoundingSphere();

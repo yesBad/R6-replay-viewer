@@ -1,6 +1,7 @@
 node_modules/
 out/
-release/
+/release/
+apps/desktop/release/
 dist/
 .cache/
 .fixtures/

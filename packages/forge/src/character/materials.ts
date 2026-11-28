@@ -18,6 +18,40 @@ export interface CharacterDeps {
 /** Largest PNG edge embedded in a GLB (keeps per-character GLBs in the tens of MB). */
 export const MAX_TEXTURE_EDGE = 2048;
 
+/** Neutral fallback for untextured character materials whose header colour is an ID colour. */
+export const NEUTRAL_CHARACTER_COLOR: [number, number, number] = [0.3, 0.31, 0.3];
+
+/** Largest edge of a texture that can be a flat placeholder (layered character materials bind 8×8 ones). */
+const PLACEHOLDER_MAX_EDGE = 64;
+
+/**
+ * A flat placeholder: a tiny single-colour texture (8×8 mid-grey albedo / flat normal). Layered character
+ * materials bind these in the albedo / normal roles; their look lives in layers that are not decoded, so
+ * the placeholder is dropped (the material falls back to `characterColor`) instead of being embedded.
+ */
+export function isPlaceholderTexture(rgba: Uint8Array, width: number, height: number): boolean {
+  if (Math.max(width, height) > PLACEHOLDER_MAX_EDGE) return false;
+  for (let i = 4; i + 3 < rgba.length; i += 4)
+    if (rgba[i] !== rgba[0] || rgba[i + 1] !== rgba[1] || rgba[i + 2] !== rgba[2]) return false;
+  return true;
+}
+
+/**
+ * glTF base-colour factor for a character material. Character shaders keep an ID-like colour in the
+ * material header (magenta, pure green, blue…: customisation mask / editor colours, not appearance);
+ * glTF multiplies the albedo by the factor, which tinted every glove, face and uniform. Textured
+ * materials therefore get white; untextured ones keep their colour only when it is a muted, near-grey
+ * flat paint (bright pastel ID colours are not), else a neutral grey. Alpha (glass / blend opacity) is kept.
+ */
+export function characterColor(
+  c: [number, number, number, number],
+  textured: boolean,
+): [number, number, number, number] {
+  if (textured) return [1, 1, 1, c[3]];
+  const sat = Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]);
+  return sat < 0.25 && Math.max(c[0], c[1], c[2]) < 0.7 ? c : [...NEUTRAL_CHARACTER_COLOR, c[3]];
+}
+
 export async function textureToPng(
   td: TextureData,
   maxEdge = MAX_TEXTURE_EDGE,
@@ -34,7 +68,9 @@ export async function textureToPng(
   if (!m) return undefined;
   if (td.format === 'rgba8') {
     const rgba = td.data.subarray(m.offset, m.offset + m.width * m.height * 4);
-    return rgba.length === m.width * m.height * 4 ? encodePng(rgba, m.width, m.height) : undefined;
+    if (rgba.length !== m.width * m.height * 4 || isPlaceholderTexture(rgba, m.width, m.height))
+      return undefined;
+    return encodePng(rgba, m.width, m.height);
   }
   const payload: TexturePayload = {
     format: td.format,
@@ -49,7 +85,8 @@ export async function textureToPng(
     mips,
   };
   const img = await decodeTextureRgba(payload, mip);
-  return img ? encodePng(img.rgba, img.width, img.height) : undefined;
+  if (!img || isPlaceholderTexture(img.rgba, img.width, img.height)) return undefined;
+  return encodePng(img.rgba, img.width, img.height);
 }
 
 export class MaterialLoader {
@@ -104,7 +141,7 @@ export class MaterialLoader {
         ]);
         return {
           name,
-          color: def.color,
+          color: characterColor(def.color, !!baseColorPng),
           alphaMode: def.alphaMode,
           alphaCutoff: def.alphaCutoff,
           doubleSided: def.doubleSided,

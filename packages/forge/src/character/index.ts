@@ -56,7 +56,7 @@ export { collectModel, findOperatorRecords, operatorIndex, parseHeroName, resolv
 export { buildRig, manifestBones } from './rig';
 
 /** Bumped when the output format/logic changes (invalidates caches). */
-export const CHARACTER_BUILD_VERSION = 2;
+export const CHARACTER_BUILD_VERSION = 3;
 
 export interface BuildCharacterOptions {
   /** Dependency overrides (tests inject a probe decoder); default = units 10/11 implementations. */

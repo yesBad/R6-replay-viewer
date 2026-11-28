@@ -9,12 +9,14 @@
 import type { Vec3 } from '@r6/shared';
 import * as THREE from 'three';
 import type { LoadedCharacter, LoadedPart, LoadedWeapon } from './assets';
+import { gripCurl } from './hands';
 import { asViewmodelMaterial, cloneForCharacter, RENDER_ORDER, type TeamMaterials } from './materials';
 import { type Delta, deltaMatrix, qrot, qz, vadd } from './math3';
 import { deathCurves, type Tier } from './pose';
 import {
   buildCapsule,
   buildMannequin,
+  buildOpticGeometry,
   buildWeaponGeometry,
   PROXY_WEAPON,
   type WeaponModelInfo,
@@ -100,6 +102,21 @@ export class SkinnedRig {
         mats,
         false,
       );
+      // hands hold the weapon: finger joints pose from a grip-curled bind (inverse binds stay original)
+      const curl = gripCurl(
+        src.jointNames,
+        (j) => {
+          const m = bindWorld[j];
+          return m ? [m.elements[12], m.elements[13], m.elements[14]] : undefined;
+        },
+        src.jointParents,
+      );
+      const entry = this.entries[this.entries.length - 1];
+      if (entry.bindWorld && curl.some(Boolean))
+        entry.bindWorld = entry.bindWorld.map((m, j) => {
+          const c = curl[j];
+          return c ? c.clone().multiply(m) : m;
+        });
     }
     for (const r of part.rigid) {
       const mats = (Array.isArray(r.material) ? r.material : [r.material]).map((m) => this.opts.material(m));
@@ -256,6 +273,7 @@ export class WeaponHolder {
   info: WeaponModelInfo = PROXY_WEAPON.rifle;
   private key = '';
   private owned: THREE.Material[] = [];
+  private ownedGeo: THREE.BufferGeometry[] = [];
 
   constructor(
     private readonly viewmodel: boolean,
@@ -292,6 +310,15 @@ export class WeaponHolder {
         mesh.frustumCulled = false;
         this.group.add(mesh);
       }
+      if (glb.optic) {
+        // the export has no attachments: mount the optic the sight line was computed for
+        const geo = buildOpticGeometry(glb.optic.railTop, glb.sightHeight, glb.optic.y);
+        this.ownedGeo.push(geo);
+        const optic = new THREE.Mesh(geo, proxyWeaponMaterial(this.viewmodel));
+        optic.renderOrder = this.renderOrder;
+        optic.frustumCulled = false;
+        this.group.add(optic);
+      }
       this.info = { muzzle: glb.muzzle, sightHeight: glb.sightHeight };
       return;
     }
@@ -327,6 +354,8 @@ export class WeaponHolder {
   private clear() {
     for (const m of this.owned) m.dispose();
     this.owned = [];
+    for (const g of this.ownedGeo) g.dispose();
+    this.ownedGeo = [];
     this.group.clear();
   }
 

@@ -266,9 +266,13 @@ describe('createForgeProvider (units 14/15/16 via signatures)', () => {
     ],
     stats: { banks: 2, inMemory: 3, riff: 0, streamedResolved: 0, streamedTotal: 0 },
   };
+  const read = (uid: bigint | string | number) =>
+    String(uid) === '4096' ? { payload: bankPayload(ak) } : { payload: new Uint8Array(16) };
+  // unit 14's readMediaBytes reads through the index + reader (located by forge name)
   const forge = {
-    read: (uid: bigint | string | number) =>
-      String(uid) === '4096' ? { payload: bankPayload(ak) } : { payload: new Uint8Array(16) },
+    read,
+    index: { locations: () => [] },
+    reader: { read: (uid: bigint) => read(uid), locate: () => undefined },
   } as unknown as Forge;
   fs.mkdirSync(path.join(tmp, 'sound'), { recursive: true });
   fs.writeFileSync(path.join(tmp, SOUND_TAGS_FILE), JSON.stringify({ 'event:1': { category: 'ui.click' } }));

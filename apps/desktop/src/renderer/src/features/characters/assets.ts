@@ -14,6 +14,8 @@ export interface SkinnedSource {
   geometry: THREE.BufferGeometry;
   material: THREE.Material | THREE.Material[];
   jointNames: string[];
+  /** Index of each joint's nearest ancestor joint in `jointNames` (-1: none). */
+  jointParents?: number[];
   /** glTF inverse bind matrices (model frame). */
   boneInverses: THREE.Matrix4[];
 }
@@ -39,7 +41,17 @@ export interface LoadedWeapon {
   /** Translation applied so the grip sits at the weapon-frame origin. */
   offset: Vec3;
   muzzle: Vec3;
+  /** Sight-line height above the grip origin (see `weaponSight`). */
   sightHeight: number;
+  /** Procedural rail optic for long guns (exports carry no attachments); absent for iron sights. */
+  optic?: WeaponOptic;
+}
+
+export interface WeaponOptic {
+  /** Rail (receiver) top height above the grip, weapon frame. */
+  railTop: number;
+  /** Optic position along the barrel (weapon-frame y). */
+  y: number;
 }
 
 export interface LoadedCharacter {
@@ -79,6 +91,18 @@ export function clearGltfCache(): void {
   gltfCache.clear();
 }
 
+/** Nearest ancestor of each bone within the same bone list (-1 when none of its ancestors is listed). */
+function jointParents(bones: readonly THREE.Object3D[]): number[] {
+  const at = new Map(bones.map((b, i) => [b, i]));
+  return bones.map((b) => {
+    for (let p = b.parent; p; p = p.parent) {
+      const i = at.get(p);
+      if (i !== undefined) return i;
+    }
+    return -1;
+  });
+}
+
 /** Flatten a GLB scene into skinned and rigid mesh sources (model frame). */
 export function extractPart(root: THREE.Object3D): LoadedPart {
   root.updateMatrixWorld(true);
@@ -90,6 +114,7 @@ export function extractPart(root: THREE.Object3D): LoadedPart {
         geometry: sm.geometry,
         material: sm.material,
         jointNames: sm.skeleton.bones.map((b) => b.name),
+        jointParents: jointParents(sm.skeleton.bones),
         boneInverses: sm.skeleton.boneInverses.map((m) => m.clone()),
       });
       return;
@@ -135,9 +160,9 @@ async function loadPart(
   }
 }
 
-/** Grip origin / muzzle / sight line of a weapon GLB, from its bounds (origin assumed at the grip). */
-export function weaponFrame(box: THREE.Box3): { offset: Vec3; muzzle: Vec3; sightHeight: number } {
-  if (box.isEmpty()) return { offset: [0, 0, 0], muzzle: [0, 0.6, 0.05], sightHeight: 0.1 };
+/** Grip origin and muzzle of a weapon GLB, from its bounds (origin assumed at the grip). */
+export function weaponFrame(box: THREE.Box3): { offset: Vec3; muzzle: Vec3 } {
+  if (box.isEmpty()) return { offset: [0, 0, 0], muzzle: [0, 0.6, 0.05] };
   const grow = box.clone().expandByScalar(0.1);
   const offset: Vec3 = [0, 0, 0];
   if (!grow.containsPoint(new THREE.Vector3(0, 0, 0))) {
@@ -154,20 +179,78 @@ export function weaponFrame(box: THREE.Box3): { offset: Vec3; muzzle: Vec3; sigh
       box.max.y + offset[1],
       box.min.z + 0.72 * h + offset[2],
     ],
-    sightHeight: Math.max(0.03, box.max.z + offset[2] - 0.012),
   };
 }
 
-function partBounds(part: LoadedPart): THREE.Box3 {
+/** Weapons shorter than this aim over iron sights (pistols, machine pistols); longer ones carry an optic. */
+export const IRON_SIGHT_MAX_LENGTH = 0.3;
+/** Sight line of a rail optic above the rail top (holo / red dot / scope mounts: 4–5 cm). */
+export const OPTIC_RISE = 0.045;
+/** Receiver section the optic mounts on (weapon-frame y, grip at 0). */
+const RECEIVER_Y: [number, number] = [-0.02, 0.14];
+/** Optic centre along the barrel (just ahead of the grip, over the receiver). */
+const OPTIC_Y = 0.06;
+
+/**
+ * Sight line of a weapon model, from its vertices (xyz triples, grip frame). Unit 13 exports weapons
+ * without attachments, so a long gun's top is its bare receiver / rail: putting the sight line there (or
+ * below it) makes the receiver cover the crosshair when aiming down sights, while in game the target is
+ * seen through the optic. Long guns get a rail optic: sight line `OPTIC_RISE` above the receiver top (and
+ * clear of any taller front sight). Short weapons aim over their iron sights: the sight line grazes the top.
+ */
+export function weaponSight(points: ArrayLike<number>): { sightHeight: number; optic?: WeaponOptic } {
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let top = -Infinity;
+  let rail = -Infinity;
+  let front = -Infinity;
+  for (let i = 0; i + 2 < points.length; i += 3) {
+    const y = points[i + 1];
+    const z = points[i + 2];
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z > top) top = z;
+    if (y >= RECEIVER_Y[0] && y <= RECEIVER_Y[1]) {
+      if (z > rail) rail = z;
+    } else if (y > RECEIVER_Y[1] && z > front) front = z;
+  }
+  if (!Number.isFinite(top)) return { sightHeight: 0.1 };
+  if (maxY - minY < IRON_SIGHT_MAX_LENGTH) return { sightHeight: top + 0.004 };
+  const railTop = Number.isFinite(rail) ? rail : top;
+  const sightHeight = Math.max(railTop + OPTIC_RISE, Number.isFinite(front) ? front + 0.006 : -Infinity);
+  return { sightHeight, optic: { railTop, y: OPTIC_Y } };
+}
+
+/** Every vertex of a part in the GLB model frame (rigid nodes through their matrices), as xyz triples. */
+function partPoints(part: LoadedPart): Float32Array {
+  const srcs = [
+    ...part.rigid.map((r) => ({ g: r.geometry, m: r.matrix as THREE.Matrix4 | null })),
+    ...part.skinned.map((s) => ({ g: s.geometry, m: null })),
+  ];
+  let n = 0;
+  for (const s of srcs) n += s.g.getAttribute('position')?.count ?? 0;
+  const out = new Float32Array(n * 3);
+  const v = new THREE.Vector3();
+  let o = 0;
+  for (const s of srcs) {
+    const pos = s.g.getAttribute('position');
+    if (!pos) continue;
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i);
+      if (s.m) v.applyMatrix4(s.m);
+      out[o++] = v.x;
+      out[o++] = v.y;
+      out[o++] = v.z;
+    }
+  }
+  return out;
+}
+
+function pointsBounds(points: Float32Array): THREE.Box3 {
   const box = new THREE.Box3();
-  for (const r of part.rigid) {
-    r.geometry.computeBoundingBox();
-    if (r.geometry.boundingBox) box.union(r.geometry.boundingBox.clone().applyMatrix4(r.matrix));
-  }
-  for (const s of part.skinned) {
-    s.geometry.computeBoundingBox();
-    if (s.geometry.boundingBox) box.union(s.geometry.boundingBox);
-  }
+  const v = new THREE.Vector3();
+  for (let i = 0; i + 2 < points.length; i += 3)
+    box.expandByPoint(v.set(points[i], points[i + 1], points[i + 2]));
   return box;
 }
 
@@ -182,8 +265,10 @@ export async function loadCharacter(asset: CharacterAsset, manifestUrl: string):
   asset.weapons.forEach((w, i) => {
     const part = weapons[i];
     if (!part) return;
-    const f = weaponFrame(partBounds(part));
-    loadedWeapons.push({ slot: w.slot, itemUid: w.itemUid, part, ...f });
+    const points = partPoints(part);
+    const f = weaponFrame(pointsBounds(points));
+    for (let k = 0; k < points.length; k++) points[k] += f.offset[k % 3];
+    loadedWeapons.push({ slot: w.slot, itemUid: w.itemUid, part, ...f, ...weaponSight(points) });
   });
   return {
     heroName: asset.heroName,

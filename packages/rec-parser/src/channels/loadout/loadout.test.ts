@@ -130,7 +130,8 @@ describe('decodeLoadouts (synthetic)', () => {
     const { loadouts } = decodeLoadouts(ps, ctx);
     expect(loadouts).toHaveLength(1);
     expect(loadouts[0]).toMatchObject({ playerIndex: 0, playerId: '1001', entityId: String(0xa0) });
-    expect(loadouts[0].items).toEqual([
+    // toMatchObject: weapon names resolve once unit 06's table knows the hash (1366019244 = F2)
+    expect(loadouts[0].items).toMatchObject([
       { slot: 1, weaponHash: '249219679725', itemUid: String(0x78656c068) },
       { slot: 2, weaponHash: '1366019244' },
       { slot: 3, weaponHash: '1366019484' },

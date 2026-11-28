@@ -99,6 +99,16 @@ test.describe('first-person accuracy (real data)', () => {
         .toBe(true);
       const stats0 = (await engineStats(page)) as { drawCalls: number; triangles: number };
       console.log(`[fpv] map loaded: ${stats0.drawCalls} draws, ${stats0.triangles} tris`);
+      // character models are extracted per round on demand; wait for them (capsules if unavailable)
+      const charStats = () =>
+        page.evaluate(
+          () => window.__r6test?.call('characters') as { assets: number; tiers: number[] } | undefined,
+        );
+      await expect
+        .poll(async () => (await charStats())?.assets ?? 0, { timeout: 300_000, intervals: [2000] })
+        .toBeGreaterThan(0)
+        .catch(() => console.log('[fpv] no character models loaded: victims are capsules'));
+      console.log(`[fpv] characters: ${JSON.stringify(await charStats())}`);
 
       const kills = await page.evaluate(() => {
         const c = window.__r6test?.call('playbackControl') as {

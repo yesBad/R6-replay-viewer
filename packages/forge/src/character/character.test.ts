@@ -15,7 +15,7 @@ import { boneHash, boneName, knownBoneName } from './boneNames';
 import { readSub } from './forgeRead';
 import { bakeBindPose, buildRigidGlb, buildSkinnedGlb, extractLod0, skinWeights } from './glb';
 import { buildCharacter, type CharacterBuildInfo } from './index';
-import { MaterialLoader } from './materials';
+import { characterColor, isPlaceholderTexture, MaterialLoader, NEUTRAL_CHARACTER_COLOR } from './materials';
 import { compose, invert, type Mat4, multiply, type Q4, transformPoint, type V3 } from './math';
 import { writeCharacterPreviews } from './preview';
 import {
@@ -543,6 +543,7 @@ describe('character geometry', () => {
 
   it('loads materials with rgba8 textures as embedded PNGs', async () => {
     const rgba = new Uint8Array(4 * 4 * 4).fill(200);
+    rgba[4] = 90; // not a flat placeholder
     const loader = new MaterialLoader({} as Forge, 2, {
       readMaterial: async (_f, uid) =>
         uid === 1n
@@ -877,5 +878,29 @@ describe('buildCharacter (synthetic game)', () => {
       { prefix: 'x_', size: 128 },
     );
     expect(Object.values(files).every((f) => fs.statSync(f).size > 100)).toBe(true);
+  });
+});
+
+describe('character material colour', () => {
+  it('textured materials use a white factor (header colours are ID colours, not tints)', () => {
+    expect(characterColor([1, 0, 0.898, 1], true)).toEqual([1, 1, 1, 1]);
+    expect(characterColor([0, 1, 0.353, 0.35], true)).toEqual([1, 1, 1, 0.35]);
+  });
+
+  it('untextured: near-grey paints are kept, saturated ID colours become neutral', () => {
+    expect(characterColor([0.44, 0.376, 0.227, 1], false)).toEqual([0.44, 0.376, 0.227, 1]);
+    expect(characterColor([1, 0, 0.898, 1], false)).toEqual([...NEUTRAL_CHARACTER_COLOR, 1]);
+    expect(characterColor([0.62, 0.85, 0.84, 1], false)).toEqual([...NEUTRAL_CHARACTER_COLOR, 1]);
+  });
+});
+
+describe('placeholder textures', () => {
+  it('a tiny single-colour texture is a placeholder; real or large textures are not', () => {
+    const flat = new Uint8Array(8 * 8 * 4).fill(128);
+    expect(isPlaceholderTexture(flat, 8, 8)).toBe(true);
+    const varied = flat.slice();
+    varied[20] = 40;
+    expect(isPlaceholderTexture(varied, 8, 8)).toBe(false);
+    expect(isPlaceholderTexture(new Uint8Array(128 * 128 * 4).fill(128), 128, 128)).toBe(false);
   });
 });
