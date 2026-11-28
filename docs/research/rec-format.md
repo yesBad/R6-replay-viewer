@@ -66,17 +66,17 @@ Sections appear in streamId order (varies per file); each channel's data is cont
 
 ### 1.5 Channels (typeId = h0, stable)
 
-| typeId                             | Content                                                                                                         | Size / ~200 s round                 |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
-| `E3C4A520`                         | Entity replication: pawns (feet pos, body quat, camera block, IK targets), drones, gadgets, Black Eye           | 30–70 MB, ~6000 records at ~28.6 Hz |
-| `0BDD8FA9`                         | Game-state property tree: players, operators, round clock, kill feed, defuser, site, scoreboard, ammo, messages | 0.4–0.9 MB (+ ~46 KB static)        |
-| `D354FE63`                         | Health (`0x4171D3C3` occurs only here) and other per-entity state                                               | 3–8 MB                              |
-| `35C4A4AC`                         | Possession: header playerid → controlled pawn / viewed drone / camera                                           | 20–150 KB                           |
-| `3D6AEEF5`                         | Unknown (appears once in some rounds — NOT a shots channel)                                                     | ~1 MB                               |
-| `832DE4EE`                         | Probably loadouts (weapon hash `0x516BCE2C` + playerid)                                                         | 1–3 KB                              |
-| `6F97875F`                         | Spawned objects with position, scale, asset id (marks/decals?)                                                  | ~50 KB                              |
-| `C1C2B926`                         | Position + playerid records (pings?)                                                                            | ~2 KB                               |
-| `1C78F6E3`, `67425EBE`, `F43A4E01` | Tiny / empty                                                                                                    | —                                   |
+| typeId                             | Content                                                                                                                                           | Size / ~200 s round                 |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| `E3C4A520`                         | Entity replication: pawns (feet pos, body quat, camera block, IK targets), drones, gadgets, Black Eye, destruction (§2.4)                         | 30–70 MB, ~6000 records at ~28.6 Hz |
+| `0BDD8FA9`                         | Game-state property tree: players, operators, round clock, kill feed, defuser, site, scoreboard, ammo, messages                                   | 0.4–0.9 MB (+ ~46 KB static)        |
+| `D354FE63`                         | Health (`0x4171D3C3` occurs only here) and other per-entity state                                                                                 | 3–8 MB                              |
+| `35C4A4AC`                         | Possession: header playerid → controlled pawn / viewed drone / camera                                                                             | 20–150 KB                           |
+| `3D6AEEF5`                         | FX handles (unit 33: op bitmask, u32 count, 36-B entries {u64 fx resource, u64 target entity / map uid, u64 handle, u64 0/1, u32 0}; not decoded) | ~1 MB                               |
+| `832DE4EE`                         | Probably loadouts (weapon hash `0x516BCE2C` + playerid)                                                                                           | 1–3 KB                              |
+| `6F97875F`                         | Spawned objects with position, scale, asset id (marks/decals?)                                                                                    | ~50 KB                              |
+| `C1C2B926`                         | Position + playerid records (pings?)                                                                                                              | ~2 KB                               |
+| `1C78F6E3`, `67425EBE`, `F43A4E01` | Tiny / empty                                                                                                                                      | —                                   |
 
 ## 2. Entity channel `E3C4A520`
 
@@ -128,6 +128,92 @@ Eye height (to calibrate, estimates): stand 1.60–1.70 (Head bone 1.641), crouc
 ### 2.3 Drones / gadgets / cameras
 
 Drones: masks `1c0`/`1e0` (position), `3c0`/`3e0` (position + yaw quat), ~28 Hz. Black Eye: `3c0`/`3e0` in flight then `0x280` full-quat updates. Fixed cams (e.g. `f00cea9a`) mostly send `0x420` (no pose) — position must come from map data or spawn records. Gadget spawn counters (research note from sound agent: 142 thrown/placed, 146 deployed, 98/266 projectile), flags `0x0380/0x07C0/0x3FC0`. Same position rule is 95.6 % plausible on non-pawn entities.
+
+### 2.4 Destruction: the destructible component (unit 33)
+
+**Update framing.** The "u16 mask" of §2 is really `u8 compMask` at +4 and, when component `0x80` (transform) is set, `u8 propMask` at +5. Component bits follow the entity's spawn tag list: tag _i_ owns bit `0x80 >> (1 + i)`. Component data follows in descending bit order. Transform props: `0x01` pos (16 B: xyz + pad), `0x02` rot (16 B quat), `0x04` (1 B), `0x08` (2 B), `0x10` (1 B). `(mask & 0x180) == 0x180` is "transform with position".
+
+**Who carries it.** Spawn tag `0x351CA56E` (named "barricade" in `devices/classify.ts`) is the generic _destructible_ tag:
+
+- **Map breakables** (soft walls and their layers, stud frames, floors, hatches, trims, props, glass, windows) are replicated only once first damaged. They are map spawns (`0xFE857362`) whose **entity id is the map entity uid** of the breakable (27,267 / 27,353 = 99.7 % of hit targets resolve to a forge breakable). Tag list `[351CA56E]`, so the destructible bit is `0x40`. The spawn pos/quat equals the forge entity matrix (26,086 / 26,094 within 1 cm).
+- **Barricades and other destructible gadgets** are dynamic spawns with tags `[9A86604C deployable, 351CA56E, …]`, so the destructible bit is `0x20`. They are pooled at z = −100 and placed by transform updates. Tag sets seen (57 rounds):
+
+  | Tags                                         | Lives |
+  | -------------------------------------------- | ----- |
+  | `[9A86604C,351CA56E]` (barricades)           | 1634  |
+  | `+23A2C6C1`                                  | 79    |
+  | `+23A2C6C1,85637E76`                         | 4     |
+  | `+B2133B51,23A2C6C1,85637E76` (Osa's shield) | 5     |
+  | `[351CA56E(,23A2C6C1)]`                      | 18    |
+
+- **Reinforcements** (`[9A86604C]`, `[9A86604C,B2133B51]`) have **no** destructible component.
+
+**Deployable component** (tag `9A86604C`, before the destructible one):
+
+- `u8 fieldMask` with bits `0x01`, `0x02`, `0x04`.
+- One value per set bit, each a u64 (`0x04` looks like a map uid, e.g. `5ECEA247AD`).
+- Exception: in full updates (prop mask `0x1F`) the lowest set field is a compact 3-byte value (`cf 00 02`, `ce 00 00`, `d1 00 00` …).
+
+**Destructible component** = `u32 count`, then `count` elements:
+
+```
+u8 0xFE                                  destroyed (1 byte; FE sits in chronological order inside the list)
+u8 state (0..3) + 108-byte hit + n × 40-byte entries (object-local frame):
+  +0   f32[3] origin, f32 1.0            trace start (~1 m before the surface for shots; impact for melee)
+  +16  f32[3] dir, f32 0                 direction of travel (zero for pellets / explosions)
+  +32  u64 instigator                    pawn / projectile / gadget entity (0 = none)
+  +40  u64 0
+  +48  u64 damage resource               forge kind 0x92712E48 (see below)
+  +56  i32 k                             per-player shooter id (-1 = none); stable within a round
+  +60  u16 a, +62 u16 b                  65535/65535 = none; b has a 0x8000 flag
+  +64  f32[9] basis                      3x3 (identity for bullets)
+  +100 i32 x                             -1 mostly; 0..4
+  +104 u32 n
+  +108 n × { f32[3] point, f32 w, f32[3] normal, f32 0, i32 idx, f32 strength }
+```
+
+- World = object pos + rotate(object quat, local). Barricades use their current placed transform.
+- **States:**
+  - 0 = server hit without weapon (melee, explosions, level pre-damage);
+  - 1 = server weapon hit;
+  - 2 = the recording client's prediction; it is always followed by state 3 with identical bytes.
+- Updates carry only the elements since the previous update (re-sends exist). A hit is identified by its bytes without the state byte. The history is the ordered set of unique hits plus the first `FE`.
+- **Entries are impact points:** one per pellet for shotguns, and one per face or piece crossed for a bullet, with `strength` 1 → 0.5 → 0.25 → 0.125.
+- **Entry `idx` on pre-fractured objects is a 1-based piece index:** piece _k_ = forge `fragments[k−1]`.
+  - 635 / 635 resolvable entries lie inside that fragment's bounds; a 0-based reading gives 74 / 577.
+  - `idx` 0 means none. On runtime-cut surfaces `idx` is −1 / 0 / 1024.
+  - 3.7 % of piece references exceed the forge fragment count (396 / 1239 fractured objects). Their points lie outside the known geometry, so forge lists fewer pieces than the game uses for those objects.
+
+**Damage resources** (forge kind `0x92712E48`, 228 B; 292 / 534 B for a few). The u32 at payload `+0x10` is a category, and the f32 pair at `+0x63` / `+0x67` is the destruction radius. All 76 uids seen resolve; the table is in `@r6/game-data` `damageByUid`.
+
+| Category                                         | Meaning (inferred from users)                  | Radius (m)                             |
+| ------------------------------------------------ | ---------------------------------------------- | -------------------------------------- |
+| 0                                                | bullets                                        | 0.007–0.011                            |
+| 1 / 2 / 3                                        | shotgun slug, blast / pellets                  | 0.01–0.025; 0.4 for the "breach" blast |
+| 4 / 5 / 6 / 7 / 12 / 16 / 18 / 23 / 27 / 36 / 37 | explosions                                     | 0.08–2.3                               |
+| 9                                                | breach charges, impact grenades, Ram, Thermite | 0–3                                    |
+| 10                                               | unidentified (every operator, close range)     | 0.17                                   |
+| 11                                               | Sledge's hammer                                | 0.95                                   |
+| 13                                               | debris                                         | 0                                      |
+| 15 / 24 / 25 / 26 / 29                           | Hibana / Kali / Oryx / Ace / Maverick          | 0.1–1.5                                |
+| 17 / 28 / 32 / 33 / 34                           | other gadgets                                  | 0.01–0.5                               |
+| 22                                               | **melee**                                      | 0.433                                  |
+
+**Validation (unit 33)** covers 30 matches, first and last rounds, 57 rounds. Every count below is over those 57 rounds, and the 0 parse failures are out of every destructible update in them.
+
+| Check                                          | Result                                                     |
+| ---------------------------------------------- | ---------------------------------------------------------- |
+| Hit records                                    | 31,077 unique hits (p50 533 / round)                       |
+| Map-object breaks (`FE`)                       | 1,337                                                      |
+| Barricade / gadget breaks                      | 285                                                        |
+| Parse failures                                 | 0                                                          |
+| Holes within target bounds (grown by radius)   | 96.2 %                                                     |
+| Holes inside bounds within 2 cm                | 90 %                                                       |
+| Hits with an instigator attributed to a player | 95.9 % (pawn 90.2 %, device owner 5.3 %, shooter id 0.4 %) |
+| Hits before their object is replicated         | 0                                                          |
+
+- **Unresolved targets:** 86 events on 24 Outback objects whose uids are not among forge's collected world entities.
+- **Level pre-damage:** hits at t ≈ 0.04 with no instigator. They are identical across the rounds of a map (e.g. 75/75, 124/122), so they come from level design and are not shots.
 
 ## 3. Possession `35C4A4AC`
 
@@ -183,7 +269,9 @@ Ammo record `77 CA 96 DE`: magazine field `0x29C80A40`/`0xDE96CA77` decrementing
 
 ## 5. Health `D354FE63`
 
-Entries `0x4171D3C3`, keyed by values that look like memory addresses. Not decoded. DBNO not found yet (candidates: this channel, or the animation-state list on per-player entities like `f00cdd8a`). A damage rate of ~0.133 per bullet was observed by one fork ("healthEvents").
+Entries `0x4171D3C3`, keyed by values that look like memory addresses. Not decoded.
+
+Unit 33: records are `u16 section mask`, then per set bit `u16 n` + n entries. Sizes per bit: 0 = 58 B + optional parameters when the flag byte at +56 is 1 (a post-event: game-object key, event value, playing id, kind 10/4/0); 1 = 24 B (key + position); 2 = 24 B (key + orientation); 3 = 16 B (key, switch group, state); 4 = 16 B (key, RTPC hash, f32 value); 7 = 12 B. So this is sound-engine (Wwise-like) replication. Per-pawn event values are per-round pointers, not stable ids, so melee swing sounds cannot be identified across rounds. DBNO not found yet (candidates: this channel, or the animation-state list on per-player entities like `f00cdd8a`). A damage rate of ~0.133 per bullet was observed by one fork ("healthEvents").
 
 ## 6. Lookup tables
 
