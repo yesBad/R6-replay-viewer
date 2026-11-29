@@ -201,7 +201,29 @@ with two table reads (row 4 w and row 5 w) from texels the volume fetch already 
 BC6H irradiance fetch per probe on every rough fragment inside a volume (8 per volume, up to 16 with two
 volumes blended; the distance fetch is shared), which the bench cannot resolve within its noise. Its gain is 0.05 EV at most. So the default stays 0.6 (a judgement).
 
-COMPILE_PLACEHOLDER
+### Shader compile time
+
+`e2e/compile-probe.spec.ts` (after master's a2db4c3), the largest lit program of the mock map (100,091
+characters of GLSL). It reports compile + link in ms in a fresh WebGL2 context (ANGLE / D3D). `legacy`
+substitutes unit 70's two shader lines back to the base text (the bias and the roughness cutoff), so its
+translated HLSL is byte-identical to the base program's. Each rep compiles current, legacy, legacy, current;
+the table gives medians of 15 reps per pass:
+
+| Pass | current A / B | legacy A / B | Paired current − legacy (A, B) | base · fx0 · fx1 (probe's own) |
+| ---- | ------------- | ------------ | ------------------------------ | ------------------------------ |
+| 1    | 672 / 657     | 665 / 668    | −7 / −5                        | 686 · 298 · 699                |
+| 2    | 656 / 656     | 654 / 658    | −1 / −7                        | 659 · 309 · 703                |
+
+The same program compiled twice in a rep differs by −20 … +23 ms (paired medians), so the change is below
+what the probe resolves: **no added compile time**. The translated HLSL shows why. It is the base
+program with two lines changed (a `lerp` in the bias, `roughness < _r6SpecRough` for `< 0.6`) and two new
+uniforms. There is no new branch, loop or array (51,967 → 52,189 characters).
+
+A first version selected the bias with a ternary, which ANGLE emits as an `if / else` on a uniform inside
+the volume loop. It timed within noise too (three passes, paired −7 / +6 / +3 ms), but unit 70 replaced it
+with a `mix` so the lit programs keep the base control flow. With `r6GiBiasData` exactly 0 or 1 the result
+is identical. The frame-cost bench above ran on the ternary version; the `mix` adds about ten ALU
+operations per volume sample, below the bench's resolution.
 
 ## E2E evidence
 

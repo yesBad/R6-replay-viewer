@@ -193,10 +193,10 @@ void r6SampleVolume__S__( int v, vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, o
 	vec3 nL = toLocal * n;
 	vec3 rL = toLocal * r;
 	vec3 vL = toLocal * V;
-	// unit 70: the volume's own biases (the game: N · normal bias − camera forward · view bias)
-	vec3 biased = local + ( r6GiBiasData > 0.5
-		? nL * t4.w + vL * t5.w
-		: ( nL * 0.2 + vL * 0.8 ) * ( 0.25 * min( spacing.x, min( spacing.y, spacing.z ) ) ) );
+	// unit 70: the volume's own biases (the game: N · normal bias − camera forward · view bias); r6GiBiasData 0 =
+	// unit 38's fixed split. A mix, not a branch: the lit programs keep their control flow (D3D compile time)
+	vec3 biased = local + mix( ( nL * 0.2 + vL * 0.8 ) * ( 0.25 * min( spacing.x, min( spacing.y, spacing.z ) ) ),
+		nL * t4.w + vL * t5.w, r6GiBiasData );
 	vec3 gb = biased / spacing + 0.5 * ( counts - 1.0 );
 	ivec3 ic = ivec3( counts ) - 1;
 	ivec3 base = clamp( ivec3( floor( gb ) ), ivec3( 0 ), ic );
