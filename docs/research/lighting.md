@@ -407,6 +407,53 @@ game clips none of these except the window):
   They are untextured class-16 yellow cubes, and the game frame shows the floor where they stand. No static
   field says they are hidden.
 
+### Unit 67: three registered interiors
+
+Two more hub-video frames are registered (docs/units/67-reference-frames.md has the survey, poses and
+errors). With unit 62's Clubhouse garage there are three interior reference frames, all in spec 67
+(`67-reference-frames.spec.ts`):
+
+| Frame              | Video, time                   | Reprojection (2560 × 1440)                                       |
+| ------------------ | ----------------------------- | ---------------------------------------------------------------- |
+| Clubhouse garage   | `y10s2_hub_core_playgo`, 5 s  | tile residual 12.9 px RMS (unit 62)                              |
+| Kanal control room | `y10s4_hub_core_playgo`, 10 s | tile residual 9.2 px RMS (19 of 32 tiles); 9 hand points 11.8 px |
+| Fortress hammam    | `y11s3_hub_core_playgo`, 10 s | tile residual 1.3 px RMS (26 of 32 tiles); 9 hand points 10.6 px |
+
+The hub cameras stand behind geometry the hub scenes remove (Kanal: a wall 1.5 m ahead; Fortress: a column
+and a pool wall), so the poses come with a near plane (`lighting.near` 2 m and 4.2 m).
+
+**The selector gets no new evidence.** Every emitter on the new frames has w = 0, which all three candidate
+rules draw compensated. The nearest w = 1 instances stand behind the hub cameras (Kanal 360728361524,
+w 1 / a 0, 3.3 m; Fortress' vending machine 424915031929, w 1 / a 0.15, 2.3 m). w · a stays.
+
+**K and C_scene.** Three compensated emitters are added to unit 66's eight (same measure: exposed
+log2(game / viewer) over the picked emitter's pixels at the shipped K): Kanal's screens (+0.97, live UI
+content in the game), Kanal's skyline backdrop (+0.80) and Fortress' ceiling lamps (−1.62). The 11 give
+log2(K / K_shipped) = −0.53 ± 0.53 (standard error; spread 1.74 EV, frame means +0.13 / −1.04 / +0.89 /
+−1.62). That is within the shipped ±1.2 EV, so K stays 16.1. Two Kanal materials are left out because the
+game shows them dark (ceiling panels 446472196766 at −2.7 EV, floor monitors 82001411498 at −9.8 EV), like
+unit 66's mat-22 cubes; with the panels in, −0.71 ± 0.52. C_scene keeps its one emitter (the garage window).
+
+**The interior gap is frame-specific.** log2(game / viewer) of exposed values:
+
+| Frame     | GI-lit walls and floors (mean, range) | Ceiling        | Whole frame | Exposure (viewer)       |
+| --------- | ------------------------------------- | -------------- | ----------- | ----------------------- |
+| Clubhouse | +0.91 (+0.29 … +1.32, 4 regions)      | −2.10          | +0.14       | at the minimum EV       |
+| Kanal     | +0.66 (+0.07 … +1.30, 6 regions)      | +0.26          | +0.11       | at the minimum EV (0.5) |
+| Fortress  | +0.93 (+0.33 … +1.29, 6 regions)      | +0.64 (sunlit) | +0.82       | at the minimum EV (2.0) |
+
+- GI-lit surfaces are brighter in the game on all three frames, by about the same amount.
+- But one GI term cannot close it. With `gi` × 1.5, the clamped Clubhouse and Kanal frames move 1 : 1
+  (walls +0.40 and +0.09, whole frames −0.36 and −0.39, the garage ceiling −2.67). Fortress' exposure takes
+  the gain up instead (walls +0.69, frame +0.61), so its gap is the frame-wide level, not the GI.
+- More room fill (`fill` 3) moves the walls by 0.1–0.2 EV only.
+- So no constant changes:
+  - Fortress' hall is a level gap: the hub exposes it about 0.8 EV brighter than the viewer does at the
+    data's minimum EV of 2 (its whole-frame exposed log-mean is −3.02 against −3.84);
+  - the clamped frames differ in how the GI spreads over walls, floors and ceilings, not in level.
+- Kanal's bright ceiling band (+4.2 EV) is specular: glossy ceiling panels reflect the windows in the game
+  (§ Reflection probes), and the viewer draws them matte.
+
 ## Environment: sun, sky, haze, tone curve, grading (unit 47)
 
 The GI manager entity of the world (the one carrying the `0x45D40DE0` volume links) names two settings
