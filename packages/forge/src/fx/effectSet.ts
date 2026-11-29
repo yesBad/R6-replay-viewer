@@ -48,6 +48,13 @@ export const EFFECT_SET_NAMES = [
   'Min_Z',
   'Max_Z',
   'Global Direction',
+  // unit 59
+  'Intensity Mult',
+  'Fade Distance',
+  'White',
+  'Black',
+  'Min',
+  'Max',
 ] as const;
 
 const crc = (s: string) => crc32(s);
@@ -119,7 +126,13 @@ export function parseEffectSet(b: Uint8Array): EffectSetInfo {
 const hex = (v: number) => v.toString(16).padStart(8, '0');
 
 /** u64 references of a payload that are resources of `kind` (uids below 2^32 included), the first `limit`. */
-function refsOfKind(src: FxRefSource, b: Uint8Array, kind: number, self: bigint, limit = Infinity): bigint[] {
+export function refsOfKind(
+  src: FxRefSource,
+  b: Uint8Array,
+  kind: number,
+  self: bigint,
+  limit = Infinity,
+): bigint[] {
   const dv = view(b);
   const out: bigint[] = [];
   const seen = new Set<bigint>();
@@ -171,6 +184,12 @@ export function effectSetLight(src: FxRefSource, set: bigint, role: string): FxE
   const curve =
     info.curves.find((c) => c.cls === CURVE_CLASSES.shaped) ??
     info.curves.find((c) => c.cls === CURVE_CLASSES.gate);
+  // unit 59: luminous intensity at a curve value of 1, as the map's lamps: Φ / 4π × lum(colour as stored)
+  const colorRaw: [number, number, number] = color
+    ? [r4(color[0]), r4(color[1]), r4(color[2])]
+    : [light.color[0], light.color[1], light.color[2]];
+  const multiplier = params['Light Intensity'] ?? params.Light_Intensity_Multiplier ?? 1;
+  const candela = (light.lumens / (4 * Math.PI)) * luminance(colorRaw) * multiplier;
   const out: FxEffectLight = {
     role,
     set: set.toString(),
@@ -181,9 +200,17 @@ export function effectSetLight(src: FxRefSource, set: bigint, role: string): FxE
     entityColor: light.color,
     params,
     curves: info.curves.map((c) => ({ cls: hex(c.cls), t: c.t, v: c.v })),
+    candela: Math.round(candela * 1e4) / 1e4,
+    multiplier,
+    colorRaw,
   };
   if (curve) out.curve = { t: curve.t, v: curve.v };
   return out;
+}
+
+/** Rec. 709 luminance of a linear colour. */
+export function luminance(c: readonly number[]): number {
+  return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 }
 
 /** Surface response (impact profile) and response table kinds (docs/research/fx.md § How effects are reached). */

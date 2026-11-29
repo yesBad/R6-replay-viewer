@@ -118,6 +118,13 @@ export interface CloudSpec {
   size: Range;
   alpha: number;
   lit: number;
+  /**
+   * Unit 59: the effect set's fade over the event's age (key times s, values 0..1; the smoke grenade: in over
+   * 0.94 s, out from 12.0 to 14.0 s); replaces the estimated fade-in and the staggered fade-out (`hold`, `fade`).
+   */
+  envelope?: { t: number[]; v: number[] };
+  /** Unit 59: scale of the estimated drift, rise, breathing and spin (default 1; 0: the game's still puffs). */
+  drift?: number;
 }
 
 export interface LightSpec {
@@ -137,6 +144,11 @@ export interface LightSpec {
   curve?: { t: number[]; v: number[] };
   /** Provenance of a decoded light: `<effect set uid>/<light entity uid>`. */
   src?: string;
+  /**
+   * Unit 59: the game's peak luminous intensity (cd), from the light entity and the set's multiplier. With
+   * map lighting it replaces `peak`: cd × the map's lamp scale (LAMP_GI_PER_LUX) × the exposure.
+   */
+  cd?: number;
 }
 
 export interface BlindSpec {
@@ -147,6 +159,11 @@ export interface BlindSpec {
   hold: number;
   fade: number;
   max: number;
+  /**
+   * Unit 59: the screen set's white-out over the age (key times s, values 0..1); replaces the hold and the
+   * exponential fade.
+   */
+  curve?: { t: number[]; v: number[] };
 }
 
 export interface Recipe {
@@ -1026,6 +1043,8 @@ export const MUZZLE = {
    * width], small flames and star (square) and how far out along the barrel their centres sit.
    */
   mesh: { side: [0.7, 0.48] as const, mid: 0.35, midAt: 0.09, star: 0.59, starAt: 0.03 },
+  /** Unit 59: bounding-box size (m: across, across, along) of that mesh, the reference for other barrels' meshes. */
+  meshExtent: [0.5923, 0.5923, 0.7845] as const,
 };
 
 /** The estimated muzzle light as a recipe light: linear fade over `dur` (unit 42's). */

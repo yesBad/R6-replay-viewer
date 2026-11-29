@@ -530,6 +530,8 @@ export function expansion(age: number, t: number): number {
 
 /** Overall opacity envelope of a cloud (0..1) at age. */
 export function cloudEnvelope(c: CloudSpec, age: number): number {
+  // unit 59: the effect set's fade (in and out) when the library has it
+  if (c.envelope) return Math.max(0, Math.min(1, keyed(c.envelope, age)));
   return smoothstep(0, 0.35, age) * (1 - smoothstep(c.hold, c.hold + c.fade, age));
 }
 
@@ -537,6 +539,9 @@ function emitCloud(ev: FxEvent, c: CloudSpec, age: number, env: EmitEnv, sink: S
   const count = Math.max(1, Math.round(c.count * env.density));
   const ground = env.ground(ev);
   const sun = env.sunVis(ev);
+  // unit 59: the set's fade in and out (the game's puffs are born in place and fade together) and the drift
+  const fade = c.envelope ? Math.max(0, Math.min(1, keyed(c.envelope, age))) : smoothstep(0, 0.3, age);
+  const drift = c.drift ?? 1;
   let pushed = 0;
   for (let i = 0; i < count; i++) {
     const rng = new Rng(ev.id, 101, i);
@@ -551,26 +556,23 @@ function emitCloud(ev: FxEvent, c: CloudSpec, age: number, env: EmitEnv, sink: S
     const settle = c.expand * (0.25 + 0.75 * rr) * rng.range(0.8, 1.15);
     const k = expansion(age, settle);
     const holdEnd = c.hold + rng.range(-0.8, 0.8) - rr * 1.2;
-    const a =
-      c.alpha *
-      rng.range(0.75, 1) *
-      smoothstep(0, 0.3, age) *
-      (1 - smoothstep(holdEnd, holdEnd + c.fade, age));
+    const out = c.envelope ? 1 : 1 - smoothstep(holdEnd, holdEnd + c.fade, age);
+    const a = c.alpha * rng.range(0.75, 1) * fade * out;
     const w1 = rng.range(0.15, 0.35);
     const ph = rng.next() * TAU;
     const s0 = rng.range(c.size[0], c.size[1]);
     const tint = rng.range(0.9, 1.04);
     const rot0 = rng.next() * TAU;
-    const spin = rng.range(-0.12, 0.12);
+    const spin = rng.range(-0.12, 0.12) * drift;
     const r = rng.next();
     const tile = c.tiles[0] + Math.floor(r * (c.tiles[1] - c.tiles[0] + 1));
     if (a <= 0.002) continue;
     const d = len * reach * k;
-    const size = s0 * (0.4 + 0.6 * k) * (1 + 0.05 * Math.sin(age * 0.6 + ph));
+    const size = s0 * (0.4 + 0.6 * k) * (1 + 0.05 * drift * Math.sin(age * 0.6 + ph));
     const p = _p;
-    p.x = ev.pos[0] + _dir[0] * d + Math.sin(age * w1 + ph) * 0.18;
-    p.y = ev.pos[1] + _dir[1] * d + Math.cos(age * w1 * 1.3 + ph) * 0.18;
-    p.z = Math.max(ground + size * 0.32, ground + _dir[2] * d + 0.02 * age);
+    p.x = ev.pos[0] + _dir[0] * d + Math.sin(age * w1 + ph) * 0.18 * drift;
+    p.y = ev.pos[1] + _dir[1] * d + Math.cos(age * w1 * 1.3 + ph) * 0.18 * drift;
+    p.z = Math.max(ground + size * 0.32, ground + _dir[2] * d + 0.02 * age * drift);
     p.w = size;
     p.h = size;
     p.rot = rot0 + spin * age;
@@ -712,6 +714,11 @@ export function cloudOpticalDepth(
 /** White-out amount (0..max) for an exposure (0..1) at age after a stun / flash. */
 export function blindAt(spec: BlindSpec, exposure: number, age: number): number {
   if (exposure <= 0 || age < 0) return 0;
+  // unit 59: the game's white-out curve (strength × exposure); its shape does not change with the exposure
+  if (spec.curve) {
+    const c = keyed(spec.curve, age);
+    return c < 0.01 ? 0 : spec.max * exposure * Math.min(1, c);
+  }
   const hold = spec.hold * exposure;
   const v = age <= hold ? 1 : Math.exp(-(age - hold) / spec.fade);
   return v < 0.01 ? 0 : spec.max * exposure * v;
@@ -747,6 +754,25 @@ export interface MuzzlePose {
   fwd: Vec3;
 }
 
+/**
+ * Unit 59: size of a barrel's flash mesh against the default flash (141709239999): along the barrel and
+ * across it (bounding boxes of the meshes).
+ */
+export interface MuzzleScale {
+  len: number;
+  width: number;
+}
+
+const UNIT_SCALE: MuzzleScale = { len: 1, width: 1 };
+
+/** Scale of a flash mesh from its bounding-box size (m: across, across, along). */
+export function muzzleScaleOf(extent: readonly number[]): MuzzleScale {
+  const ref = MUZZLE.meshExtent;
+  const len = extent[2] > 0 ? extent[2] / ref[2] : 1;
+  const width = Math.max(extent[0], extent[1]) > 0 ? Math.max(extent[0], extent[1]) / ref[0] : 1;
+  return { len, width };
+}
+
 /** Muzzle flash particles for one fired round at `age` (core star + 2 petals along the barrel). */
 let meshFlash = true;
 
@@ -770,12 +796,13 @@ export function emitMuzzleFlash(
   seed: number,
   sink: Sink,
   eye?: Readonly<Vec3>,
+  scale: Readonly<MuzzleScale> = UNIT_SCALE,
 ): number {
   if (age < 0 || age > MUZZLE.flash) return 0;
-  if (meshMuzzleFlash()) return emitMeshFlash(m, age, seed, sink, eye);
+  if (meshMuzzleFlash()) return emitMeshFlash(m, age, seed, sink, eye, scale);
   const k = 1 - age / MUZZLE.flash;
   const rng = new Rng(seed, 3);
-  const s = rng.range(0.75, 1.25) * (0.6 + 0.4 * k);
+  const s = rng.range(0.75, 1.25) * (0.6 + 0.4 * k) * Math.sqrt(scale.len * scale.width);
   const p = _p;
   p.x = m.pos[0];
   p.y = m.pos[1];
@@ -847,7 +874,14 @@ export function flashView(m: MuzzlePose, eye?: Readonly<Vec3>): { across: number
  *    `MUZZLE.core` (small flames, star) and `MUZZLE.petal` (side flames). The fade is unit 42's: the side
  *    flames by the remaining fraction of the flash, the small flames and star by 0.35 + that fraction.
  */
-function emitMeshFlash(m: MuzzlePose, age: number, seed: number, sink: Sink, eye?: Readonly<Vec3>): number {
+function emitMeshFlash(
+  m: MuzzlePose,
+  age: number,
+  seed: number,
+  sink: Sink,
+  eye?: Readonly<Vec3>,
+  scale: Readonly<MuzzleScale> = UNIT_SCALE,
+): number {
   const rng = new Rng(seed, 3);
   const row = rng.next();
   const k = 1 - age / MUZZLE.flash;
@@ -869,9 +903,9 @@ function emitMeshFlash(m: MuzzlePose, age: number, seed: number, sink: Sink, eye
     p.z = m.pos[2] + m.fwd[2] * d;
   };
   // side flames: base at the muzzle, along the barrel
-  const len = MUZZLE.mesh.side[0];
+  const len = MUZZLE.mesh.side[0] * scale.len;
   at(len / 2);
-  p.w = MUZZLE.mesh.side[1];
+  p.w = MUZZLE.mesh.side[1] * scale.width;
   p.h = 0.001;
   p.sx = m.fwd[0] * len;
   p.sy = m.fwd[1] * len;
@@ -889,8 +923,8 @@ function emitMeshFlash(m: MuzzlePose, age: number, seed: number, sink: Sink, eye
   ] as const) {
     const rot = rng.next() * TAU;
     if (seen < 0.02) continue;
-    at(d);
-    p.w = p.h = size;
+    at(d * scale.len);
+    p.w = p.h = size * scale.width;
     p.rot = rot;
     applySprite(p, 8, key, -1, row);
     tint(flash.core);

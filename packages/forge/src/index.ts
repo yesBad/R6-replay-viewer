@@ -49,6 +49,7 @@ export {
   readEffectInfo,
   readFxLibrary,
   resolveGadgetFx,
+  resolveMuzzles,
   writeFxLibraryDir,
 } from './fx';
 export {

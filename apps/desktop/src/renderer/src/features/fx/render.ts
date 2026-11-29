@@ -190,6 +190,8 @@ export interface PointLightReq {
   radius: number;
   /** Selection weight (brightness as seen from the camera). */
   weight: number;
+  /** Unit 59: the game's candela this frame, when the light is on the map's lamp scale (test hook). */
+  cd?: number;
 }
 
 export class ParticleBatch implements Sink {
