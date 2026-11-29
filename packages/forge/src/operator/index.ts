@@ -40,12 +40,12 @@ export interface ExtractOperatorImageOptions {
   /** Re-decode even when a cached PNG of the right size exists. */
   force?: boolean;
   /**
-   * Vertical flip. 'auto' (default): flip non-square images. Measured: square UI icons (operator icons
-   * 192², 256², 400²) are stored top-down, while the photographic renders (portraits 436×736 / 328×552,
-   * full body 1040×1776, 1720×1300, 400×224, ~440×424) are stored bottom-up. No flag in the image object,
-   * descriptor or texture trailer distinguishes them (all 8 hero slots diffed).
+   * Vertical flip (default true). Every operator image is stored bottom-up, like all GUI textures
+   * (catalog/gui.ts): the square icons (192², 400²) and the photographic renders (portraits 436×736 /
+   * 328×552) are upright only when flipped. Checked visually on all 434 images (Capitão's crossbow bolt,
+   * Rook's vest, the 3D bust and event icons whose badge sits bottom-right).
    */
-  flipY?: boolean | 'auto';
+  flipY?: boolean;
   log?: (msg: string) => void;
 }
 
@@ -92,10 +92,7 @@ export async function extractOperatorImage(
     else opts.log?.(`operator image ${uidStr}: tier texture ${t} missing or unsupported`);
   });
   textures.sort((a, b) => a.tex.width * a.tex.height - b.tex.width * b.tex.height || a.order - b.order);
-  const largest = textures[textures.length - 1]?.tex;
-  const fullW = chain.width ?? largest?.width ?? 0;
-  const fullH = chain.height ?? largest?.height ?? 0;
-  const flip = opts.flipY === undefined || opts.flipY === 'auto' ? fullW !== fullH : opts.flipY;
+  const flip = opts.flipY ?? true;
   let tier = 0;
   for (const { tex } of textures) {
     const file = operatorImageFile(uidStr, tier);

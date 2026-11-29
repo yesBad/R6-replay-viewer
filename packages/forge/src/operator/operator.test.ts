@@ -130,7 +130,7 @@ describe('operator images (fake forge)', () => {
     expect(resolveImageChain(f, 0x9999n)).toBeUndefined();
   });
 
-  it('writes PNG tiers smallest → largest with cache URLs; square icons are not flipped', async () => {
+  it('writes PNG tiers smallest → largest with cache URLs; square icons are flipped too', async () => {
     const dir = scratchDir('07-op-icon');
     fs.rmSync(path.join(dir, 'ui'), { recursive: true, force: true });
     const r = await extractOperatorImage(fakeUi(), String(0x1000n), dir);
@@ -144,11 +144,12 @@ describe('operator images (fake forge)', () => {
     expect(r.tiers[0].url).toBe(cacheUrl('ui/operators/4096_0.png'));
     expect(pixel(path.join(dir, r.tiers[0].file), 3, 3)).toEqual([0, 255, 0, 255]);
     const big = path.join(dir, r.tiers[1].file);
-    expect(pixel(big, 1, 1)).toEqual([0, 0, 255, 255]); // marker block stays top-left
+    expect(pixel(big, 1, 14)).toEqual([0, 0, 255, 255]); // stored bottom-up: the first block ends bottom-left
+    expect(pixel(big, 1, 1)).toEqual([255, 0, 0, 255]);
     expect(pixel(big, 10, 10)).toEqual([255, 0, 0, 255]);
   });
 
-  it('flips non-square (photographic) images vertically by default', async () => {
+  it('flips non-square (photographic) images vertically; flipY: false keeps the stored rows', async () => {
     const dir = scratchDir('07-op-portrait');
     fs.rmSync(path.join(dir, 'ui'), { recursive: true, force: true });
     const f = fakeUi();

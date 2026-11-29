@@ -33,7 +33,7 @@ export interface UiJobOptions {
 }
 
 /** Bump when the operator PNG layout changes (orientation, tier numbering) to invalidate caches. */
-export const OPERATOR_CACHE_VERSION = 3; // 3: code-0 operator art decodes (BGRA8)
+export const OPERATOR_CACHE_VERSION = 4; // 4: square icons are flipped too (all operator art is bottom-up)
 
 function readText(file: string): string | undefined {
   try {
