@@ -15,6 +15,8 @@
  *              time), melee (knife clip, impact phase on the melee event), throw (gadget throw)
  * The aimed pose puts the sight line on the camera axis for the game's optic; a viewmodel whose sight
  * line sits elsewhere (procedural optic, iron sights) is shifted by the difference, scaled by the ramp.
+ * Unit 56: with the weapon's aim point known, the shift puts that point on the axis sideways too (Blitz's
+ * one-handed shield pistol aimed 4.6° left of centre with the vertical shift alone).
  */
 import {
   ANIM_EVENT_AMMO,
@@ -30,6 +32,7 @@ import {
   type RoundData,
   type Vec3,
 } from '@r6/shared';
+import { adsPolish } from './adsPolish';
 import type { AnimLibraryStore, FetchBytes } from './anim';
 import { clipCanonDeltas, clipSkeleton, qmulInto, qrotInto, sampleClipWorld } from './anim';
 import { clamp, type Delta, deltaApply, deltaBlend, smoothstep } from './math3';
@@ -56,7 +59,34 @@ export interface FpClip {
 export type FpWeaponClips = Partial<Record<FpWeaponRole, FpClip>> & {
   /** The set has no rifle bases (one-handed pistol): bases from its fire clips, no generic rifle sprint. */
   oneHanded?: boolean;
+  /**
+   * Unit 56: the hip base is the first frame of this clip instead of the set's own (its hip pair maps the
+   * placeholder to itself, whose weapon socket sits behind the camera, yaw 180°).
+   */
+  hipFrom?: 'reload' | 'tactical';
 };
+
+/**
+ * Unit 56: the FP machines' placeholder clip of each weapon role (forge `FP_WEAPON_ROLES`). A set pair
+ * `placeholder → placeholder` substitutes nothing: the placeholder is a generic pose, not the weapon's.
+ * One set of 340 does this for its hip (Noor's Commando 9, 0x6A128F4C → itself): the right hand sits at
+ * the hip but the weapon socket is parked 0.22 m behind the eye, rotated 180°, so the weapon was drawn
+ * behind the camera.
+ */
+export const FP_ROLE_PLACEHOLDER: Readonly<Record<FpWeaponRole, number>> = {
+  hip: 0x6a128f4c,
+  ads: 0x6c327547,
+  reload: 0x5b946b93,
+  tactical: 0x5b94678b,
+  fireHip: 0x5b9464ce,
+  fireAds: 0xbbe535ec,
+  draw: 0x94a44ddb,
+};
+
+/** A role clip that is the role's own placeholder (no substitution). */
+export function isPlaceholder(role: FpWeaponRole, info: Pick<AnimClipInfo, 'uid'>): boolean {
+  return Number(info.uid) === FP_ROLE_PLACEHOLDER[role];
+}
 
 interface HeroEntry {
   state: 'loading' | 'ready' | 'missing';
@@ -137,9 +167,24 @@ export class FpAnimStore {
       (slot !== undefined ? e.asset.weapons.find((x) => x.slot === slot) : undefined);
     if (!w) return undefined;
     const out: FpWeaponClips = {};
+    let selfHip = false;
     for (const [role, index] of Object.entries(w.clips) as [FpWeaponRole, number][]) {
       const c = this.clip(e, index);
-      if (c) out[role] = c;
+      if (!c) continue;
+      if (adsPolish.hipFallback && isPlaceholder(role, c.info)) {
+        if (role === 'hip') selfHip = true;
+        continue;
+      }
+      out[role] = c;
+    }
+    // Unit 56: a hip pair that substitutes nothing. Every set's full and tactical reloads start on its hip
+    // base (R4-C 0 mm, 556xi 0 mm, MPX 9 mm, Commando 9's second set 0 mm), so their first frame is the hip.
+    if (selfHip && out.ads) {
+      const from = out.reload ? 'reload' : out.tactical ? 'tactical' : undefined;
+      if (from) {
+        out.hip = out[from];
+        out.hipFrom = from;
+      }
     }
     // One-handed (shield-capable) pistol sets replace other placeholders than the rifle bases; their own
     // fire clips start at the base pose (0x1F43F103 frame 0 = the 0x6D763671 replacement to 1 mm), and
@@ -596,6 +641,20 @@ export interface FpFrame {
   throwFor?: number;
   /** Sight-line height above the weapon origin of the viewmodel's weapon. */
   sightHeight: number;
+  /** Unit 56: the draw yields to the ADS ramp (default true; false = unit 54's full-weight draw). */
+  drawYield?: boolean;
+  /**
+   * Unit 56: the held weapon's aim point (holder frame: the sight's aim node or the pistol's iron sight).
+   * Aimed, it is put on the view axis sideways and vertically; without it only `sightHeight` is used.
+   */
+  aim?: Vec3;
+  /** Unit 56: holder-frame Y of the sight's rear lens (aimed, kept at least `EYE_RELIEF_MIN` ahead). */
+  eyepiece?: number;
+  /**
+   * Unit 56: the least eye distance the renderer draws (the camera near plane over the viewmodel's depth
+   * compression, `Viewmodel.nearClear`). Aimed, the rear lens is kept at least this far ahead as well.
+   */
+  nearClear?: number;
 }
 
 export interface FpPose {
@@ -604,6 +663,8 @@ export interface FpPose {
   weapon: { q: Quat; p: Vec3 };
   /** Layer weights (stats / tests). */
   layers: Record<string, number>;
+  /** Unit 56: the view-frame shift applied (`aimShift`; diagnostics). */
+  shift?: Vec3;
 }
 
 /** Throw clip lead: seconds from the clip start to the release (no release key in the clip: a guess). */
@@ -629,18 +690,74 @@ const scratchFor = (n: number): Scratch => {
   return scratch;
 };
 
-/** Aimed-pose sight line below the camera (m) for the weapon's ADS clip (cached). */
-const sightCache = new WeakMap<AnimClipData, number>();
-function aimedDrop(rig: FpRig, ads: AnimClipData): number {
-  let d = sightCache.get(ads);
+type AimedPose = { p: Vec3; q: Quat; drop: number };
+/** Cache key for unit 54's measurement over the bind pose. */
+const BIND_BASE = {} as AnimClipData;
+const sightCache = new WeakMap<AnimClipData, WeakMap<AnimClipData, AimedPose>>();
+
+/**
+ * Aimed-pose weapon bone in the camera frame for the weapon's ADS clip (cached): `drop` = −p.z. Unit 56:
+ * measured over the hip base, as `solveFp` blends it (bones the ADS clip has no track for keep the hip's
+ * values). Unit 54 measured it over the bind pose (`hip` undefined, the A/B "before"): where an ADS clip
+ * leaves bones of the camera → weapon chain to its base, the aimed weapon then sat off the measured
+ * place (Denari's secondary, Villa R06: the aim point 157 px right of centre with the shift said 0).
+ */
+function aimedPose(rig: FpRig, ads: AnimClipData, hip?: AnimClipData): AimedPose {
+  let byBase = sightCache.get(ads);
+  if (!byBase) {
+    byBase = new WeakMap();
+    sightCache.set(ads, byBase);
+  }
+  let d = byBase.get(hip ?? BIND_BASE);
   if (d === undefined) {
     const s = scratchFor(rig.n);
-    sampleLocal(rig, ads, 0, bindLocal(rig, s.a), s.a);
+    bindLocal(rig, s.a);
+    if (hip) sampleLocal(rig, hip, 0, s.a, s.a);
+    sampleLocal(rig, ads, 0, s.a, s.a);
     relativeTo(fkLocal(rig, s.a, s.w), rig.camera);
-    d = -s.w.p[3 * rig.weapon + 2];
-    sightCache.set(ads, d);
+    const k = rig.weapon;
+    const p: Vec3 = [s.w.p[3 * k], s.w.p[3 * k + 1], s.w.p[3 * k + 2]];
+    const q: Quat = [s.w.q[4 * k], s.w.q[4 * k + 1], s.w.q[4 * k + 2], s.w.q[4 * k + 3]];
+    d = { p, q, drop: -p[2] };
+    byBase.set(hip ?? BIND_BASE, d);
   }
   return d;
+}
+
+const aimTmp = new Float64Array(3);
+
+/**
+ * Unit 56: the least distance (m) from the eye to an aimed sight's rear lens. With the game's ADS clips
+ * the Outback R02 / Villa R06 sights sit 0.10–0.31 m ahead (Ela's holo 0.10, Thatcher's 2.5x 0.31); a
+ * rail optic mounted far back (Maestro's ALDA, Outback R02) came to 0.02 m, the eye inside the sight. The
+ * game's per-sight eye relief is not in the data, so only such cases are moved. The renderer's near plane
+ * sets a larger floor aimed (`FpFrame.nearClear`, 0.129 m at 1x).
+ */
+export const EYE_RELIEF_MIN = 0.06;
+
+/**
+ * Unit 56: the view-frame shift that puts the aim point on the view axis in the aimed pose (x and z) and
+ * keeps the rear lens at least `reliefMin` ahead (y), scaled by the ADS ramp. Without an aim point:
+ * the vertical sight-height difference only (unit 54).
+ */
+export function aimShift(
+  aimed: { p: Readonly<Vec3>; q: Readonly<Quat>; drop: number },
+  ads: number,
+  sightHeight: number,
+  aim?: Readonly<Vec3>,
+  eyepiece?: number,
+  reliefMin = EYE_RELIEF_MIN,
+): Vec3 {
+  if (!aim || !adsPolish.aimCentre) return [0, 0, ads * (aimed.drop - sightHeight)];
+  qrotInto(aimTmp, 0, aimed.q, 0, aim[0], aim[1], aim[2]);
+  const x = -ads * (aimed.p[0] + aimTmp[0]);
+  const z = -ads * (aimed.p[2] + aimTmp[2]);
+  let y = 0;
+  if (eyepiece !== undefined) {
+    qrotInto(aimTmp, 0, aimed.q, 0, aim[0], eyepiece, aim[2]);
+    y = ads * Math.max(0, reliefMin - (aimed.p[1] + aimTmp[1]));
+  }
+  return [x, y, z];
 }
 
 /**
@@ -655,8 +772,8 @@ export function solveFp(
   w: FpWeaponClips,
   f: FpFrame,
 ): FpPose {
-  // aimed sight drop first: its one-off measurement uses the scratch buffers
-  const drop = aimedDrop(rig, w.ads!.data);
+  // aimed pose first: its one-off measurement uses the scratch buffers
+  const aimed = aimedPose(rig, w.ads!.data, adsPolish.aimCentre ? w.hip!.data : undefined);
   const s = scratchFor(rig.n);
   const L = s.a;
   const tmp = s.b;
@@ -704,9 +821,18 @@ export function solveFp(
     });
     if (r) override('reload', r.clip.data, r.u, overrideWeight(r.clip.data, r.u, 0.15, 0.2));
   }
+  // unit 56: the draw yields to the aimed pose. The replay zooms in while a draw clip would still run
+  // (Ash, Outback R02: switch 46.02 s, zoom 0.98 → 0.42 over 46.23–46.75 s, while the generic fp_draw the
+  // R4-C set falls back to runs 1.13 s, to 47.15 s), and the game zooms only once it aims, so the aimed
+  // base wins by the ADS ramp, like the sprint.
   const draw = w.draw?.data ?? generic('draw');
   if (draw && f.drawFor !== undefined && f.drawFor >= 0 && f.drawFor <= draw.duration)
-    override('draw', draw, f.drawFor, overrideWeight(draw, f.drawFor, 0, 0.2));
+    override(
+      'draw',
+      draw,
+      f.drawFor,
+      overrideWeight(draw, f.drawFor, 0, 0.2) * (f.drawYield === false ? 1 : 1 - ads),
+    );
   const thr = generic('throw');
   if (thr && f.throwFor !== undefined) {
     const u = f.throwFor + THROW_LEAD;
@@ -744,7 +870,8 @@ export function solveFp(
   }
 
   // view frame: relative to the camera bone, aimed sight line onto the view axis
-  const shift: Vec3 = [0, 0, ads * (drop - f.sightHeight)];
+  const relief = Math.max(EYE_RELIEF_MIN, f.nearClear ?? 0);
+  const shift = aimShift(aimed, ads, f.sightHeight, f.aim, f.eyepiece, relief);
   fkLocal(rig, L, s.w);
   relativeTo(s.w, rig.camera, shift);
   const k = rig.weapon;
@@ -755,6 +882,7 @@ export function solveFp(
       p: [s.w.p[3 * k], s.w.p[3 * k + 1], s.w.p[3 * k + 2]],
     },
     layers,
+    shift,
   };
 }
 

@@ -14,11 +14,14 @@ import {
   type Vec3,
 } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
+import { adsPolishHook } from './adsPolish';
 import { AnimLibraryStore } from './anim';
 import {
   addLocal,
   ammoEvent,
   bindLocal,
+  EYE_RELIEF_MIN,
+  FP_ROLE_PLACEHOLDER,
   FpAnimStore,
   type FpFrame,
   fpRig,
@@ -85,6 +88,9 @@ const HIP: Vec3 = [0.1, 0.3, -0.15];
 const ADS: Vec3 = [0, 0.3, -0.08];
 const KICK: Vec3 = [0.1, 0.27, -0.13];
 const RELOAD_MID: Vec3 = [0.2, 0.1, -0.3];
+/** Unit 56: a draw pose (weapon low) and the generic hip placeholder parked behind the eye. */
+const DRAW_LOW: Vec3 = [0.15, 0.2, -0.5];
+const PARKED: Vec3 = [0.078, -0.222, -0.324];
 
 const skeleton: AnimFpLibrary['skeleton'] = {
   uid: '1',
@@ -125,7 +131,7 @@ function bundle(list: [string, Uint8Array, Partial<AnimClipInfo>?][]): Built {
   return { bin, clips };
 }
 
-function fixture(weaponClips: 'rifle' | 'pistol' = 'rifle') {
+function fixture(weaponClips: 'rifle' | 'pistol' | 'selfHip' = 'rifle') {
   const gen = bundle([
     [
       'fp_fireHip',
@@ -173,9 +179,22 @@ function fixture(weaponClips: 'rifle' | 'pistol' = 'rifle') {
     ],
     ['fireHip', hipFire],
     ['fireAds', weaponClip(1, [[0, ADS]])],
+    [
+      'draw',
+      weaponClip(1, [
+        [0, DRAW_LOW],
+        [1, HIP],
+      ]),
+      { duration: 1 },
+    ],
+    ['hip', weaponClip(1 / 30, [[0, PARKED]]), { uid: String(FP_ROLE_PLACEHOLDER.hip) }],
   ]);
   const roles =
-    weaponClips === 'rifle' ? { hip: 0, ads: 1, reload: 2 } : { reload: 2, fireHip: 3, fireAds: 4 };
+    weaponClips === 'rifle'
+      ? { hip: 0, ads: 1, reload: 2, draw: 5 }
+      : weaponClips === 'selfHip'
+        ? { hip: 6, ads: 1, reload: 2 }
+        : { reload: 2, fireHip: 3, fireAds: 4 };
   const asset: FpAnimAsset = {
     format: 'r6-fpanim',
     version: 1,
@@ -237,6 +256,49 @@ describe('solveFp', () => {
     const p = solveFp(rig, fp, store, w, frame({ ads: 1, sightHeight: 0.05 })).weapon.p;
     near(p, [0, 0.3, -0.05]);
     expect(p[2] + 0.05).toBeCloseTo(0, 6);
+  });
+
+  it('unit 56: puts the aim point on the view axis sideways too, by the ramp', () => {
+    const { fp, store, heroes, rig } = fixture();
+    const w = heroes.weapon('9', '77')!;
+    // an aim point 1 cm right of the weapon origin and 5 cm above it (a pistol held off centre)
+    const aim: Vec3 = [0.01, 0.1, 0.05];
+    const p = solveFp(rig, fp, store, w, frame({ ads: 1, sightHeight: 0.05, aim })).weapon.p;
+    near(p, [-0.01, 0.3, -0.05]);
+    expect(p[0] + aim[0]).toBeCloseTo(0, 6);
+    expect(p[2] + aim[2]).toBeCloseTo(0, 6);
+    // half aimed: half the sideways shift on top of the blended pose (the vertical part is unit 54's)
+    const half = [...solveFp(rig, fp, store, w, frame({ ads: 0.5, sightHeight: 0.05, aim })).weapon.p];
+    const vertical = solveFp(rig, fp, store, w, frame({ ads: 0.5, sightHeight: 0.05 })).weapon.p;
+    near([half[0] - vertical[0], half[1] - vertical[1], half[2] - vertical[2]], [-0.005, 0, 0]);
+    // the hip pose is untouched
+    near(solveFp(rig, fp, store, w, frame({ sightHeight: 0.05, aim })).weapon.p, HIP);
+    // a rear lens 2 cm ahead of the eye (rail optic far back) is pushed out to EYE_RELIEF_MIN; 20 cm stays
+    const close = solveFp(rig, fp, store, w, frame({ ads: 1, sightHeight: 0.05, aim, eyepiece: -0.28 }));
+    expect(close.weapon.p[1] - 0.28).toBeCloseTo(EYE_RELIEF_MIN, 6);
+    near(
+      solveFp(rig, fp, store, w, frame({ ads: 1, sightHeight: 0.05, aim, eyepiece: -0.1 })).weapon.p,
+      [-0.01, 0.3, -0.05],
+    );
+    // the renderer's near plane sets a larger floor (0.05 + 0.012 m over the 1x compression 0.48)
+    const clear = 0.062 / 0.48;
+    const nearPlane = solveFp(
+      rig,
+      fp,
+      store,
+      w,
+      frame({ ads: 1, sightHeight: 0.05, aim, eyepiece: -0.28, nearClear: clear }),
+    );
+    expect(nearPlane.weapon.p[1] - 0.28).toBeCloseTo(clear, 6);
+    // a smaller one leaves EYE_RELIEF_MIN in charge
+    const small = solveFp(
+      rig,
+      fp,
+      store,
+      w,
+      frame({ ads: 1, sightHeight: 0.05, aim, eyepiece: -0.28, nearClear: 0.01 }),
+    );
+    expect(small.weapon.p[1] - 0.28).toBeCloseTo(EYE_RELIEF_MIN, 6);
   });
 
   it('adds the fire kick after a shot and fades out with the clip', () => {
@@ -381,5 +443,100 @@ describe('replay → layers', () => {
     expect(sprintClipTime(s, 9.8, 3)).toBe(3);
     expect(sprintClipTime(s, 9.8, 10.8)).toBeCloseTo(8.63, 6);
     expect(sprintClipTime({ ...s, phases: [0] }, 9.8, 10.8)).toBeCloseTo(1, 6);
+  });
+});
+
+describe('unit 56: draw under ADS, placeholder hip', () => {
+  it('lets the draw yield to the aimed pose by the ADS ramp', () => {
+    const { fp, store, heroes, rig } = fixture();
+    const w = heroes.weapon('9', '77')!;
+    // 0.2 s into the 1 s draw: at the hip the draw pose, aimed the aimed base
+    const hip = solveFp(rig, fp, store, w, frame({ drawFor: 0.2 }));
+    expect(hip.layers.draw).toBe(1);
+    near(hip.weapon.p, [0.14, 0.22, -0.43], 1e-3);
+    const aimed = solveFp(rig, fp, store, w, frame({ drawFor: 0.2, ads: 1, sightHeight: 0.08 }));
+    expect(aimed.layers.draw).toBeUndefined();
+    near(aimed.weapon.p, ADS);
+    // half aimed: half the draw weight
+    expect(solveFp(rig, fp, store, w, frame({ drawFor: 0.2, ads: 0.5 })).layers.draw).toBeCloseTo(0.5, 6);
+    // unit 54's behaviour on request: the draw overrides the aimed base
+    const old = solveFp(rig, fp, store, w, frame({ drawFor: 0.2, ads: 1, drawYield: false }));
+    expect(old.layers.draw).toBe(1);
+  });
+
+  it('takes the hip base from the reload when the set maps the hip placeholder to itself', () => {
+    const { fp, store, heroes, rig } = fixture('selfHip');
+    const w = heroes.weapon('9', '77')!;
+    expect(w.hipFrom).toBe('reload');
+    expect(w.oneHanded).toBeUndefined();
+    expect(w.hip?.info.name).toBe('reload');
+    // the reload's first frame: the weapon at the hip in front of the eye, not parked behind it
+    near(solveFp(rig, fp, store, w, frame({})).weapon.p, HIP);
+    near(solveFp(rig, fp, store, w, frame({ ads: 1, sightHeight: 0.08 })).weapon.p, ADS);
+  });
+});
+
+describe('unit 56: aimed pose over the hip base', () => {
+  it('measures the aimed sight with the bones the ADS clip leaves to the hip base', () => {
+    // root → camera → hand → weapon: the hip clip moves the hand 2 cm right, the ADS clip has no hand track
+    const HAND = 0x5678;
+    const fp: AnimFpLibrary = {
+      skeleton: {
+        uid: '2',
+        hash: [1, CAMERA, HAND, WEAPON],
+        parent: [-1, 0, 1, 2],
+        t: [0, 0, 0, 0, 0, 1.5, 0, 0, 0, ...HIP],
+        q: [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+      },
+      bones: { camera: CAMERA, weapon: WEAPON, weapon3p: 0x02325860 },
+      clips: {},
+      melee: [],
+      sprintSpeed: 4.5,
+    };
+    const lib: AnimLibrary = {
+      format: 'r6-anims',
+      version: 4,
+      builtAt: '',
+      bin: 'x',
+      clips: [],
+      melee: [],
+      fp,
+    };
+    const store = AnimLibraryStore.from(lib, new Uint8Array(0));
+    const own = bundle([
+      [
+        'hip',
+        pack(1 / 30, [
+          { bone: HAND, kind: 1, ticks: [0], values: [0.02, 0, 0] },
+          { bone: WEAPON, kind: 1, ticks: [0], values: HIP },
+        ]),
+      ],
+      ['ads', weaponClip(1 / 30, [[0, ADS]])],
+    ]);
+    const asset: FpAnimAsset = {
+      format: 'r6-fpanim',
+      version: 1,
+      builtAt: '',
+      bin: 'fpanim.bin',
+      clips: own.clips,
+      weapons: [{ itemUid: '77', slot: 2, clips: { hip: 0, ads: 1 } }],
+    };
+    const w = FpAnimStore.from('9', asset, own.bin).weapon('9', '77')!;
+    const rig = fpRig(fp)!;
+    const aim: Vec3 = [0, 0.1, 0.05];
+    // aimed, the hand keeps the hip's 2 cm: the aim point still lands on the view axis
+    const p = solveFp(rig, fp, store, w, frame({ ads: 1, sightHeight: 0.05, aim })).weapon.p;
+    expect(p[0] + aim[0]).toBeCloseTo(0, 6);
+    expect(p[2] + aim[2]).toBeCloseTo(0, 6);
+    // unit 54's measurement over the bind pose (A/B off) left it 2 cm right
+    adsPolishHook({ aimCentre: false });
+    try {
+      expect(solveFp(rig, fp, store, w, frame({ ads: 1, sightHeight: 0.05, aim })).weapon.p[0]).toBeCloseTo(
+        0.02,
+        6,
+      );
+    } finally {
+      adsPolishHook({ aimCentre: true });
+    }
   });
 });
