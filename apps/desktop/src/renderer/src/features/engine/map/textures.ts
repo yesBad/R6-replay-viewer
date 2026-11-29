@@ -208,6 +208,12 @@ export async function buildMapTexture(
 /**
  * Drop the CPU copy once the texture is on the GPU (textures are the bulk of map memory). The map
  * is reloaded on context restore, so nothing needs the payload again.
+ *
+ * Without its CPU copy the texture can never be uploaded again, yet a disposed one can still be
+ * bound: three's shared shadow depth material keeps the last `map` it was given, so after a map
+ * reload (a quality change) a device or character casting a shadow drew with the old map's texture,
+ * and three re-uploaded it from the empty mip list ("reading 'width'", the shadow pass cut short).
+ * Version 0 on dispose makes three bind its empty texture for it instead.
  */
 export function releaseAfterUpload(tex: THREE.Texture): void {
   const prev = tex.onUpdate;
@@ -217,5 +223,8 @@ export function releaseAfterUpload(tex: THREE.Texture): void {
     if (tex.mipmaps?.length) tex.mipmaps = [];
     const img = tex.image as { data?: unknown } | undefined;
     if (img && 'data' in img) img.data = null;
+    tex.addEventListener('dispose', () => {
+      tex.version = 0;
+    });
   };
 }
