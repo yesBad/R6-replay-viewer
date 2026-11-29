@@ -22,6 +22,7 @@ import type {
   FpItemRole,
   FpWeaponRole,
   TpItemRole,
+  TpWeaponRole,
 } from '@r6/shared';
 import { forEachSubOfForge, kindOf, readSub } from '../character/forgeRead';
 import { parseSkeleton, type SkeletonNode } from '../character/records';
@@ -183,6 +184,58 @@ export function tpItemRoles(
   return out;
 }
 
+/**
+ * Unit 64: the 3P aim clips of a gun. The 3P aim machine 0x404D72D69C's "Master_PitchSweep" tree plays the
+ * master sweep 0x224C47D2FF (4 nodes, two 0 / 1 blends) and the right-lean sweep 0x235418A05B (2 nodes);
+ * `PawnLean_Lean_Angle` is tested against 0 there and the left side runs mirrored ("Leaning_Mirrored",
+ * `PawnWeapon_MirrorDampTime`). Of these the weapon sets substitute only the master sweep (556xi
+ * 0x23541BAD9E, MPX 0x23541BAE2A) and the handgrips sweep 0x224C47CAAE. The prone tree
+ * ("Master_PitchSweep_prone") plays 0x279FB8CDF6 / EF / E8 / E1; E8 lies like the prone idle 0x962D3E58
+ * (Hips 0.50 m behind the root, head in front). `adsOffset`: the Match Replay (theater) machine
+ * 0x5EB9FAC77A's "ADS_adjustement_and_tilt" / "Theater_ADS_Offset" clip. Over its 40 ticks the 3P socket
+ * moves 48 mm in the Spine2 frame (+20, −44, −1 mm) and nothing else moves but the right index finger;
+ * the machine's own variables are the hand-to-gun IK weights. Of 1011 sets, 180 substitute the master
+ * sweep, 10 the lean sweep, 8 the prone sweep and none the ADS offset.
+ */
+export const TP_WEAPON_CLIPS: Readonly<Record<TpWeaponRole, bigint>> = {
+  ready: 0x224c47d2ffn,
+  leanRight: 0x235418a05bn,
+  readyProne: 0x279fb8cde8n,
+  adsOffset: 0x60946d67bcn,
+};
+
+/** Unit 64: role → 3P weapon clip: the set's substitute of the role's placeholder, else the placeholder. */
+export function tpWeaponRoles(pairs: readonly [bigint, bigint][]): Record<TpWeaponRole, bigint> {
+  const out = { ...TP_WEAPON_CLIPS };
+  for (const role of Object.keys(TP_WEAPON_CLIPS) as TpWeaponRole[]) {
+    const hit = pairs.find(([from]) => from === TP_WEAPON_CLIPS[role]);
+    if (hit) out[role] = hit[1];
+  }
+  return out;
+}
+
+/**
+ * Unit 64: the skeleton that holds the 3P mirror table. The pawn animation record 0x5C7752AD (kind
+ * 0x3ADFCF6C, next to the graph root 0xBD168A52D) names it right before the 3P anim skeleton 0x5BAB9657.
+ */
+export const MIRROR_SKELETON = 0x63e98316n;
+/** Object type of a mirror table entry: `<type> <bone hash> <mirror bone hash> <u32 mode>`. */
+const MIRROR_ENTRY = 0x0c8755fc;
+
+/** Unit 64: the bone mirror pairs of a skeleton payload (empty: none). */
+export function parseMirrorTable(p: Uint8Array): [number, number, number][] {
+  const d = new DataView(p.buffer, p.byteOffset, p.byteLength);
+  const out: [number, number, number][] = [];
+  for (let o = 0; o + 16 <= p.length; o++) {
+    if (d.getUint32(o, true) !== MIRROR_ENTRY) continue;
+    const mode = d.getUint32(o + 12, true);
+    if (mode > 0xff) continue;
+    out.push([d.getUint32(o + 4, true), d.getUint32(o + 8, true), mode]);
+    o += 15;
+  }
+  return out;
+}
+
 /** Unit 58: role → item clip of a set (the first pair per role, `FP_ITEM_ROLES`). */
 export function itemRoles(pairs: readonly [bigint, bigint][]): Partial<Record<FpItemRole, bigint>> {
   const out: Partial<Record<FpItemRole, bigint>> = {};
@@ -303,9 +356,11 @@ export function itemAnimSet(
 export function weaponAnimSet(
   forge: Forge,
   itemUid: bigint,
-): { set: bigint; roles: Partial<Record<FpWeaponRole, bigint>> } | undefined {
+):
+  | { set: bigint; roles: Partial<Record<FpWeaponRole, bigint>>; roles3p: Record<TpWeaponRole, bigint> }
+  | undefined {
   const set = itemAnimSet(forge, itemUid);
-  return set ? { set: set.set, roles: weaponRoles(set.pairs) } : undefined;
+  return set ? { set: set.set, roles: weaponRoles(set.pairs), roles3p: tpWeaponRoles(set.pairs) } : undefined;
 }
 
 /**

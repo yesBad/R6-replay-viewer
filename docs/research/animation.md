@@ -663,7 +663,63 @@ Read by `packages/forge/src/animation/fp.ts` (`TP_ITEM_ROLES`, `TP_PHONE_CLIPS`)
   keys the same two. No record ties the knife to one of them.
 - **Lean.** Machine `0x30ACF6CC19` has `Master_PitchSweep_LeanRight` `0x235418A05B`, and
   `0x2FAECB2387` has `Leaning_Mirrored`. Lean is a right-lean pitch sweep that the game mirrors for the
-  left. It is not decoded here.
+  left. Unit 64 decoded it: see the next section.
+
+### Third-person aim, ADS and lean (unit 64)
+
+Read by `packages/forge/src/animation/fp.ts` (`TP_WEAPON_CLIPS`, `tpWeaponRoles`, `parseMirrorTable`) into
+fpanim.json `weapons[].clips3p` and `mirror` (version 5). Played by
+`apps/desktop/src/renderer/src/features/characters/tpAim.ts`.
+
+- **The 3P aim machine `0x404D72D69C`.** Its "Master_PitchSweep" tree contains:
+  - the master sweep `0x224C47D2FF` in four nodes (two 0 / 1 blends on `0x12E2CE59`);
+  - the right-lean sweep `0x235418A05B` in two nodes;
+  - the one-hand sweep `0x23541B7C6B` and the handgrips `0x224C47CAAE` ×2.
+
+  `PawnLean_Lean_Angle` is tested against 0. The left side runs the tree as "Leaning_Mirrored", with
+  `PawnWeapon_MirrorDampTime` (999999 / 0.8).
+
+  The prone tree "Master_PitchSweep_prone" plays `0x279FB8CDF6` / `EF` / `E8` / `E1`, with remaps
+  [−90, 90] → [0, 1] and [−45, 45] → [0.35, 0.65]. `E8` lies like the prone idle `0x962D3E58`: Hips 0.50 m
+  behind the root, head in front. A named "MPS_prone_EGScanner" state plays `0x656E5999EC` /
+  `0x656E58BBB8`.
+
+  Of 1011 animation sets, 180 substitute the master sweep, 10 the lean sweep, 8 the prone sweep `E8`, and
+  none the ADS offset below.
+- **ADS: the Match Replay offset.** The 3P aim machine has no ADS pose. The reload machine
+  `0x3465065302`'s ADS transition `0xBDBCBDA6` moves the socket at most 3.3 cm and back. The theater
+  machine `0x5EB9FAC77A` has "ADS_adjustement_and_tilt" / "Theater_ADS_Offset", which plays `0x60946D67BC`
+  (40 ticks):
+  - Only the 3P socket moves, by (+20, −44, −1) mm in the Spine2 frame (48 mm), with no rotation. Apart
+    from the right index finger, nothing else moves.
+  - The machine's variables are the hand-to-gun IK weights.
+  - It also has "Theater_MasterPitchSweep_Pistol" `0x5EB9FA58EA`.
+- **The bone mirror table.** The pawn animation record `0x5C7752AD` names skeleton record `0x63E98316`
+  right before the 3P animation skeleton `0x5BAB9657`. The record holds 36 objects of type `0x0C8755FC`:
+  `<type> <bone hash> <mirror bone hash> <u32 mode>`.
+
+  | Mode | Bones                                                                                                            |
+  | ---- | ---------------------------------------------------------------------------------------------------------------- |
+  | 1    | Root, `b_A9CEFD4A`, `b_22E53C03` (self)                                                                          |
+  | 2    | Hips (self)                                                                                                      |
+  | 4    | Spine, Spine1, Spine2, Neck, Head (self); 27 Left / Right pairs: legs, arms, hands, 15 finger and 4 InHand bones |
+  - **Names:** all 27 pairs follow the Left ↔ Right name rule.
+  - **Bind:** on `0x5BAB946D` the largest pair asymmetry is 0.02 mm, and every pair's frame correction
+    (M R_partner M)ᵀ R_bone, with M = diag(−1, 1, 1), is 180.0°. So bind-relative deltas mirror by
+    swapping the pair and reflecting: q → (x, −y, −z, w), p → (−x, y, z).
+  - **An authored pair:** the "Stealth" state's authored leans `0x2FAEC84F55` (right) and `0x2FAEC84F4E`
+    (left). The mirrored right lean equals the left lean at tick 40 within 0.1 mm / 0.19° on all 14 body
+    bones. The gun arm differs, because the authored left lean keeps the gun right-handed. The ends of the
+    sweep differ (25–144 mm).
+  - **Not mirrors:** the other authored left / right pairs checked (`0x2FAEC84F71` / `6A`,
+    `0x5B4CA6178A` / `83`, `0x674E200B88` / `0x672A5A8721`, `0x6A407FAC8A` / `91`). Nor are the 3P
+    Holster / Draw clips and their "_M" variants in `0x3465065304`.
+- **Locomotion carry.** The locomotion clips key the 3P socket, so they carry the gun themselves:
+  - The sprint cycle `0x2D32C41EC6` holds it at −20.7…−34.4° pitch and −6.6…−37.4° yaw.
+  - Walk `0xBFCB16A1`, run `0xD8A733405`, crouch idle `0x29C0FCB672` and crouch walk `0x29C0FCB679` hold it
+    at ≈0° pitch (level).
+- **Replay lean.** The view track's `lean` is 0 (none), 1 (left) or 2 (right). The FP HUD shows it as a
+  step. The camera eases it (`leanKeys`, classic, 0.18 s), and the 3P lean uses the same keys.
 
 ## 4. Packed library (`anims/`, contract `packages/shared/src/contracts/animation.ts`)
 
@@ -692,6 +748,9 @@ Read by `packages/forge/src/animation/fp.ts` (`TP_ITEM_ROLES`, `TP_PHONE_CLIPS`)
 - **`characters/<hero>/fpanim.json` + `fpanim.bin`** (`FpAnimAsset`, unit 54, own `FP_ANIM_VERSION` = 2):
   - per weapon item: slot, set uid, and role → clip index (`hip`, `ads`, `reload`, `tactical`, `fireHip`, `fireAds`, `draw`);
   - clips packed as in `clips.bin`, with phases and events.
+
+  Version 4 (unit 61) adds `items[].clips3p`. Version 5 (unit 64) adds `weapons[].clips3p` (`ready`, `leanRight`,
+  `readyProne`, `adsOffset`) and `mirror` (the bone mirror table, `[hash, mirror hash, mode][]`).
 
   Built with the character and topped up on an otherwise cached build: about 0.3 s for the first operator (the set scan), then a few ms each. Sizes: 665 KB (Tubarão), 502 KB (Thermite).
 - **`clips.bin`**: packed clips back to back. Each clip is:
@@ -729,3 +788,7 @@ per track: u32 bone · u8 kind (0 rot, 1 pos, 2 scalar) · u8 0 · u16 K
 - The one-handed pistol sets' own sprint, idle and nav clips: the machines that play `0x6D763671` /
   `0x10B180D2E` reference them through no named state found.
 - Weapon switch to and from gadgets: the draw clip plays on any switch.
+- The 3P aim machine: how `PawnWeapon_MirrorDampTime` times the mirror switch, how the prone tree blends
+  its four sweeps (`0x279FB8CDF6` / `EF` / `E8` / `E1`, remap [−45, 45] → [0.35, 0.65]), and which pistols
+  take the theater pistol sweep `0x5EB9FA58EA` or the one-hand sweep `0x23541B7C6B`.
+- Which 3P equip state a throwable takes (`Equip_And_Cook` / `Nav_FragGrenade_Cook` in `0x2BA06426E5`).

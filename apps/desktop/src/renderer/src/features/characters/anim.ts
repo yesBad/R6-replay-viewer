@@ -540,3 +540,48 @@ const vsubV = (a: Readonly<Vec3>, b: Readonly<Vec3>): Vec3 => [a[0] - b[0], a[1]
 export function meleePosture(prone: number): AnimPosture {
   return prone > 0.5 ? 'prone' : 'stand';
 }
+
+// ── 3P weapon socket (unit 64) ──
+
+/** The 3P weapon socket bone (< b_C4C3F53F, identity under Spine2 in both anim skeletons). */
+export const TP_SOCKET_BONE = 0x02325860;
+
+const socketTracks = new WeakMap<AnimClipData, { rot: number; pos: number }>();
+
+/**
+ * A clip's 3P socket transform relative to Spine2 at `t` into `q` / `p` (false: the clip has no socket
+ * rotation and position track).
+ */
+export function clipSocketLocal(clip: AnimClipData, t: number, q: Float64Array, p: Float64Array): boolean {
+  let s = socketTracks.get(clip);
+  if (!s) {
+    const found = { rot: -1, pos: -1 };
+    clip.tracks.forEach((tr, i) => {
+      if (tr.bone >>> 0 !== TP_SOCKET_BONE) return;
+      if (tr.kind === 'rot') found.rot = i;
+      else if (tr.kind === 'pos') found.pos = i;
+    });
+    s = found;
+    socketTracks.set(clip, s);
+  }
+  if (s.rot < 0 || s.pos < 0) return false;
+  sampleRotInto(q, 0, clip.tracks[s.rot], t);
+  samplePosInto(p, 0, clip.tracks[s.pos], t);
+  return true;
+}
+
+/** World (clip model frame) socket of a Spine2 world transform and a socket local; returns q / p. */
+export function socketWorld(
+  sq: ArrayLike<number>,
+  si: number,
+  sp: ArrayLike<number>,
+  pi: number,
+  lq: ArrayLike<number>,
+  lp: ArrayLike<number>,
+): { q: Quat; p: Vec3 } {
+  const wq = new Float64Array(4);
+  const wp = new Float64Array(3);
+  qmulInto(wq, 0, sq, si, lq, 0);
+  qrotInto(wp, 0, sq, si, lp[0], lp[1], lp[2]);
+  return { q: [wq[0], wq[1], wq[2], wq[3]], p: [sp[pi] + wp[0], sp[pi + 1] + wp[1], sp[pi + 2] + wp[2]] };
+}

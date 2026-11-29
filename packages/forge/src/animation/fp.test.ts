@@ -17,11 +17,14 @@ import {
   fpSprintSpeed,
   itemRoles,
   parseAnimSet,
+  parseMirrorTable,
   pickAnimSet,
   TP_ITEM_ROLES,
   TP_PHONE_CLIPS,
   TP_THROW_CLIPS,
+  TP_WEAPON_CLIPS,
   tpItemRoles,
+  tpWeaponRoles,
   weaponRoles,
 } from './fp';
 
@@ -320,5 +323,42 @@ describe('clip events', () => {
       { tick: 120, id: 7 },
       { tick: 240, id: 54525971 },
     ]);
+  });
+});
+
+describe('3P weapon clips (unit 64)', () => {
+  it('takes the set substitute of each 3P placeholder, else the placeholder', () => {
+    const r = tpWeaponRoles([
+      [0x224c47d2ffn, 0x23541bad9en],
+      [0x6a128f4cn, 0x57ec2fcf6n],
+      [0x235418a05bn, 0x29c0fcc45cn],
+    ]);
+    expect(r.ready).toBe(0x23541bad9en);
+    expect(r.leanRight).toBe(0x29c0fcc45cn);
+    expect(r.readyProne).toBe(TP_WEAPON_CLIPS.readyProne);
+    expect(r.adsOffset).toBe(0x60946d67bcn);
+    expect(tpWeaponRoles([])).toEqual(TP_WEAPON_CLIPS);
+  });
+
+  it('reads the mirror table entries (type 0x0C8755FC: hash, mirror hash, mode)', () => {
+    const b: number[] = [];
+    const u32 = (v: number) => {
+      for (let i = 0; i < 4; i++) b.push((v >>> (8 * i)) & 0xff);
+    };
+    const entry = (a: string, m: string, mode: number) => {
+      b.push(0x41, 0x00, 0xf8, 0xfb, 0, 0, 0, 0);
+      u32(0x0c8755fc);
+      u32(crc32(a));
+      u32(crc32(m));
+      u32(mode);
+    };
+    for (let i = 0; i < 7; i++) b.push(i);
+    entry('Hips', 'Hips', 2);
+    entry('LeftHand', 'RightHand', 4);
+    expect(parseMirrorTable(Uint8Array.from(b))).toEqual([
+      [crc32('Hips') >>> 0, crc32('Hips') >>> 0, 2],
+      [crc32('LeftHand') >>> 0, crc32('RightHand') >>> 0, 4],
+    ]);
+    expect(parseMirrorTable(new Uint8Array(40))).toEqual([]);
   });
 });
