@@ -140,38 +140,59 @@ Percentiles of exposed log2 luminance (p5 / p25 / p50 / p75 / p95):
   are CPU constants (`AO = 1 + x · (ao^z − 1)` on flagged materials).
 - Not the GI lookup. The bias and the reflection direction move the regions by 0.09 EV at most (below).
 
-## Before / after (spec 62 workbench, Outback R02 round, unit 70's asset cache)
+## Before / after (spec 70, Outback R02 round, unit 70's asset cache, the final build)
 
-log2(game / viewer) of the exposed luminance per region. `legacy` = `giBias 0, specRough 0.6` (unit 69's
-state), `shipped` = the data biases (`giBias 1`, `specRough 0.6`), `R all` = the untaken option, the data
-biases plus R at every roughness (`specRough 1.01`).
+log2(game / viewer) of the exposed luminance per region (spec 70's real part, `<id>-regions.json`).
+`legacy` = `giBias 0, specRough 0.6` (unit 69's state), `shipped` = the data biases (`giBias 1`,
+`specRough 0.6`), `R all` = the untaken option, the data biases plus R at every roughness
+(`specRough 1.01`). Every variant is held at the same adapted EV (garage 1, Kanal 0.5, Fortress 2).
 
 | Frame / region    | legacy | shipped | R all |
 | ----------------- | ------ | ------- | ----- |
-| Garage wallL      | 1.00   | 1.01    | 1.02  |
-| Garage brickMid   | 1.32   | 1.32    | 1.29  |
-| Garage stairWall  | 2.44   | 2.40    | 2.37  |
-| Garage ceilR      | −2.10  | −2.10   | −2.10 |
-| Garage floorFront | 1.04   | 1.04    | 0.99  |
-| Garage floorRight | 0.29   | 0.27    | 0.28  |
-| Garage frame      | 0.14   | 0.14    | 0.13  |
-| Kanal ceiling     | 0.26   | 0.28    | 0.29  |
-| Kanal deskFront   | 1.30   | 1.29    | 1.25  |
-| Kanal partition   | 1.16   | 1.07    | 1.07  |
-| Kanal floorMid    | 0.07   | −0.02   | −0.03 |
-| Kanal wallL       | 0.81   | 0.79    | 0.78  |
-| Kanal frame       | 0.10   | 0.11    | 0.10  |
-| Fortress wallL    | 0.49   | 0.48    | 0.48  |
-| Fortress wallC    | 1.29   | 1.28    | 1.28  |
-| Fortress floorL   | 0.48   | 0.46    | 0.44  |
-| Fortress frame    | 0.82   | 0.82    | 0.84  |
+| Garage window     | 0.34   | 0.34    | 0.33  |
+| Garage wallL      | 1.01   | 1.01    | 1.02  |
+| Garage brickMid   | 1.31   | 1.31    | 1.28  |
+| Garage stairWall  | 2.44   | 2.39    | 2.37  |
+| Garage ceilR      | −2.12  | −2.12   | −2.12 |
+| Garage tube       | −1.26  | −1.26   | −1.28 |
+| Garage floorFront | 1.03   | 1.03    | 0.98  |
+| Garage floorRight | 0.25   | 0.24    | 0.25  |
+| Garage frame      | 0.12   | 0.12    | 0.11  |
+| Kanal ceilLights  | 4.20   | 4.23    | 4.25  |
+| Kanal ceiling     | 0.25   | 0.27    | 0.28  |
+| Kanal screens     | 0.51   | 0.59    | 0.55  |
+| Kanal windows     | 0.07   | 0.05    | 0.04  |
+| Kanal deskFront   | 1.29   | 1.28    | 1.24  |
+| Kanal partition   | 1.15   | 1.06    | 1.06  |
+| Kanal floorMid    | 0.05   | −0.04   | −0.04 |
+| Kanal wallL       | 0.80   | 0.78    | 0.77  |
+| Kanal wallR       | 0.37   | 0.39    | 0.39  |
+| Kanal frame       | 0.09   | 0.09    | 0.09  |
+| Fortress wallL    | 0.49   | 0.49    | 0.49  |
+| Fortress wallC    | 1.29   | 1.29    | 1.29  |
+| Fortress wallR    | 1.20   | 1.20    | 1.20  |
+| Fortress ceilL    | 0.64   | 0.65    | 0.65  |
+| Fortress dome     | 1.26   | 1.24    | 1.26  |
+| Fortress fountain | 2.01   | 2.01    | 2.01  |
+| Fortress floorL   | 0.46   | 0.44    | 0.42  |
+| Fortress floorR   | 0.98   | 0.99    | 0.99  |
+| Fortress stairs   | 0.31   | 0.33    | 0.34  |
+| Fortress frame    | 0.82   | 0.82    | 0.83  |
 
-The data biases help where the fixed bias overshot (Kanal's partition and floor, 0.09 EV) and leave the
-other regions within 0.04 EV. No region gets worse by more than 0.02 EV. The ratio maps (`legacy` against
-`shipped`, `%TEMP%\r6-e2e\70\an\pairs\bias-all.png`, not committed) show soft changes, the largest at
-Kanal's desks, partition and floor edges, and no seams or leaks.
+- The data biases help most where the fixed bias overshot: Kanal's partition (−0.09 EV) and floor (0.05 →
+  −0.04), and the garage's stair wall (−0.05).
+- One region gets clearly worse. Kanal's `screens` moves 0.08 EV further from the game. The region is
+  mostly dark monitor glass. It is smooth (below roughness 0.6), so it reflects the probes along R and
+  follows the lookup point. That is an inference: the bias changes only the GI and reflection terms.
+- Every other region moves by 0.05 EV at most, and none gets worse by more than 0.03 EV.
+- The whole frames do not move (0.12 / 0.09 / 0.82 → 0.12 / 0.09 / 0.82), and neither does the metered EV.
+- The spec 62 workbench on the earlier ternary build gave the same changes within 0.02 EV. Its absolute
+  values differ from spec 70's by up to 0.04 EV (garage floorRight).
+- The ratio maps (`legacy` against `shipped`, `%TEMP%\r6-e2e\70\an\pairs\bias-all.png`, not committed)
+  show soft changes, the largest at Kanal's desks, partition and floor edges, and no seams or leaks.
 
-Exteriors (whole-frame mean linear display luminance, unit 53's metric; change against legacy):
+Exteriors (spec 62 workbench, same round and cache; whole-frame mean linear display luminance, unit 53's
+metric; change against legacy):
 
 | Frame       | Game  | legacy | shipped | Δ         | R all  | Δ         |
 | ----------- | ----- | ------ | ------- | --------- | ------ | --------- |
@@ -182,9 +203,10 @@ Exteriors (whole-frame mean linear display luminance, unit 53's metric; change a
 Each exterior moves by 0.02 EV at most, so unit 60's exposure RMS (0.11 EV on its masked means) moves by
 less than 0.02 EV and stays inside the 0.09 EV tolerance of its value. Calypso's hub, the frame that moves,
 goes from −0.01 to +0.01 EV against the game (+0.04 EV with R everywhere). Villa's −0.42 EV under this
-unmasked metric is the same in unit 60's own render; unit 60 scored it masked. The emitters of the frames
-(the garage window and tube, Kanal's windows) move by 0.03 EV at most, so units 66 and 67's K and C_scene
-fits are unaffected.
+unmasked metric is the same in unit 60's own render; unit 60 scored it masked. The emitter regions of the
+interior frames move by 0.04 EV at most (the garage window and tube 0.00, Kanal's windows −0.03, its ceiling
+lights +0.04). The bias does not touch the emissive term, so units 66 and 67's K and C_scene fits are
+unaffected.
 
 ### Frame cost
 
@@ -199,7 +221,8 @@ Medians in ms, on a loaded machine (round-to-round noise ±2.5 ms):
 Draws and triangles are identical across the variants. The biases add no fetch: they replace a constant
 with two table reads (row 4 w and row 5 w) from texels the volume fetch already loads. R everywhere adds one
 BC6H irradiance fetch per probe on every rough fragment inside a volume (8 per volume, up to 16 with two
-volumes blended; the distance fetch is shared), which the bench cannot resolve within its noise. Its gain is 0.05 EV at most. So the default stays 0.6 (a judgement).
+volumes blended; the distance fetch is shared), which the bench cannot resolve within its noise. Its gain
+is 0.05 EV at most. So the default stays 0.6 (a judgement).
 
 ### Shader compile time
 
@@ -211,8 +234,8 @@ the table gives medians of 15 reps per pass:
 
 | Pass | current A / B | legacy A / B | Paired current − legacy (A, B) | base · fx0 · fx1 (probe's own) |
 | ---- | ------------- | ------------ | ------------------------------ | ------------------------------ |
-| 1    | 672 / 657     | 665 / 668    | −7 / −5                        | 686 · 298 · 699                |
-| 2    | 656 / 656     | 654 / 658    | −1 / −7                        | 659 · 309 · 703                |
+| 5    | 672 / 657     | 665 / 668    | −7 / −5                        | 686 · 298 · 699                |
+| 6    | 656 / 656     | 654 / 658    | −1 / −7                        | 659 · 309 · 703                |
 
 The same program compiled twice in a rep differs by −20 … +23 ms (paired medians), so the change is below
 what the probe resolves: **no added compile time**. The translated HLSL shows why. It is the base
@@ -220,14 +243,37 @@ program with two lines changed (a `lerp` in the bias, `roughness < _r6SpecRough`
 uniforms. There is no new branch, loop or array (51,967 → 52,189 characters).
 
 A first version selected the bias with a ternary, which ANGLE emits as an `if / else` on a uniform inside
-the volume loop. It timed within noise too (three passes, paired −7 / +6 / +3 ms), but unit 70 replaced it
+the volume loop. It timed within noise too: passes 1 … 3 gave paired −7 / +6 / +3 ms, and pass 4
+(balanced, but on a loaded machine with every program 40 % slower) gave +24 ms. Unit 70 still replaced it
 with a `mix` so the lit programs keep the base control flow. With `r6GiBiasData` exactly 0 or 1 the result
 is identical. The frame-cost bench above ran on the ternary version; the `mix` adds about ten ALU
 operations per volume sample, below the bench's resolution.
 
 ## E2E evidence
 
-E2E_PLACEHOLDER
+All runs are on the final build (unit 70 merged with master a2db4c3), with `--retries=0`. Real parts use
+the Outback R02 round and a copy of the asset cache (`%TEMP%\r6-e2e\70\assets`). None of the outputs is
+committed: replay renders show player names.
+
+| Spec                     | Part     | Result         | Evidence                                                                                                                                                             |
+| ------------------------ | -------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 70 interior-light        | mock     | passed (17 s)  | `apps/desktop/e2e/artifacts/70-interior-light/mock-{legacy,specR,cur}.png` (git-ignored)                                                                             |
+| 70 interior-light        | real     | passed (5.1 m) | `%TEMP%\r6-e2e\70\spec\{ch-garage,kanal-control,fortress-hammam}-{cur,legacy,specR}.png`, `-regions.json`                                                            |
+| 38 lighting              | mock     | passed (34 s)  | quality presets, light pool, GI shader config                                                                                                                        |
+| 38 lighting              | real     | passed (2.3 m) | `%TEMP%\r6-e2e\70\real-38\high-t{60,120}-{follow3p,fpv,overhead}.png`, `stats.json`                                                                                  |
+| 47 lighting-match        | real     | passed (4.8 m) | `%TEMP%\r6-e2e\70\real-47\t{30.04,60,90}-{follow3p,fpv,overhead}-{data,legacy}.png`                                                                                  |
+| 53 lighting-reference    | real     | passed (1.4 m) | `%TEMP%\r6-e2e\70\real-53\evidence.json` (no refs file: the round loads, no shader errors)                                                                           |
+| 62 interior-match        | real     | passed (1.4 m) | `%TEMP%\r6-e2e\70\real-62\evidence.json` (the same)                                                                                                                  |
+| compile-probe (master's) | 6 passes | passed         | `%TEMP%\r6-e2e\70\compile\times.json`, `%TEMP%\r6-e2e\70\compile\run{2..6}\times.json` (passes 5 and 6 on the final build), HLSL in `%TEMP%\r6-e2e\70\compile\hlsl2` |
+
+- Spec 70's mock renders are identical across the variants, as they must be: the mock scenes carry no GI.
+  The spec checks that the tune keys reach the rig and that the hooked shaders compile and link with each.
+- Spec 70's real part records no shader errors (`evidence.json`). The whole-frame scores stay under its
+  1.5 EV bound (0.12 / 0.09 / 0.82).
+- I read the three frames' renders, the ratio maps and a sample of the Outback views (spec 38 overhead at
+  t120, spec 47 follow at t60 and first-person at t90). None shows a seam, leak, black probe cell or NaN.
+- Specs 57 and 60 have no e2e files.
+- Outback's map compile wait in spec 47 is 14.5 s on the merged build.
 
 ## Contract changes
 
@@ -257,6 +303,9 @@ None. The biases were already in `MapGiVolume.params` (`normalBias`, `viewBias`)
   gain would be a hand-tuned scale.
 - **Fortress' level (not in the data):** the hub frame is 1.1 EV above what its map's exposure allows.
   The hub scene's exposure, post settings and sun are not known.
+- **Kanal's monitor glass (not in the data):** with the data biases the `screens` region reads 0.08 EV
+  further from the game. The viewer reflects the probes there; the game reflects SSLR and the local probes,
+  which are not in the data. The biases stay, because they are the data (a judgement over one region).
 - **The garage ceiling (−2.1 EV, bake):** its probes hold about 4× what the game frame implies (unit 67);
   unchanged.
 - **The GI format factor (judgement):** 2π / 0.91 applies to the game's format-0 volumes, a CPU flag; the
