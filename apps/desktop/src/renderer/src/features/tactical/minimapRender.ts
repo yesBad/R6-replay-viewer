@@ -14,6 +14,7 @@
 import type { FloorKey } from '@r6/shared';
 import * as THREE from 'three';
 import { minimapTuning, profileMark, profileResume } from '../engine/EngineProfile';
+import { lightingUniforms } from '../engine/lightingShader';
 import type { Vec2 } from './transforms';
 
 export interface MinimapFrameInfo {
@@ -164,6 +165,11 @@ export interface MinimapRenderRequest {
   overlay: THREE.Object3D | null;
   sink: MinimapSink;
   info: Omit<MinimapFrameInfo, 'frames'>;
+  /**
+   * The overhead look (`LightingRig.minimapLook`): exposure scale from the main view's adaptation to an
+   * overhead view's, and the overhead ambient floor. Absent: the main view's exposure, no floor.
+   */
+  look?: { scale: number; floor: THREE.Color };
 }
 
 export class MinimapRenderer {
@@ -193,7 +199,7 @@ export class MinimapRenderer {
     return !this.busy && this.interval > 0 && now - this.last >= this.interval;
   }
 
-  private ensure(renderer: THREE.WebGLRenderer, w: number) {
+  private ensure(renderer: THREE.WebGLRenderer, w: number, scale: number) {
     if (!this.hdr || !this.out || this.out.width !== w) {
       this.hdr?.dispose();
       this.out?.dispose();
@@ -225,7 +231,7 @@ export class MinimapRenderer {
       mat.needsUpdate = true;
     }
     mat.uniforms.tHDR.value = this.hdr.texture;
-    mat.uniforms.toneMappingExposure.value = renderer.toneMappingExposure;
+    mat.uniforms.toneMappingExposure.value = renderer.toneMappingExposure * scale;
     return { hdr: this.hdr, out: this.out };
   }
 
@@ -235,11 +241,15 @@ export class MinimapRenderer {
     this.last = now;
     const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
     const w = Math.max(16, Math.round(sink.size * dpr));
-    const { hdr, out } = this.ensure(renderer, w);
+    const { hdr, out } = this.ensure(renderer, w, req.look?.scale ?? 1);
     const prevTarget = renderer.getRenderTarget();
     const prevClip = renderer.clippingPlanes;
     const prevAutoClear = renderer.autoClear;
     const overlayWas = overlay?.visible ?? false;
+    // the overhead ambient floor for the scene passes (the main view's, restored after)
+    const floor = lightingUniforms.r6AmbientFloor.value;
+    const floorWas = req.look ? floor.clone() : null;
+    if (req.look) floor.copy(req.look.floor);
     profileMark('minimap');
     try {
       // 1. map → HDR
@@ -279,6 +289,7 @@ export class MinimapRenderer {
         renderer.render(overlay, req.camera);
       }
     } finally {
+      if (floorWas) floor.copy(floorWas);
       if (overlay) overlay.visible = overlayWas;
       renderer.autoClear = prevAutoClear;
       renderer.setRenderTarget(prevTarget);

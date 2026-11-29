@@ -454,6 +454,12 @@ export class LightingRig {
   exposure = 1;
   /** Current adaptation factor applied to every light source. */
   adapt = 1;
+  /**
+   * The tactical minimap's look, independent of the main camera: `scale` × the lights' current adaptation
+   * is the adaptation an overhead view settles at (the open map from above), and `floor` is the overhead
+   * view's ambient floor at the current adaptation (interiors seen through the clipped floor stay readable).
+   */
+  readonly minimapLook = { scale: 1, floor: new THREE.Color(0, 0, 0) };
   private baseSunSky: SunSky = DEFAULT_SUNSKY;
   private sunSky: SunSky = DEFAULT_SUNSKY;
   /** Margin of the current shadow fit around the core (m; stats). */
@@ -1007,6 +1013,10 @@ export class LightingRig {
     const floor = ortho ? tn.floor : 0.0;
     const extE = lum([s.skyUp.r, s.skyUp.g, s.skyUp.b]) + s.sunE * Math.max(0.05, Math.sin(s.elevation));
     lightingUniforms.r6AmbientFloor.value.setRGB(1, 0.97, 0.92).multiplyScalar(extE * floor * a);
+    // the minimap draws the scene lit for this camera: it rescales to the overhead adaptation and takes the
+    // overhead floor, so its look does not follow the main view (pale over an interior, dark outside)
+    this.minimapLook.scale = this.orthoTarget() / a;
+    this.minimapLook.floor.setRGB(1, 0.97, 0.92).multiplyScalar(extE * tn.floor * a);
     // sky dome / haze (three frame)
     const sd = this.sunDir;
     const st = worldToThree([sd.x, sd.y, sd.z]);
@@ -1123,6 +1133,16 @@ export class LightingRig {
   }
 
   /** Lights scale (exposure folded in): mid-grey for the metered (or estimated) scene luminance. */
+  /** The adaptation an overhead view settles at (no metering: the open map's level); keeps the stats. */
+  private orthoTarget(): number {
+    const expo = this.expo;
+    const evStat = this.evStat;
+    const t = this.adaptTarget(null, true, null, 0);
+    this.expo = expo;
+    this.evStat = evStat;
+    return t;
+  }
+
   private adaptTarget(
     probe: ProbeSummary | null,
     ortho: boolean,

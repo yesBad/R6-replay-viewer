@@ -20,6 +20,7 @@ import { bindHotkey } from '../../input/keymap';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { sampleView } from '../camera';
 import type { CameraModeController, EngineContext } from '../engine/context';
+import { getLightingRig } from '../engine/lighting';
 import { registerSystem } from '../engine/registry';
 import { playback, usePlayback } from '../playback/store';
 import { SectionCaps } from './caps';
@@ -259,6 +260,7 @@ export function register(): void {
           overlay: markers.group,
           sink,
           info: { yaw, floor: minimapAuto, centre: [p.pos[0], p.pos[1]], sx: mirrorSign(ctx) },
+          look: getLightingRig(ctx.scene)?.minimapLook,
         },
         now,
       );
