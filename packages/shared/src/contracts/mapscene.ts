@@ -174,6 +174,15 @@ export interface MapMaterial {
    * constant (docs/research/lighting.md § Unit 66). Absent = 0: exposure-compensated only.
    */
   emissiveSceneStrength?: number;
+  /**
+   * Unit 69: the scene-referred term measured in the map's own GI bake: the median radiance (GI units,
+   * luminance) the baked DDGI probes received from this material, per unit of luminance of linear
+   * `emissiveColor` × the mean emissive texture (× glow mask) over its area. Present only on materials
+   * with `emissiveSceneStrength` that the bake's probes see; 0 = the bake shows no emission. Renderers
+   * that read it draw the scene-referred part as this × the exposure per GI unit, in place of
+   * `emissiveSceneStrength` × a fitted constant (docs/research/map3d.md § 9.8).
+   */
+  emissiveSceneBaked?: number;
   /** Detail normal map (texture id, BC5) tiled `detailNormalScale` times over the main-layer UV. */
   detailNormal?: number;
   detailNormalScale?: number;
