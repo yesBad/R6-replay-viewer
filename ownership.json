@@ -446,6 +446,22 @@
         "docs/research/{lighting,map3d}.md"
       ]
     },
+    "61": {
+      "slug": "tp-items",
+      "paths": [
+        "packages/forge/src/character/**",
+        "packages/forge/src/animation/**",
+        "packages/forge/src/gadget/**",
+        "packages/forge/src/attachment/**",
+        "packages/forge/src/assetVersions.ts",
+        "apps/desktop/src/main/assets/{anim,attach,gadgets}*.ts",
+        "apps/desktop/src/renderer/src/features/characters/**",
+        "apps/desktop/src/renderer/src/data/gadgets.ts",
+        "packages/shared/src/contracts/{animation,character,gadget}.ts",
+        "apps/desktop/e2e/{26,45,49,51,54,58,61}-*.ts",
+        "docs/research/{animation,characters}.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
