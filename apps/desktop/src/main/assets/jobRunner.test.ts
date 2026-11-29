@@ -238,9 +238,13 @@ describe('JobRunner cancel', () => {
 
 describe('JobRunner progress', () => {
   it('emits ExtractionProgress for every state change and throttles worker progress', async () => {
-    const { worker, runner, events } = setup({ progressIntervalMs: 50 });
+    // the throttle's clock is the test's: how long flush() takes depends on the OS timer resolution
+    // (about 78 ms on a desktop Windows, a few ms on a CI runner)
+    let t = 1000;
+    const { worker, runner, events } = setup({ progressIntervalMs: 50, now: () => t });
     const h = runner.submit({ kind: 'characters', key: '11,22' });
     await flush();
+    t += 100; // the 'running' event is past the interval: the first worker progress goes out at once
     for (let i = 0; i < 50; i++)
       worker.last().onProgress({ phase: 'characters', done: i, total: 100, message: 'x' });
     const during = events.filter((e) => e.state === 'running' && e.phase === 'characters').length;

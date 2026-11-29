@@ -37,7 +37,7 @@ jobs:
 
       # bunfig.toml points the package cache at a local drive; CI keeps its own, cached across runs
       - name: Cache Bun packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/bun-cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
