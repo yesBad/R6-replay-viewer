@@ -311,9 +311,11 @@ float r6FxMissOf( int v, vec3 spacing ) {
 	return ${FX_MISS.toFixed(3)} * ( reach > 0.0 ? reach : ${GI_RAY_REACH.toFixed(5)} * max( spacing.x, max( spacing.y, spacing.z ) ) );
 }
 
-// The fragment's GI cage at xb (replay frame): the 8 probes around it in the finest volume holding it,
-// weighted by trilinear × how well each sees it. Returns the volume (−1: none, or no probe sees xb).
-int r6FxCage( vec3 xb, out mat3 toLocal, out vec3 origin, out float miss, out vec3 p[ 8 ], out ivec2 t[ 8 ], out float w[ 8 ] ) {
+// The far end: how well the fragment's GI cage at xb sees the light at lp (replay frame). The cage is the
+// 8 probes around xb in the finest volume holding it, weighted by trilinear × how well each sees xb; 1 when
+// no volume holds xb or no probe sees it. Set up again for each light that hands it a vote: kept in arrays
+// for the next light, it made every lit program's D3D compile 5× slower (map loads of 112 s).
+float r6FxFarEnd( vec3 xb, vec3 lp ) {
 	for ( int v = 0; v < ${MAX_GI_VOLUMES}; v ++ ) {
 		if ( v >= r6GiCount ) break;
 		vec4 t0 = ${fxVol(0)};
@@ -328,43 +330,31 @@ int r6FxCage( vec3 xb, out mat3 toLocal, out vec3 origin, out float miss, out ve
 		vec3 g = local / spacing + 0.5 * ( counts - 1.0 );
 		vec3 edge = min( g + 0.5, counts - 0.5 - g );
 		if ( min( edge.x, min( edge.y, edge.z ) ) <= 0.0 ) continue;
-		toLocal = tl;
-		origin = t0.xyz;
-		miss = r6FxMissOf( v, spacing );
+		float miss = r6FxMissOf( v, spacing );
+		vec3 ll = tl * ( lp - t0.xyz );
 		ivec2 tile0 = ivec2( ${fxVol(5)}.xy );
 		ivec3 ic = ivec3( counts ) - 1;
 		ivec3 base = clamp( ivec3( floor( g ) ), ivec3( 0 ), ic );
 		vec3 alpha = clamp( g - vec3( base ), 0.0, 1.0 );
 		int ny = int( counts.y );
 		float wsum = 0.0;
+		float vis = 0.0;
 		for ( int i = 0; i < 8; i ++ ) {
 			ivec3 off = ivec3( i, i >> 1, i >> 2 ) & 1;
 			ivec3 pc = clamp( base + off, ivec3( 0 ), ic );
-			t[ i ] = tile0 + ivec2( pc.x, pc.z * ny + pc.y );
-			vec4 pd = texelFetch( r6GiProbe, t[ i ], 0 );
-			p[ i ] = ( vec3( pc ) - 0.5 * ( counts - 1.0 ) + pd.xyz ) * spacing;
-			w[ i ] = 0.0;
+			ivec2 t = tile0 + ivec2( pc.x, pc.z * ny + pc.y );
+			vec4 pd = texelFetch( r6GiProbe, t, 0 );
 			if ( pd.w > 0.5 ) continue;
+			vec3 p = ( vec3( pc ) - 0.5 * ( counts - 1.0 ) + pd.xyz ) * spacing;
 			vec3 tri = mix( 1.0 - alpha, alpha, vec3( off ) );
-			w[ i ] = max( 0.001, tri.x * tri.y * tri.z ) * r6FxSees( t[ i ], p[ i ], local, 1e9 );
-			wsum += w[ i ];
+			float w = max( 0.001, tri.x * tri.y * tri.z ) * r6FxSees( t, p, local, 1e9 );
+			if ( w <= 0.0 ) continue;
+			wsum += w;
+			vis += w * r6FxSees( t, p, ll, miss );
 		}
-		return wsum < 1e-3 ? -1 : v;
+		return wsum < 1e-3 ? 1.0 : vis / wsum;
 	}
-	return -1;
-}
-
-// The far end: how well the fragment's cage sees the light at lp (replay frame)
-float r6FxFarEnd( vec3 lp, mat3 toLocal, vec3 origin, float miss, vec3 p[ 8 ], ivec2 t[ 8 ], float w[ 8 ] ) {
-	vec3 ll = toLocal * ( lp - origin );
-	float vis = 0.0;
-	float wsum = 0.0;
-	for ( int i = 0; i < 8; i ++ ) {
-		if ( w[ i ] <= 0.0 ) continue;
-		vis += w[ i ] * r6FxSees( t[ i ], p[ i ], ll, miss );
-		wsum += w[ i ];
-	}
-	return wsum > 0.0 ? vis / wsum : 1.0;
+	return 1.0;
 }
 
 // The light end: how well the light's probes see the fragment, per side (two-sided lights: probes [0, split)
@@ -427,14 +417,6 @@ vec4 r6FxVisibility( int s, vec3 pos, vec3 n, vec3 toL ) {
 const FX_BODY = /* glsl */ `
 	#if R6_FX > 0
 	#if R6_GI > 1
-	// the fragment's GI cage, set up on the first light that needs it (-2: not yet)
-	int r6FxCageVol = -2;
-	mat3 r6FxCageToLocal = mat3( 1.0 );
-	vec3 r6FxCageOrigin = vec3( 0.0 );
-	float r6FxCageMiss = 0.0;
-	vec3 r6FxCageP[ 8 ];
-	ivec2 r6FxCageT[ 8 ];
-	float r6FxCageW[ 8 ];
 	// the surface's own normal (before normal maps), for the offsets off the surface
 	vec3 r6FxN = normalize( mat3( r6ViewToReplay ) * nonPerturbedNormal );
 	#endif
@@ -458,10 +440,7 @@ const FX_BODY = /* glsl */ `
 			// looks back at the light (lights without a term: x = 1, y = 0, drawn as before)
 			vec4 r6Vt = r6FxVisibility( i, r6Pos, r6FxN, toL );
 			float r6Far = 1.0;
-			if ( max( r6Vt.y, r6Vt.w ) > 0.0 ) {
-				if ( r6FxCageVol == -2 ) r6FxCageVol = r6FxCage( r6Pos + r6FxN * r6FxBias, r6FxCageToLocal, r6FxCageOrigin, r6FxCageMiss, r6FxCageP, r6FxCageT, r6FxCageW );
-				if ( r6FxCageVol >= 0 ) r6Far = r6FxFarEnd( fp.xyz, r6FxCageToLocal, r6FxCageOrigin, r6FxCageMiss, r6FxCageP, r6FxCageT, r6FxCageW );
-			}
+			if ( max( r6Vt.y, r6Vt.w ) > 0.0 ) r6Far = r6FxFarEnd( r6Pos + r6FxN * r6FxBias, fp.xyz );
 			float r6Vis = r6Vt.x - ( 1.0 - r6Far ) * r6Vt.y;
 			if ( r6Vt.z >= 0.0 ) r6Vis = max( r6Vis, r6Vt.z - ( 1.0 - r6Far ) * r6Vt.w );
 			att *= r6Vis;

@@ -141,13 +141,16 @@ describe('effect-light shader', () => {
     );
     expect(fs).toContain('if ( bd <= fd.x || fd.x >= miss ) return 1.0;');
     expect(fs).toContain(`h = min( 1.0, ( bd - fd.x ) * ${(1 / FX_FAR_RAMP).toFixed(3)} );`);
-    expect(fs).toContain('if ( max( r6Vt.y, r6Vt.w ) > 0.0 ) {');
-    expect(fs).toContain('int r6FxCage( vec3 xb,');
-    expect(fs).toContain('r6FxCageVol = r6FxCage( r6Pos + r6FxN * r6FxBias,');
-    expect(fs).toContain('r6Far = r6FxFarEnd( fp.xyz,');
+    expect(fs).toContain(
+      'if ( max( r6Vt.y, r6Vt.w ) > 0.0 ) r6Far = r6FxFarEnd( r6Pos + r6FxN * r6FxBias, fp.xyz );',
+    );
     expect(fs).toContain('float r6Vis = r6Vt.x - ( 1.0 - r6Far ) * r6Vt.y;');
     // the cage reads only textures every GI program already samples (the volume rows through the light texture)
-    const cage = fs.slice(fs.indexOf('int r6FxCage('), fs.indexOf('float r6FxFarEnd('));
+    const cage = fs.slice(fs.indexOf('float r6FxFarEnd('), fs.indexOf('vec4 r6FxVisibility('));
+    // no local arrays: kept for the next light they made each lit program's D3D compile 5× slower
+    const fx = fs.slice(fs.indexOf('uniform int r6FxCount;'));
+    expect(fx).not.toMatch(/\b(vec[234]|float|int|ivec[234]|mat3) \w+\[ \d+ \]/);
+    expect(fx).not.toMatch(/\bout \w+ \w+\[/);
     const fetched = [...cage.matchAll(/texelFetch\( (\w+)/g)].map((m) => m[1]);
     expect(fetched.length).toBeGreaterThan(0);
     expect(new Set(fetched)).toEqual(new Set(['r6GiProbe']));

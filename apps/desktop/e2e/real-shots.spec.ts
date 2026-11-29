@@ -57,6 +57,7 @@ test('real-data screenshots', async () => {
 
   const t0 = Date.now();
   let ready = false;
+  const seenPrograms = new Set<string>();
   for (let i = 0; i < 400 && !ready; i++) {
     // 'map' is also ready for the empty pre-round scene: require the round to be loaded first
     ready = await page
@@ -73,7 +74,21 @@ test('real-data screenshots', async () => {
       path: path.join(out, `load-${String(i).padStart(2, '0')}.png`),
       timeout: 180_000,
     });
-    log(`load-${String(i).padStart(2, '0')} at ${s0 - t0} ms, frame wait ${Date.now() - s0} ms`);
+    // programs built since the last shot (a stall that grows them is synchronous compiles)
+    const progs = await page
+      .evaluate(
+        () => (window.__r6test?.call('engine.programs') ?? []) as { name: string; cacheKey: string }[],
+      )
+      .catch(() => [] as { name: string; cacheKey: string }[]);
+    const fresh = progs.filter((p) => !seenPrograms.has(p.cacheKey));
+    for (const p of fresh) seenPrograms.add(p.cacheKey);
+    const kinds = [...new Set(fresh.map((p) => `${p.name}:${p.cacheKey.split(',').slice(-1)[0]}`))].slice(
+      0,
+      6,
+    );
+    log(
+      `load-${String(i).padStart(2, '0')} at ${s0 - t0} ms, frame wait ${Date.now() - s0} ms, programs ${progs.length} (+${fresh.length}${kinds.length ? ` ${kinds.join(' ')}` : ''})`,
+    );
     if (!ready) await page.waitForTimeout(1500);
   }
   log(`map ready: ${ready} after ${Date.now() - t0} ms`);
