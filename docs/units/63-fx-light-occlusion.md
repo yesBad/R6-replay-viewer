@@ -39,7 +39,7 @@ Per fragment, in the shader:
   - nearer than the texel: visible;
   - a texel short of the point: Chebyshev (c³);
   - a texel at or above 0.9 of the probes' ray reach (`FX_MISS`) is a miss. The reach is the bake's own (`maxRayDistance`, volume table row 5 z, unit 60). A point beyond a miss is out of the probe's sight: its vote goes to the far end, ramped in over 0.5 m past the texel (`FX_FAR_RAMP`).
-- **The far end** (`r6FxCage`, `r6FxFarEnd`). The 8 GI probes around the fragment (0.1 m off the surface along the normal), weighted by trilinear weight × how well each sees the fragment, look back at the light through their own texels (same miss rule). It is set up only when a light hands it a vote, once per fragment, and shared by the 4 lights.
+- **The far end** (`r6FxFarEnd`). The 8 GI probes around the fragment (0.1 m off the surface along the normal), weighted by trilinear weight × how well each sees the fragment, look back at the light through their own texels (same miss rule). It is set up only for a light that hands it a vote. It used to be set up once per fragment and kept in local arrays for the other lights, which made every lit program compile 5× slower on D3D (coordinator fix after unit 68: 1.16 s → 0.49 s per program, see INTEGRATION.md).
 - **Combined:** the probes' weighted mean; for a two-sided light, the better side.
 
 The term reads only `r6GiVol`, `r6GiProbe` and `r6GiDist`, which every GI program already samples: no texture unit is added. Without the distance atlas (`R6_GI` ≤ 1) the term compiles out and the lights shade as before.
@@ -222,7 +222,7 @@ Measured by `e2e/63` (`R6_63_PARTS` `cost`), 1600 × 900, high tier. Each row is
   `R6_FX` is a compile-time constant, and the slots are uniforms, so a light changes no cache key.
 - **Texture units: none added.** The term reads the GI textures every lit program already samples. The heaviest programs already use all 16 fragment units (Oregon: 4 of 340 programs, `mat659`; Outback: 4 of 398, `mat782`, `mat1478+destrHF`), so a cube shadow map would have needed a 17th.
 - **CPU pick:** 9–17 µs per new light position (Outback R02), cached per position. Static lights are picked once, and moving muzzle lights every frame.
-- **The far end** costs 8 probe fetches and 8 distance samples per fragment, only where a light's probe hands it a vote. That is beyond about 2.3 m from the light's probes, and once per fragment for all four lights.
+- **The far end** costs 8 probe fetches and 16 distance samples per light that hands it a vote (a light's probe beyond about 2.3 m from the fragment). Until the compile fix it was 8 fetches and 8 samples once per fragment, then 8 samples per light.
 
 Stress specs 24 and 27, interleaved branch / base (`phase4-wave4` build in `%TEMP%\r6-e2e\63\base`), 3 runs each. Other units' runs were loading the machine.
 
