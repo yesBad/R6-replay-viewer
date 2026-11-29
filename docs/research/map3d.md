@@ -258,6 +258,77 @@ Emissive shaders: the albedo (or the role-3 map) glows, masked by slot 6.
   - emitters that are off in a game frame (the Calypso pool rim lines);
   - the colour shifts that clipping does not explain.
 
+#### Scene emission measured in the GI bake (unit 69)
+
+The baked DDGI probes (`lighting.json`, unit 38) hold the light every emissive surface gave the bake (the
+bake has lamps but no sun). That is a game-data reference for each emitter's radiance, exposure-free and
+in the same GI units the viewer draws its indirect light in.
+
+- **Fit** (`mapscene/emissiveBake.ts`). For a probe near emitters, each irradiance texel (direction d) is
+  modelled as E(d) = c0 + c · d + Σ_m L_m · F_m(d). F_m is the projected solid angle of material m's
+  triangles that face the probe; c0 + c · d absorbs the smooth rest. Least squares per probe (luminance).
+  A probe counts for m when m holds ≥ 0.6 of the emitter columns' peak form factor and the probe's
+  distance atlas, towards m, reaches ≥ 0.75 of m's distance (nothing in front). The median over ≥ 8 such
+  probes is m's mean radiance L (GI units). Divided by the luminance of linear colour × the area-mean
+  emissive texture (× glow mask) it is per unit of what the renderer multiplies.
+  - The thresholds are judgement calls, set before the results they decide.
+  - An analytic probe field recovers a known emitter within ±5 %, also next to an unmeasured neighbour.
+  - **Reflection is negligible.** albedo × E(n) / π from the same probes is ≤ 2 % of every fitted L
+    (vending machine 1.7e-4 vs 0.0116; garage window card 4.9e-4 vs 0.039), so L is emission.
+- **What the bake says**, per scene-referred material (w · a > 0) with enough probes. ΔEV is
+  log2(baked / unit 66's s · w · a × C_scene in GI units):
+
+  | Map       | Material                                             | s      | a    | Probes   | L (GI, q25 … q75)         | Baked (per unit colour × texture) | ΔEV    |
+  | --------- | ---------------------------------------------------- | ------ | ---- | -------- | ------------------------- | --------------------------------- | ------ |
+  | Clubhouse | window card 416095840409                             | 0.0468 | 0.05 | 166      | 0.039 (−0.031 … 0.058)    | 0.554                             | +0.82  |
+  | Clubhouse | 416095806171                                         | 0.0234 | 0.1  | 63       | 0.0038 (0.0006 … 0.0087)  | 0.0738                            | −2.09  |
+  | Clubhouse | 417694790265                                         | 0.0234 | 0.2  | 46       | 0.0027 (0.0010 … 0.0065)  | 0.0129                            | −5.60  |
+  | Clubhouse | 416095813020                                         | 0.0234 | 0.5  | 39       | 0.0028 (−0.0002 … 0.0045) | 0.0128                            | −6.94  |
+  | Clubhouse | 4442003056                                           | 2.12   | 0.1  | 16       | 0.0061 (0.0008 … 0.0107)  | 0.222                             | −7.00  |
+  | Clubhouse | window card 416095840509 (other windows)             | 0.0058 | 0.05 | 196      | −0.0028 (−0.035 … 0.0077) | 0                                 | —      |
+  | Outback   | vending machine 418305024722                         | 0.0234 | 0.1  | 192      | 0.0116 (0.0092 … 0.0172)  | 0.0234                            | −3.75  |
+  | Outback   | vending machine 447996496860                         | 0.0117 | 0.1  | 57       | 0.0087 (0.0049 … 0.0131)  | 0.0176                            | −3.15  |
+  | Villa     | 181754208217                                         | 0.0468 | 0.1  | 15       | 0.018 (0.011 … 0.028)     | 0.0197                            | −4.99  |
+  | Villa     | 117909637749 (w 0.73)                                | 4.24   | 0.2  | 36       | 0.014 (0.006 … 0.032)     | 0.259                             | −8.32  |
+  | Villa     | 117909696410                                         | 1.06   | 0.2  | 72       | 0.0017 (0.0006 … 0.0035)  | 0.0180                            | −10.62 |
+  | Villa     | 115127201077                                         | 0.187  | 0.15 | 89       | 0.0002 (−0.0006 … 0.0011) | 0.0009                            | −11.96 |
+  | Fortress  | 424915031929                                         | 0.0234 | 0.15 | 9        | 0.026 (0.007 … 0.027)     | 0.0280                            | −4.07  |
+  | Fortress  | 59379642306                                          | 0.0117 | 0.2  | 9        | 0.0088 (0.0011 … 0.033)   | 0.0151                            | −4.38  |
+  | Calypso   | 181754208217                                         | 0.0468 | 0.1  | 10       | 0.154 (0.060 … 0.206)     | 0.168                             | −1.90  |
+  | Calypso   | 416547375375                                         | 0.0331 | 0.1  | 21       | 0.0027 (0.0015 … 0.0048)  | 0.0142                            | −4.97  |
+  | Calypso   | 434615746578 (unit 66's mat 848)                     | 0.0117 | 0.01 | 350      | 0.0002 (−0.0015 … 0.0028) | 0.0002                            | −6.0   |
+  | Calypso   | 430174125335, 332785795132, 447893940136, 4442003056 |        |      | 11 … 632 | ≤ 0 (medians)             | 0                                 | —      |
+  - The **garage window card is the only one at unit 66's level**: +0.82 EV over C_scene, where the
+    registered game frame wanted +0.36 (region) to +1.2 EV (emitter pixels) more than unit 66 drew. The
+    bake and the game frame agree on the one scene-referred emitter that has a reference.
+  - **Everything else is 1.9 to 12 EV below it**, the vending machine at −3.75 EV. Its baked radiance per
+    unit strength (0.99 GI) sits inside the spread of ordinary w = 0 emitters (about 2^−0.8 GI per unit
+    strength, ±2 EV, on the five maps): the bake gives it no scene-referred boost.
+  - **No map field separates the window from the rest.** Its header matches the vending machine's except
+    s, a and colour (b41, a12, a16, a20 equal). Its ShaderDefines 0x40D7FCF0 differs from the vending
+    machine's 0x8E6A1B956 at p16 (0 vs 2) and in the tint flag. But 417694790265 and 416095813020 share
+    the window's shader and bake 5.6 and 6.9 EV below unit 66. w · a stays the selector; the bake sets
+    the size.
+- **MapScene** (`mapscene/emissiveBakeScene.ts`, build step 8c after the lighting): every material with a
+  scene strength gets `MapMaterial.emissiveSceneBaked`:
+  - measured: the value above;
+  - not seen by enough probes: scene strength × the map's median (baked / scene strength) over its measured
+    materials (judgement: 15 of 16 nonzero measurements sit far below unit 66's estimate, so the map's own
+    median is the closer guess). Measured on Outback 2 / 4, Clubhouse 6 / 16, Villa 4 / 6, Fortress
+    2 / 4 and Calypso 7 / 21. Calypso's median is 0 (4 of its 7 bake no light), so its unmeasured scene
+    materials draw compensated only. These include its backdrop city's red / green / orange lights
+    (443473790083 … 085), which lie outside the GI volumes.
+  - a map with no measured material keeps unit 66's estimate (Kanal: 0 / 5).
+  - Cost: 0.4 … 9.4 s per map build (Clubhouse: 16 candidates near dense emitter meshes; Calypso 3.8 s).
+    Triangles that face away from a probe are rejected before they are split; that took Clubhouse from 52 s
+    to 9.4 s with identical results on all five maps.
+- **Renderer**: the scene term is `emissiveSceneBaked` × 2^GAME_EXPO_SCALE_LOG2 × the exposure per game
+  HDR unit, i.e. the baked radiance × the GI's own exposure. Without the field it is unit 66's
+  s · w · a × C_scene (mock scenes, older caches).
+- **Judgement, open:** the baked radiance may include the compensated part at whatever exposure the
+  baker used; the viewer adds its own compensated K · s on top. At the interior clamp that is 4 % of the
+  vending machine's scene term (0.38 vs 9.4 exposed per unit colour × texture).
+
 ### 9.8 Not known
 
 - UV rotation / scroll and the uv mode byte. They are parsed but not applied. Outback and Clubhouse: rotation 0 on all 1,320 materials; scroll on 2 + 2 layers; mode 0 on 2,633 of 2,640 layers.

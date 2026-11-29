@@ -152,6 +152,11 @@ export interface MapSceneBuildReport {
   playableBounds: Box3;
   /** Breakable objects (`manifest.breakables`) by kind, surfaces and pieces (unit 34). */
   breakables?: BreakableStats;
+  /**
+   * Unit 69: scene-referred materials (by uid), how many the GI bake measured and how many took the map's
+   * median baked / scene-strength `ratio` (`MapMaterial.emissiveSceneBaked`).
+   */
+  bakedEmissive?: { candidates: number; measured: number; inferred: number; ratio?: number; ms: number };
   forges: string[];
   timingsMs: Record<string, number>;
   warnings: string[];

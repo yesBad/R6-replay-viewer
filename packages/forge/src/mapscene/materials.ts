@@ -21,9 +21,9 @@ import { isNeutralTint, srgbToLinear, type TintSet, tintFactor, tintKey } from '
 /**
  * Version of the MaterialDef → MapMaterial mapping (unit 37). Caches built by an older mapping lack
  * layers / tints / UV transforms and must be rebuilt: fold it into the MapScene build version. 3: header
- * blend codes (unit 53). 5: scene-referred emissive strength (unit 66).
+ * blend codes (unit 53). 5: scene-referred emissive strength (unit 66). 6: baked scene emission (unit 69).
  */
-export const MAP_MATERIAL_VERSION = 5;
+export const MAP_MATERIAL_VERSION = 6;
 
 /** Optional MaterialDef fields from units 11 / 37 (absent from the frozen contract). */
 interface MaterialDefExtra {

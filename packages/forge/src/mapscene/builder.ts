@@ -32,6 +32,13 @@ import {
   type MapSceneCacheInfo,
   stampForges,
 } from './cache';
+import {
+  applyBakedEmission,
+  bakeSceneEmission,
+  decodeSmallMip,
+  lightingProbeField,
+  packedBytes,
+} from './emissiveBakeScene';
 import { isHelperMaterial, materialTextures, tintedVariant, tintKey, toMapMaterial } from './materials';
 import {
   boxCenter,
@@ -57,7 +64,7 @@ import {
   packDecodedMesh,
   u8,
 } from './pack';
-import { sanitizeTexture } from './textures';
+import { type SanitizedTexture, sanitizeTexture } from './textures';
 import type { MapSceneBuildReport, MapSceneSource, ResolvedBuildOptions } from './types';
 
 export interface SceneWriter {
@@ -399,6 +406,12 @@ export async function buildSceneData(
   const texUids = [...roleOf.keys()];
   const textures: MapTexture[] = [];
   const texId = new Map<bigint, number>();
+  // unit 69: the scene-referred materials' textures stay in memory for the bake measurement (8c)
+  const bakeTexUids = new Set<bigint>();
+  for (const [u, def] of defs)
+    if ((toMapMaterial(0, u, def, () => undefined).emissiveSceneStrength ?? 0) > 0)
+      for (const [, t] of materialTextures(def)) bakeTexUids.add(t);
+  const bakeTextures = new Map<number, SanitizedTexture>();
   let textureBytes = 0;
   for (let i = 0; i < texUids.length; i++) {
     await tick(i);
@@ -436,6 +449,7 @@ export async function buildSceneData(
       role: roleOf.get(uid),
     });
     texId.set(uid, id);
+    if (bakeTexUids.has(uid)) bakeTextures.set(id, t);
   }
   hooks.progress('textures', texUids.length, texUids.length);
   report.textures = textures.length;
@@ -680,9 +694,56 @@ export async function buildSceneData(
   endPhase('write');
 
   // ── 8b. lighting (unit 38 hook: lighting.json + GI atlases when the source provides them) ──
-  const lighting = await writeSceneLighting(source, worldId, writer, hooks);
+  const lightFiles = new Map<string, Uint8Array[]>();
+  const lightWriter: SceneWriter = {
+    write: (uri, chunks) => {
+      lightFiles.set(uri, chunks);
+      writer.write(uri, chunks);
+    },
+  };
+  const lighting = await writeSceneLighting(source, worldId, lightWriter, hooks);
   for (const f of lighting?.forges ?? []) forges.add(f);
   if (lighting) endPhase('lighting');
+
+  // ── 8c. unit 69: the scene-referred materials' emission, measured in the GI bake (emissiveBakeScene.ts) ──
+  if (lighting && materials.some((m) => (m.emissiveSceneStrength ?? 0) > 0)) {
+    hooks.signal?.throwIfAborted();
+    const t0 = performance.now();
+    try {
+      const field = lightingProbeField(lightFiles, lighting.ref.uri);
+      if (field) {
+        hooks.progress('emissive-bake', 0, 1);
+        const res = await bakeSceneEmission({
+          materials,
+          meshes,
+          placements: placementsOut,
+          bytes: packedBytes(bs.buffers),
+          texture: (id) => decodeSmallMip(bakeTextures.get(id)),
+          field,
+        });
+        const applied = applyBakedEmission(materials, res);
+        report.bakedEmissive = {
+          candidates: res.candidates,
+          measured: applied.measured,
+          inferred: applied.inferred,
+          ratio: applied.ratio,
+          ms: Math.round(performance.now() - t0),
+        };
+        hooks.progress(
+          'emissive-bake',
+          1,
+          1,
+          `${applied.measured} / ${res.candidates} scene emitters measured, ${applied.inferred} inferred`,
+        );
+      }
+    } catch (e) {
+      hooks.signal?.throwIfAborted();
+      hooks.log(`mapscene ${worldId}: emissive bake skipped (${(e as Error).message})`);
+    }
+    lightFiles.clear();
+    bakeTextures.clear();
+    endPhase('emissive-bake');
+  }
 
   // ── 9. manifest + cache stamp ──
   report.forges = [...forges].sort();

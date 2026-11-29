@@ -17,6 +17,7 @@
  */
 import type { MapMaterial, MapUvTransform } from '@r6/shared';
 import * as THREE from 'three';
+import { GAME_EXPO_SCALE_LOG2 } from '../lightingExposure';
 import { patchMapFragment, R6_SHADER_VERSION, type R6Define } from './shaderChunks';
 
 /**
@@ -41,8 +42,29 @@ export const EMISSIVE_EXPOSED_PER_STRENGTH = (1024 / 24) * 2 ** -1.41;
  * registered frame, the Clubhouse garage window card (`mat524`, scene factor 0.05): unit 65's clipped-area
  * fit log2(K_scene / (1024 / 24)) = −1.32 ± 0.09 at weight 1 gives log2(C / (1024 / 24)) = −1.32 +
  * log2(1 / 0.05) = +3.00 ± 0.09. With one emitter its spread is unknown.
+ * Unit 69: only the fallback now (no `emissiveSceneBaked`); the GI bake puts the window card +0.82 EV above
+ * it and the 15 other nonzero scene-referred materials 1.9 … 12 EV below it (map3d.md § 9.7, unit 69).
  */
 export const EMISSIVE_SCENE_PER_STRENGTH = (1024 / 24) * 2 ** 3.0;
+
+/**
+ * Unit 69: the scene-referred term of a material, relative to its exposure-compensated term K · strength
+ * (the shader multiplies it by gain.x, the exposure per game HDR unit).
+ * - From the GI bake when the MapScene measured it (`emissiveSceneBaked`, GI units per unit colour ×
+ *   texture): × 2^GAME_EXPO_SCALE_LOG2 turns it into game HDR units, so it is drawn exactly like the baked
+ *   GI it lit (× the exposure per GI unit). 0 = the bake shows no emission: no scene term.
+ * - Otherwise unit 66's estimate, scene strength × C_scene (`EMISSIVE_SCENE_PER_STRENGTH`, one emitter).
+ * docs/research/map3d.md § 9.7, unit 69.
+ */
+export function emissiveSceneRelative(x: MapMaterialExtras): number {
+  const s = x.emissiveStrength;
+  if (!s || !x.emissiveSceneStrength) return 0;
+  const scene =
+    x.emissiveSceneBaked !== undefined
+      ? x.emissiveSceneBaked * 2 ** GAME_EXPO_SCALE_LOG2
+      : x.emissiveSceneStrength * EMISSIVE_SCENE_PER_STRENGTH;
+  return scene / (s * EMISSIVE_EXPOSED_PER_STRENGTH);
+}
 
 /** Optional fields a MapScene material may carry beyond the frozen contract (readers ignore unknowns). */
 export interface MapMaterialExtras {
@@ -54,6 +76,8 @@ export interface MapMaterialExtras {
   emissiveScene?: number;
   /** Unit 66: scene-referred strength (strength × weight × A0−45; MapMaterial). */
   emissiveSceneStrength?: number;
+  /** Unit 69: the scene-referred term measured in the GI bake (GI units per unit colour × texture). */
+  emissiveSceneBaked?: number;
   detail?: number;
   depthWrite?: boolean;
   polygonOffset?: [number, number];
@@ -174,7 +198,12 @@ export function materialExtras(m: MapMaterial): MapMaterialExtras {
     out.emissiveScene = Math.min(1, Math.max(0, num(x.emissiveScene) ?? 0));
     // unit 66: only set when present (scene-referred materials), so the others keep their exact key
     const ss = num(x.emissiveSceneStrength);
-    if (ss !== undefined && ss > 0) out.emissiveSceneStrength = ss;
+    if (ss !== undefined && ss > 0) {
+      out.emissiveSceneStrength = ss;
+      // unit 69: only with a scene strength, and only when the bake measured it
+      const sb = num(x.emissiveSceneBaked);
+      if (sb !== undefined && sb >= 0) out.emissiveSceneBaked = sb;
+    }
   }
   if (num(x.detailNormal) !== undefined) {
     out.detailNormal = num(x.detailNormal);
@@ -468,14 +497,10 @@ export function buildMapMaterial(m: MapMaterial, opts: MaterialBuildOptions): TH
       x.emissiveStrength !== undefined
         ? x.emissiveStrength * EMISSIVE_EXPOSED_PER_STRENGTH
         : (x.emissiveIntensity ?? (hintHas(m, 'light') ? 2.0 : 1.0));
-    // unit 66: the scene-referred term relative to the compensated one (the shader adds it × the exposure
-    // per game HDR unit): K_scene · scene strength / (K · strength)
-    if (x.emissiveSceneStrength && x.emissiveStrength)
-      extra.r6EmissiveScene = {
-        value:
-          (x.emissiveSceneStrength * EMISSIVE_SCENE_PER_STRENGTH) /
-          (x.emissiveStrength * EMISSIVE_EXPOSED_PER_STRENGTH),
-      };
+    // units 66 / 69: the scene-referred term relative to the compensated one (the shader adds it × the
+    // exposure per game HDR unit): baked radiance, or C_scene · scene strength, over K · strength
+    const scene = emissiveSceneRelative(x);
+    if (scene > 0) extra.r6EmissiveScene = { value: scene };
     const emask = emap && plan.emissiveMask ? opts.texture(x.emissiveMask) : null;
     if (emask) {
       mat.defines = { ...mat.defines, R6_EMISSIVE_MASK: '' };
