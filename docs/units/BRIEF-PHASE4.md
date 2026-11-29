@@ -84,6 +84,8 @@ Engine systems `features/destruction` (unit 35) and `features/decals` (unit 41) 
 | 59  | fx-data            | The remaining effect estimates from data: light peak units, stun white-out, smoke and gas cloud motion, flash pop, debris, per-weapon muzzle flashes (suppressors, shotguns) (base `phase4-wave3`)                                                     |
 | 60  | light-balance      | Interior light against the sun from data (the sun strength convention, GI and lamp scale), Outback's terrain colour, bloom after the curve, the world's SSAO in first person (base `phase4-light3`)                                                    |
 | 61  | tp-items           | Third person like the game: gadgets, throwables, the drone controller, the knife and shields in the characters' hands with the game's 3P clips; the aim sweep and lean from the data; the drone phone and the knife in first person (base `phase4-tp`) |
+| 62  | interior-match     | Interiors as bright as the game's: register the hub videos' interior frames (Clubhouse garage, Fortress hall, …) to viewer poses, then find from data whether the GI, the lamps or the exposure is low, and fix it (base `phase4-wave4`)               |
+| 63  | fx-light-occlusion | Effect lights that do not shine through walls: shadow or occlusion for the fx point lights (stun, frag, nitro, breach) from the game's own rule, at a frame cost the real maps can afford (base `phase4-wave4`)                                        |
 
 Owned paths are in `ownership.json` (units 32–41). Several units share a file on purpose (for example
 `mapscene/builder.ts` for 34, 38 and 41; `engine/mapSystem.ts` for 32 and 35; `data/**` for 32 and 36):

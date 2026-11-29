@@ -462,6 +462,33 @@
         "docs/research/{animation,characters}.md"
       ]
     },
+    "62": {
+      "slug": "interior-match",
+      "paths": [
+        "packages/forge/src/lighting/**",
+        "packages/forge/src/mapscene/**",
+        "packages/forge/src/material/**",
+        "apps/desktop/src/renderer/src/features/engine/lighting.ts",
+        "apps/desktop/src/renderer/src/features/engine/lighting{Data,Exposure,Bounce,Env}*.ts",
+        "apps/desktop/src/renderer/src/features/engine/post/**",
+        "apps/desktop/src/renderer/src/features/engine/map/**",
+        "packages/shared/src/contracts/{lighting,mapscene}.ts",
+        "apps/desktop/e2e/{47,53,57,60,62}-*.ts",
+        "docs/research/{lighting,map3d}.md"
+      ]
+    },
+    "63": {
+      "slug": "fx-light-occlusion",
+      "paths": [
+        "packages/forge/src/fx/**",
+        "apps/desktop/src/renderer/src/features/fx/**",
+        "apps/desktop/src/main/assets/fx*.ts",
+        "apps/desktop/src/renderer/src/features/engine/{lightingPool,lightingShader}.ts",
+        "packages/shared/src/contracts/fx.ts",
+        "apps/desktop/e2e/{42,44,50,52,59,63}-*.ts",
+        "docs/research/fx.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
