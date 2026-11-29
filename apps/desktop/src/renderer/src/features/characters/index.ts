@@ -32,6 +32,7 @@ import { eyeHeight, sampleView } from '../camera';
 import type { EngineContext } from '../engine/context';
 import { registerSystem } from '../engine/registry';
 import { OpticsLibrary } from '../optics';
+import { adsPolish, adsPolishHook } from './adsPolish';
 import { animLibrary, clipSkeleton, type MeleePlay, meleeLayer, meleePosture } from './anim';
 import { animActionsHook, deathInfo, downStateAt, reviveTail } from './animActions';
 import { animatePose, animLocoHook, footMarks, footPhase, LocoLibraryPoll } from './animLoco';
@@ -67,6 +68,7 @@ import { resolveSkeleton } from './skeleton';
 import { disposeSharedTextures } from './textures';
 import { buildTimeline, FLASH_TIME, flashAt, lastShot, meleeClipAt, type RoundTimeline } from './timeline';
 import { Viewmodel } from './viewmodel';
+import { probeSight } from './vmProbe';
 
 export { solveTwoBone } from './ik';
 export { selectPoseKind, selectTier } from './pose';
@@ -135,6 +137,18 @@ class CharacterSystem {
   private flinches = 0;
   /** Unit 55: the replay weapons with their real attachments. */
   private readonly optics = new OpticsLibrary();
+  /** Unit 56: how the last first-person frame was drawn (`characters.vmSight`). */
+  private vmLast: {
+    path: 'clip' | 'procedural' | 'hidden';
+    reason?: string;
+    weapon?: DriveResult['weapon'];
+    layers?: Record<string, number>;
+    hipFrom?: string;
+    /** View-frame aim shift of the clip pose (m). */
+    shift?: Vec3;
+  } = { path: 'hidden', reason: 'no frame' };
+  private fpWeaponHipFrom: string | undefined;
+  private fpShift: Vec3 | undefined;
   private tagCount = 0;
 
   constructor(private readonly ctx: EngineContext) {
@@ -179,6 +193,9 @@ class CharacterSystem {
       registerTestHook('characters.animLoco', animLocoHook),
       // unit 54: first-person clips on / off (A/B shots) and their cost / layer counters
       registerTestHook('characters.animFp', animFpHook),
+      // unit 56: ADS polish switches (A/B shots) and the first-person sight diagnostics of this frame
+      registerTestHook('characters.adsPolish', adsPolishHook),
+      registerTestHook('characters.vmSight', () => this.vmSight()),
       // unit 51: death / DBNO / revive clips on / off (A/B shots) and the death clips chosen
       registerTestHook('characters.animActions', (on?: boolean) => ({
         ...animActionsHook(on),
@@ -556,12 +573,25 @@ class CharacterSystem {
       (!held && !throwing) ||
       !this.timeline
     ) {
+      this.vmLast = {
+        path: 'hidden',
+        reason: !fp
+          ? 'no player'
+          : !fp.p.alive || !fp.p.present
+            ? 'not alive / present'
+            : !held && !throwing
+              ? `nothing held (${fp.d.weapon.entityId ?? 'none'})`
+              : 'camera',
+        weapon: fp?.d.weapon,
+      };
       this.viewmodel.hide();
       return;
     }
     const p = fp.p;
     const hero = p.operator.heroName;
     this.viewmodel.configure(hero ? this.loaded.get(hero) : undefined, this.team[p.teamIndex].color);
+    // unit 56: the game's viewmodel FOV (50° × the replay zoom); off = unit 26's fixed 62° framing
+    this.viewmodel.zoom = adsPolish.vmFov ? (fp.p.zoom ?? 1) : Number.NaN;
     if (held)
       this.viewmodel.setWeapon(
         fp.d.weapon.kind,
@@ -571,11 +601,22 @@ class CharacterSystem {
       );
     const shotsFp = this.timeline.players[p.index]?.shots;
     // unit 54: the game's FP clips on the fparms GLB when the held weapon has its clip set
-    if (this.fpClipFrame(hero, shotsFp, !held || throwing)) return;
+    if (this.fpClipFrame(hero, shotsFp, !held || throwing)) {
+      this.vmLast = {
+        path: 'clip',
+        weapon: fp.d.weapon,
+        layers: { ...fpStats.layers },
+        hipFrom: this.fpWeaponHipFrom,
+        shift: this.fpShift,
+      };
+      return;
+    }
     if (!held) {
+      this.vmLast = { path: 'hidden', reason: 'gadget held', weapon: fp.d.weapon };
       this.viewmodel.hide();
       return;
     }
+    this.vmLast = { path: 'procedural', reason: fpStats.reason, weapon: fp.d.weapon };
     const pose = solveViewmodel(
       this.viewmodel.skeleton,
       fp.d.input.weapon,
@@ -636,6 +677,7 @@ class CharacterSystem {
       fpAnims.weapon(hero, fp.d.weapon.itemUid, fp.d.weapon.slot) ??
       (throwFor !== undefined ? fpAnims.weapon(hero, undefined, 2) : undefined);
     if (!w) return why(`weapon clips (${fpAnims.state(hero)})`);
+    this.fpWeaponHipFrom = w.hipFrom ?? (w.oneHanded ? 'fire (one-handed)' : undefined);
     const t0 = performance.now();
     const frame: FpFrame = {
       t,
@@ -646,6 +688,11 @@ class CharacterSystem {
       shots,
       reloads: pt?.reloads,
       sightHeight: this.viewmodel.sightHeight,
+      aim: this.viewmodel.weapon.info.aim,
+      eyepiece: this.viewmodel.weapon.info.eyepiece,
+      drawYield: adsPolish.drawYield,
+      // unit 56: an aimed sight in front of the near plane (the viewmodel zoom is set above)
+      nearClear: this.viewmodel.nearClear(this.ctx.activeCamera),
     };
     // no draw clip on a switch to a gadget, nor under a throw
     const sw = noWeapon ? undefined : pt?.switches;
@@ -667,6 +714,7 @@ class CharacterSystem {
     );
     fpStats.frames++;
     fpStats.layers = pose.layers;
+    this.fpShift = pose.shift;
     fpStats.weapon = fp.d.weapon.itemUid;
     fpStats.ms += performance.now() - t0;
     return true;
@@ -718,6 +766,34 @@ class CharacterSystem {
     const c = (hit[at.index] === 0 ? pick('miss') : pick('hit')) ?? ref;
     const u = t - (melees[at.index] - c.impact);
     return u >= 0 && u <= c.data.duration ? { clip: c.data, t: u } : null;
+  }
+
+  /** Unit 56: `characters.vmSight` — how the viewmodel was drawn this frame and where its sight lands. */
+  private vmSight() {
+    const fp = this.fp;
+    const base = {
+      ...this.vmLast,
+      visible: this.viewmodel.visible,
+      player: fp?.p.index,
+      hero: fp?.p.operator.heroName,
+      ads: fp?.d.input.weapon.ads ?? 0,
+      zoom: fp?.p.zoom,
+      info: this.viewmodel.weapon.info,
+      polish: { ...adsPolish },
+    };
+    if (!this.viewmodel.visible) return base;
+    const size = this.ctx.renderer.getSize(new THREE.Vector2());
+    return {
+      ...base,
+      probe: probeSight(
+        this.viewmodel.weapon.group,
+        this.viewmodel.weapon.info.aim,
+        this.ctx.activeCamera,
+        { width: size.x, height: size.y },
+        this.viewmodel.compression,
+        this.viewmodel.weapon.info.eyepiece,
+      ),
+    };
   }
 
   private hideAll() {

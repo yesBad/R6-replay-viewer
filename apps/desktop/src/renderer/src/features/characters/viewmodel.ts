@@ -5,12 +5,14 @@
  *
  * Rendering: everything is in the transparent list at renderOrder ≥ 1000; a tiny invisible mesh at 1000
  * clears the depth buffer in `onBeforeRender`, so the weapon never clips into walls. The view frame is
- * depth-compressed by tan(VM_FOV/2)/tan(camFov/2) so the weapon keeps a classic ~62° viewmodel framing
- * whatever the camera FOV (the user's DefaultFOV may be 90) or the ADS zoom. Only the arms and weapon sit
- * in that scaled frame; the flash sprite stays in the unscaled camera frame (sprites take their size from
- * the model matrix, so a non-uniform scale would squash it).
+ * depth-compressed by tan(vmFov/2)/tan(camFov/2), so the arms and weapon are drawn at their own FOV
+ * whatever the camera FOV (the user's DefaultFOV may be 90). Unit 56: like the game, that FOV is a fixed
+ * 50° narrowed by the sight's ADS zoom (`viewmodelFov`); unit 26 used a fixed 62°. Only the arms and weapon
+ * sit in that scaled frame; the flash sprite stays in the unscaled camera frame (sprites take their size
+ * from the model matrix, so a non-uniform scale would squash it).
  */
 import * as THREE from 'three';
+import { adsTuning } from './adsPolish';
 import type { LoadedCharacter, LoadedWeapon } from './assets';
 import {
   createFlashSprite,
@@ -24,7 +26,28 @@ import { asViewmodelMaterial, RENDER_ORDER } from './materials';
 import { FP_VISIBLE, type RigPose, type WeaponKind } from './rig';
 import { type RigSkeleton, resolveSkeleton } from './skeleton';
 
+/** Unit 26's fixed viewmodel framing (the unit 56 A/B "before"). */
 export const VM_FOV = 62;
+/**
+ * Unit 56: the game's viewmodel FOV (vertical degrees). Ubisoft (recoil overhaul, Sept 2017): the guns are
+ * rendered at 50 FOV while the world is rendered at 60 (consoles) or 60–90 (PC). Aimed, the weapon narrows
+ * with the sight's zoom like the world does: 50 × zoom fits the game's footage (holo window 0.17 of the
+ * screen height at zoom 0.9, ACOG eyepiece 0.28–0.33 at 0.35–0.42, docs/units/56-ads-polish.md).
+ */
+export const GAME_VM_FOV = 50;
+
+/** Unit 56: the FOV the arms and weapon are drawn at for a replay zoom (1 = hip). */
+export function viewmodelFov(zoom: number): number {
+  const z = Number.isFinite(zoom) && zoom > 0 ? Math.min(1, zoom) : 1;
+  return (Number.isFinite(adsTuning.vmFovBase) ? adsTuning.vmFovBase : GAME_VM_FOV) * z;
+}
+/**
+ * Unit 56: camera-space room (m) kept between the near plane and an aimed sight's rear lens, for the
+ * housing behind the lens: 0.025 m before the 1x compression (0.48). Within 1.5 lens widths of the axis the
+ * cached sights reach 0.004 (2.5x B) to 0.019 (EosHolo) to 0.04 m (RedDot, Reflex: their base, below the
+ * window) behind the rear lens.
+ */
+export const NEAR_LENS_MARGIN = 0.012;
 const FP_SET = new Set(FP_VISIBLE);
 const R_VIEW = new THREE.Matrix4().makeRotationX(-Math.PI / 2);
 
@@ -43,6 +66,13 @@ export class Viewmodel {
   character: LoadedCharacter | undefined;
   visible = false;
   flashIntensity = 0;
+  /**
+   * Unit 56: the replay zoom (1 = hip, 0.9 holo / red dot / irons, 0.42 for a 2.5x) driving the viewmodel
+   * FOV (`viewmodelFov`); NaN keeps unit 26's fixed 62° framing (A/B switch).
+   */
+  zoom = 1;
+  /** Depth compression of the last frame (1 = the camera's own FOV). */
+  compression = 1;
 
   constructor() {
     this.root.name = 'viewmodel';
@@ -156,20 +186,40 @@ export class Viewmodel {
     return n;
   }
 
+  /** The depth compression for a camera at the current `zoom` (no side effects). */
+  compressionFor(camera: THREE.Camera): number {
+    const persp = (camera as THREE.PerspectiveCamera).isPerspectiveCamera
+      ? (camera as THREE.PerspectiveCamera)
+      : null;
+    const fov = persp ? persp.fov : VM_FOV;
+    const vmFov = Number.isNaN(this.zoom) ? VM_FOV : viewmodelFov(this.zoom);
+    return THREE.MathUtils.clamp(
+      Math.tan(THREE.MathUtils.degToRad(vmFov) / 2) / Math.tan(THREE.MathUtils.degToRad(fov) / 2),
+      0.2,
+      3,
+    );
+  }
+
+  /**
+   * Unit 56: the least eye distance (m, viewmodel frame before the depth compression) that is drawn: the
+   * camera's near plane plus `NEAR_LENS_MARGIN`, over the compression. Aimed at 1x (s 0.48) the 0.05 m
+   * near plane clips everything closer than 0.104 m, so a sight nearer the eye loses its rear housing,
+   * lens and reticle (Maestro's ALDA holo, Outback R02: nothing of the holo drawn).
+   */
+  nearClear(camera: THREE.Camera): number {
+    const near = (camera as THREE.PerspectiveCamera).isPerspectiveCamera
+      ? (camera as THREE.PerspectiveCamera).near
+      : 0;
+    return (near + NEAR_LENS_MARGIN) / this.compressionFor(camera);
+  }
+
   /** Camera frame + depth compression; returns the compression factor. */
   private attach(camera: THREE.Camera): number {
     this.visible = true;
     this.root.visible = true;
     camera.updateMatrixWorld();
-    const persp = (camera as THREE.PerspectiveCamera).isPerspectiveCamera
-      ? (camera as THREE.PerspectiveCamera)
-      : null;
-    const fov = persp ? persp.fov : VM_FOV;
-    const s = THREE.MathUtils.clamp(
-      Math.tan(THREE.MathUtils.degToRad(VM_FOV) / 2) / Math.tan(THREE.MathUtils.degToRad(fov) / 2),
-      0.2,
-      3,
-    );
+    const s = this.compressionFor(camera);
+    this.compression = s;
     this.root.matrix.copy(camera.matrixWorld).multiply(R_VIEW);
     this.root.matrixWorldNeedsUpdate = true;
     this.scaled.matrix.makeScale(1, s, 1);

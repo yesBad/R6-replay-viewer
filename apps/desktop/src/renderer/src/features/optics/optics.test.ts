@@ -1,10 +1,11 @@
 import type { AttachmentAsset, AttachmentReticle, RoundData } from '@r6/shared';
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { describe, expect, it } from 'vitest';
-import type { LoadedPart } from '../characters/assets';
-import { composeWeapon, type LoadedAttachment, socketOf } from './compose';
+import type { LoadedPart, RigidSource } from '../characters/assets';
+import { composeWeapon, isTubeInterior, type LoadedAttachment, socketOf, splitFrontCap } from './compose';
 import { loadoutUids, roundWeaponLoadouts } from './loadout';
-import { reticleAperture, reticleUv } from './reticle';
+import { reticleAlpha, reticleAperture, reticleAxis, reticleUv } from './reticle';
 
 const round = {
   loadouts: [
@@ -71,6 +72,41 @@ describe('collimated reticle', () => {
       0.025, 0.025,
     ]);
     expect(reticleAperture(RETICLE, [])).toEqual([0.024, 0.024]);
+  });
+
+  it('unit 56: puts the aim node (the 2.5x chevron tip), not the quad centre, on the sight axis', () => {
+    // Outback's SCOPE 2.5x: the chevron quad sits above the stadia quad; the aim node is the chevron tip
+    const chevron: Pick<AttachmentReticle, 'center' | 'size' | 'uv'> = {
+      center: [0, 0.044586, 0.036469],
+      size: [0.005981, 0.004883],
+      uv: { origin: [0, 0.594238], du: [167.1837, 0], dv: [0, 83.1] },
+    };
+    const aim: [number, number, number] = [0, 0.02965, 0.03854];
+    for (const eye of [
+      [0, -0.2, 0.03854],
+      [0.003, -0.16, 0.036],
+    ] as [number, number, number][]) {
+      const uv = reticleUv(chevron, eye, [eye[0], 0.044586, eye[2]], aim);
+      expect(uv?.[0]).toBeCloseTo(0.5, 3);
+      expect(uv?.[1]).toBeCloseTo(0.594238 + 83.1 * (0.03854 - (0.036469 - 0.004883 / 2)), 6); // ≈ 0.969
+    }
+    expect(reticleAxis(chevron, aim)).toEqual([0, 0.03854]);
+    expect(reticleAxis(chevron)).toEqual([0, 0.036469]);
+  });
+
+  it('unit 56: keeps a minified line opaque where the 0.992 alpha test dropped it', () => {
+    // a 7-texel holo ring line seen at 8 texels per pixel: the mip average is ~0.85 of the pixel
+    expect(reticleAlpha(0.85, 8, 0.992, false)).toBe(0);
+    expect(reticleAlpha(0.85, 8, 0.992, true)).toBe(1);
+    // a thin 2-texel line at 8 texels per pixel (coverage 0.25) stays fully drawn, empty texels stay empty
+    expect(reticleAlpha(0.25, 8, 0.992, true)).toBe(1);
+    expect(reticleAlpha(0, 8, 0.992, true)).toBe(0);
+    // magnified (≤ 1 texel per pixel): an antialiased edge at half alpha instead of the hard cutoff
+    expect(reticleAlpha(1, 0.5, 0.992, true)).toBe(1);
+    expect(reticleAlpha(0.2, 0.5, 0.992, true, 0.2)).toBe(0);
+    expect(reticleAlpha(0.5, 0.5, 0.992, true, 0.2)).toBeCloseTo(0.5, 6);
+    // soft masks (cutoff 0) keep their own alpha when magnified
+    expect(reticleAlpha(0.4, 0.5, 0, true)).toBe(0.4);
   });
 });
 
@@ -165,6 +201,96 @@ describe('compose weapon', () => {
     expect(group.children.length).toBe(0);
     expect(c.key).toBe('optics:w+h+s');
     expect(socketOf(weapon.asset, holo.asset)?.p[2]).toBe(0.1459);
+  });
+
+  it('unit 56: draws the scope tube interior unlit black (no environment sheen)', () => {
+    const tubeMat = new THREE.MeshStandardMaterial({ color: 0x000000, roughness: 0.9 });
+    tubeMat.userData = { r6: { optic: 'tube' } };
+    const scope: LoadedAttachment = {
+      asset: holo.asset,
+      part: {
+        rigid: [...(holo.part?.rigid ?? []), ...box([-0.012, 0, 0.03], [0.012, 0.09, 0.057], tubeMat).rigid],
+        skinned: [],
+      },
+    };
+    const c = composeWeapon(2, weapon, [scope], tex);
+    const mats = c?.part.rigid.map((r) => r.material as THREE.Material) ?? [];
+    expect(mats).not.toContain(tubeMat);
+    const tube = mats.find((m) => m.name === 'r6-tube') as THREE.MeshBasicMaterial | undefined;
+    expect(tube?.isMeshBasicMaterial).toBe(true);
+    expect(tube?.color.getHex()).toBe(0);
+    expect(tube?.side).toBe(THREE.DoubleSide);
+  });
+
+  it('unit 56: recognises an unflagged tube wall by its inward normals', () => {
+    // the 2.5x A's tube: an open cylinder along the sight axis (+Y), 9 cm long, normals facing in
+    const wall = new THREE.CylinderGeometry(0.012, 0.012, 0.09, 24, 1, true);
+    wall.translate(0, 0.045, 0.036);
+    const outside = wall.clone();
+    const n = wall.getAttribute('normal');
+    for (let i = 0; i < n.count; i++) n.setXYZ(i, -n.getX(i), -n.getY(i), -n.getZ(i));
+    const grey = new THREE.MeshStandardMaterial({ color: 0x656869 });
+    expect(isTubeInterior(wall, grey)).toBe(true);
+    // the same cylinder seen from outside (a housing), a textured wall, a short ring and a flat plate are not
+    expect(isTubeInterior(outside, grey)).toBe(false);
+    expect(isTubeInterior(wall, new THREE.MeshStandardMaterial({ map: new THREE.Texture() }))).toBe(false);
+    const ring = new THREE.CylinderGeometry(0.012, 0.012, 0.01, 24, 1, true);
+    const rn = ring.getAttribute('normal');
+    for (let i = 0; i < rn.count; i++) rn.setXYZ(i, -rn.getX(i), -rn.getY(i), -rn.getZ(i));
+    expect(isTubeInterior(ring, grey)).toBe(false);
+    const plate = new THREE.PlaneGeometry(0.05, 0.09).rotateY(Math.PI / 2);
+    expect(isTubeInterior(plate, grey)).toBe(false);
+    // composed: drawn with the unlit tube material
+    const scope: LoadedAttachment = {
+      asset: holo.asset,
+      part: { rigid: [{ geometry: wall, material: grey, matrix: new THREE.Matrix4() }], skinned: [] },
+    };
+    const c = composeWeapon(2, weapon, [scope], tex);
+    const last = c?.part.rigid.at(-1)?.material as THREE.Material | undefined;
+    expect(last?.name).toBe('r6-tube');
+  });
+
+  it('unit 56: draws a front cap over the sight opening from the front only', () => {
+    // Lesion's red dot: a forward-facing (+Y) honeycomb disc across the front opening, in the
+    // double-sided housing material, merged with the housing into one primitive
+    const disc = (normalY: number, x = 0) => {
+      const d = new THREE.CircleGeometry(0.014, 12).rotateX(normalY > 0 ? -Math.PI / 2 : Math.PI / 2);
+      return d.translate(x, 0.08, 0.0438);
+    };
+    const housing = () => new THREE.BoxGeometry(0.05, 0.01, 0.05).translate(0, 0.005, 0.0438);
+    const merged = mergeGeometries([housing(), disc(1)]);
+    const mat = new THREE.MeshStandardMaterial({ map: new THREE.Texture(), side: THREE.DoubleSide });
+    const sight = (g: THREE.BufferGeometry, m: THREE.Material = mat): LoadedAttachment => ({
+      asset: holo.asset,
+      part: { rigid: [{ geometry: g, material: m, matrix: new THREE.Matrix4() }], skinned: [] },
+    });
+    const c = composeWeapon(2, weapon, [sight(merged)], tex);
+    const parts = c?.part.rigid.slice(-2) ?? [];
+    expect(parts.length).toBe(2);
+    const [rest, cap] = parts as [RigidSource, RigidSource];
+    expect(rest.material).toBe(mat);
+    expect(rest.geometry.index?.count).toBe(36); // the housing box
+    expect(cap.geometry.index?.count).toBe(36); // the 12 disc triangles
+    const capMat = cap.material as THREE.MeshStandardMaterial;
+    expect(capMat.side).toBe(THREE.FrontSide);
+    expect(capMat.map).toBe(mat.map);
+    expect(cap.geometry.getAttribute('position')).toBe(merged.getAttribute('position'));
+    // cached per primitive: a recompose reuses the split, freed with the source
+    const again = composeWeapon(2, weapon, [sight(merged)], tex);
+    expect(again?.part.rigid.at(-1)?.geometry).toBe(cap.geometry);
+    let freed = 0;
+    cap.geometry.addEventListener('dispose', () => freed++);
+    merged.dispose();
+    expect(freed).toBe(1);
+    // a rear-facing disc, a disc off the axis, a single-sided material, a non-sight: left alone
+    const axis = { x: 0, z: 0.0438, rearY: 0.019, radius: 0.022 };
+    expect(splitFrontCap(disc(-1), new THREE.Matrix4(), axis)).toBeNull();
+    expect(splitFrontCap(disc(1, 0.03), new THREE.Matrix4(), axis)).toBeNull();
+    expect(splitFrontCap(disc(1), new THREE.Matrix4(), { ...axis, rearY: 0.07 })).toBeNull();
+    const front = new THREE.MeshStandardMaterial({ side: THREE.FrontSide });
+    expect(composeWeapon(2, weapon, [sight(disc(1), front)], tex)?.part.rigid.at(-1)?.material).toBe(front);
+    const barrel = { ...sight(disc(1)), asset: suppressor.asset };
+    expect(composeWeapon(2, weapon, [barrel], tex)?.part.rigid.at(-1)?.material).toBe(mat);
   });
 
   it('falls back to the procedural optic when the sight model is missing', () => {

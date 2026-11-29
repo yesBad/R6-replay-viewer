@@ -10,6 +10,7 @@
  */
 import {
   angleDelta,
+  lowerIndex,
   type PlayerSnapshot,
   type RoundData,
   sampleQuat,
@@ -19,6 +20,7 @@ import {
   type WeaponTrack,
   yawPitchFromQuat,
 } from '@r6/shared';
+import { adsPolish } from './adsPolish';
 import { clamp, smoothstep, unrotateYaw } from './math3';
 import { approach, gaitCycleLength, leanSide, stanceIndex } from './pose';
 import type { RigInput, ViewmodelMotion, WeaponKind, WeaponState } from './rig';
@@ -80,10 +82,22 @@ export function weaponKindOf(w: WeaponTrack | undefined, hasAnyWeapon: boolean):
   return 'rifle';
 }
 
-/** ADS ramp (0..1): fraction of the last 150 ms spent zoomed (deterministic, ~150 ms blend). */
+/** Unit 56: zoom at or above this is hip (sample noise); the aimed segment is the run of samples below it. */
+const ZOOM_HIP = 0.995;
+/** Unit 56: how far (s) the aimed segment is searched for its lowest zoom on each side of t. */
+const ADS_SEGMENT_SPAN = 3;
+
+/**
+ * ADS ramp (0..1). Unit 56: the zoom itself, (1 − zoom) / (1 − aimed zoom), the aimed zoom being the lowest
+ * zoom of the zoomed segment around t (0.9 for 1x sights, 0.42 for the 2.5x). The game moves the weapon and
+ * the FOV with one blend, so the pose follows the replay zoom without lag. Unit 22's ramp (the fraction of
+ * the last 150 ms below 0.98, kept for the A/B switch) lagged it: Ash leaving ADS at 47.75 s (Outback R02)
+ * had zoom 0.981 but stayed 75 % aimed, the weapon half way and canted.
+ */
 export function adsAt(round: RoundData, player: number, t: number, fallbackZoom: number): number {
   const v = round.tracks[player]?.view;
   if (!v?.t.length) return fallbackZoom < ZOOM_ADS ? 1 : 0;
+  if (adsPolish.adsZoom) return adsFromZoom(v.t, v.zoom, t);
   const out = [1];
   let n = 0;
   for (let k = 0; k < 4; k++) {
@@ -91,6 +105,22 @@ export function adsAt(round: RoundData, player: number, t: number, fallbackZoom:
     if (out[0] < ZOOM_ADS) n++;
   }
   return n / 4;
+}
+
+/** Unit 56: ADS weight from a zoom track (see `adsAt`). */
+export function adsFromZoom(times: ArrayLike<number>, zoom: ArrayLike<number>, t: number): number {
+  const out = [1];
+  sampleTrack(times, zoom, 1, t, out);
+  const z = out[0];
+  if (!(z < ZOOM_HIP)) return 0;
+  // lowest zoom of the zoomed segment around t (samples below ZOOM_HIP, at most ADS_SEGMENT_SPAN away)
+  let aimed = z;
+  const i = lowerIndex(times, t);
+  for (let j = Math.max(i, 0); j >= 0 && zoom[j] < ZOOM_HIP && t - times[j] <= ADS_SEGMENT_SPAN; j--)
+    aimed = Math.min(aimed, zoom[j]);
+  for (let j = i + 1; j < times.length && zoom[j] < ZOOM_HIP && times[j] - t <= ADS_SEGMENT_SPAN; j++)
+    aimed = Math.min(aimed, zoom[j]);
+  return aimed < ZOOM_HIP ? clamp((1 - z) / (1 - aimed), 0, 1) : 0;
 }
 
 /** Planar velocity (replay frame) from the position track over the last 120 ms. */

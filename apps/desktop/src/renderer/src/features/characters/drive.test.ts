@@ -1,7 +1,7 @@
 import { createMockRound, type GameEvent, type RoundData } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
 import { getSceneAt } from '../playback/scene';
-import { drivePlayer, newDriveState, weaponIndex } from './drive';
+import { adsFromZoom, drivePlayer, newDriveState, weaponIndex } from './drive';
 import { solveRig } from './rig';
 import { resolveSkeleton } from './skeleton';
 import { buildTimeline } from './timeline';
@@ -51,5 +51,29 @@ describe('drivePlayer', () => {
       { kind: 'kill', t: 97, killer: 0, victim: VICTIM, headshot: false, teamkill: false },
     ]);
     expect(drive(r, 97.05, { alive: false, dbno: false, deadFor: 0.05 }).input.dbno).toBe(0);
+  });
+});
+
+describe('unit 56: ADS weight from the replay zoom', () => {
+  // Ash leaving a 2.5x ADS (Outback R02 shape): aimed 0.42, back to 0.981 at 47.75 s, hip after
+  const times = [46.0, 46.25, 46.5, 46.75, 47.25, 47.5, 47.75, 48.0, 48.5];
+  const zoom = [1, 0.98, 0.6, 0.42, 0.42, 0.7, 0.981, 1, 1];
+
+  it('follows the zoom against the aimed zoom of the segment, without lag', () => {
+    expect(adsFromZoom(times, zoom, 47.0)).toBeCloseTo(1, 6);
+    expect(adsFromZoom(times, zoom, 47.5)).toBeCloseTo(0.3 / 0.58, 6);
+    // unit 22's ramp said 0.75 here (three of the last four 50 ms samples below 0.98)
+    expect(adsFromZoom(times, zoom, 47.75)).toBeCloseTo(0.019 / 0.58, 6);
+    expect(adsFromZoom(times, zoom, 48.0)).toBe(0);
+    // entering: the aimed zoom is found ahead of t
+    expect(adsFromZoom(times, zoom, 46.5)).toBeCloseTo(0.4 / 0.58, 6);
+  });
+
+  it('uses each segment its own aimed zoom (a 1x sight aims at 0.9)', () => {
+    const t2 = [...times, 49.0, 49.25, 49.5, 50.0];
+    const z2 = [...zoom, 0.95, 0.9, 0.9, 1];
+    expect(adsFromZoom(t2, z2, 49.0)).toBeCloseTo(0.5, 6);
+    expect(adsFromZoom(t2, z2, 49.4)).toBeCloseTo(1, 6);
+    expect(adsFromZoom([0, 1], [1, 1], 0.5)).toBe(0);
   });
 });
