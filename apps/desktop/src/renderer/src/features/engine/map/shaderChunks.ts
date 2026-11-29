@@ -18,10 +18,10 @@
  *   `vertexColors`), so meshes without colours use `material.defaultAttributeValues.color` (white).
  * - `R6_DETAIL_NORMAL`: detail normal map tiled over the main-layer UV (UDN blend).
  * - `R6_EMISSIVE_MASK`: emissive × mask R.
- * - Emissive exposure (unit 65, always on): emissive × mix(1, gain.x, `r6EmissiveScene`) × gain.y, with
- *   `r6EmissiveGain` shared by every map material. gain.x is 1 unless `tune.emissiveScene` makes it the exposure
- *   per game HDR unit, and gain.y is a research scale. Scene 0, the default, keeps the emissive
- *   exposure-compensated.
+ * - Emissive exposure (units 65 / 66, always on): emissive × (1 + `r6EmissiveScene` · gain.x) × gain.y, with
+ *   `r6EmissiveGain` shared by every map material. The 1 is the exposure-compensated term (the game's M.x);
+ *   `r6EmissiveScene` is the material's scene-referred term relative to it (the game's M.y; 0 on most
+ *   materials) and gain.x the exposure per game HDR unit (× `tune.emissiveScene`); gain.y is a research scale.
  * - `R6_DETAIL`: colour detail texture over the albedo, normalised by its own 1×1 mip.
  * - Spec-pack materials without a scene environment reflect the ambient light (metals aren't black).
  * The patch text depends only on the defines, so materials with the same feature set share a program.
@@ -29,16 +29,16 @@
 import * as THREE from 'three';
 
 /**
- * Unit 65: shared emissive gain of the map materials, set by the lighting rig every frame.
- * - x: the factor on the scene-referred term. It is 1 by default, and the exposure per game HDR unit with
- *   `tune.emissiveScene` 1.
+ * Units 65 / 66: shared emissive gain of the map materials, set by the lighting rig every frame.
+ * - x: the factor on the scene-referred term: the exposure per game HDR unit × `tune.emissiveScene` (1 by
+ *   default; 0 turns the scene-referred term off).
  * - y: a research scale (`tune.emissive`).
  */
 export const mapEmissiveUniforms = {
-  r6EmissiveGain: { value: new THREE.Vector2(1, 1) },
+  r6EmissiveGain: { value: new THREE.Vector2(0, 1) },
 };
 
-export const R6_SHADER_VERSION = 'r6map-8';
+export const R6_SHADER_VERSION = 'r6map-9';
 
 /** The feature defines a map material may set (bounded: at most 2^8 combinations, a few dozen in practice). */
 export const R6_DEFINES = [
@@ -275,7 +275,7 @@ export const EMISSIVE_MASK_CHUNK = /* glsl */ `
 #ifdef R6_EMISSIVE_MASK
 	totalEmissiveRadiance *= texture2D( r6EmissiveMask, vR6Uv ).r;
 #endif
-	totalEmissiveRadiance *= mix( 1.0, r6EmissiveGain.x, r6EmissiveScene ) * r6EmissiveGain.y;
+	totalEmissiveRadiance *= ( 1.0 + r6EmissiveScene * r6EmissiveGain.x ) * r6EmissiveGain.y;
 `;
 
 /** Appended after `#include <aomap_fragment>`: attenuate indirect light only. */

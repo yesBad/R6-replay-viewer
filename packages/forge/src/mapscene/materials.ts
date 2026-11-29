@@ -21,9 +21,9 @@ import { isNeutralTint, srgbToLinear, type TintSet, tintFactor, tintKey } from '
 /**
  * Version of the MaterialDef → MapMaterial mapping (unit 37). Caches built by an older mapping lack
  * layers / tints / UV transforms and must be rebuilt: fold it into the MapScene build version. 3: header
- * blend codes (unit 53).
+ * blend codes (unit 53). 5: scene-referred emissive strength (unit 66).
  */
-export const MAP_MATERIAL_VERSION = 4;
+export const MAP_MATERIAL_VERSION = 5;
 
 /** Optional MaterialDef fields from units 11 / 37 (absent from the frozen contract). */
 interface MaterialDefExtra {
@@ -36,6 +36,8 @@ interface MaterialDefExtra {
   emissiveStrength?: unknown;
   /** Unit 65: the emissive header weight A0−53 (MapMaterial.emissiveScene). */
   emissiveScene?: unknown;
+  /** Unit 66: the emissive header scene factor A0−45 (× strength × weight = MapMaterial.emissiveSceneStrength). */
+  emissiveSceneFactor?: unknown;
   emissiveMask?: unknown;
   detail?: unknown;
   detailNormal?: unknown;
@@ -247,6 +249,11 @@ export function toMapMaterial(
     mm.emissiveStrength = Number(Math.max(0, x.emissiveStrength).toPrecision(6));
     if (typeof x.emissiveScene === 'number' && Number.isFinite(x.emissiveScene))
       mm.emissiveScene = round4(Math.min(1, Math.max(0, x.emissiveScene)));
+    // unit 66: the scene-referred share is weight × scene factor (A0−45); absent where it is 0
+    const f = x.emissiveSceneFactor;
+    const scene =
+      (mm.emissiveScene ?? 0) * (typeof f === 'number' && Number.isFinite(f) ? Math.max(0, f) : 0);
+    if (scene > 0) mm.emissiveSceneStrength = Number((mm.emissiveStrength * scene).toPrecision(6));
   }
   if (mm.detailNormal !== undefined) {
     const s = typeof x.detailTiling === 'number' && x.detailTiling > 0 ? x.detailTiling : 1;

@@ -41,7 +41,7 @@ interface LayoutOpts {
   detail?: { spec: bigint; tiling: number }[];
   blend?: [number, number, number];
   tints?: number[][];
-  emissive?: { color: [number, number, number]; intensity: number; scene?: number };
+  emissive?: { color: [number, number, number]; intensity: number; scene?: number; sceneFactor?: number };
 }
 
 function layoutMaterial(o: LayoutOpts = {}): Uint8Array {
@@ -98,6 +98,7 @@ function layoutMaterial(o: LayoutOpts = {}): Uint8Array {
   for (const [i, f] of e.color.entries()) d.setFloat32(A0 - 65 + i * 4, f, true);
   d.setFloat32(A0 - 49, e.intensity, true);
   d.setFloat32(A0 - 53, e.scene ?? 0, true);
+  d.setFloat32(A0 - 45, e.sceneFactor ?? 0, true);
   return p;
 }
 
@@ -176,7 +177,7 @@ describe('anchored material layout', () => {
         [0.25, 0.25, 0.25, 1],
         [0.73, 0.73, 0.73, 1],
       ],
-      emissive: { color: [1, 0.5, 0], intensity: 0.0234375, scene: 1 },
+      emissive: { color: [1, 0.5, 0], intensity: 0.0234375, scene: 1, sceneFactor: 0.05 },
     });
     const l = parseMaterialLayout(p);
     expect(l).toBeDefined();
@@ -197,6 +198,7 @@ describe('anchored material layout', () => {
     expect(l.emissive.color).toEqual([1, 0.5, 0]);
     expect(l.emissive.intensity).toBeCloseTo(0.0234375);
     expect(l.emissive.scene).toBe(1); // unit 65: A0−53, the scene-referred weight
+    expect(l.emissive.sceneFactor).toBeCloseTo(0.05, 6); // unit 66: A0−45, × the weight = scene-referred share
   });
 
   it('shifts with the variable header block (all anchors move together)', () => {
@@ -300,7 +302,7 @@ describe('resolveMaterial on the anchored layout', () => {
     const { def } = withMat({
       shader: U(903),
       records: { [A0]: U(13), [A0 + 84]: U(17) },
-      emissive: { color: [1, 0.5, 0], intensity: 0.0468 },
+      emissive: { color: [1, 0.5, 0], intensity: 0.0468, scene: 1, sceneFactor: 0.05 },
     });
     expect(def).toMatchObject({
       emissive: U(210),
@@ -311,6 +313,8 @@ describe('resolveMaterial on the anchored layout', () => {
     expect(def?.emissiveMask).toBe(U(204));
     expect(def?.emissiveColor).toEqual([1, 0.5, 0]);
     expect(def?.emissiveStrength).toBeCloseTo(0.0468);
+    expect(def?.emissiveScene).toBe(1);
+    expect(def?.emissiveSceneFactor).toBeCloseTo(0.05, 6);
     // role-0 albedo on an emissive shader glows as itself
     const { def: d2 } = withMat({ shader: U(903), records: { [A0]: U(10) } });
     expect(d2).toMatchObject({ albedo: U(200), emissive: U(200), hint: 'emissive' });

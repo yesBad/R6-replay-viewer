@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildMapMaterial,
   EMISSIVE_EXPOSED_PER_STRENGTH,
+  EMISSIVE_SCENE_PER_STRENGTH,
   MATERIAL_SAMPLER_BUDGET,
   materialExtras,
   materialKey,
@@ -286,7 +287,7 @@ describe('buildMapMaterial (unit 37 features)', () => {
     expect(mat.emissive.g).toBeCloseTo(0.5);
   });
 
-  it('emissive strength and exposure mode (unit 65)', () => {
+  it('emissive strength and exposure mode (units 65 / 66)', () => {
     const base = {
       id: 3,
       color: [1, 1, 1, 1] as [number, number, number, number],
@@ -309,15 +310,36 @@ describe('buildMapMaterial (unit 37 features)', () => {
     comp.onBeforeCompile(shader as never, {} as never);
     expect(shader.uniforms.r6EmissiveScene.value).toBe(0);
     expect(shader.uniforms.r6EmissiveGain).toBe(mapEmissiveUniforms.r6EmissiveGain);
-    expect(shader.fragmentShader).toContain('mix( 1.0, r6EmissiveGain.x, r6EmissiveScene )');
-    const scene = buildMapMaterial({ ...base, emissiveScene: 1 }, { texture: all, msaa: false });
+    expect(shader.fragmentShader).toContain(
+      '( 1.0 + r6EmissiveScene * r6EmissiveGain.x ) * r6EmissiveGain.y',
+    );
+    // unit 66: the header weight alone is not scene-referred (the Calypso pool)
+    const pool = buildMapMaterial({ ...base, emissiveScene: 1 }, { texture: all, msaa: false });
+    const s1 = {
+      vertexShader: THREE.ShaderLib.standard.vertexShader,
+      fragmentShader: THREE.ShaderLib.standard.fragmentShader,
+      uniforms: {} as Record<string, THREE.IUniform>,
+    };
+    pool.onBeforeCompile(s1 as never, {} as never);
+    expect(s1.uniforms.r6EmissiveScene.value).toBe(0);
+    // a scene strength (strength × weight × A0−45) adds the scene-referred term, relative to the compensated one
+    const scene = buildMapMaterial(
+      { ...base, emissiveScene: 1, emissiveSceneStrength: 0.75 * 0.05 },
+      { texture: all, msaa: false },
+    );
     const s2 = {
       vertexShader: THREE.ShaderLib.standard.vertexShader,
       fragmentShader: THREE.ShaderLib.standard.fragmentShader,
       uniforms: {} as Record<string, THREE.IUniform>,
     };
     scene.onBeforeCompile(s2 as never, {} as never);
-    expect(s2.uniforms.r6EmissiveScene.value).toBe(1);
+    expect(scene.emissiveIntensity).toBeCloseTo(0.75 * EMISSIVE_EXPOSED_PER_STRENGTH, 6);
+    expect(s2.uniforms.r6EmissiveScene.value).toBeCloseTo(
+      (0.05 * EMISSIVE_SCENE_PER_STRENGTH) / EMISSIVE_EXPOSED_PER_STRENGTH,
+      6,
+    );
+    expect(materialExtras({ ...base, emissiveSceneStrength: 0.0375 }).emissiveSceneStrength).toBe(0.0375);
+    expect(materialExtras({ ...base, emissiveSceneStrength: 0 }).emissiveSceneStrength).toBeUndefined();
     // without a strength (older caches) the display-referred intensity stays
     const old = buildMapMaterial({ ...base, emissiveStrength: undefined }, { texture: all, msaa: false });
     expect(old.emissiveIntensity).toBe(16);
