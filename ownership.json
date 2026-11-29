@@ -516,6 +516,18 @@
         "docs/research/{lighting,map3d}.md"
       ]
     },
+    "66": {
+      "slug": "emissive-instance",
+      "paths": [
+        "packages/forge/src/mapscene/**",
+        "packages/forge/src/material/**",
+        "apps/desktop/src/renderer/src/features/engine/map/**",
+        "apps/desktop/src/renderer/src/features/engine/lighting{,Data,Exposure,Env}.ts",
+        "packages/shared/src/contracts/mapscene.ts",
+        "apps/desktop/e2e/{47,53,62,65,66}-*.ts",
+        "docs/research/{lighting,map3d}.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
