@@ -24,7 +24,7 @@
  */
 import type * as THREE from 'three';
 
-export const R6_SHADER_VERSION = 'r6map-6';
+export const R6_SHADER_VERSION = 'r6map-7';
 
 /** The feature defines a map material may set (bounded: at most 2^8 combinations, a few dozen in practice). */
 export const R6_DEFINES = [
@@ -194,9 +194,13 @@ export const METALNESS_CHUNK = /* glsl */ `
 
 /**
  * Appended after `#include <map_fragment>`: tints (main layer: tint 1 → tint 0 by the mask; layer 2: tint 2), then
- * layer 2. Paint weight:
- * p = 1 − vertex alpha; t = p + ((hB − hA) · scale + bias) · 4p(1 − p); w = saturate((t − ½) · sharpness + ½)
- * with sharpness ≥ 1 — no paint stays layer 1, full paint is layer 2, heights shape the transition.
+ * layer 2. Paint weight, as the game's compiled layered pixel shaders compute it (DX12 bank, generic layered
+ * family, e.g. the forward variant's `w = saturate(...)` right after the two albedo samples; unit 60):
+ * w1 = saturate((bias + a + (hA − hB − 1) / 2) · (scale + 1) + a), a = vertex alpha; layer-2 weight = 1 − w1
+ * i.e. ½ + (scale + 2)(a − ½) + (scale + 1)(bias + (hA − hB) / 2): half-way at a = ½ for equal heights, a
+ * positive bias favours layer 1. The shader names its two inputs Blend_Bias / Blend_Scale
+ * (UM_CustomParamVector0.xy); taken here as the blend triple's `bias` / `scale` (the map art rules out
+ * `sharpness` as the bias). `sharpness` has no slot in the game's formula.
  * Heights come from the role-5 maps, or from the albedo alpha (`r6HeightAlpha` = 1 per layer).
  */
 export const LAYER_CHUNK = /* glsl */ `
@@ -212,7 +216,7 @@ export const LAYER_CHUNK = /* glsl */ `
 #endif
 #ifdef R6_LAYER2
 	{
-		float r6P = saturate( 1.0 - vR6Alpha );
+		float r6A = saturate( vR6Alpha );
 		vec4 r6B = texture2D( r6AlbedoB, vR6UvB );
 		#ifdef R6_TINT
 		r6B.rgb *= r6Tint2;
@@ -231,9 +235,9 @@ export const LAYER_CHUNK = /* glsl */ `
 		#else
 		float r6HB = mix( 0.502, r6B.a, r6HeightAlpha.y );
 		#endif
-		float r6Hd = ( r6HB - r6HA ) * r6Blend.z + r6Blend.y;
-		float r6T = r6P + r6Hd * 4.0 * r6P * ( 1.0 - r6P );
-		r6Paint = saturate( ( r6T - 0.5 ) * max( r6Blend.x, 1.0 ) + 0.5 );
+		// the game's layer-1 weight (bias = r6Blend.y, scale = r6Blend.z)
+		float r6W1 = saturate( ( r6Blend.y + r6A + 0.5 * ( r6HA - r6HB - 1.0 ) ) * ( r6Blend.z + 1.0 ) + r6A );
+		r6Paint = 1.0 - r6W1;
 		diffuseColor.rgb = mix( diffuseColor.rgb, r6B.rgb, r6Paint );
 	}
 #endif

@@ -144,6 +144,26 @@ trailer: 6, 0xFFFFFFFF, 7, 2, 3, x, y, f32 nx, f32 ny, f32 nz, u32 8, u32 16
 Units are the bake's own linear units: open-sky irradiance looking up is about 0.03–0.08 (Outback
 0.052). The values are relative; there is no absolute photometric scale.
 
+### Probe rays and the missing sun (unit 60)
+
+- **Ray length.** The distance atlas caps every texel at one value per volume: 2.598 m for the 1 m volumes
+  and 10.39 m for the 4 m ones on every corpus map checked, i.e. 1.5 · √3 · spacing (RTXGI's
+  `probeMaxRayDistance`). 30–80 % of a volume's texels sit at the cap; they are misses (sky).
+- **Border texels.** The 1-texel octahedral border follows RTXGI's copy rule exactly (rows mirrored in x,
+  columns in y, corners from the opposite corner), checked texel for texel on Outback.
+- **The bake holds no sunlight.** On Outback (sun 50° up, π · lum(colour) = 0.443 in GI units against an
+  open-sky E_up of 0.051, so the sun is 6.6× the sky on level ground), the low probes over open ground
+  that the sun reaches (380) and those in shadow (3,749) have the same downward irradiance: medians
+  0.0151 and 0.0171. Under the sun it would be about ρ · 0.34 ≈ 0.05 (red dirt, ρ ≈ 0.14), 3–4× the bake.
+  The baker shaded its hits with the sky and the lamps (mode-2 lamps are in the probes, § Local lights)
+  but not the sun.
+- **The game's probe update** (`DDGIProbeUpdateCS`, s00281 in the DX12 bank) shades every probe ray: a
+  miss takes the sky panorama; a hit takes `diffuse · N·L · sun colour` behind a shadow ray (no 1/π:
+  the sun's irradiance is π · colour, the convention the viewer already used), plus the emissive, plus
+  `min(albedo, 0.9)/π ·` the probes' own irradiance at the hit (further bounces, accumulated over frames).
+  Whether a match runs it each frame is not known. The bake lacks the sun, so something must add it, and
+  this shader is the one that would.
+
 ## Environment: sun, sky, haze, tone curve, grading (unit 47)
 
 The GI manager entity of the world (the one carrying the `0x45D40DE0` volume links) names two settings
@@ -304,10 +324,19 @@ depends only on the map's range and on the rendered radiance ratio.
 `ColorCorrections` (49 variants; the SDR ones share one curve):
 
 1. x = HDR × exp2(log2 exposure);
-2. t = saturate(x / (0.977096 x + 1.465643)) per channel (constants in the code; t = 1 at x = 64);
-3. u = t^(1 / 2.2);
-4. vignette (× on u), dither, and bloom added to u;
-5. a 16³ LUT sampled at u (scale / offset in the constants).
+2. bloom, in HDR (unit 60, s02320 lines 255–330): with B = the bloom texture (rgba),
+   x = max(x · (1 − cb7.y · B.a · saturate(cb7.x · x)^cb7.w) + B.rgb, x); then lens dirt
+   x += pow(dirt, 2.2) · cb10.x · min(max(B.rgb, 0), cb10.y). The strengths are CPU-side constants;
+3. t = saturate(x / (0.977096 x + 1.465643)) per channel (constants in the code; t = 1 at x = 64);
+4. u = t^(1 / 2.2);
+5. vignette (× on u), dither, and film grain added to u: one grain texture sampled at two UVs (lines
+   429–433; the vertex shader s02059 transposes the second, at half scale, with a per-frame offset);
+6. a 16³ LUT sampled at u (scale / offset in the constants).
+
+Unit 57 read the post-curve additive term as the bloom; it is the grain. The bloom texture comes from
+`BloomFilter` (s00322, s01888: a 15-tap Gaussian). The viewer's composite adds its bloom at
+the same point (after the exposure, before the curve), so the order already matches; its strength
+(0.06) and threshold stay unit 38's, since the game's are not in the shaders.
 
 The HDR-output variants run Uchimura's GT curve instead, with the peak (`× 0.01`) and five shape
 constants. The tone component's 500 is likely that peak in nits.

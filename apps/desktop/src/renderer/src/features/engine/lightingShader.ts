@@ -53,6 +53,11 @@ export const lightingUniforms = {
   r6GiScale: { value: 1 },
   /** Lower bound on indirect irradiance (tactical readability), scene units. */
   r6AmbientFloor: { value: new THREE.Color(0, 0, 0) },
+  /**
+   * 1 while the sun-bounce relight (unit 60, lightingBounce.ts) renders the map from the sun: every hooked
+   * material then writes its diffuse colour × N·L (rgb) and N·L (a) instead of shading.
+   */
+  r6RsmMode: { value: 0 },
   r6LightCount: { value: 0 },
   /** view-space position, range */
   r6LightPos: { value: v4s(MAX_POOL) },
@@ -82,17 +87,13 @@ export function setLightingShaderConfig(c: LightingShaderConfig): void {
   }
 }
 
-const cacheKey = () => `r6lit-1|${config.gi}|${config.lights}`;
+const cacheKey = () => `r6lit-2|${config.gi}|${config.lights}`;
 
 /** Program cache-key derivations of hooked materials (three's getProgram; `engine.profile`). */
 export const programKeyCalls = { n: 0, names: null as Map<string, number> | null };
 
-const PARS = /* glsl */ `
-#ifndef R6_LIGHTING_PARS
-#define R6_LIGHTING_PARS
-uniform mat4 r6ViewToReplay;
-uniform vec3 r6AmbientFloor;
-#if R6_GI > 0
+/** GI uniforms and helpers (`r6OctEncode`, `r6ProbeUV`) for shaders that sample the probe volumes. */
+export const GI_COMMON = /* glsl */ `
 uniform sampler2D r6GiIrr;
 uniform sampler2D r6GiProbe;
 uniform highp sampler2D r6GiVol;
@@ -117,14 +118,17 @@ vec2 r6ProbeUV( ivec2 tile, vec2 oct, float texels, vec2 atlasSize ) {
 	return t / atlasSize;
 }
 
+`;
+
+const GI_FUNCS = /* glsl */ `
 // One volume: irradiance towards n (and r, the reflection vector), RTXGI-style.
-void r6SampleVolume( int v, vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out vec3 irrN, out vec3 irrR, out float blend ) {
-	vec4 t0 = texelFetch( r6GiVol, ivec2( 0, v ), 0 ); // origin.xyz, gamma
-	vec4 t1 = texelFetch( r6GiVol, ivec2( 1, v ), 0 ); // replay→local row 0, spacing.x
-	vec4 t2 = texelFetch( r6GiVol, ivec2( 2, v ), 0 ); // row 1, spacing.y
-	vec4 t3 = texelFetch( r6GiVol, ivec2( 3, v ), 0 ); // row 2, spacing.z
-	vec4 t4 = texelFetch( r6GiVol, ivec2( 4, v ), 0 ); // counts.xyz, bias
-	vec4 t5 = texelFetch( r6GiVol, ivec2( 5, v ), 0 ); // tile origin.xy
+void r6SampleVolume__S__( int v, vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out vec3 irrN, out vec3 irrR, out float blend ) {
+	vec4 t0 = texelFetch( __VOL__, ivec2( 0, v ), 0 ); // origin.xyz, gamma
+	vec4 t1 = texelFetch( __VOL__, ivec2( 1, v ), 0 ); // replay→local row 0, spacing.x
+	vec4 t2 = texelFetch( __VOL__, ivec2( 2, v ), 0 ); // row 1, spacing.y
+	vec4 t3 = texelFetch( __VOL__, ivec2( 3, v ), 0 ); // row 2, spacing.z
+	vec4 t4 = texelFetch( __VOL__, ivec2( 4, v ), 0 ); // counts.xyz, bias
+	vec4 t5 = texelFetch( __VOL__, ivec2( 5, v ), 0 ); // tile origin.xy
 	mat3 toLocal = mat3( t1.x, t2.x, t3.x, t1.y, t2.y, t3.y, t1.z, t2.z, t3.z ); // rows t1..t3
 	vec3 spacing = vec3( t1.w, t2.w, t3.w );
 	vec3 counts = t4.xyz;
@@ -180,8 +184,8 @@ void r6SampleVolume( int v, vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out ve
 		if ( weight < 0.2 ) weight *= weight * weight * 25.0;
 		weight *= max( 0.001, tri.x * tri.y * tri.z );
 		float gh = t0.w * 0.5;
-		sumN += weight * pow( textureLod( r6GiIrr, r6ProbeUV( tile, octN, r6GiTexels.x, r6GiAtlas.xy ), 0.0 ).rgb, vec3( gh ) );
-		if ( wantR ) sumR += weight * pow( textureLod( r6GiIrr, r6ProbeUV( tile, octR, r6GiTexels.x, r6GiAtlas.xy ), 0.0 ).rgb, vec3( gh ) );
+		sumN += weight * pow( textureLod( __IRR__, r6ProbeUV( tile, octN, r6GiTexels.x, r6GiAtlas.xy ), 0.0 ).rgb, vec3( gh ) );
+		if ( wantR ) sumR += weight * pow( textureLod( __IRR__, r6ProbeUV( tile, octR, r6GiTexels.x, r6GiAtlas.xy ), 0.0 ).rgb, vec3( gh ) );
 		wsum += weight;
 	}
 	if ( wsum <= 0.0 ) { blend = 0.0; return; }
@@ -192,7 +196,7 @@ void r6SampleVolume( int v, vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out ve
 }
 
 // All volumes (finest first): at most two are sampled per fragment.
-float r6SampleGI( vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out vec3 irrN, out vec3 irrR ) {
+float r6SampleGI__S__( vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out vec3 irrN, out vec3 irrR ) {
 	irrN = vec3( 0.0 );
 	irrR = vec3( 0.0 );
 	float remaining = 1.0;
@@ -200,7 +204,7 @@ float r6SampleGI( vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out vec3 irrN, o
 	for ( int v = 0; v < ${MAX_GI_VOLUMES}; v ++ ) {
 		if ( v >= r6GiCount || remaining < 0.01 || sampled >= 2 ) break;
 		vec3 en; vec3 er; float b;
-		r6SampleVolume( v, pos, n, r, V, wantR, en, er, b );
+		r6SampleVolume__S__( v, pos, n, r, V, wantR, en, er, b );
 		if ( b <= 0.0 ) continue;
 		sampled ++;
 		irrN += remaining * b * en;
@@ -211,6 +215,26 @@ float r6SampleGI( vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out vec3 irrN, o
 	if ( w > 0.0 ) { irrN /= w; irrR /= w; }
 	return w;
 }
+`;
+
+/**
+ * The DDGI sampler functions (`r6SampleVolume` / `r6SampleGI` + suffix `s`) over irradiance atlas `irr` and
+ * volume table `vol`; the other GI uniforms are shared (`GI_COMMON`). Unit 60 compiles a second copy over the
+ * sun-bounce atlas (lightingBounce.ts).
+ */
+export function giFunctions(irr: string, vol: string, s: string): string {
+  return GI_FUNCS.replaceAll('__IRR__', irr).replaceAll('__VOL__', vol).replaceAll('__S__', s);
+}
+
+const PARS = /* glsl */ `
+#ifndef R6_LIGHTING_PARS
+#define R6_LIGHTING_PARS
+uniform mat4 r6ViewToReplay;
+uniform vec3 r6AmbientFloor;
+uniform float r6RsmMode;
+#if R6_GI > 0
+${GI_COMMON}
+${giFunctions('r6GiIrr', 'r6GiVol', '')}
 #endif
 
 #if R6_LIGHTS > 0
@@ -221,6 +245,21 @@ uniform vec4 r6LightDir[ R6_LIGHTS ];
 uniform vec4 r6LightMin[ R6_LIGHTS ];
 uniform vec4 r6LightMax[ R6_LIGHTS ];
 #endif
+#endif
+`;
+
+/**
+ * Unit 60: the sun's view of the map for the sun-bounce relight (a reflective shadow map). The relight
+ * renders from the sun's shadow camera, which looks down the sun direction, so the sun is +Z in view
+ * space. Runs before the lights (and the GI fetches) of the fragment.
+ */
+const RSM = /* glsl */ `
+#ifdef R6_LIGHTING
+if ( r6RsmMode > 0.5 ) {
+	float r6NdotL = clamp( normal.z, 0.0, 1.0 );
+	gl_FragColor = vec4( material.diffuseColor * r6NdotL, r6NdotL );
+	return;
+}
 #endif
 `;
 
@@ -306,7 +345,8 @@ export function patchLightingShader(shader: {
   const defines = `#define R6_LIGHTING\n#define R6_GI ${config.gi}\n#define R6_LIGHTS ${config.lights}\n`;
   shader.fragmentShader = fs
     .replace('void main() {', `${defines}${PARS}\nvoid main() {`)
-    .replace('#include <lights_fragment_maps>', `#include <lights_fragment_maps>\n${BODY}`);
+    .replace('#include <lights_fragment_maps>', `#include <lights_fragment_maps>\n${BODY}`)
+    .replace('#include <lights_fragment_begin>', `${RSM}\n#include <lights_fragment_begin>`);
   Object.assign(shader.uniforms, lightingUniforms);
   return true;
 }

@@ -16,6 +16,7 @@
  * from the model matrix, so a non-uniform scale would squash it).
  */
 import * as THREE from 'three';
+import { keepWorldDepth } from '../engine/post/PostPipeline';
 import { adsTuning } from './adsPolish';
 import type { LoadedCharacter, LoadedWeapon } from './assets';
 import {
@@ -167,12 +168,18 @@ export class Viewmodel {
     // depth clear trigger; unit 58: and the viewmodel's own near plane (projection swap)
     this.clear = hookMesh('clear', RENDER_ORDER.viewmodelClear);
     this.clear.onBeforeRender = (renderer, _scene, camera) => {
+      const cam = camera as THREE.PerspectiveCamera;
+      const own = vmPass.ownNear && camera === this.camera && !this.swapped && cam.isPerspectiveCamera;
+      // unit 60: the post chain keeps the world's depth for its SSAO before the clear wipes it
+      keepWorldDepth(
+        renderer,
+        own ? viewmodelProjection(this.vmProj, cam.projectionMatrix) : cam.projectionMatrix,
+      );
       renderer.state.buffers.depth.setMask(true);
       renderer.clearDepth();
-      const cam = camera as THREE.PerspectiveCamera;
-      if (!vmPass.ownNear || camera !== this.camera || this.swapped || !cam.isPerspectiveCamera) return;
+      if (!own) return;
       this.savedProj.copy(cam.projectionMatrix);
-      cam.projectionMatrix.copy(viewmodelProjection(this.vmProj, this.savedProj));
+      cam.projectionMatrix.copy(this.vmProj);
       this.swapped = cam;
       this.swaps++;
     };

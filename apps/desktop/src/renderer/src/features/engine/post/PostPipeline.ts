@@ -1,6 +1,8 @@
 /**
  * Post chain (unit 38): the scene renders linear HDR into a half-float target (MSAA, depth texture), then
- *   SSAO (optional, half or full res) → depth-aware blur
+ *   SSAO (optional, half or full res) → depth-aware blur; unit 60: in first person over two depth layers, the
+ *     world (kept by `keepWorldDepth` just before the viewmodel clears the depth buffer) and the arms and
+ *     weapon (the frame's own depth, with the viewmodel's projection and a radius of its own)
  *   bloom (optional): soft-knee prefilter at ½ res → 5-level down / up chain
  *   meter: centre-weighted log-average luminance (64×32 mip chain → 1×1, async read-back, ~2 frames late)
  *   composite: AO, exposure, bloom, tone curve (the map's Hable curve, else ACES + grade), vignette, sRGB,
@@ -47,6 +49,8 @@ export interface PostStats {
   lut: boolean;
   /** Hable exposure scale (anchor of the metered key). */
   toneScale?: number;
+  /** Unit 60: the last frame's SSAO had a viewmodel layer (first person). */
+  vmAo?: boolean;
 }
 
 /** Metered frame luminance and the caller's tag for that frame (e.g. the light scale in use). */
@@ -69,6 +73,19 @@ const METER_W = 64;
 const METER_H = 32;
 
 const BLOOM_LEVELS = 5;
+
+/** Unit 60: the chain of each renderer, for the viewmodel's depth hook. */
+const chains = new WeakMap<THREE.WebGLRenderer, PostPipeline>();
+
+/**
+ * Unit 60: called by the viewmodel's depth-clear hook (characters/viewmodel.ts) just before it clears the
+ * depth buffer mid-frame. Keeps the world's depth (one depth blit) so the SSAO still sees the world, and
+ * `vmProj` (the projection the arms and weapon are drawn with) for the viewmodel's own layer. Does nothing
+ * outside the chain's scene pass (another target, SSAO off, the direct path).
+ */
+export function keepWorldDepth(renderer: THREE.WebGLRenderer, vmProj: THREE.Matrix4): void {
+  chains.get(renderer)?.keepWorldDepth(vmProj);
+}
 
 function pass(frag: string, uniforms: Record<string, THREE.IUniform>): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -102,6 +119,11 @@ export class PostPipeline {
   aoStrength = 0.55;
   aoRadius = 0.6;
   /**
+   * Unit 60: SSAO radius (m) on the arms and weapon (their own depth layer). A rendering choice, not game
+   * data: contact shading at the scale of fingers and receiver parts (the world's 0.6 m darkens a whole gun).
+   */
+  aoRadiusVm = 0.08;
+  /**
    * Look-dev switches (engine.tune): use the map's tone curve / LUT when it has them. The tone curve is
    * decoded but off by default: without the game's exposure model (not decoded) the anchored curve
    * halves contrast and saturation against the map art (docs/units/47-lighting-match.md).
@@ -123,6 +145,12 @@ export class PostPipeline {
   private hdr: THREE.WebGLRenderTarget | null = null;
   private ao: THREE.WebGLRenderTarget | null = null;
   private aoBlur: THREE.WebGLRenderTarget | null = null;
+  /** Unit 60: the world's depth from before the viewmodel's depth clear (SSAO on). */
+  private worldDepth: THREE.WebGLRenderTarget | null = null;
+  /** Unit 60: this frame kept the world's depth (a viewmodel layer), and the viewmodel's projection. */
+  private vmLayer = false;
+  private readonly vmProj = new THREE.Matrix4();
+  private readonly vmProjInv = new THREE.Matrix4();
   private bloom: THREE.WebGLRenderTarget[] = [];
   private bloomUp: THREE.WebGLRenderTarget[] = [];
   private readonly quad: THREE.Mesh;
@@ -156,22 +184,27 @@ export class PostPipeline {
     this.white = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
     this.black.needsUpdate = true;
     this.white.needsUpdate = true;
-    this.ssaoMat = pass(SSAO_FRAG, {
+    const layers = () => ({
       tDepth: { value: null },
       projInv: { value: new THREE.Matrix4() },
+      tDepthVm: { value: null },
+      projInvVm: { value: new THREE.Matrix4() },
+      useVm: { value: 0 },
+    });
+    this.ssaoMat = pass(SSAO_FRAG, {
+      ...layers(),
       texel: { value: new THREE.Vector2() },
       radius: { value: 0.6 },
       pxPerUnit: { value: 1 },
+      radiusVm: { value: 0.08 },
+      pxPerUnitVm: { value: 1 },
       ortho: { value: 0 },
       intensity: { value: 1 },
     });
     this.blurMat = pass(BLUR_FRAG, {
+      ...layers(),
       tAo: { value: null },
-      tDepth: { value: null },
       texel: { value: new THREE.Vector2() },
-      near: { value: 0.05 },
-      far: { value: 2500 },
-      ortho: { value: 0 },
     });
     this.preMat = pass(BLOOM_PRE_FRAG, {
       tColor: { value: null },
@@ -220,6 +253,29 @@ export class PostPipeline {
     });
     this.unhook = registerTestHook('post.hdr', ((o?: { w?: number; h?: number }) =>
       this.readHdr(o?.w, o?.h)) as unknown as () => unknown);
+    chains.set(renderer, this);
+  }
+
+  /** See the exported `keepWorldDepth` (unit 60). */
+  keepWorldDepth(vmProj: THREE.Matrix4): void {
+    const r = this.renderer;
+    const dst = this.worldDepth;
+    if (!dst || !this.hdr || this.vmLayer || r.getRenderTarget() !== this.hdr) return;
+    const gl = r.getContext() as WebGL2RenderingContext;
+    // the scene pass's framebuffer (the multisampled one with MSAA): its depth is the world's so far
+    const cur = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
+    r.initRenderTarget(dst);
+    const fb = (r.properties.get(dst) as { __webglFramebuffer?: WebGLFramebuffer }).__webglFramebuffer;
+    if (!cur || !fb) return;
+    const st = r.state;
+    st.bindFramebuffer(gl.READ_FRAMEBUFFER, cur);
+    st.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
+    gl.blitFramebuffer(0, 0, this.w, this.h, 0, 0, this.w, this.h, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+    st.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+    st.bindFramebuffer(gl.DRAW_FRAMEBUFFER, cur);
+    this.vmProj.copy(vmProj);
+    this.vmProjInv.copy(vmProj).invert();
+    this.vmLayer = true;
   }
 
   /**
@@ -282,6 +338,9 @@ export class PostPipeline {
     this.hdr?.dispose();
     this.ao?.dispose();
     this.aoBlur?.dispose();
+    this.worldDepth?.depthTexture?.dispose();
+    this.worldDepth?.dispose();
+    this.worldDepth = null;
     for (const t of [...this.bloom, ...this.bloomUp]) t.dispose();
     this.lumRT?.dispose();
     this.meterRT?.dispose();
@@ -310,6 +369,14 @@ export class PostPipeline {
       const s = this.preset.ssao;
       this.ao = rt(Math.round(w * s), Math.round(h * s), THREE.UnsignedByteType);
       this.aoBlur = rt(Math.round(w * s), Math.round(h * s), THREE.UnsignedByteType);
+      // unit 60: same depth format as the scene's (a depth blit needs matching formats); R8 colour, unused
+      this.worldDepth = new THREE.WebGLRenderTarget(w, h, {
+        type: THREE.UnsignedByteType,
+        format: THREE.RedFormat,
+        depthBuffer: true,
+        depthTexture: new THREE.DepthTexture(w, h, THREE.UnsignedIntType),
+        generateMipmaps: false,
+      });
     }
     this.hdr = hdr;
     this.lumRT = new THREE.WebGLRenderTarget(METER_W, METER_H, {
@@ -412,6 +479,7 @@ export class PostPipeline {
     this.chainFrames++;
     r.setRenderTarget(this.hdr);
     r.clear();
+    this.vmLayer = false;
     r.render(scene, camera);
     r.autoClear = false;
     const color = this.hdr.texture;
@@ -423,23 +491,31 @@ export class PostPipeline {
     if (this.ao && this.aoBlur && this.hdr.depthTexture) {
       const cam = camera as THREE.PerspectiveCamera | THREE.OrthographicCamera;
       const ortho = (cam as THREE.OrthographicCamera).isOrthographicCamera === true;
+      // unit 60: first person = the kept world depth + the frame's own (arms and weapon only)
+      const depth = this.hdr.depthTexture;
+      const world = this.vmLayer && this.worldDepth?.depthTexture ? this.worldDepth.depthTexture : null;
+      const setLayers = (u: Record<string, THREE.IUniform>) => {
+        u.tDepth.value = world ?? depth;
+        u.projInv.value.copy(cam.projectionMatrixInverse);
+        u.tDepthVm.value = depth;
+        u.projInvVm.value.copy(this.vmProjInv);
+        u.useVm.value = world ? 1 : 0;
+      };
       const u = this.ssaoMat.uniforms;
-      u.tDepth.value = this.hdr.depthTexture;
-      u.projInv.value.copy(cam.projectionMatrixInverse);
+      setLayers(u);
       u.texel.value.set(1 / this.ao.width, 1 / this.ao.height);
       u.radius.value = this.aoRadius;
       // pixels per metre: perspective = P[1][1] · h/2 / depth (depth divided in shader); ortho = P[1][1] · h/2
       u.pxPerUnit.value = cam.projectionMatrix.elements[5] * 0.5 * this.ao.height;
+      u.radiusVm.value = this.aoRadiusVm;
+      u.pxPerUnitVm.value = this.vmProj.elements[5] * 0.5 * this.ao.height;
       u.ortho.value = ortho ? 1 : 0;
       u.intensity.value = 1;
       this.draw(this.ssaoMat, this.ao);
       const b = this.blurMat.uniforms;
+      setLayers(b);
       b.tAo.value = this.ao.texture;
-      b.tDepth.value = this.hdr.depthTexture;
       b.texel.value.set(1 / this.ao.width, 1 / this.ao.height);
-      b.near.value = cam.near;
-      b.far.value = cam.far;
-      b.ortho.value = ortho ? 1 : 0;
       this.draw(this.blurMat, this.aoBlur);
       aoTex = this.aoBlur.texture;
     }
@@ -511,12 +587,18 @@ export class PostPipeline {
   }
 
   /**
-   * Look-dev overrides: bloom, bloomThreshold, ao, aoRadius, saturation, contrast, vignette (unit-38 grade),
+   * Look-dev overrides: bloom, bloomThreshold, ao, aoRadius, aoRadiusVm (unit 60), saturation, contrast, vignette (unit-38 grade),
    * dataTone / dataLut (0 = ignore the map's tone curve / grading LUT).
    */
   setTune(p: Record<string, number>): void {
     if ('reset' in p) {
-      Object.assign(this, { bloomStrength: 0.06, bloomThreshold: 1, aoStrength: 0.55, aoRadius: 0.6 });
+      Object.assign(this, {
+        bloomStrength: 0.06,
+        bloomThreshold: 1,
+        aoStrength: 0.55,
+        aoRadius: 0.6,
+        aoRadiusVm: 0.08,
+      });
       Object.assign(this.grade, { saturation: 1.04, contrast: 1.06, vignette: 0.18 });
       this.dataTone = true;
       this.dataLut = true;
@@ -526,6 +608,7 @@ export class PostPipeline {
     this.bloomThreshold = n('bloomThreshold') ?? this.bloomThreshold;
     this.aoStrength = n('ao') ?? this.aoStrength;
     this.aoRadius = n('aoRadius') ?? this.aoRadius;
+    this.aoRadiusVm = n('aoRadiusVm') ?? this.aoRadiusVm;
     this.grade.saturation = n('saturation') ?? this.grade.saturation;
     this.grade.contrast = n('contrast') ?? this.grade.contrast;
     this.grade.vignette = n('vignette') ?? this.grade.vignette;
@@ -549,10 +632,12 @@ export class PostPipeline {
           : 'aces',
       lut: this.compMat.uniforms.useLut.value === 1,
       toneScale: this.hableKey ? Math.round(this.hableS * 1e3) / 1e3 : undefined,
+      vmAo: this.vmLayer && !!this.ao,
     };
   }
 
   dispose(): void {
+    if (chains.get(this.renderer) === this) chains.delete(this.renderer);
     this.unhook();
     this.release();
     for (const m of [
