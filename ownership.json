@@ -391,6 +391,46 @@
         "docs/research/{attachments,animation}.md"
       ]
     },
+    "57": {
+      "slug": "exposure-data",
+      "paths": [
+        "packages/forge/src/lighting/**",
+        "packages/forge/src/mapscene/{materials,source,cache}.ts",
+        "apps/desktop/src/renderer/src/features/engine/lighting*.ts",
+        "apps/desktop/src/renderer/src/features/engine/post/**",
+        "packages/shared/src/contracts/lighting.ts",
+        "apps/desktop/e2e/{47,53,57}-*.ts",
+        "docs/research/lighting.md"
+      ]
+    },
+    "58": {
+      "slug": "fp-gadgets",
+      "paths": [
+        "packages/forge/src/character/**",
+        "packages/forge/src/animation/**",
+        "packages/forge/src/gadget/**",
+        "packages/forge/src/attachment/**",
+        "packages/forge/src/assetVersions.ts",
+        "apps/desktop/src/main/assets/{anim,attach,gadgets}*.ts",
+        "apps/desktop/src/renderer/src/features/characters/**",
+        "apps/desktop/src/renderer/src/features/optics/**",
+        "apps/desktop/src/renderer/src/features/engine/{Engine,viewmodel*}.ts",
+        "packages/shared/src/contracts/{animation,character,gadget,attachments}.ts",
+        "apps/desktop/e2e/{26,54,55,56,58}-*.ts",
+        "docs/research/{animation,characters,attachments}.md"
+      ]
+    },
+    "59": {
+      "slug": "fx-data",
+      "paths": [
+        "packages/forge/src/fx/**",
+        "apps/desktop/src/renderer/src/features/fx/**",
+        "apps/desktop/src/main/assets/fx*.ts",
+        "packages/shared/src/contracts/fx.ts",
+        "apps/desktop/e2e/{42,44,50,52,59}-*.ts",
+        "docs/research/fx.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
