@@ -1,5 +1,6 @@
 import type * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
+import { VOL_FETCH } from '../engine/lightingClusters';
 import {
   FX_FAR_RAMP,
   FX_LIGHT_PROBES,
@@ -12,7 +13,6 @@ import {
   patchLightingShader,
   setLightingShaderConfig,
 } from '../engine/lightingShader';
-import { VOL_FETCH } from '../engine/lightingClusters';
 import type { LightOcclusion } from './occlusion';
 import { LightPool, type PointLightReq } from './render';
 
