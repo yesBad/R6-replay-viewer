@@ -79,9 +79,31 @@ import { isBodyVisible, isSelfHidden, selectPoseKind, selectTier, stanceIndex, t
 import { type RigInput, type RigPose, solveRig, solveViewmodel, staticInput } from './rig';
 import { type RigSkeleton, resolveSkeleton } from './skeleton';
 import { disposeSharedTextures } from './textures';
-import { buildTimeline, FLASH_TIME, flashAt, lastShot, meleeClipAt, type RoundTimeline } from './timeline';
-import { leanAt, tpAimCategory, tpAimFlags, tpAimHook, tpAimLayer, tpAimRecord, tpAimStats } from './tpAim';
+import {
+  buildTimeline,
+  FLASH_TIME,
+  flashAt,
+  lastShot,
+  meleeClipAt,
+  type PlayerTimeline,
+  type RoundTimeline,
+} from './timeline';
+import {
+  leanAt,
+  MIRROR_MIN,
+  mirrorAt,
+  mirrorPairs,
+  type TpAimResult,
+  type TpSwitchLayer,
+  tpAimCategory,
+  tpAimFlags,
+  tpAimHook,
+  tpAimLayer,
+  tpAimRecord,
+  tpAimStats,
+} from './tpAim';
 import { HAND_GAP_MAX, tpItemFlags, tpItemLayer, tpItemPlan, tpStats } from './tpItems';
+import { switchPhaseAt, tpWeaponFlags, tpWeaponsHook } from './tpSwitch';
 import { Viewmodel, vmPass } from './viewmodel';
 import { probeSight } from './vmProbe';
 
@@ -124,6 +146,8 @@ class CharacterSystem {
   private drive: DriveState[] = [];
   private timeline: RoundTimeline | null = null;
   private weapons = new Map<string, WeaponTrack>();
+  /** Unit 68: players with a primary (slot 2) weapon track; the others carry a shield in its place. */
+  private primaryOwners = new Set<number>();
   /** Loaded characters by hero, kept across rounds (operators repeat within a match). */
   private loaded = new Map<string, LoadedCharacter>();
   private unavailable = new Set<string>();
@@ -282,6 +306,8 @@ class CharacterSystem {
         const r = tpAimHook(on);
         return { ...r, ms: Math.round(r.ms * 100) / 100 };
       }),
+      // unit 68: holster / draw, damped mirror, shield sweep and mirrored reload on / off (A/B shots)
+      registerTestHook('characters.tpWeapons', (f?: Partial<typeof tpWeaponFlags>) => tpWeaponsHook(f)),
       // unit 51: death / DBNO / revive clips on / off (A/B shots) and the death clips chosen
       registerTestHook('characters.animActions', (on?: boolean) => ({
         ...animActionsHook(on),
@@ -310,6 +336,11 @@ class CharacterSystem {
     this.timeline = round ? buildTimeline(round) : null;
     this.roundMelee = !!round?.events.some((e) => e.kind === 'melee');
     this.weapons = round ? weaponIndex(round) : new Map();
+    this.primaryOwners = new Set(
+      (round?.weapons ?? []).flatMap((w) =>
+        w.slot === 2 && w.ownerPlayerIndex !== undefined ? [w.ownerPlayerIndex] : [],
+      ),
+    );
     this.optics.setRound(round);
     this.drive = (round?.players ?? []).map(() => newDriveState());
     this.fp = null;
@@ -531,20 +562,32 @@ class CharacterSystem {
           if (clipPose && info.action === 'death') this.animDeath++;
           if (clipPose && info.action === 'down') this.animDown++;
           let pose = clipPose ?? solveRig(view.skeleton, view.tier === 1 ? staticInput(input) : input);
+          let aimRes: TpAimResult | null = null;
           if (clipPose && aim3p && !info.action) {
             const a0 = performance.now();
             const sprint = info.sprint ?? 0;
+            // unit 68: the holster / draw clips replace the switch lowering (upright only)
+            const pt = tl.players[p.index];
+            const sw =
+              tpWeaponFlags.switch && input.prone < 0.5 && pt
+                ? this.switch3p(pt, aim3p, t, input.weapon.ads)
+                : null;
+            const lower = sw ? (p.viewing ? 1 : 0) : clamp(input.weapon.lower, 0, 1);
             const a = {
               pitch: input.aimPitch,
               aimYaw: input.aimYaw,
               lean: leanAt(round, p.index, t),
               prone: input.prone,
               ads: input.weapon.ads,
-              aim: (1 - sprint) * (1 - clamp(input.weapon.lower, 0, 1)),
+              aim: (1 - sprint) * (1 - lower),
+              mirror: tpWeaponFlags.mirrorDamp ? mirrorAt(round, p.index, t) : undefined,
+              shield: aim3p.shield,
+              switch: sw ?? undefined,
             };
             const res = tpAimLayer(view.skeleton, clipPose, aim3p.clips, aim3p.mirror, a, input);
             tpAimStats.ms += performance.now() - a0;
             if (res) {
+              aimRes = res;
               pose = res.pose;
               tpAimRecord(tpAimCategory(input, sprint), input.aimPitch, pose.weapon, res, {
                 player: p.index,
@@ -552,6 +595,7 @@ class CharacterSystem {
                 a,
                 pos: d.pos,
                 yaw: d.yaw,
+                weapon: this.weaponName(d, p),
               });
             }
           }
@@ -565,7 +609,16 @@ class CharacterSystem {
             if (r) {
               const before = pose;
               const r0 = performance.now();
-              pose = reloadLayer(view.skeleton, pose, r.data, r.u, r.w);
+              // unit 68: mirrored with the aim layer's left side
+              const cs =
+                aimRes && aimRes.mirrored > MIRROR_MIN && tpWeaponFlags.reloadMirror
+                  ? clipSkeleton(view.skeleton)
+                  : null;
+              const mirror =
+                cs && aimRes
+                  ? { m: aimRes.mirrored, pair: mirrorPairs(view.skeleton, cs, aim3p?.mirror) }
+                  : undefined;
+              pose = reloadLayer(view.skeleton, pose, r.data, r.u, r.w, mirror);
               fpStats.reload3pMs += performance.now() - r0;
               if (pose !== before) fpStats.reload3p++;
             }
@@ -1044,7 +1097,54 @@ class CharacterSystem {
     if (!hero || !this.loaded.has(hero)) return undefined;
     fpAnims.poll(hero);
     const clips = fpAnims.weapon3p(hero, d.weapon.itemUid, d.weapon.slot);
-    return clips ? { clips, mirror: fpAnims.mirror(hero) } : undefined;
+    if (!clips) return undefined;
+    // unit 68: no primary weapon track: the shield takes the primary slot (judgement), one-handed sweep
+    const shield = tpWeaponFlags.shield && !!clips.oneHand && !this.primaryOwners.has(p.index);
+    return { clips, mirror: fpAnims.mirror(hero), shield, hero };
+  }
+
+  /** Stats key for the held weapon: its name (or item / slot) and the operator (unit 68). */
+  private weaponName(d: DriveResult, p: PlayerSnapshot): string {
+    const w = d.weapon.entityId ? this.weapons.get(d.weapon.entityId) : undefined;
+    const name = w?.name ?? (d.weapon.itemUid ? `item ${d.weapon.itemUid}` : `slot ${d.weapon.slot ?? '?'}`);
+    return `${name} (${p.operator.name || `p${p.index}`})`;
+  }
+
+  /**
+   * Unit 68: the holster / draw clips at t (tpSwitch.ts): the outgoing weapon's holster, the drawn weapon's
+   * draw (the shield draw with a shield), by slot from the hero's fpanim file. The draw yields to ADS.
+   */
+  private switch3p(
+    pt: PlayerTimeline,
+    aim3p: { shield: boolean; hero: string },
+    t: number,
+    ads: number,
+  ): TpSwitchLayer[] | null {
+    if (!pt.switches.length) return null;
+    const bySlot = (slot: 2 | 3) => fpAnims.weapon3p(aim3p.hero, undefined, slot);
+    const drawOf = (slot: 2 | 3) => {
+      const c = bySlot(slot);
+      return (aim3p.shield ? c?.drawShield : undefined) ?? c?.draw;
+    };
+    const ph = switchPhaseAt(pt.switches, t, (slot) => drawOf(slot)?.data.duration, pt.shots);
+    if (!ph) return null;
+    const out: TpSwitchLayer[] = [];
+    for (const l of ph.layers) {
+      const c =
+        l.role === 'draw' ? drawOf(l.slot) : l.slot === 3 ? bySlot(3)?.holsterPistol : bySlot(2)?.holster;
+      if (!c) continue;
+      out.push({
+        clip: c,
+        u: l.role === 'holster' ? l.u * c.data.duration : l.u,
+        w: l.w,
+        role: l.role,
+        at: ph.at,
+      });
+    }
+    if (!out.length) return null;
+    // the first layer carries the phase's own weight; the draw yields to the replay's ADS
+    out[0].w = ph.layers[0].w * (ph.layers[ph.layers.length - 1].role === 'draw' ? 1 - clamp(ads, 0, 1) : 1);
+    return out;
   }
 
   /** Unit 54: the third-person reload clip at t (the hero's weapon clip, else the generic reload). */

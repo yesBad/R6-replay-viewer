@@ -225,8 +225,24 @@ export interface FpWeaponAnims {
  * 0x235418A05B (the left lean is its mirror, `FpAnimAsset.mirror`) and "Master_PitchSweep_prone"'s
  * 0x279FB8CDE8. `adsOffset`: the Match Replay (theater) machine 0x5EB9FAC77A's "Theater_ADS_Offset"
  * 0x60946D67BC (40 ticks, hip → ADS), which moves only the 3P socket; the hands follow it by IK.
+ *
+ * Unit 68 (fpanim version 6), the holster / draw machine 0x3465065304 (0.833 s clips, played over the
+ * game's `PawnWeapon_Anim_Total_Time`): `holster` (state "Holster", 0xBDBCB102: the gun stays on the chest,
+ * the right hand leaves for the hip), `holsterPistol` ("Holster_Pistol", 0xBDBCB0FA: the gun swings down to
+ * the right thigh), `draw` ("Draw" / "Draw_Pistol", 0xBDBCB106: from a low ready to the master rest pose),
+ * `drawShield` ("Draw_Shield_Equipped", 0x3DEE7F0680). `oneHand`: the aim tree's one-handed (shield)
+ * pitch sweep 0x23541B7C6B, only where the set substitutes it (the placeholder turns the socket alone).
  */
-export type TpWeaponRole = 'ready' | 'leanRight' | 'readyProne' | 'adsOffset';
+export type TpWeaponRole =
+  | 'ready'
+  | 'leanRight'
+  | 'readyProne'
+  | 'adsOffset'
+  | 'holster'
+  | 'holsterPistol'
+  | 'draw'
+  | 'drawShield'
+  | 'oneHand';
 
 /**
  * Unit 64: the game's bone mirror table (skeleton 0x63E98316, linked to the 3P anim skeleton 0x5BAB9657

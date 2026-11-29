@@ -13,6 +13,7 @@
  */
 import { type KillEvent, lowerIndex, type RoundData, type U64 } from '@r6/shared';
 import { bump, clamp, smoothstep } from './math3';
+import type { SwitchKey } from './tpSwitch';
 
 export const DEFAULT_SHOT_INTERVAL = 0.08;
 const MAX_ROUNDS_PER_EVENT = 64;
@@ -51,7 +52,8 @@ export interface PlayerTimeline {
   /** Melee hits taken, ascending by t. */
   meleeHits: MeleeHit[];
   reloads: ReloadSpan[];
-  switches: { t: number; to: U64 }[];
+  /** Unit 68: with rec-parser's slot fields (and `holsterAt` once the parser gives it). */
+  switches: SwitchKey[];
   dbno: number[];
   revive: number[];
   /**
@@ -69,6 +71,7 @@ export interface RoundTimeline {
 }
 
 type MaybeTimed = { start?: number; end?: number; interval?: number; tactical?: boolean };
+type MaybeSlotted = { slot?: unknown; fromSlot?: unknown; initial?: unknown; holsterAt?: unknown };
 
 export function buildTimeline(round: RoundData): RoundTimeline {
   const n = round.players.length;
@@ -111,7 +114,16 @@ export function buildTimeline(round: RoundData): RoundTimeline {
         break;
       }
       case 'weaponSwitch':
-        if (valid(e.player)) players[e.player].switches.push({ t: e.t, to: e.to });
+        if (valid(e.player)) {
+          // unit 68: rec-parser augments the event with the slots; `holsterAt` is an integration need
+          const x = e as typeof e & MaybeSlotted;
+          const k: SwitchKey = { t: e.t, to: e.to };
+          if (typeof x.slot === 'number') k.slot = x.slot;
+          if (typeof x.fromSlot === 'number') k.fromSlot = x.fromSlot;
+          if (x.initial === true) k.initial = true;
+          if (typeof x.holsterAt === 'number' && Number.isFinite(x.holsterAt)) k.holsterAt = x.holsterAt;
+          players[e.player].switches.push(k);
+        }
         break;
       case 'dbno':
         if (valid(e.victim)) players[e.victim].dbno.push(e.t);
