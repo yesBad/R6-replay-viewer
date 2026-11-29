@@ -332,7 +332,7 @@ export async function decodeSmallMip(t: SanitizedTexture | undefined): Promise<D
  * Writes `emissiveSceneBaked` on every scene-referred material (all tinted variants of a uid):
  * - measured: the bake's value;
  * - not seen by the probes: scene strength × the median of (baked / scene strength) over the map's measured
- *   materials. Judgement (unit 69): on five maps the bake put 14 of 15 measured materials 2 to 12 EV below
+ *   materials. Judgement (unit 69): on five maps the bake put 15 of 16 nonzero materials 1.9 to 12 EV below
  *   unit 66's scene strength × C_scene, so the map's own median is the closer guess. A map with no
  *   measured material keeps unit 66's estimate (no field).
  */

@@ -1,5 +1,5 @@
 /**
- * Unit 69: the scene-referred emissive term, measured in the game's own GI bake (map3d.md § 9.8).
+ * Unit 69: the scene-referred emissive term, measured in the game's own GI bake (map3d.md § 9.7, unit 69).
  *
  * The baked DDGI probes (lighting.json, unit 38) hold the light every emissive surface gave the bake
  * (lamps aside, the bake has no sun). Near emitters, each irradiance texel of a probe (direction d) is
@@ -142,6 +142,20 @@ interface Acc {
   r: number;
 }
 
+let ffStack = new Float64Array(9 * 64);
+const ffPiece = new Float64Array(9);
+const sq = (x: number, y: number, z: number) => x * x + y * y + z * z;
+const flatCache = new WeakMap<readonly V3[], Float64Array>();
+/** The directions as one flat array (cached per list: the probe field shares one list per volume). */
+function flatDirs(dirs: readonly V3[]): Float64Array {
+  const hit = flatCache.get(dirs);
+  if (hit) return hit;
+  const f = new Float64Array(dirs.length * 3);
+  for (let k = 0; k < dirs.length; k++) f.set(dirs[k], k * 3);
+  flatCache.set(dirs, f);
+  return f;
+}
+
 /**
  * Adds one triangle's projected solid angle towards each direction to `out` (subdividing until each piece
  * is small against its distance); only the side the triangle's normal faces emits.
@@ -154,38 +168,69 @@ export function triangleFormFactor(
   out: Float64Array,
   acc: Acc,
 ): void {
-  const stack: number[][] = [
-    [t[o], t[o + 1], t[o + 2], t[o + 3], t[o + 4], t[o + 5], t[o + 6], t[o + 7], t[o + 8]],
-  ];
-  while (stack.length) {
-    const q = stack.pop() as number[];
+  // Every piece lies in the triangle's plane, so a probe on or behind it gets nothing from any of them.
+  {
+    const ax = t[o + 3] - t[o];
+    const ay = t[o + 4] - t[o + 1];
+    const az = t[o + 5] - t[o + 2];
+    const bx = t[o + 6] - t[o];
+    const by = t[o + 7] - t[o + 1];
+    const bz = t[o + 8] - t[o + 2];
+    const side =
+      (ay * bz - az * by) * (t[o] - p[0]) +
+      (az * bx - ax * bz) * (t[o + 1] - p[1]) +
+      (ax * by - ay * bx) * (t[o + 2] - p[2]);
+    if (!(side < 0)) return;
+  }
+  const fd = flatDirs(dirs);
+  const nd = dirs.length;
+  // a flat stack of 9-float triangles (no per-piece allocation: Clubhouse's dense emitters split millions)
+  let stack = ffStack;
+  for (let c = 0; c < 9; c++) stack[c] = t[o + c];
+  let sp = 9;
+  const q = ffPiece;
+  while (sp) {
+    sp -= 9;
+    for (let c = 0; c < 9; c++) q[c] = stack[sp + c];
     const cx = (q[0] + q[3] + q[6]) / 3 - p[0];
     const cy = (q[1] + q[4] + q[7]) / 3 - p[1];
     const cz = (q[2] + q[5] + q[8]) / 3 - p[2];
-    const dist = Math.hypot(cx, cy, cz);
-    const e = Math.max(
-      Math.hypot(q[3] - q[0], q[4] - q[1], q[5] - q[2]),
-      Math.hypot(q[6] - q[3], q[7] - q[4], q[8] - q[5]),
-      Math.hypot(q[0] - q[6], q[1] - q[7], q[2] - q[8]),
+    const d2 = cx * cx + cy * cy + cz * cz;
+    const e2 = Math.max(
+      sq(q[3] - q[0], q[4] - q[1], q[5] - q[2]),
+      sq(q[6] - q[3], q[7] - q[4], q[8] - q[5]),
+      sq(q[0] - q[6], q[1] - q[7], q[2] - q[8]),
     );
-    if (e > dist / 4 && dist > 0.02) {
-      const m = (a: number, b: number) => [
-        (q[a] + q[b]) / 2,
-        (q[a + 1] + q[b + 1]) / 2,
-        (q[a + 2] + q[b + 2]) / 2,
-      ];
-      const v0 = q.slice(0, 3);
-      const v1 = q.slice(3, 6);
-      const v2 = q.slice(6, 9);
-      const m01 = m(0, 3);
-      const m12 = m(3, 6);
-      const m20 = m(6, 0);
-      stack.push(
-        [...v0, ...m01, ...m20],
-        [...m01, ...v1, ...m12],
-        [...m20, ...m12, ...v2],
-        [...m01, ...m12, ...m20],
-      );
+    // split while the longest edge exceeds a quarter of the distance (squared: e² > d² / 16)
+    if (e2 > d2 / 16 && d2 > 0.0004) {
+      if (sp + 36 > stack.length) {
+        const grown = new Float64Array(stack.length * 2);
+        grown.set(stack);
+        stack = grown;
+        ffStack = grown;
+      }
+      // four pieces: v0 m01 m20 | m01 v1 m12 | m20 m12 v2 | m01 m12 m20 (the midpoint triangle is popped first)
+      for (let c = 0; c < 3; c++) {
+        const v0 = q[c];
+        const v1 = q[3 + c];
+        const v2 = q[6 + c];
+        const m01 = (v0 + v1) / 2;
+        const m12 = (v1 + v2) / 2;
+        const m20 = (v2 + v0) / 2;
+        stack[sp + c] = v0;
+        stack[sp + 3 + c] = m01;
+        stack[sp + 6 + c] = m20;
+        stack[sp + 9 + c] = m01;
+        stack[sp + 12 + c] = v1;
+        stack[sp + 15 + c] = m12;
+        stack[sp + 18 + c] = m20;
+        stack[sp + 21 + c] = m12;
+        stack[sp + 24 + c] = v2;
+        stack[sp + 27 + c] = m01;
+        stack[sp + 30 + c] = m12;
+        stack[sp + 33 + c] = m20;
+      }
+      sp += 36;
       continue;
     }
     const ax = q[3] - q[0];
@@ -197,8 +242,9 @@ export function triangleFormFactor(
     const nx = ay * bz - az * by;
     const ny = az * bx - ax * bz;
     const nz = ax * by - ay * bx;
-    const n2 = Math.hypot(nx, ny, nz);
-    if (n2 <= 0 || dist <= 0.02) continue;
+    const n2 = Math.sqrt(nx * nx + ny * ny + nz * nz);
+    if (n2 <= 0 || d2 <= 0.0004) continue;
+    const dist = Math.sqrt(d2);
     const rx = cx / dist;
     const ry = cy / dist;
     const rz = cz / dist;
@@ -211,8 +257,8 @@ export function triangleFormFactor(
     acc.dy += ry * w;
     acc.dz += rz * w;
     acc.r += w * dist;
-    for (let k = 0; k < dirs.length; k++) {
-      const c = dirs[k][0] * rx + dirs[k][1] * ry + dirs[k][2] * rz;
+    for (let k = 0; k < nd; k++) {
+      const c = fd[k * 3] * rx + fd[k * 3 + 1] * ry + fd[k * 3 + 2] * rz;
       if (c > 0) out[k] += w * c;
     }
   }

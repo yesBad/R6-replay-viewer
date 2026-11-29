@@ -42,6 +42,8 @@ export const EMISSIVE_EXPOSED_PER_STRENGTH = (1024 / 24) * 2 ** -1.41;
  * registered frame, the Clubhouse garage window card (`mat524`, scene factor 0.05): unit 65's clipped-area
  * fit log2(K_scene / (1024 / 24)) = −1.32 ± 0.09 at weight 1 gives log2(C / (1024 / 24)) = −1.32 +
  * log2(1 / 0.05) = +3.00 ± 0.09. With one emitter its spread is unknown.
+ * Unit 69: only the fallback now (no `emissiveSceneBaked`); the GI bake puts the window card +0.82 EV above
+ * it and the 15 other nonzero scene-referred materials 1.9 … 12 EV below it (map3d.md § 9.7, unit 69).
  */
 export const EMISSIVE_SCENE_PER_STRENGTH = (1024 / 24) * 2 ** 3.0;
 
@@ -52,7 +54,7 @@ export const EMISSIVE_SCENE_PER_STRENGTH = (1024 / 24) * 2 ** 3.0;
  *   texture): × 2^GAME_EXPO_SCALE_LOG2 turns it into game HDR units, so it is drawn exactly like the baked
  *   GI it lit (× the exposure per GI unit). 0 = the bake shows no emission: no scene term.
  * - Otherwise unit 66's estimate, scene strength × C_scene (`EMISSIVE_SCENE_PER_STRENGTH`, one emitter).
- * docs/research/map3d.md § 9.8.
+ * docs/research/map3d.md § 9.7, unit 69.
  */
 export function emissiveSceneRelative(x: MapMaterialExtras): number {
   const s = x.emissiveStrength;

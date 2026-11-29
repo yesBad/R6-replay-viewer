@@ -11,8 +11,9 @@
  * factor 0.1) carries `emissiveSceneBaked` from the MapScene build. Variants `cur` and `es0`
  * (`emissiveScene: 0`) are saved with their HDR read-back; the panel is where the scene term dominates
  * (HDR cur > 3 × es0). Its display luminance, saturation and clipped share go to `evidence.json`.
- * Bounds are judgement calls from the measured after-state (docs/units/69-scene-emissive.md): unit 66 drew
- * this panel clipped white (clip share 0.8, saturation 0.06).
+ * Bounds are judgement calls around the measured states (docs/units/69-scene-emissive.md): unit 66 drew this
+ * panel clipped white (display L 0.90, 84 % clipped, saturation 0.14); unit 69 draws it at L 0.60, 0.1 %
+ * clipped, saturation 0.37; compensated only (es0) it is L 0.09.
  *
  * Output: R6_69_OUT or %TEMP%\r6-e2e\69\shots\ (never commit it: replay renders show player names).
  */
@@ -255,7 +256,7 @@ test('scene emissive: the Outback vending machine from the GI bake (real data)',
     // the panel is in view and still glows through its scene term …
     expect(evidence.mask.share).toBeGreaterThan(0.002);
     expect(evidence.cur.meanL).toBeGreaterThan(1.5 * evidence.es0.meanL);
-    // … without clipping to white: its artwork keeps colour (unit 66: clipped 0.8, saturation 0.06)
+    // … without clipping to white: its artwork keeps colour (unit 66: 84 % clipped, saturation 0.14)
     expect(evidence.cur.clipped).toBeLessThan(0.5);
     expect(evidence.cur.saturation).toBeGreaterThan(0.15);
   } finally {

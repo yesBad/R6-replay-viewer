@@ -180,7 +180,7 @@ export interface MapMaterial {
    * `emissiveColor` × the mean emissive texture (× glow mask) over its area. Present only on materials
    * with `emissiveSceneStrength` that the bake's probes see; 0 = the bake shows no emission. Renderers
    * that read it draw the scene-referred part as this × the exposure per GI unit, in place of
-   * `emissiveSceneStrength` × a fitted constant (docs/research/map3d.md § 9.8).
+   * `emissiveSceneStrength` × a fitted constant (docs/research/map3d.md § 9.7, unit 69).
    */
   emissiveSceneBaked?: number;
   /** Detail normal map (texture id, BC5) tiled `detailNormalScale` times over the main-layer UV. */
