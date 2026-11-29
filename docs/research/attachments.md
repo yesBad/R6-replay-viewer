@@ -72,6 +72,11 @@ Skeleton node hashes (CRC32 of names we do not have; roles from where the nodes 
 | `001521A9` | under-barrel mount                     | weapon + lasers                              |
 | `48189745` | laser emitter                          | lasers                                       |
 
+- Unit 71: the pawn's attach sockets have names. Record `50757935782` lists attach names, and their CRC32
+  match pawn skeleton nodes: `D5ADDA99` `SOCKET_ATT_LHand`, `0A7DF37A` `SOCKET_ATT_RHand`, `53A4F2D1`
+  `SOCKET_ATT_LHandGun`, `3A95D1C8` `SOCKET_ATT_RHandGun`, `59B3A6EA` `SOCKET_FP_Shield`; also `B6C65665`
+  `Root`. The weapon socket `DF9A0D3A` and the 3P socket `02325860` match no name found
+  (docs/research/animation.md, unit 71).
 - A weapon has several skeletons: one rooted at the weapon root and sub-skeletons rooted at a socket
   (`7C0ED6ED@0`). They are merged through the first shared node. Weapon-rooted, larger skeletons win.
 - Attachment meshes are authored in their mount frame. Sights have identity inverse binds. Placement of a

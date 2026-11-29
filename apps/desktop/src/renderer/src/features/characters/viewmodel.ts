@@ -119,6 +119,8 @@ export class Viewmodel {
   readonly root = new THREE.Group();
   private readonly scaled = new THREE.Group();
   readonly weapon: WeaponHolder;
+  /** Unit 71: the left hand's item (the knife during a melee swing), view frame like the weapon. */
+  readonly held: WeaponHolder;
   readonly flash: THREE.Sprite;
   readonly light: THREE.PointLight;
   private rig: SkinnedRig | null = null;
@@ -162,6 +164,7 @@ export class Viewmodel {
       }),
     );
     this.weapon = new WeaponHolder(true, (m) => asViewmodelMaterial(m.clone()), RENDER_ORDER.viewmodel);
+    this.held = new WeaponHolder(true, (m) => asViewmodelMaterial(m.clone()), RENDER_ORDER.viewmodel);
     this.flash = createFlashSprite(RENDER_ORDER.flash, true);
     this.light = new THREE.PointLight(0xffc27a, 0, 7, 2);
     this.light.castShadow = false;
@@ -188,7 +191,7 @@ export class Viewmodel {
     // the light lives directly in the scene and stays visible (intensity 0 when idle) so the scene's light
     // count never changes → no shader recompiles when switching camera modes
     this.light.name = 'viewmodel-flash-light';
-    this.scaled.add(this.clear, this.restore, this.weapon.group);
+    this.scaled.add(this.clear, this.restore, this.weapon.group, this.held.group);
     this.root.add(this.flash);
   }
 
@@ -215,6 +218,13 @@ export class Viewmodel {
   /** `real`: the replay weapon with its attachments (unit 55), preferred over the operator export. */
   setWeapon(kind: WeaponKind, slot?: number, itemUid?: string, real?: LoadedWeapon): void {
     this.weapon.set(kind, real ?? pickWeapon(this.character, slot, itemUid, kind));
+  }
+
+  /** Unit 71: the left hand's item model and its view-frame transform (null / no model: hidden). */
+  setHeld(model: LoadedWeapon | undefined, frame: RigPose['weapon']): void {
+    // no model: hidden, the meshes kept (no rebuild when the next swing shows it again)
+    if (model) this.held.set('rifle', model);
+    this.held.place(model ? frame : null);
   }
 
   get sightHeight(): number {
@@ -331,6 +341,7 @@ export class Viewmodel {
   dispose(): void {
     this.rig?.dispose();
     this.weapon.dispose();
+    this.held.dispose();
     this.armsMat.dispose();
     (this.flash.material as THREE.Material).dispose();
     this.unswap();

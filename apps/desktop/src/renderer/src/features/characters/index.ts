@@ -46,6 +46,8 @@ import { type AimEntry, AimIndicators, KILL_LINE_S, type KillLine, KillLines, Na
 import {
   animFpHook,
   type FpFrame,
+  type FpPose,
+  type FpRig,
   type FpWeaponClips,
   fpAnims,
   fpRig,
@@ -61,11 +63,21 @@ import {
   fpItemFlags,
   type HeldItemState,
   heldItemAt,
+  heldSizes,
   itemClips,
   itemClips3p,
   itemWeapon,
-  SOCKET_MODELS,
 } from './fpItems';
+import {
+  heldFlags,
+  heldStats,
+  knifeFrame3p,
+  knifeFrameFp,
+  knifeModel,
+  recordKnife,
+  resetHeldStats,
+  socketModel,
+} from './heldModels';
 import {
   createTeamMaterials,
   disposeTeamMaterials,
@@ -301,6 +313,21 @@ class CharacterSystem {
           pitch: { gun: [...this.tpPitches.gun], item: [...this.tpPitches.item] },
         };
       }),
+      // unit 71: knife / phone model on / off (A/B), counters, the held-model sizes
+      registerTestHook(
+        'characters.heldModels',
+        (f?: { knife?: boolean; phone?: boolean; reset?: boolean }) => {
+          if (typeof f?.knife === 'boolean') heldFlags.knife = f.knife;
+          if (typeof f?.phone === 'boolean') heldFlags.phone = f.phone;
+          if (f?.reset) resetHeldStats();
+          return {
+            ...heldFlags,
+            ...heldStats,
+            ms: Math.round(heldStats.ms * 1000) / 1000,
+            sizes: Object.fromEntries(heldSizes),
+          };
+        },
+      ),
       // unit 64: the game's 3P aim / lean / ADS clips on / off (A/B shots), counters, weapon pitch samples
       registerTestHook('characters.tpAim', (on?: boolean) => {
         const r = tpAimHook(on);
@@ -626,6 +653,8 @@ class CharacterSystem {
           if (held3p && !play) pose = this.tpItemPose(view.skeleton, pose, p.index, held3p, input, t, d);
           else if (view.tier === 2 && p.alive && pose.weapon)
             this.tpPitch('gun', input.aimPitch, pose.weapon.q);
+          // unit 71: the knife in the left hand while the melee clip plays
+          this.knife3p(view, p, play, pose, t, d);
           view.applyPose(pose, d.pos, d.yaw);
           const fl =
             !held3p && p.alive && pose.weapon && shots && !view.weapon.info.suppressed
@@ -820,7 +849,54 @@ class CharacterSystem {
     );
     const shots = this.timeline.players[p.index]?.shots;
     const quiet = this.viewmodel.weapon.info.suppressed;
+    this.viewmodel.setHeld(undefined, null);
     this.viewmodel.update(ctx.activeCamera, pose, shots && !quiet ? flashAt(shots, ctx.time) : null);
+  }
+
+  /**
+   * Unit 71: the knife on the 3P left hand's attach bone (SOCKET_ATT_LHand) while a melee clip plays (the
+   * model is requested for every player with melee events, so it is there by the first swing once loaded).
+   */
+  private knife3p(
+    view: CharacterView,
+    p: PlayerSnapshot,
+    play: MeleePlay | null,
+    pose: RigPose,
+    t: number,
+    root: Pick<DriveResult, 'pos' | 'yaw'>,
+  ) {
+    if (view.tier !== 2) return;
+    const melees = this.timeline?.players[p.index]?.melees;
+    // the FP section (absent in mock mode) and a loaded character, else no fpanim.json request
+    const hero = p.operator.heroName;
+    const own = !!animLibrary.lib?.fp && !!hero && this.loaded.has(hero);
+    const model = own && melees?.length ? knifeModel(hero) : undefined;
+    if (!play) {
+      view.setHeld(undefined, null);
+      return;
+    }
+    const t0 = performance.now();
+    const frame = model ? knifeFrame3p(view.skeleton, play, pose) : null;
+    view.setHeld(frame ? model : undefined, frame);
+    if (frame && model) {
+      heldStats.knife3p++;
+      recordKnife(String(p.index), t, play.t, frame, model.itemUid, undefined, root);
+    } else heldStats.knifeMissing++;
+    heldStats.ms += performance.now() - t0;
+  }
+
+  /** Unit 71: the knife on the FP left hand's attach bone (SOCKET_ATT_LHand) while the FP melee clip plays. */
+  private knifeFp(rig: FpRig, pose: FpPose, p: PlayerSnapshot, melee: FpFrame['melee']) {
+    const t0 = performance.now();
+    const pt = this.timeline?.players[p.index];
+    const model = pt?.melees.length ? knifeModel(p.operator.heroName) : undefined;
+    const frame = melee ? knifeFrameFp(rig, pose) : null;
+    this.viewmodel.setHeld(frame ? model : undefined, frame);
+    if (frame && model) {
+      heldStats.knifeFp++;
+      recordKnife('fp', this.ctx.time, melee?.t ?? 0, frame, model.itemUid, pose.layers.melee);
+    } else if (frame) heldStats.knifeMissing++;
+    heldStats.ms += performance.now() - t0;
   }
 
   /** Unit 61: the held item of a third-person player at t with its 3P clips and the model to draw. */
@@ -847,7 +923,7 @@ class CharacterSystem {
     const clips = itemClips3p(hero, state);
     if (!clips) return undefined;
     const it = clips.item;
-    const model = it.model && SOCKET_MODELS.has(it.kind) ? itemWeapon(it.model) : undefined;
+    const model = it.model && socketModel(it.kind) ? itemWeapon(it.model) : undefined;
     return { state, clips, model };
   }
 
@@ -873,6 +949,7 @@ class CharacterSystem {
       out = { ...res.pose, weapon: show ? res.socket : null };
       tpStats.frames++;
       if (show) tpStats.drawn++;
+      if (show && held.state.kind === 'phone') heldStats.phoneFrames++;
       for (const pl of plan.plays) tpStats.roles[pl.role] = (tpStats.roles[pl.role] ?? 0) + 1;
       if (res.socket && plan.plays[0]?.role.startsWith('aim') && plan.plays.length === 1)
         this.tpPitch('item', input.aimPitch, res.socket.q);
@@ -970,8 +1047,9 @@ class CharacterSystem {
     const pt = this.timeline?.players[fp.p.index];
     if (pt?.melees.length) frame.melee = this.fpMelee(lib, pt.melees, pt.meleeHit, t);
     const pose = solveFp(rig, lib, animLibrary, w, frame);
+    this.knifeFp(rig, pose, fp.p, frame.melee);
     const model =
-      s.model && SOCKET_MODELS.has(item.clips.item.kind) ? itemWeapon(item.clips.item.model) : undefined;
+      s.model && socketModel(item.clips.item.kind) ? itemWeapon(item.clips.item.model) : undefined;
     if (model) this.viewmodel.setWeapon('rifle', undefined, model.itemUid, model);
     else this.viewmodel.setWeapon('none');
     fpStats.joints = this.viewmodel.updateJoints(
@@ -1073,6 +1151,7 @@ class CharacterSystem {
     if (pt?.melees.length) frame.melee = this.fpMelee(lib, pt.melees, pt.meleeHit, t);
     const pose = solveFp(rig, lib, animLibrary, w, frame);
     fpStats.solveMs += performance.now() - t0;
+    this.knifeFp(rig, pose, fp.p, frame.melee);
     fpStats.joints = this.viewmodel.updateJoints(
       this.ctx.activeCamera,
       { index: rig.index, q: pose.world.q, p: pose.world.p },

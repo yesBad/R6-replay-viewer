@@ -8,7 +8,9 @@
  * and the gadget model to draw (character/fpitems.ts). Unit 61 (version 4): their third-person clips.
  * Unit 64 (version 5): each weapon's third-person aim clips (`weapons[].clips3p`) and the bone mirror
  * table of the 3P left lean (`mirror`). Unit 68 (version 6): the 3P holster, draw and one-handed (shield)
- * clips (`clips3p`: holster, holsterPistol, draw, drawShield, oneHand).
+ * clips (`clips3p`: holster, holsterPistol, draw, drawShield, oneHand). Unit 71 (version 7): the melee
+ * knife (`items[]` kind 'knife', operator slot 12, model only) and the drone phone's model (operator
+ * slot 16 or the pawn's phone; unit 58 read the slot-10 rappel's carabiner).
  *
  * The file has its own version (`FP_ANIM_VERSION`): a character build that is otherwise cached only
  * rebuilds this file (~0.5 s), so adding it does not rebuild every character.
@@ -45,8 +47,11 @@ import { type FpItemSource, fpItemSources } from './fpitems';
  * 3 (unit 58): the held items (`items`: gadgets, drone, drone phone).
  * 4 (unit 61): the held items' third-person clips (`items[].clips3p`).
  * 5 (unit 64): the weapons' third-person aim clips (`weapons[].clips3p`) and the mirror table (`mirror`).
+ * 6 (unit 68): the 3P holster, draw and one-handed (shield) clips.
+ * 7 (unit 71): the melee knife among the held items (`items[].kind` 'knife', its model only); the drone
+ *   phone is the operator's phone object (slot 16, else the pawn's), not the slot-10 rappel.
  */
-export const FP_ANIM_VERSION = 6;
+export const FP_ANIM_VERSION = 7;
 export const FP_ANIM_BIN = 'fpanim.bin';
 
 export interface FpAnimBuild {
