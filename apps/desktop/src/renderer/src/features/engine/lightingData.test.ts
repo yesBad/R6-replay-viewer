@@ -6,6 +6,7 @@ import type { MapGiVolume, MapLight } from '@r6/shared';
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { sunFromSky } from './lighting';
+import { CLUSTER_LAYOUT } from './lightingClusters';
 import { buildGiGpu, cpuVolumes, octResampler, packTiles, sampleSummary } from './lightingData';
 import { LightPool } from './lightingPool';
 import { applyLightingHook, lightingUniforms, patchLightingShader } from './lightingShader';
@@ -154,7 +155,7 @@ describe('light pool', () => {
     ...extra,
   });
 
-  it('keeps the strongest lights in view, in view space, with clip boxes and cones', () => {
+  it('lists the lights in view, strongest first, in view space, with clip boxes and cones', () => {
     const world = new THREE.Group();
     world.updateMatrixWorld();
     const cam = new THREE.PerspectiveCamera(70, 1, 0.1, 500); // at the origin looking down −Z
@@ -168,20 +169,28 @@ describe('light pool', () => {
     ]);
     pool.update(cam, world, [0, 0, 0], 2, 1);
     const u = lightingUniforms;
-    expect(pool.stats).toMatchObject({ total: 4, candidates: 3, active: 2 });
-    expect(u.r6LightCount.value).toBe(2);
-    const p0 = u.r6LightPos.value[0];
-    expect([p0.x, p0.y, p0.z, p0.w]).toEqual([0, 0, -5, 6]);
-    expect(u.r6LightDir.value[0].w).toBe(-2); // point light
-    expect(u.r6LightMin.value[0].toArray().slice(0, 3)).toEqual([-1, -1, -6]);
+    // unit 65: every light in view is listed (the per-cluster cap is 2), strongest first
+    expect(pool.stats).toMatchObject({ total: 4, candidates: 3, active: 3, perCluster: 2 });
+    expect(u.r6LightCount.value).toBe(3);
+    expect(pool.inspect().map((l) => l.uid)).toEqual(['near', 'spot', 'far']);
+    const tex = u.r6LightTex.value;
+    if (!tex) throw new Error('no light texture');
+    const d = tex.image.data as Float32Array;
+    const rec = (i: number, k: number) => {
+      const o = (CLUSTER_LAYOUT.lightBase + i * CLUSTER_LAYOUT.lightTexels + k) * 4;
+      return Array.from(d.slice(o, o + 4));
+    };
+    expect(rec(0, 0)).toEqual([0, 0, -5, 6]);
+    expect(rec(0, 2)[3]).toBe(-2); // point light
+    expect(rec(0, 3).slice(0, 3)).toEqual([-1, -1, -6]);
     // unit-luminance colour × Φ/4π × first-frame fade; source radius clamped to the near-field minimum
-    const c0 = u.r6LightColor.value[0];
-    expect(c0.w).toBeCloseTo(0.3, 5);
-    expect(0.2126 * c0.x + 0.7152 * c0.y + 0.0722 * c0.z).toBeGreaterThan(0);
-    const s = u.r6LightDir.value[1];
-    expect(s.w).toBeCloseTo(Math.cos(0.6), 5);
-    expect(s.z).toBeCloseTo(-1, 5);
-    expect(u.r6LightMin.value[1].x).toBeLessThan(-1e5); // no clip box → unbounded
+    const c0 = rec(0, 1);
+    expect(c0[3]).toBeCloseTo(0.3, 5);
+    expect(0.2126 * c0[0] + 0.7152 * c0[1] + 0.0722 * c0[2]).toBeGreaterThan(0);
+    const s = rec(1, 2);
+    expect(s[3]).toBeCloseTo(Math.cos(0.6), 5);
+    expect(s[2]).toBeCloseTo(-1, 5);
+    expect(rec(1, 3)[0]).toBeLessThan(-1e5); // no clip box → unbounded
     pool.update(cam, world, [0, 0, 0], 0, 1);
     expect(u.r6LightCount.value).toBe(0);
   });

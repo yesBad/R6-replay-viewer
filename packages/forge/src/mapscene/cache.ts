@@ -19,7 +19,7 @@ import { validateMapScene } from './validate';
  * 3: helper volumes dropped; 4: per-mesh openEdges; 5: `breakables` + hidden `fragment` groups, breakables
  * instanced across objects (unit 34)).
  */
-export const MAPSCENE_BUILD_VERSION = 6; // 6: per-instance tint variants (unit 37 tint records)
+export const MAPSCENE_BUILD_VERSION = 7; // 6: per-instance tint variants (unit 37 tint records); 7: emissive strength and weight (unit 65)
 export const CACHE_FILE = 'cache.json';
 
 export interface ForgeStamp extends ForgeStat {

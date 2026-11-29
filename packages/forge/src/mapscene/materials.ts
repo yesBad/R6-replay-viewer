@@ -23,7 +23,7 @@ import { isNeutralTint, srgbToLinear, type TintSet, tintFactor, tintKey } from '
  * layers / tints / UV transforms and must be rebuilt: fold it into the MapScene build version. 3: header
  * blend codes (unit 53).
  */
-export const MAP_MATERIAL_VERSION = 3;
+export const MAP_MATERIAL_VERSION = 4;
 
 /** Optional MaterialDef fields from units 11 / 37 (absent from the frozen contract). */
 interface MaterialDefExtra {
@@ -34,6 +34,8 @@ interface MaterialDefExtra {
   /** sRGB RGB (unit 37) */
   emissiveColor?: unknown;
   emissiveStrength?: unknown;
+  /** Unit 65: the emissive header weight A0−53 (MapMaterial.emissiveScene). */
+  emissiveScene?: unknown;
   emissiveMask?: unknown;
   detail?: unknown;
   detailNormal?: unknown;
@@ -237,10 +239,15 @@ export function toMapMaterial(
   if (x.albedoFromEmissive === true && mm.emissive !== undefined) mm.albedo = mm.emissive;
   const ec = rgb(x.emissiveColor) ?? rgb(x.emissive);
   if (ec) mm.emissiveColor = unit37 ? linear3(ec) : ec;
-  if (typeof x.emissiveStrength === 'number' && Number.isFinite(x.emissiveStrength))
+  if (typeof x.emissiveStrength === 'number' && Number.isFinite(x.emissiveStrength)) {
     mm.emissiveIntensity = round4(
       Math.min(EMISSIVE_MAX_INTENSITY, Math.max(0, x.emissiveStrength / EMISSIVE_REFERENCE)),
     );
+    // unit 65: the strength as stored and the header weight A0−53 (the renderer applies K and the exposure)
+    mm.emissiveStrength = Number(Math.max(0, x.emissiveStrength).toPrecision(6));
+    if (typeof x.emissiveScene === 'number' && Number.isFinite(x.emissiveScene))
+      mm.emissiveScene = round4(Math.min(1, Math.max(0, x.emissiveScene)));
+  }
   if (mm.detailNormal !== undefined) {
     const s = typeof x.detailTiling === 'number' && x.detailTiling > 0 ? x.detailTiling : 1;
     mm.detailNormalScale = s;

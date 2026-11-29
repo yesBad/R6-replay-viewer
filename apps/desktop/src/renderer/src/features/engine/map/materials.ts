@@ -19,11 +19,29 @@ import type { MapMaterial, MapUvTransform } from '@r6/shared';
 import * as THREE from 'three';
 import { patchMapFragment, R6_SHADER_VERSION, type R6Define } from './shaderChunks';
 
+/**
+ * Unit 65: exposed emissive per unit of stored strength, K. An exposure-compensated material shows
+ * K · strength · colour · map after the exposure. The game's term (PSMain s00985) is
+ * (M.x / exposure + M.y) × instance terms × colour² × map², so M.x = K · strength.
+ * Registered-frame fit, log2(K / (1024 / 24)) = −1.41, the mean of three emitters:
+ * - the Clubhouse garage tube (unit 62's pose; mean display): −2.55;
+ * - a sconce (clipped area): −0.25;
+ * - the Calypso hub pool (unit 53's pose; mean display, 1 / 3 / 6 px dilation): −1.42 ± 0.3.
+ * Error: ±1.2 EV, their spread. The game's per-instance emissive terms are not decoded and account for it.
+ * Scene-referred emissive (× the exposure; `tune.emissiveScene`) is decoded but off: the Clubhouse window
+ * card fits it, the Calypso pool, with the same header weight, does not.
+ * docs/research/lighting.md § Unit 65 on the registered frame.
+ */
+export const EMISSIVE_EXPOSED_PER_STRENGTH = (1024 / 24) * 2 ** -1.41;
+
 /** Optional fields a MapScene material may carry beyond the frozen contract (readers ignore unknowns). */
 export interface MapMaterialExtras {
   emissive?: number;
   emissiveColor?: [number, number, number];
   emissiveIntensity?: number;
+  /** Unit 65: strength as stored and the header weight (MapMaterial; scene-referred with `tune.emissiveScene`). */
+  emissiveStrength?: number;
+  emissiveScene?: number;
   detail?: number;
   depthWrite?: boolean;
   polygonOffset?: [number, number];
@@ -137,6 +155,12 @@ export function materialExtras(m: MapMaterial): MapMaterialExtras {
     if (t.length && t.every((c) => c !== undefined)) out.tints = t as [number, number, number][];
   }
   if (num(x.emissiveMask) !== undefined) out.emissiveMask = num(x.emissiveMask);
+  // unit 65: only set when present, so older materials keep their exact key
+  const es = num(x.emissiveStrength);
+  if (es !== undefined && es >= 0) {
+    out.emissiveStrength = es;
+    out.emissiveScene = Math.min(1, Math.max(0, num(x.emissiveScene) ?? 0));
+  }
   if (num(x.detailNormal) !== undefined) {
     out.detailNormal = num(x.detailNormal);
     out.detailNormalScale = num(x.detailNormalScale) ?? 1;
@@ -425,7 +449,11 @@ export function buildMapMaterial(m: MapMaterial, opts: MaterialBuildOptions): TH
     mat.emissiveMap = emap;
     const ec = x.emissiveColor ?? (emap ? [1, 1, 1] : [r, g, b]);
     mat.emissive.setRGB(ec[0], ec[1], ec[2], THREE.LinearSRGBColorSpace);
-    mat.emissiveIntensity = x.emissiveIntensity ?? (hintHas(m, 'light') ? 2.0 : 1.0);
+    mat.emissiveIntensity =
+      x.emissiveStrength !== undefined
+        ? x.emissiveStrength * EMISSIVE_EXPOSED_PER_STRENGTH
+        : (x.emissiveIntensity ?? (hintHas(m, 'light') ? 2.0 : 1.0));
+    if (x.emissiveScene) extra.r6EmissiveScene = { value: x.emissiveScene };
     const emask = emap && plan.emissiveMask ? opts.texture(x.emissiveMask) : null;
     if (emask) {
       mat.defines = { ...mat.defines, R6_EMISSIVE_MASK: '' };

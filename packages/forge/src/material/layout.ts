@@ -231,7 +231,7 @@ export function parseShaderDefines(p: Uint8Array): ShaderInfo | undefined {
 //   tail       0x092D606E  default tints 0/1 (RGBA, 0.73 = neutral) @+32 / +48; custom shaders append
 //                          their UM_CustomParam data after it
 // Header fields relative to A0 (stable across layouts): emissive colour RGB @A0−65 (default 0.5 grey),
-// emissive intensity @A0−49.
+// emissive intensity @A0−49, weight @A0−53 (unit 65: 0 / 1, once 0.6; see `emissive.scene`).
 
 export const MARK_UV_TRANSFORM = 0x9848465b;
 export const MARK_DETAIL_MAP = 0xc625f4f6;
@@ -272,8 +272,13 @@ export interface MaterialLayout {
   blend: { sharpness: number; bias: number; scale: number };
   /** Material default tints 0 and 1 (sRGB RGBA; 0.73 = neutral). */
   tints: [number, number, number, number][];
-  /** Emissive colour (sRGB RGB) and intensity (only meaningful on emissive shaders). */
-  emissive: { color: [number, number, number]; intensity: number };
+  /**
+   * Emissive colour (sRGB RGB) and intensity (only meaningful on emissive shaders). `scene` (unit 65, A0−53):
+   * a 0 / 1 weight. The game's emissive term is (x / exposure + y) × instance terms (DXIL bank, material
+   * record +80): exposure-compensated x, scene-referred y. The weight looks like the share of y, but does not
+   * select the mode alone (docs/research/lighting.md § Unit 65 on the registered frame).
+   */
+  emissive: { color: [number, number, number]; intensity: number; scene: number };
 }
 
 const finite = (v: number, def: number) => (Number.isFinite(v) && Math.abs(v) < 1e6 ? v : def);
@@ -365,7 +370,11 @@ export function parseMaterialLayout(p: Uint8Array): MaterialLayout | undefined {
     detailNormals,
     blend: { sharpness: f(det2 + 25, 1), bias: f(det2 + 29, 0), scale: f(det2 + 33, 1) },
     tints: tail >= 0 ? [rgba(tail + 32), rgba(tail + 48)] : [],
-    emissive: { color: [f(a0 - 65, 0.5), f(a0 - 61, 0.5), f(a0 - 57, 0.5)], intensity: f(a0 - 49, 1) },
+    emissive: {
+      color: [f(a0 - 65, 0.5), f(a0 - 61, 0.5), f(a0 - 57, 0.5)],
+      intensity: f(a0 - 49, 1),
+      scene: Math.min(1, Math.max(0, f(a0 - 53, 0))),
+    },
   };
 }
 

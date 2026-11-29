@@ -62,6 +62,7 @@ import {
   lightingUniforms,
   setLightingShaderConfig,
 } from './lightingShader';
+import { mapEmissiveUniforms } from './map/shaderChunks';
 import { HABLE_TONE_TYPE, hableScale, lutTexture, type PostLook, setPostLook, validHable } from './post/look';
 import type { MeterReading } from './post/PostPipeline';
 import type { QualityPreset } from './quality';
@@ -308,6 +309,14 @@ export interface LightingTune {
    * irradiance (`FILL_GAIN`, the prediction; 0 = off). Rides on the sun-bounce relight.
    */
   fill: number;
+  /** Research scale on every map emissive (unit 65; 1 = the data). */
+  emissive: number;
+  /**
+   * Unit 65, research: 1 lets the material's exposure weight (header A0 − 53) make its emissive scene-referred
+   * (× the exposure per game HDR unit); 0 (default) keeps every map emissive exposure-compensated. The weight
+   * alone does not select the game's mode (docs/research/lighting.md § Unit 65 on the registered frame).
+   */
+  emissiveScene: number;
 }
 
 export const DEFAULT_TUNE: LightingTune = {
@@ -338,6 +347,8 @@ export const DEFAULT_TUNE: LightingTune = {
   shadowReach: Number.NaN,
   sunBounce: 3,
   fill: 1,
+  emissive: 1,
+  emissiveScene: 0,
 };
 
 /** Height of the casters whose shadows the sun shadow map must hold around the core (trees, two storeys). */
@@ -405,6 +416,11 @@ export interface LightingStats {
    */
   exposureL?: { meter?: number; estimate?: number; gi?: number; lamps?: number };
   lampScale: number;
+  /**
+   * Unit 65: map emissive gain: x = the factor on scene-referred materials (1, or the exposure per game HDR unit
+   * with `tune.emissiveScene` 1), y = `tune.emissive`.
+   */
+  emissiveGain: [number, number];
   pool: PoolStats;
   camera?: { inside: boolean; up?: number };
   /** The last sun-bounce relight (unit 60; null = the bake as stored). */
@@ -538,6 +554,9 @@ export class LightingRig {
         this.nearOverride = Math.max(0, Number(near) || 0);
         return this.nearOverride;
       }) as unknown as () => unknown),
+      // unit 65: the last frame's light candidates (best first) and the cluster lists' stats
+      registerTestHook('lighting.pool', (() => this.pool.inspect()) as unknown as () => unknown),
+      registerTestHook('lighting.clusters', (() => this.pool.stats) as unknown as () => unknown),
       // unit 60: a probe's relit irradiance tile (null = the bake is in use)
       registerTestHook('lighting.bounceProbe', ((vol: number, i: number, j: number, k: number) =>
         this.bounceOn && this.bounce
@@ -969,6 +988,11 @@ export class LightingRig {
     this.hemi.intensity = this.envRT ? 0 : a * tn.gi;
     this.scene.environmentIntensity = a * tn.gi;
     lightingUniforms.r6GiScale.value = a * tn.gi;
+    // unit 65: scene-referred emissive × the exposure per game HDR unit (GI units × 2^scale); off by default
+    mapEmissiveUniforms.r6EmissiveGain.value.set(
+      1 + (a * 2 ** -tn.expoScale - 1) * tn.emissiveScene,
+      tn.emissive,
+    );
     // overhead / tactical: interiors seen through clipped floors get a floor of the open-air irradiance
     const floor = ortho ? tn.floor : 0.0;
     const extE = lum([s.skyUp.r, s.skyUp.g, s.skyUp.b]) + s.sunE * Math.max(0.05, Math.sin(s.elevation));
@@ -1191,6 +1215,7 @@ export class LightingRig {
         Object.entries(this.expo).map(([k, v]) => [k, Number((v as number).toPrecision(4))]),
       ),
       lampScale: this.lampScale,
+      emissiveGain: mapEmissiveUniforms.r6EmissiveGain.value.toArray() as [number, number],
       pool: this.pool.stats,
       camera: this.cam,
       bounce: this.bounceOn ? (this.bounce?.stats ?? null) : null,
@@ -1205,6 +1230,7 @@ export class LightingRig {
     this.dropState();
     this.bounce?.dispose();
     this.bounce = null;
+    this.pool.dispose();
     this.scene.remove(this.group);
     if (this.scene.fog === this.fog) this.scene.fog = null;
     this.sky.geometry.dispose();

@@ -100,6 +100,7 @@ describe('toMapMaterial (unit 37 fields)', () => {
         emissiveMask: 10n,
         emissiveColor: [1, 0.5, 0],
         emissiveStrength: EMISSIVE_REFERENCE * 2,
+        emissiveScene: 1,
         specPacking: 'r6',
         hint: 'emissive',
       },
@@ -110,6 +111,9 @@ describe('toMapMaterial (unit 37 fields)', () => {
     expect(mm.emissiveColor?.[0]).toBe(1);
     expect(mm.emissiveColor?.[1]).toBeCloseTo(0.214, 3);
     expect(mm.emissiveIntensity).toBe(2);
+    // unit 65: the strength as stored and its exposure mode
+    expect(mm.emissiveStrength).toBeCloseTo(EMISSIVE_REFERENCE * 2, 6);
+    expect(mm.emissiveScene).toBe(1);
     const bright = toMapMaterial(
       2,
       2n,
@@ -117,6 +121,8 @@ describe('toMapMaterial (unit 37 fields)', () => {
       tid,
     );
     expect(bright.emissiveIntensity).toBe(16);
+    expect(bright.emissiveStrength).toBe(24); // uncapped
+    expect(bright.emissiveScene).toBeUndefined();
   });
 
   it('detail normal carries its tiling', () => {

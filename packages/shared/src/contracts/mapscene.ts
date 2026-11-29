@@ -157,6 +157,16 @@ export interface MapMaterial {
   emissiveMask?: number;
   /** Multiplier of `emissive` × `emissiveColor` (default 1). */
   emissiveIntensity?: number;
+  /**
+   * Unit 65: the material's emissive strength as stored (header A0 − 49, 6·2ⁿ / 1024 steps, uncapped) and
+   * its header weight A0 − 53 (0 / 1, rarely between). The game's emissive term has an exposure-compensated
+   * part and a scene-referred part (× the exposure). The weight looks like the share of the scene-referred
+   * part, but registered frames show it does not select the mode alone
+   * (docs/research/lighting.md § Unit 65). Renderers that read the strength ignore `emissiveIntensity`
+   * (unit 37's display-referred estimate).
+   */
+  emissiveStrength?: number;
+  emissiveScene?: number;
   /** Detail normal map (texture id, BC5) tiled `detailNormalScale` times over the main-layer UV. */
   detailNormal?: number;
   detailNormalScale?: number;

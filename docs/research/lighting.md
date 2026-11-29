@@ -1,4 +1,4 @@
-# Map lighting in the forges (units 38, 47, 53, 57, 60, 62)
+| 0.71 / 1.41 || 0.27 || 0.39 || 1.05 || −1.05 || −2.10 || 2.49 || 1.34 || 1.12 || 3.73 |# Map lighting in the forges (units 38, 47, 53, 57, 60, 62, 65)
 
 What Siege X stores for map lighting, where it is, and how the viewer uses it. Findings come from the
 real install (corpus maps: Outback, Villa, Clubhouse, Border, Oregon, Chalet, Kafe) and are checked by
@@ -95,6 +95,37 @@ distance texel towards the lamp says it can see it, take E(towards the lamp) −
   Φ·lum(colour): a 1,600 lm (0.006, 0.133, 1.0) blue lamp emits 270 lm, not 1,600 lm of blue.
 - The bake signal falls off more slowly than 1/d² for bright lamps (k rises from 0.75–1.5 m to 1.5–3 m),
   so part of it is bounce light; the constant may be high by that share.
+
+### Lamp selection: the game's clustered lists (unit 65)
+
+The game's forward and deferred light loops (about 600 shaders of unit 57's DX12 bank) read clustered
+lists:
+
+- **Cell.** Each pixel maps to a screen tile and a logarithmic depth slice, packed into one cell index.
+- **Cell header.** A 12-bit light count and a 20-bit offset into an index list, so up to 4,095 lights per
+  cell.
+- **Light record.** 80 bytes, each with up to three OBB clip volumes. Flag bits:
+  - bit 3: clip test;
+  - bit 25: intensity × 1 / exposure (the exposure-compensated lights);
+  - bit 26: the area-light path.
+
+No shader caps the number of lights per frame. The lists are built on the CPU or in a compute pass not
+found in the bank. So whichever pass builds them, every light whose influence reaches a visible cell
+is lit: **the game lights every lamp in view**.
+
+The viewer's old pool kept the nearest / strongest 16. At unit 62's registered Clubhouse pose there are 62 frustum
+candidates. The two stair-wall bulbs (spots 407193719254, 240 lm, and 407193719260, 201 lm) ranked 35th
+and 36th by the pool's score. **The 16-light cap dropped them.** They are not range-, clip- or
+cone-culled: both point up (0, 0, 1) with a 1 rad outer cone and are clipped to z ≥ 3.32, the stair wall's
+upper part.
+
+The viewer now draws every candidate through clustered lists (§ How the viewer renders it, Lamps). On
+that frame:
+
+- the stair wall's lamp share of the HDR goes from 0.1 % to 20–23 %;
+- the region moves from +2.71 to +2.48 EV.
+
+The rest of the gap is the GI (§ Unit 65 on the registered frame).
 
 ## Baked GI: DDGI probe volumes (blob `0xDA9D16FF`)
 
@@ -211,6 +242,86 @@ SDR chain on both displays. In log2(game / viewer):
   missing from the viewer.
 - **Emissive.** The window card (`mat524`, forge intensity 2.0) is +3.3 EV (a lower bound, the game
   clips) and a fluorescent tube is −1.6 EV. One emissive scale cannot fit both.
+
+### Unit 65 on the registered frame: lamps, emissive, the ceiling
+
+The table uses unit 62's regions and method, in log2(game / viewer); files are in
+`%TEMP%\r6-e2e\65\reg-*.json`.
+
+| Region             | Base        | Clustered lamps | Shipped (lamps + K) | Scene-referred switch |
+| ------------------ | ----------- | --------------- | ------------------- | --------------------- |
+| window             | 3.56        | 3.56            | 3.73                | 0.69                  |
+| wallL              | 1.12        | 1.12            | 1.12                | 1.01                  |
+| brickMid           | 1.34        | 1.34            | 1.34                | 1.34                  |
+| stairWall          | 2.71        | 2.49            | 2.49                | 2.49                  |
+| ceilR              | −2.10       | −2.10           | −2.10               | −2.10                 |
+| tube               | −1.42       | −1.42           | −1.05               | −1.05                 |
+| floorFront         | 1.05        | 1.05            | 1.05                | 1.05                  |
+| floorRight         | 0.39        | 0.39            | 0.39                | 0.39                  |
+| frame              | 0.27        | 0.27            | 0.27                | 0.19                  |
+| geometry mean / sd | 0.75 / 1.45 | 0.71 / 1.41     | 0.71 / 1.41         | 0.70 / 1.40           |
+
+The last column is the research switch `engine.tune({ emissiveScene: 1 })`, which is not shipped (below). The
+last two columns come from spec 65 (`e2e65\ch-{cur,scene}.png`).
+
+**Emissive.** Material header and shaders: docs/research/map3d.md § 9.7.
+
+- **The term.** The game's emissive is (M.x / exposure + M.y) × instance terms × colour² × map²:
+  - M.x is exposure-compensated: a fixed exposed value;
+  - M.y is scene-referred: in game HDR units, × the exposure.
+
+  A material carries a strength s and a 0 / 1 weight w (A0 − 53). The viewer takes M.x = K · s, plus the
+  research switch above, which moves w = 1 materials to M.y.
+- **The fit.** The method is `emis-clip.js` in the unit's scratchpad:
+  - render with the emissive part scaled by m;
+  - put it through the game's display chain;
+  - find the m where the region's per-channel clipped area or mean display matches the game frame.
+
+  Emitters were measured on two registered frames: the Clubhouse garage (unit 62) and the Calypso hub
+  (unit 53's f05 pose). Each row gives log2 of K / K₀, with K₀ = 1024 / 24, as the term that fits it:
+
+  | Emitter                      | w   | Fits as        | log2(K / K₀)                                                               |
+  | ---------------------------- | --- | -------------- | -------------------------------------------------------------------------- |
+  | garage tube (mat 110)        | 0   | compensated    | −2.55 (red mean display; never clipping in the game bounds it at ≤ −1.13)  |
+  | garage sconce (mats 82 / 56) | 0   | compensated    | −0.25 (red clipped area)                                                   |
+  | Calypso pool (mat 711 / 712) | 1   | compensated    | −1.42 ± 0.3 (luminance mean display over 1 / 3 / 6 px dilation; unclipped) |
+  | garage window card `mat524`  | 1   | scene-referred | −1.32 ± 0.09 (red clipped area); compensated it would need about +6        |
+
+  Shipped: one compensated K = K₀ · 2^−1.41 ≈ 16.1, the mean of the three compensated emitters. The error is
+  ±1.2 EV, their spread.
+- **The weight does not select the mode.**
+  - The window and the pool both have w = 1. They also share the shader-flag byte that tells them apart from
+    the w = 0 tube.
+  - Scene-referred, the pool needs log2 m = −6.7. It would show 6.7 EV too bright and saturated, and the
+    Calypso hub frame's mean would rise 0.59 EV (0.057 → 0.086, game 0.060).
+  - So the shipped viewer keeps every map emissive compensated. The window card stays the outlier: its
+    region is +3.73 EV (base 3.56; the game clips there), against +0.69 with the switch.
+- **Colour.** Both w = 1 emitters are whiter in the game than their material colours:
+  - the window: red and green clip about equally and blue does not, against an orange (1, 0.26, 0.015);
+  - the pool: red fits 2.7 EV above green and blue.
+
+  The tube is bluish in the game and white in the viewer.
+- **The likely cause.** The per-instance terms are not decoded: instance data at +128, TEXCOORDEMISSIVE and
+  TEXCOORDEMISSIVECOLOR. These multiply both terms and carry a colour. Objects on mat 22 (yellow, s 1.5)
+  glow in the viewer and are dark in the game (−6 EV), so the instance terms also switch emitters off.
+
+**Ceiling over the stairs (−2.1 EV, viewer too bright).** A CPU replica of the viewer's DDGI sample
+(`gi-probe.js`) was run at the ceiling point (−61.10, 69.43, 4.10) with n = −Z.
+
+- It samples volume 3, at 1 m spacing. Its probe layers sit at z 3.2 and 4.2–4.39.
+- All 8 probes are active, and their relocation offsets are small.
+- The probes above the slab get Chebyshev weights of 0–0.14 and no share.
+- 96 % of the weight falls on two probes 0.9 m below the ceiling. Their stored E(−Z) is 5.7e-4 and 6.9e-4.
+- With the data's normalBias / viewBias (0.1 / 0.1) instead of the viewer's bias, the result is 6.22e-4
+  against 6.28e-4 (−0.01 EV).
+
+So sampling, probe states, relocation, bias and visibility are ruled out. The stored irradiance of the
+probes under the ceiling is what is 4× high. No data says how to correct it. Candidates:
+
+- the game's per-frame probe update (§ Room fills and the probe update's light loop), which would replace
+  the bake there;
+- SSAO;
+- the ceiling material.
 
 ## Environment: sun, sky, haze, tone curve, grading (unit 47)
 
@@ -488,7 +599,7 @@ come from:
 - the GI irradiance along the reflection vector inside probe volumes;
 - a prefiltered analytic sky (PMREM) outside them.
 
-## How the viewer renders it (units 38, 47, 53, 57, 60, 62)
+## How the viewer renders it (units 38, 47, 53, 57, 60, 62, 65)
 
 - **Cache**: the MapScene build writes `lighting.json` (lights, volumes, sky estimate, environment) and
   `lighting-gi.bin` (atlases + per-probe summaries, then the 16 KiB LUT strip) next to the scene
@@ -512,12 +623,30 @@ come from:
 - **Sun shadow coverage** (unit 53): the static shadow map covers the map core plus a margin of
   12 m / tan(elevation) − 20 m (0–200 m), so the long shadows of a low sun land: Villa (4°) 152 m,
   texel 0.08 → 0.18 m at 2048²; Outback (50°) none. `engine.tune({ shadowReach })` overrides it.
-- **Lamps**: the nearest / strongest N per frame (`lightingPool.ts`).
+- **Lamps** (unit 65: clustered forward, `lightingPool.ts` + `lightingClusters.ts`):
+  - **Per frame.** Every realtime light whose influence box (the range sphere ∩ the clip box widened by
+    0.3 m) meets the view frustum is drawn, up to 256 (`MAX_FRAME_LIGHTS`), strongest first by intensity
+    / d². Newly visible lights fade in over 0.25 s.
+  - **Cells.** 16 × 9 screen tiles × 24 log-depth slices (0.25–250 m). A light is listed in a cell when the
+    cell's bounding sphere meets its range sphere (view space) and its influence box (replay frame).
+  - **Per-cell cap.** The quality preset's light count (16 on high). A full list replaces its weakest
+    entry by intensity / d² from the cell centre.
+  - **Upload.** The records, headers and index lists share one RGBA32F 2048 × 16 data texture with the
+    GI volume table, so materials add no sampler. Only the changed rows are uploaded.
+  - **Cost.** At the Clubhouse garage pose: 62 lights, 2,510 used cells, a mean of 6.2 lights per used cell,
+    1 (light, cell) pair over the cap, and 1.6 ms of CPU binning.
+  - **Hooks.** `lighting.pool` lists the candidates (uid, score, picked); `lighting.clusters` gives the
+    stats.
   - Intensity I = Φ/4π · lum(colour) for points and spots (Frostbite convention, colour as stored:
     unit 38 normalised colours to unit luminance, which made saturated blue lamps 4–6× too strong),
     × lamp scale.
   - Range window `(1 − (d/r)⁴)²`, clip box, spot smoothstep.
   - Near-field clamp at 0.3 m.
+- **Emissive** (unit 65, `map/materials.ts`, `map/shaderChunks.ts`):
+  - intensity = strength × K, K ≈ 16.5 exposed units per strength (§ Unit 65 on the registered frame);
+  - scene-referred materials (w = 1) are × the exposure per game HDR unit (adapt · 2^−expoScale, the
+    shared `r6EmissiveGain` uniform);
+  - `engine.tune({ emissive })` scales every map emissive (research only).
 - **Lamp scale** (GI units per lux): `LAMP_GI_PER_LUX` = 1.0e-4 on every map with GI, measured from the
   mode-2 lamps baked into the probes (§ Local lights). Without GI: unit 38's per-map rule.
 - **Exposure**: the post chain meters the HDR frame (centre-weighted log average, async read-back,
