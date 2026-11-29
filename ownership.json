@@ -489,6 +489,19 @@
         "docs/research/fx.md"
       ]
     },
+    "64": {
+      "slug": "tp-aim",
+      "paths": [
+        "packages/forge/src/character/**",
+        "packages/forge/src/animation/**",
+        "packages/forge/src/assetVersions.ts",
+        "apps/desktop/src/main/assets/anim*.ts",
+        "apps/desktop/src/renderer/src/features/characters/**",
+        "packages/shared/src/contracts/{animation,character}.ts",
+        "apps/desktop/e2e/{26,45,49,51,54,58,61,64}-*.ts",
+        "docs/research/{animation,characters}.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
