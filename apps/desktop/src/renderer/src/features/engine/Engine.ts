@@ -395,12 +395,40 @@ export class Engine {
       registerTestHook('engine.pick', ((x: number, y: number) =>
         this.pick(x, y)) as unknown as () => unknown),
       // compiled programs (name, cache key, users): what the shader compile time at map load is spent on
-      registerTestHook('engine.programs', () =>
-        (this.ctx.renderer.info.programs ?? []).map((p) => {
-          const q = p as unknown as { name: string; cacheKey: string; usedTimes: number };
-          return { name: q.name, cacheKey: q.cacheKey, usedTimes: q.usedTimes };
-        }),
-      ),
+      // `{ sources: '<cache key part>', max }` adds the GLSL of up to `max` (1) matching programs, for timing
+      // a program's compile on its own (shader compile time at map load)
+      registerTestHook('engine.programs', ((opts?: { sources?: string; max?: number }) => {
+        const gl = this.ctx.renderer.getContext();
+        let left = opts?.max ?? 1;
+        return (this.ctx.renderer.info.programs ?? []).map((p) => {
+          const q = p as unknown as {
+            name: string;
+            cacheKey: string;
+            usedTimes: number;
+            vertexShader?: WebGLShader;
+            fragmentShader?: WebGLShader;
+          };
+          const row: {
+            name: string;
+            cacheKey: string;
+            usedTimes: number;
+            vertex?: string;
+            fragment?: string;
+          } = { name: q.name, cacheKey: q.cacheKey, usedTimes: q.usedTimes };
+          if (
+            opts?.sources &&
+            left > 0 &&
+            q.cacheKey.includes(opts.sources) &&
+            q.vertexShader &&
+            q.fragmentShader
+          ) {
+            left--;
+            row.vertex = gl.getShaderSource(q.vertexShader) ?? '';
+            row.fragment = gl.getShaderSource(q.fragmentShader) ?? '';
+          }
+          return row;
+        });
+      }) as unknown as () => unknown),
     );
 
     this.syncSystems();

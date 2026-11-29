@@ -490,7 +490,7 @@ export interface FragmentCage {
  * The fragment's own GI cage (the end of the path the light's probes cannot reach: the distance texels stop
  * at the ray reach): the 8 probes around the test point `xb` (replay frame) in the finest volume holding it,
  * as the GI samples them, each weighted by trilinear weight × how well it sees the point. Null outside
- * every volume, or when no probe sees the point (the shader's `r6FxCage`).
+ * every volume, or when no probe sees the point (the set-up of the shader's `r6FxFarEnd`, per light).
  */
 export function fragmentCage(gi: GiView, xb: Readonly<Vec3>): FragmentCage | null {
   const cell = cageCell(gi, xb);
