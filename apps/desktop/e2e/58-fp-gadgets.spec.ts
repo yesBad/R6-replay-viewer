@@ -5,8 +5,11 @@
  * "before" is unit 56's push). Every sequence is also written as a contact sheet (thumbnails, 4 a row).
  *
  *   R6_REAL=1 R6_SHOTS_ROUND=<.rec> R6_SHOTS_CACHE=%TEMP%\r6-e2e\58\assets [R6_SHOTS_OUT=…]
- *   [R6_FP58_SEQ=p:t0:t1[:step],…] [R6_FP58_AB=p:t,…] [R6_FP58_ADS=p:t,…]
+ *   [R6_FP58_SEQ=p:t0:t1[:step],…] [R6_FP58_AB=p:t,…] [R6_FP58_ADS=p:t,…] [R6_FP58_AO=p:t,…]
  *   bun run --cwd apps/desktop e2e 58-fp-gadgets.spec.ts --retries=0
+ *
+ * R6_FP58_AO: SSAO on the viewmodel with its own near plane on / off (`engine.experiment` ssao 0 for the
+ * reference): mean luma darkening by the AO pass in the weapon region and in the world region.
  *
  * Shots carry the HUD's player names: they stay under %TEMP%.
  */
@@ -25,6 +28,33 @@ const DEFAULT_SEQ =
   '5:45.5:46.4,5:71.6:74.1,8:86.0:86.6,8:87.0:87.8:0.2,3:4.3:5.1,7:88.5:89.3,4:4.0:6.1:0.15';
 const DEFAULT_AB = '5:45.6,5:72.4,5:73.3,8:86.2,3:4.6,4:5.0';
 const DEFAULT_ADS = '5:47.75,0:48.25,2:119.25,3:123.0';
+const DEFAULT_AO = '5:47.75,3:123.0';
+
+/** Mean luma (Rec. 709) of a region (fractions of the frame) and the pixels darker than in `ref` by > 4. */
+function regionLuma(
+  png: PNG,
+  r: [number, number, number, number],
+  ref?: PNG,
+): { luma: number; darker: number } {
+  const [fx0, fy0, fx1, fy1] = r;
+  const x0 = Math.floor(fx0 * png.width);
+  const x1 = Math.floor(fx1 * png.width);
+  const y0 = Math.floor(fy0 * png.height);
+  const y1 = Math.floor(fy1 * png.height);
+  const lum = (d: Buffer, i: number) => 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+  let sum = 0;
+  let n = 0;
+  let darker = 0;
+  for (let y = y0; y < y1; y++)
+    for (let x = x0; x < x1; x++) {
+      const i = (y * png.width + x) * 4;
+      const l = lum(png.data, i);
+      sum += l;
+      n++;
+      if (ref && lum(ref.data, i) - l > 4) darker++;
+    }
+  return { luma: n ? sum / n : 0, darker: n ? darker / n : 0 };
+}
 
 interface Gadgets {
   items: boolean;
@@ -303,6 +333,47 @@ test('fp gadgets: held items and the viewmodel near plane (real data)', async ()
         );
       }
     contactSheet(crops, path.join(out, 'sheet-ads.png'), 1, 2);
+    await hook({ ownNear: true });
+
+    // SSAO on the viewmodel: its depths come from its own projection (near VM_NEAR) while the AO pass
+    // reconstructs them with the camera's. Darkening = mean luma without AO − with AO, per region.
+    const exp = (x: unknown) =>
+      page.evaluate(
+        (v) => (window.__r6test?.hooks['engine.experiment'] as (o: unknown) => unknown)?.(v),
+        x,
+      ) as Promise<{ post?: { ssao?: unknown } } | undefined>;
+    const regions: Record<string, [number, number, number, number]> = {
+      weapon: [0.5, 0.5, 0.9, 0.8],
+      world: [0.05, 0.1, 0.45, 0.45],
+    };
+    const aoList = (process.env.R6_FP58_AO ?? DEFAULT_AO)
+      .split(',')
+      .filter(Boolean)
+      .map((x) => x.split(':').map(Number));
+    for (const [p, t] of aoList)
+      for (const ownNear of [true, false]) {
+        const shots: Record<string, PNG> = {};
+        for (const ssao of [true, false]) {
+          await exp({ reset: true });
+          const st = ssao ? undefined : await exp({ post: { ssao: 0 } });
+          await hook({ ownNear });
+          await seekFp(t, p, 12);
+          const file = path.join(
+            out,
+            `ao-p${p}-t${t.toFixed(2)}-${ownNear ? 'after' : 'before'}-${ssao ? 'ssao' : 'nossao'}.png`,
+          );
+          await page.screenshot({ path: file });
+          shots[ssao ? 'on' : 'off'] = PNG.sync.read(fs.readFileSync(file));
+          if (st) log(`  ao reference: post ${JSON.stringify(st.post)}`);
+        }
+        const parts = Object.entries(regions).map(([k, r]) => {
+          const on = regionLuma(shots.on, r, shots.off);
+          const off = regionLuma(shots.off, r);
+          return `${k} luma ${off.luma.toFixed(1)} → ${on.luma.toFixed(1)} (darkening ${(off.luma - on.luma).toFixed(2)}, ${(on.darker * 100).toFixed(1)} % px darker > 4)`;
+        });
+        log(`ao p${p} t${t} ${ownNear ? 'after' : 'before'}: ${parts.join('; ')}`);
+      }
+    await exp({ reset: true });
     await hook({ ownNear: true });
     const end = await hook({});
     log(
