@@ -55,7 +55,7 @@ import {
   sprintAt,
   THROW_LEAD,
 } from './fpanim';
-import { fpItemFlags, type HeldItemState, heldItemAt, itemClips, itemWeapon } from './fpItems';
+import { fpItemFlags, type HeldItemState, heldItemAt, itemClips, itemWeapon, SOCKET_MODELS } from './fpItems';
 import {
   createTeamMaterials,
   disposeTeamMaterials,
@@ -590,7 +590,8 @@ class CharacterSystem {
     const held = !!fp && fp.d.weapon.kind !== 'none';
     const throwing = !!fp && this.gadgetThrow(fp.p.index, ctx.time);
     // unit 58: a gadget, the drone or the drone phone in the hands (the replay's switches, throws, deploys)
-    const item = fp ? this.heldItem(fp.p, ctx.time) : undefined;
+    const fpMode = ctx.cameraMode === 'fpv' || ctx.cameraMode === 'device';
+    const item = fp && fpMode && v?.mode === 'pawn' ? this.heldItem(fp.p, ctx.time) : undefined;
     // fpv, or device mode while the player is not on a device (the camera sits in the pawn eye)
     if (
       (ctx.cameraMode !== 'fpv' && ctx.cameraMode !== 'device') ||
@@ -725,7 +726,8 @@ class CharacterSystem {
     const pt = this.timeline?.players[fp.p.index];
     if (pt?.melees.length) frame.melee = this.fpMelee(lib, pt.melees, pt.meleeHit, t);
     const pose = solveFp(rig, lib, animLibrary, w, frame);
-    const model = s.model ? itemWeapon(item.clips.item.model) : undefined;
+    const model =
+      s.model && SOCKET_MODELS.has(item.clips.item.kind) ? itemWeapon(item.clips.item.model) : undefined;
     if (model) this.viewmodel.setWeapon('rifle', undefined, model.itemUid, model);
     else this.viewmodel.setWeapon('none');
     fpStats.joints = this.viewmodel.updateJoints(

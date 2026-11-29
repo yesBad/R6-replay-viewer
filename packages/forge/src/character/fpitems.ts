@@ -11,7 +11,8 @@
  *    `FP_PHONE_CLIPS`).
  *  - Model: the gadget world model of the item (`assets:ensureGadgets`). The drone phone is not the slot-10
  *    item's own appearance: its prefab entity lists object items, and the phone is the skinned one
- *    (405370985221: 7 × 12 × 1.6 cm, root bone b_22E53C03).
+ *    (405370985221: 7 × 12 × 1.6 cm, skinned to its own Root → b_22E53C03, not to the FP weapon socket;
+ *    the renderer does not draw it, see the renderer's fpItems.ts).
  */
 import type { FpItemKind, FpItemRole } from '@r6/shared';
 import { FP_DRONE_CLIPS, FP_PHONE_CLIPS, itemAnimSet, itemRoles } from '../animation/fp';

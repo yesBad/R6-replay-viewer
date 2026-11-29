@@ -12,16 +12,30 @@
  *    the drone phone until the next switch, its unequip clip ending at that switch.
  *  - Before a drone owner's first switch (the preparation phase is spent on the drone): the phone, its
  *    unequip ending at the first switch (Ash, Outback R02: present from 45.5 s, first switch 46.02 s).
+ *    The phone's clips only: its model is not drawn (`SOCKET_MODELS`).
  *
  * Where the replay has no trigger (no equip time for a hand throw, no detonation of a nitro cell, no use of
  * the phone besides holding it) nothing is invented: the clips above are the only ones played.
  */
-import type { FpItemAnims, GadgetEvent, RoundData, WeaponSwitchEvent } from '@r6/shared';
-import type * as THREE from 'three';
+import type { FpItemAnims, FpItemKind, GadgetEvent, RoundData, WeaponSwitchEvent } from '@r6/shared';
+import * as THREE from 'three';
 import { type GadgetModel, gadgetModel, loadGadgets, readyGadgetModel } from '../../data/gadgets';
 import type { LoadedWeapon, RigidSource } from './assets';
 import { type FpItemClips, fpAnims, THROW_LEAD } from './fpanim';
 import { THROW_SWITCH_AFTER, THROW_SWITCH_BEFORE } from './timeline';
+
+/**
+ * Item kinds whose gadget model is drawn on the FP weapon socket. The drone phone's is not: its model is
+ * skinned to its own Root → b_22E53C03 (the FP rig's camera parent), not to the socket, and no data ties
+ * it to a bone of the FP clips (the DroneTablet clips hold the hands 0.35 m apart, the phone is 7 cm
+ * wide). Drawn on the socket it stood upright between the open hands, so only its clips play.
+ */
+export const SOCKET_MODELS: ReadonlySet<FpItemKind> = new Set<FpItemKind>([
+  'throwable',
+  'deployable',
+  'gadget',
+  'drone',
+]);
 
 /** Unit 58 switch (e2e A/B): false = unit 54's empty-handed gadgets (no item clips, no models). */
 export const fpItemFlags = { items: true };
@@ -170,7 +184,15 @@ export function itemClips(hero: string, s: HeldItemState): FpItemClips | undefin
   return fpAnims.item(hero, (it: FpItemAnims) => !!it.clips.hold && it.ui.some((u) => ids.includes(u)));
 }
 
-const weapons = new Map<string, LoadedWeapon>();
+/**
+ * Largest model drawn in the hands (m, bounding-box edge). A gadget world model is its rest pose: for a
+ * skinned gadget that unfolds on deployment the rest pose is the deployed form (Gridlock's Trax 238373641084:
+ * nine mat pieces over 1.21 × 1.39 m), not the bundle in the hands, so it is not drawn. Held models measured
+ * on Outback R02: claymore, drone, Grzmot, jammer ≤ 0.53 m.
+ */
+export const HELD_MAX = 1;
+
+const weapons = new Map<string, LoadedWeapon | null>();
 const requested = new Set<string>();
 
 /**
@@ -180,16 +202,17 @@ const requested = new Set<string>();
 export function itemWeapon(uid: string | undefined): LoadedWeapon | undefined {
   if (!uid) return undefined;
   const have = weapons.get(uid);
-  if (have) return have;
+  if (have !== undefined) return have ?? undefined;
   if (!requested.has(uid)) {
     requested.add(uid);
     void loadGadgets([uid]).then(() => gadgetModel(uid));
   }
   const m = readyGadgetModel(uid);
   if (!m) return undefined;
-  const w = gadgetWeapon(uid, m);
+  const size = new THREE.Box3().setFromObject(m.template).getSize(new THREE.Vector3());
+  const w = Math.max(size.x, size.y, size.z) <= HELD_MAX ? gadgetWeapon(uid, m) : null;
   weapons.set(uid, w);
-  return w;
+  return w ?? undefined;
 }
 
 /** A loaded gadget model → a `WeaponHolder` source (every mesh rigid, in the model frame). */
