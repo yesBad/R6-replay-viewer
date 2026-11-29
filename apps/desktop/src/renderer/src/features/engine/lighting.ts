@@ -34,14 +34,15 @@
  * Sun bounce (unit 60, lightingBounce.ts): the GI bake holds no sunlight, the game's probe update adds it.
  * In the frame the map system renders the shadow map (every instance visible) after a GI load or a sun /
  * shadow change, the rig relights the probes with the sun on the GPU (`sunBounce` bounces; 0 = the bake
- * as stored) and swaps the relit atlas into the shader uniforms.
+ * as stored) and swaps the relit atlas into the shader uniforms. The same relight lights the room fills
+ * (unit 62: the maps' bake-only lights, which the game's probe update adds at a fixed exposed level).
  */
 import type { MapEnvironment, MapExposure, MapSkyEstimate, Vec3 } from '@r6/shared';
 import { worldToThree } from '@r6/shared';
 import * as THREE from 'three';
 import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext, LoadedMap } from './context';
-import { SunBounce, type SunBounceStats } from './lightingBounce';
+import { type BounceFill, roomFills, SunBounce, type SunBounceStats } from './lightingBounce';
 import { loadMapLighting, type MapLightingState, type ProbeSummary } from './lightingData';
 import {
   GAME_EXPO_KEY_LOG2,
@@ -302,6 +303,11 @@ export interface LightingTune {
    * all of them). Needs the sun shadow map and the post chain.
    */
   sunBounce: number;
+  /**
+   * Room fills in the probes (unit 62, lightingBounce.ts `roomFills`): gain on the fills' predicted
+   * irradiance (`FILL_GAIN`, the prediction; 0 = off). Rides on the sun-bounce relight.
+   */
+  fill: number;
 }
 
 export const DEFAULT_TUNE: LightingTune = {
@@ -331,6 +337,7 @@ export const DEFAULT_TUNE: LightingTune = {
   expoKey: GAME_EXPO_KEY_LOG2,
   shadowReach: Number.NaN,
   sunBounce: 3,
+  fill: 1,
 };
 
 /** Height of the casters whose shadows the sun shadow map must hold around the core (trees, two storeys). */
@@ -695,6 +702,7 @@ export class LightingRig {
           gpu: g,
           sunE: [s.sunColor.r * k, s.sunColor.g * k, s.sunColor.b * k],
           bounces: t.sunBounce,
+          fills: this.fills(),
         });
       } catch (e) {
         console.warn('[lighting] sun bounce failed; the bake as stored', e);
@@ -705,6 +713,17 @@ export class LightingRig {
     lightingUniforms.r6GiVol.value = b?.vol ?? g.vol;
     this.bounceOn = !!b;
     if (!b) this.bounce?.release();
+  }
+
+  /** Room fills for the relight: the map's bake-only lights at its exposure at the minimum EV (unit 62). */
+  private fills(): BounceFill[] {
+    const st = this.state;
+    const x = this.expoData ?? st?.environment?.exposure ?? null;
+    const t = this.tune;
+    if (!st || !x || t.lampData === 0 || t.dataExpo === 0) return [];
+    // a vanishing luminance clamps to the map's minimum EV
+    const eMin = gameExposure(x, 1e-12, t.expoScale, t.expoKey).log2E;
+    return roomFills(st.data.lights, LAMP_GI_PER_LUX, eMin, t.expoScale, FILL_GAIN * t.fill);
   }
 
   private dropState() {
@@ -1218,6 +1237,15 @@ const CUT_JUMP_M = 4;
  * (Nighthaven); lamps moved 3–4 m give −0.2…0.3e-4. One constant for every map (±40 %).
  */
 export const LAMP_GI_PER_LUX = 1.0e-4;
+
+/**
+ * Gain on the room fills' predicted irradiance (lightingBounce.ts `roomFills`). 1 = the prediction from the
+ * data (Φ / clip-box area × `LAMP_GI_PER_LUX`, exposure-compensated at the map's minimum EV), not a fit: on the
+ * registered Clubhouse garage frame of the y10s2 hub video (docs/units/62-interior-match.md) gain 1 closes
+ * 0.04 EV of the 1.1–1.3 EV GI-wall gap and gain 4 only 0.17 EV while the lamp-lit floor overshoots, so the
+ * gap is not the fills and no gain is fitted.
+ */
+export const FILL_GAIN = 1;
 
 /**
  * Unit-38 lamp scale (GI units per lux, unit-luminance colours), kept for `lampData: 0`: an 800 lm lamp
