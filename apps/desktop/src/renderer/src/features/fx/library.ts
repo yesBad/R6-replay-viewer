@@ -21,7 +21,12 @@ export const defaultFetchBytes: FetchBytes = async (url, signal) => {
 };
 
 /** Builder version this renderer understands (packages/forge/src/fx/library.ts FX_LIBRARY_VERSION). */
-export const FX_LIBRARY_READER_VERSION = 3;
+export const FX_LIBRARY_READER_VERSION = 4;
+/**
+ * Older versions read as well (unit 59): v3 has no candela, screen effects or set curves; those keep the
+ * estimates until the main process rebuilds the library.
+ */
+export const FX_LIBRARY_READER_ACCEPTS: readonly number[] = [3, 4];
 
 /** r6asset URL of an fx library file (= contracts/fx.ts `fxLibraryUrl`). */
 export function fxUrl(file = 'library.json'): string {
@@ -31,7 +36,11 @@ export function fxUrl(file = 'library.json'): string {
 /** Parse and sanity-check a library manifest (null: not a usable fx library). */
 export function parseFxLibrary(json: unknown): FxLibrary | null {
   const l = json as Partial<FxLibrary> | null;
-  if (l?.format !== 'r6-fx' || l.version !== FX_LIBRARY_READER_VERSION || !Array.isArray(l.sprites))
+  if (
+    l?.format !== 'r6-fx' ||
+    !FX_LIBRARY_READER_ACCEPTS.includes(l.version ?? -1) ||
+    !Array.isArray(l.sprites)
+  )
     return null;
   const a = l.atlas;
   // unit 52: `grid` columns × `rows` (absent: square) cells

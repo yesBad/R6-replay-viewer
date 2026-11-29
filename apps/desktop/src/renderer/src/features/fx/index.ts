@@ -8,10 +8,12 @@
  * either way shows the right frame. Runs on the engine 'frame' event, after the camera controller and the
  * characters system (it reads their muzzle sprites), with one instanced draw for all particles, a fixed
  * pool of point lights and one full-screen overlay. Test hooks: `fx`, `fx.inject`, `fx.clear`,
- * `fx.opticalDepth`, `fx.decoded` (unit 50) and `fx.unit52` (A/B of unit 52's additions).
+ * `fx.opticalDepth`, `fx.decoded` (unit 50), `fx.unit52` (A/B of unit 52's additions) and `fx.unit59`
+ * (A/B of unit 59's: lights on the map's lamp scale, the white-out curve, the smoke fade, per-weapon muzzles).
  */
 import {
   type FxLibrary,
+  type FxMuzzleAnswer,
   lowerIndex,
   quatRotate,
   type RoundData,
@@ -24,9 +26,12 @@ import * as THREE from 'three';
 import { invoke } from '../../bridge';
 import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext } from '../engine/context';
+import { LAMP_GI_PER_LUX } from '../engine/lighting';
+import { lightingUniforms } from '../engine/lightingShader';
 import { registerSystem } from '../engine/registry';
+import { roundWeaponLoadouts } from '../optics/loadout';
 import type { FxKind, Surface } from './catalog';
-import { buildDecodedRecipes, withoutUnit52 } from './decoded';
+import { buildDecodedRecipes, decodedLight, withoutUnit52, withoutUnit59 } from './decoded';
 import {
   blindAt,
   cloudDensityAt,
@@ -39,12 +44,24 @@ import {
   flashExposure,
   keyed,
   type MuzzlePose,
+  type MuzzleScale,
   meshMuzzleFlash,
+  muzzleScaleOf,
   setMeshMuzzleFlash,
 } from './emit';
-import { type LoadedFxLibrary, loadFxLibrary } from './library';
+import { FX_LIBRARY_READER_VERSION, type LoadedFxLibrary, loadFxLibrary } from './library';
 import { CharacterMuzzles, muzzleAt, nearest } from './muzzle';
-import { decodedRecipes, MUZZLE, muzzleLight, recipeOf, setDecodedRecipes } from './recipes';
+import {
+  type BlindSpec,
+  type CloudSpec,
+  decodedRecipes,
+  type LightSpec,
+  MUZZLE,
+  MUZZLE_LIGHT,
+  muzzleLight,
+  recipeOf,
+  setDecodedRecipes,
+} from './recipes';
 import {
   LightPool,
   ParticleBatch,
@@ -56,10 +73,48 @@ import {
 import { SpriteTable, setSprites, sprites } from './sprites';
 import { activeAt, buildFxTimeline, durationOf, type FxEvent, type FxTimeline, fromEvents } from './timeline';
 
+/**
+ * Unit 59: a player weapon's muzzle (its muzzle table's slot for the barrel it carries). `light` null: the
+ * slot's set has no light; `scale` null: no flash mesh (the suppressor).
+ */
+export interface WeaponMuzzle {
+  table: string;
+  slot: number;
+  barrel?: string;
+  /** The weapon's name in the replay (test output). */
+  weapon?: string;
+  set: string;
+  light: LightSpec | null;
+  scale: MuzzleScale | null;
+}
+
+/** Kinds whose light / white-out `fx.unit59` lists. */
+const UNIT59_KINDS = ['frag', 'nitro', 'breach', 'hardBreach', 'stun', 'flashPop', 'emp'] as const;
+
+/** `fx.unit59` result. */
+export interface Unit59Info {
+  on: boolean;
+  /** Version of the library in use (0: none). */
+  library: number;
+  /** Viewer intensity per cd this frame (LAMP_GI_PER_LUX × exposure); 0 without map lighting. */
+  lampScale: number;
+  muzzles: { state: string; weapons: Record<string, Omit<WeaponMuzzle, 'light'> & { cd?: number }> };
+  /** The muzzle key (`player:slot`) each present player holds now (none: the default flash). */
+  held: Record<number, string>;
+  /** This frame's point-light requests (events and muzzles): viewer intensity, radius, colour. */
+  /** This frame's lights; `cd`: the game's candela at this moment (lights on the lamp scale). */
+  frameLights: { intensity: number; radius: number; color: readonly number[]; cd?: number }[];
+  lights: Record<string, { peak: number; cd?: number; radius: number }>;
+  blind: Record<string, BlindSpec>;
+  smoke: CloudSpec | null;
+}
+
 /** Library fetches per map load (1.5 s, 2.4 s apart); each miss is one console 404. */
 const FX_LIBRARY_ATTEMPTS = 3;
 
 export { fxForDevice, fxForName } from './catalog';
+/** Unit 59: the characters system registers its third-person flash sprites here (replaces the name lookup). */
+export { type FlashSpriteProvider, setFlashSpriteProvider } from './muzzle';
 export type { FxEvent, FxTimeline } from './timeline';
 export { activeAt, buildFxTimeline } from './timeline';
 
@@ -133,6 +188,16 @@ class FxSystem {
   private surfaced: FxEvent[] = [];
   /** Test A/B: unit 52's additions on (default) or the unit 50 behaviour. */
   private use52 = true;
+  /** Test A/B: unit 59's additions on (default) or the unit 52 behaviour. */
+  private use59 = true;
+  /** Unit 59: muzzles of the round's player weapons by `player:slot` (empty: one flash for all). */
+  private weaponMuzzles = new Map<string, WeaponMuzzle>();
+  /** Unit 59: weapon entity → inventory slot (the held weapon at a shot). */
+  private weaponSlots = new Map<string, number>();
+  private muzzleGen = 0;
+  private muzzleState: 'idle' | 'loading' | 'loaded' | 'failed' = 'idle';
+  /** Test (unit 59): the last frame's light requests (the frame's own array, kept by reference). */
+  private lastLights: readonly PointLightReq[] = [];
   private injected: FxEvent[] = [];
   private readonly batch = new ParticleBatch(MAX_PARTICLES);
   private readonly pool = new LightPool();
@@ -162,6 +227,8 @@ class FxSystem {
   /** Launch options say R6_MOCK (undefined until known). */
   private mock: boolean | undefined = undefined;
   private libraryAbort: AbortController | null = null;
+  /** Unit 59: re-fetch of an older library the main process is rebuilding. */
+  private libraryUpgrade: AbortController | null = null;
   /** Unit 50: decoded recipes switched on (the `fx.decoded` hook turns them off for A/B shots). */
   private useDecoded = true;
   private st: Omit<
@@ -236,6 +303,7 @@ class FxSystem {
         this.viewpoint(id, dist)) as unknown as () => unknown),
       registerTestHook('fx.decoded', ((on?: boolean) => this.decoded(on)) as unknown as () => unknown),
       registerTestHook('fx.unit52', ((on?: boolean) => this.unit52(on)) as unknown as () => unknown),
+      registerTestHook('fx.unit59', ((on?: boolean) => this.unit59(on)) as unknown as () => unknown),
     );
     this.setRound(ctx.round);
     invoke('app:getLaunchOptions').then(
@@ -274,20 +342,51 @@ class FxSystem {
         const l = await loadFxLibrary(undefined, abort.signal).catch(() => null);
         if (abort.signal.aborted) return;
         if (l) {
-          this.library = l;
-          this.libState = 'loaded';
-          this.batch.queueLibraryAtlas(
-            l.atlas,
-            l.lib.atlas.width,
-            l.lib.atlas.grid,
-            l.lib.atlas.rows ?? l.lib.atlas.grid,
-          );
+          this.adoptLibrary(l);
+          if (l.lib.version < FX_LIBRARY_READER_VERSION) void this.upgradeLibrary();
           return;
         }
       }
       this.libState = 'missing';
     } finally {
       if (this.libraryAbort === abort) this.libraryAbort = null;
+    }
+  }
+
+  private adoptLibrary(l: LoadedFxLibrary): void {
+    this.library = l;
+    this.libState = 'loaded';
+    // the next frame swaps the atlas, the sprite table and the decoded recipes together
+    this.batch.queueLibraryAtlas(
+      l.atlas,
+      l.lib.atlas.width,
+      l.lib.atlas.grid,
+      l.lib.atlas.rows ?? l.lib.atlas.grid,
+    );
+  }
+
+  /**
+   * Unit 59: an older library (v3) is drawn as it is while the main process rebuilds it (it treats other
+   * versions as stale). Look again a few times (5 s, then × 1.6, ≈ 2 min in all) and switch to the new
+   * build when it is there. The file exists the whole time, so these fetches log no 404.
+   */
+  private async upgradeLibrary(): Promise<void> {
+    if (this.libraryUpgrade) return;
+    const abort = new AbortController();
+    this.libraryUpgrade = abort;
+    try {
+      for (let a = 0, delay = 5000; a < 6; a++, delay *= 1.6) {
+        await new Promise((r) => setTimeout(r, delay));
+        if (abort.signal.aborted) return;
+        const l = await loadFxLibrary(undefined, abort.signal).catch(() => null);
+        if (abort.signal.aborted) return;
+        if (l && l.lib.version >= FX_LIBRARY_READER_VERSION) {
+          this.adoptLibrary(l);
+          return;
+        }
+      }
+    } finally {
+      if (this.libraryUpgrade === abort) this.libraryUpgrade = null;
     }
   }
 
@@ -328,6 +427,116 @@ class FxSystem {
     this.exposure.clear();
     this.clearSceneCaches();
     this.merge();
+    void this.loadMuzzles(round);
+  }
+
+  /**
+   * Unit 59: the round's weapons' muzzle tables and barrels (main process, `assets:fxMuzzles`). Mock
+   * rounds and rounds without loadout attachments keep one flash for every weapon.
+   */
+  private async loadMuzzles(round: RoundData | null): Promise<void> {
+    const gen = ++this.muzzleGen;
+    this.weaponMuzzles = new Map();
+    this.weaponSlots = new Map();
+    const names = new Map<string, string>();
+    for (const w of round?.weapons ?? []) {
+      if (w.slot === undefined) continue;
+      this.weaponSlots.set(w.entityId, w.slot);
+      if (w.name && w.ownerPlayerIndex !== undefined) names.set(`${w.ownerPlayerIndex}:${w.slot}`, w.name);
+    }
+    const loadouts = roundWeaponLoadouts(round);
+    const parts = [...loadouts.values()].map((w) => w.parts);
+    const weapons = [...new Set(parts.map((w) => w.weapon).filter((u): u is string => !!u))];
+    if (!round || !weapons.length) {
+      this.muzzleState = 'idle';
+      return;
+    }
+    this.muzzleState = 'loading';
+    const barrels = [...new Set(parts.map((w) => w.barrel).filter((u): u is string => !!u))];
+    let ans: FxMuzzleAnswer | null = null;
+    try {
+      ans = await invoke('assets:fxMuzzles', { weapons, barrels });
+    } catch (e) {
+      console.warn('[fx] muzzle lookup failed', e instanceof Error ? e.message : e);
+    }
+    if (gen !== this.muzzleGen) return;
+    if (!ans) {
+      this.muzzleState = 'failed';
+      return;
+    }
+    for (const [key, w] of loadouts) {
+      const table = w.parts.weapon ? ans.weapons[w.parts.weapon] : null;
+      if (!table) continue;
+      const b = w.parts.barrel ? ans.barrels[w.parts.barrel] : null;
+      const slot = b?.slot ?? 0;
+      const ms = table.slots[slot] ?? table.slots[0];
+      if (!ms) continue;
+      this.weaponMuzzles.set(key, {
+        table: table.uid,
+        slot: ms.slot,
+        barrel: b?.name,
+        weapon: names.get(key),
+        set: ms.set,
+        light: ms.light ? decodedLight(ms.light, MUZZLE_LIGHT) : null,
+        scale: ms.mesh ? muzzleScaleOf(ms.mesh.extent) : null,
+      });
+    }
+    this.muzzleState = 'loaded';
+  }
+
+  /** Test (unit 59): the muzzle key each player holds now. */
+  private heldKeys(): Record<number, string> {
+    const out: Record<number, string> = {};
+    const players = this.ctx.snapshot?.players ?? [];
+    for (let p = 0; p < players.length; p++) {
+      const held = players[p]?.weapon?.entityId;
+      const slot = held !== undefined ? this.weaponSlots.get(held) : undefined;
+      if (slot !== undefined && this.weaponMuzzles.has(`${p}:${slot}`)) out[p] = `${p}:${slot}`;
+    }
+    return out;
+  }
+
+  /** Unit 59: the muzzle of the weapon player `p` holds (undefined: the default flash). */
+  private heldMuzzle(p: number): WeaponMuzzle | undefined {
+    if (!this.use59 || !this.weaponMuzzles.size) return undefined;
+    const held = this.ctx.snapshot?.players[p]?.weapon?.entityId;
+    const slot = held !== undefined ? this.weaponSlots.get(held) : undefined;
+    return slot !== undefined ? this.weaponMuzzles.get(`${p}:${slot}`) : undefined;
+  }
+
+  /**
+   * Unit 59: factor from a light's estimated intensity to the game's on the map's lamp scale: candela ×
+   * LAMP_GI_PER_LUX × the exposure (the engine's GI scale, which carries the adaptation). 1 without map
+   * lighting (GI probes) or without the game's candela: the estimate.
+   */
+  private lampK(spec: LightSpec): number {
+    const c = this.cdPerUnit(spec);
+    return c === undefined ? 1 : c * LAMP_GI_PER_LUX * lightingUniforms.r6GiScale.value;
+  }
+
+  /** Candela per unit of the estimated intensity when `lampK` applies; undefined: the estimate. */
+  private cdPerUnit(spec: LightSpec): number | undefined {
+    if (!this.use59 || spec.cd === undefined || !(spec.peak > 0)) return undefined;
+    return lightingUniforms.r6GiCount.value > 0 ? spec.cd / spec.peak : undefined;
+  }
+
+  /** A light request, with the game's candela when it is on the lamp scale (`fx.unit59` frame lights). */
+  private lightReq(
+    pos: [number, number, number],
+    spec: LightSpec,
+    estimate: number,
+    color: readonly [number, number, number] = spec.color,
+  ): PointLightReq {
+    const intensity = estimate * this.lampK(spec);
+    const c = this.cdPerUnit(spec);
+    return {
+      pos,
+      color,
+      intensity,
+      radius: spec.radius,
+      weight: this.weight(intensity, pos),
+      ...(c !== undefined ? { cd: estimate * c } : {}),
+    };
   }
 
   private merge(): void {
@@ -473,18 +682,12 @@ class FxSystem {
       activeCount[ev.kind] = (activeCount[ev.kind] ?? 0) + 1;
       const age = t - ev.t;
       const l = eventLight(ev, age);
-      if (l) {
-        const p: [number, number, number] = [ev.pos[0], ev.pos[1], this.groundOf(ev) + 0.45];
-        lights.push({
-          pos: p,
-          color: l.spec.color,
-          intensity: l.intensity,
-          radius: l.spec.radius,
-          weight: this.weight(l.intensity, p),
-        });
-      }
+      const li = l ? l.intensity * this.lampK(l.spec) : 0;
+      if (l && li > 0.01)
+        lights.push(this.lightReq([ev.pos[0], ev.pos[1], this.groundOf(ev) + 0.45], l.spec, l.intensity));
     }
     this.batch.end();
+    this.lastLights = lights;
     this.pool.assign(lights);
     this.batch.setPointLights(this.pool.lights);
     const smoke = this.insideSmoke(t);
@@ -575,8 +778,7 @@ class FxSystem {
     this.muzzles.setHidden(mesh);
     const spots = this.muzzles.collect(this.ctx.world, performance.now(), this.flashSpots);
     // unit 52: the weapon effect set's light (2.4 m, on for 6 of 120 ticks) when the library has it
-    const ml = muzzleLight();
-    const lightFor = Math.max(MUZZLE.flash, ml.dur);
+    const ml0 = muzzleLight();
     for (let p = 0; p < this.tl.shots.length; p++) {
       const shots = this.tl.shots[p];
       if (!shots?.length) continue;
@@ -584,6 +786,11 @@ class FxSystem {
       if (i < 0 || t - shots[i] > MUZZLE.wisp) continue;
       const ps = snap.players[p];
       if (!ps?.present) continue;
+      // unit 59: the held weapon's muzzle (its barrel's set: light and flash mesh), else the default flash
+      const wm = this.heldMuzzle(p);
+      const ml = wm ? wm.light : ml0;
+      const scale = wm ? wm.scale : undefined;
+      const lightFor = Math.max(MUZZLE.flash, ml?.dur ?? 0);
       // first person: the viewmodel draws its own flash (unit 39); fx adds only the light, no smoke in the face
       const self = this.fpvSelf(p);
       let n = 0;
@@ -599,27 +806,20 @@ class FxSystem {
             // a visible characters sprite is already a flash at the weapon model's muzzle: fx adds only the
             // light and wisp there, so the flash is not drawn twice (with the game's mesh, fx hides the sprite
             // and draws the mesh there instead)
-            if (!self && age <= MUZZLE.flash) {
+            // unit 59: a suppressor's set has no flash mesh (scale null): no flash
+            if (!self && age <= MUZZLE.flash && scale !== null) {
               if (
                 (mesh || !exact) &&
-                emitMuzzleFlash(pose, age, p * 100_003 + i, this.batch, this.camPos) < 0
+                emitMuzzleFlash(pose, age, p * 100_003 + i, this.batch, this.camPos, scale) < 0
               )
                 return { flashes, wisps };
               flashes++;
             }
-            if (!lit && age <= ml.dur) {
+            if (ml && !lit && age <= ml.dur) {
               lit = true;
-              const lp: [number, number, number] = [pose.pos[0], pose.pos[1], pose.pos[2]];
               const k = ml.curve ? Math.max(0, keyed(ml.curve, age)) : 1 - age / ml.dur;
-              const intensity = ml.peak * k;
-              if (intensity > 0.01)
-                lights.push({
-                  pos: lp,
-                  color: ml.color,
-                  intensity,
-                  radius: ml.radius,
-                  weight: this.weight(intensity, lp),
-                });
+              if (ml.peak * k * this.lampK(ml) > 0.01)
+                lights.push(this.lightReq([pose.pos[0], pose.pos[1], pose.pos[2]], ml, ml.peak * k));
             }
           }
         }
@@ -724,7 +924,52 @@ class FxSystem {
   }
 
   private recipeLibrary(lib: FxLibrary): FxLibrary {
-    return this.use52 ? lib : withoutUnit52(lib);
+    const l = this.use59 ? lib : withoutUnit59(lib);
+    return this.use52 ? l : withoutUnit52(l);
+  }
+
+  /**
+   * Unit 59: switch its additions on / off (A/B against unit 52): effect lights on the map's lamp scale,
+   * the white-out curve and radii, the smoke grenade's fade and still puffs, and per-weapon muzzles.
+   */
+  unit59(on?: boolean): Unit59Info {
+    if (on !== undefined && on !== this.use59) {
+      this.use59 = on;
+      this.exposure.clear();
+      const lib = sprites().library ? this.library?.lib : undefined;
+      if (this.useDecoded && lib) setDecodedRecipes(buildDecodedRecipes(this.recipeLibrary(lib)));
+    }
+    const u = lightingUniforms;
+    const weapons: Unit59Info['muzzles']['weapons'] = {};
+    for (const [k, w] of this.weaponMuzzles) {
+      const { light, ...rest } = w;
+      weapons[k] = { ...rest, ...(light?.cd !== undefined ? { cd: light.cd } : {}) };
+    }
+    const lights: Unit59Info['lights'] = {};
+    const blind: Unit59Info['blind'] = {};
+    for (const kind of UNIT59_KINDS) {
+      const r = recipeOf(kind);
+      if (r.light) lights[kind] = { peak: r.light.peak, cd: r.light.cd, radius: r.light.radius };
+      if (r.blind) blind[kind] = r.blind;
+    }
+    const m = muzzleLight();
+    lights.muzzle = { peak: m.peak, cd: m.cd, radius: m.radius };
+    return {
+      on: this.use59,
+      library: sprites().library ? (this.library?.lib.version ?? 0) : 0,
+      lampScale: u.r6GiCount.value > 0 ? LAMP_GI_PER_LUX * u.r6GiScale.value : 0,
+      muzzles: { state: this.muzzleState, weapons },
+      held: this.heldKeys(),
+      frameLights: this.lastLights.map((l) => ({
+        intensity: l.intensity,
+        radius: l.radius,
+        color: l.color,
+        ...(l.cd !== undefined ? { cd: l.cd } : {}),
+      })),
+      lights,
+      blind,
+      smoke: recipeOf('smoke').cloud ?? null,
+    };
   }
 
   /**
@@ -799,6 +1044,8 @@ class FxSystem {
     this.muzzles.release();
     this.libraryAbort?.abort();
     this.libraryAbort = null;
+    this.libraryUpgrade?.abort();
+    this.libraryUpgrade = null;
     this.libState = 'idle';
     setSprites(new SpriteTable(null));
     setDecodedRecipes(new Map());

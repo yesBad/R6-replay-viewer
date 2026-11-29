@@ -98,6 +98,10 @@ describe('effect sets (unit 52)', () => {
       curve: { t: [0, 0.1, 1], v: [0.5, 1, 0] },
     });
     expect(l?.curves.map((c) => c.cls)).toEqual(['9c95630f', 'b99ea01c']);
+    // unit 59: the lamp convention, Φ / 4π × lum(colour as stored) × Light Intensity
+    expect(l?.colorRaw).toEqual([2, 1, 0.5]);
+    expect(l?.multiplier).toBe(18);
+    expect(l?.candela).toBeCloseTo((137325 / (4 * Math.PI)) * (0.2126 * 2 + 0.7152 + 0.0722 * 0.5) * 18, 3);
   });
 
   it('falls back to the entity colour and range; undefined without a set or a light', () => {
@@ -106,6 +110,8 @@ describe('effect sets (unit 52)', () => {
     expect(bare?.color).toEqual([1, 0.5, 0.25]);
     expect(bare?.radius).toBe(8);
     expect(bare?.curve).toBeUndefined();
+    expect(bare?.multiplier).toBe(1);
+    expect(bare?.candela).toBeCloseTo((137325 / (4 * Math.PI)) * (0.2126 + 0.7152 * 0.5 + 0.0722 * 0.25), 3);
     expect(effectSetLight(src, 0x50_0000_0009n, 'x')).toBeUndefined();
     expect(effectSetLight(src, LIGHT, 'x')).toBeUndefined(); // not a set
   });

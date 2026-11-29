@@ -163,4 +163,49 @@ describe('FxLibraryService', () => {
     expect(await lib.ensure()).toBe(true);
     expect(build).toHaveBeenCalledTimes(1);
   });
+
+  it('resolves muzzles in the worker once per uid; mock or no install: an empty answer (unit 59)', async () => {
+    const c = tmp();
+    const table = { uid: '9', fire: '8', slots: [] };
+    const muzzles = vi.fn(async (_env: unknown, req: { weapons: string[]; barrels: string[] }) => ({
+      weapons: Object.fromEntries(req.weapons.map((w) => [w, w === '1' ? table : null])),
+      barrels: Object.fromEntries(req.barrels.map((b) => [b, { name: 'Suppressor', slot: 1 }])),
+    }));
+    const s = new FxLibraryService(deps(c, { muzzles }));
+    const a = await s.muzzles({ weapons: ['1', '2', '1', 'x'], barrels: ['5'] });
+    expect(a).toEqual({
+      weapons: { '1': table, '2': null },
+      barrels: { '5': { name: 'Suppressor', slot: 1 } },
+    });
+    expect(muzzles).toHaveBeenCalledTimes(1);
+    expect(muzzles.mock.calls[0][1]).toEqual({ weapons: ['1', '2'], barrels: ['5'] });
+    // cached: a repeat asks the worker only for the new uid
+    const b = await s.muzzles({ weapons: ['1', '3'], barrels: ['5'] });
+    expect(b.weapons).toEqual({ '1': table, '3': null });
+    expect(muzzles).toHaveBeenCalledTimes(2);
+    expect(muzzles.mock.calls[1][1]).toEqual({ weapons: ['3'], barrels: [] });
+    await s.muzzles({ weapons: ['1'], barrels: [] });
+    expect(muzzles).toHaveBeenCalledTimes(2);
+    // mock, no install, a stale index or a failing worker: nothing (the renderer keeps one flash)
+    const mock = vi.fn(async () => ({ weapons: {}, barrels: {} }));
+    expect(
+      await new FxLibraryService(deps(c, { mock: true, muzzles: mock })).muzzles({
+        weapons: ['1'],
+        barrels: [],
+      }),
+    ).toEqual({ weapons: {}, barrels: {} });
+    const stale = new FxLibraryService(deps(c, { indexFresh: async () => false, muzzles: mock }));
+    expect(await stale.muzzles({ weapons: ['1'], barrels: [] })).toEqual({ weapons: {}, barrels: {} });
+    expect(mock).not.toHaveBeenCalled();
+    const failing = deps(c, {
+      muzzles: async () => {
+        throw new Error('boom');
+      },
+    });
+    expect(await new FxLibraryService(failing).muzzles({ weapons: ['1'], barrels: [] })).toEqual({
+      weapons: {},
+      barrels: {},
+    });
+    expect(failing.logs.join('\n')).toContain('muzzle lookup failed: boom');
+  });
 });

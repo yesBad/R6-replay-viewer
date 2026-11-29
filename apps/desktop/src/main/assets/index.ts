@@ -96,6 +96,7 @@ export function registerAssets(ctx: MainContext): void {
     cacheDir: () => ctx.paths.cacheDir(),
     service,
     build: (env) => fxWorker.call('build', [env]),
+    muzzles: (env, req) => fxWorker.call('muzzles', [env, req]) as never,
     log: (msg) => ctx.log('assets', msg),
   });
   const ensureMapScene = async (worldId: string) => {
@@ -122,6 +123,7 @@ export function registerAssets(ctx: MainContext): void {
     },
     'assets:ensureGadgets': (assetUids) => service.ensureGadgets(assetUids),
     'assets:ensureAttachments': (uids) => service.ensureAttachments(uids),
+    'assets:fxMuzzles': (req) => fxLib.muzzles(req), // unit 59
     'assets:getSoundMap': () => service.getSoundMap(),
     'assets:clearCache': async (what) => {
       await service.clearCache(what);

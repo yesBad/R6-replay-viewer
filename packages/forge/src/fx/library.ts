@@ -7,13 +7,22 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { FxEffectInfo, FxEffectLight, FxLibrary, FxLibrarySprite, FxMeshMaterial } from '@r6/shared';
+import type {
+  FxEffectInfo,
+  FxEffectLight,
+  FxEffectSetCurves,
+  FxLibrary,
+  FxLibrarySprite,
+  FxMeshMaterial,
+  FxScreenEffect,
+} from '@r6/shared';
 import type { MaterialDef, TextureData } from '../contracts';
 import type { Forge } from '../core/forge';
 import { EMISSIVE_MAX_INTENSITY, EMISSIVE_REFERENCE } from '../mapscene/materials';
 import { decodeTextureData, mipForSize, readTextureMap, resolveMaterial } from '../material';
 import { forgeSource } from '../material/source';
 import { srgbToLinear } from '../material/tints';
+import { decodeMeshSync } from '../mesh';
 import { effectLuts, effectTextureRefs, type FxRefSource, KIND_EFFECT, sampleLut } from './effect';
 import {
   effectSetLight,
@@ -23,6 +32,8 @@ import {
   responseImpactEffect,
 } from './effectSet';
 import { effectEmitters } from './emitters';
+import type { FxMuzzleSource } from './muzzle';
+import { FX_SCREEN_DETONATIONS, readScreenEffect, readSetCurves } from './screen';
 import {
   blitCell,
   cellFilled,
@@ -44,8 +55,13 @@ import {
 /**
  * Bump when the library output changes for the same install (readers treat other versions as stale).
  * 2 (unit 50): decoded emitters and roles per effect, blood sprites.
+ * 3 (unit 52): effect-set lights, mesh materials, surfaces, larger atlas.
+ * 4 (unit 59): lights' candela, the blinding gadgets' screen effects, the smoke grenade's set curves.
  */
-export const FX_LIBRARY_VERSION = 3;
+export const FX_LIBRARY_VERSION = 4;
+
+/** Effect sets whose keyed curves the renderer uses without a light (unit 59). */
+export const FX_SET_CURVE_ROLES: readonly string[] = ['smoke'];
 export const FX_LIBRARY_DIRNAME = 'fx';
 export const FX_LIBRARY_FILE = 'library.json';
 export const FX_ATLAS_FILE = 'atlas.bin';
@@ -64,7 +80,7 @@ export const FX_MAX_FRAMES = 16;
 export const FX_GREY_TARGET = 0.85;
 
 /** Everything the build reads (the default reads the install; tests inject synthetic data). */
-export interface FxBuildSource extends FxRefSource {
+export interface FxBuildSource extends FxRefSource, FxMuzzleSource {
   /** Best tier ≤ `tierCap` of a TextureMap. */
   texture(uid: bigint, tierCap: number): Promise<TextureData | undefined>;
   /** Unit 52: every surface response (kind 2FDE1A62) of the install, with its payload. */
@@ -109,7 +125,19 @@ export function forgeFxSource(forge: Forge): FxBuildSource {
     texture: (uid, tier) => readTextureMap(forge, uid, tier),
     responses: () => forgeResponses(forge),
     material: (uid) => resolveMaterial(src, uid),
+    meshExtent: (uid) => meshExtentOf(forge, uid),
   };
+}
+
+/** Bounding-box size (m) of a mesh, or undefined when it does not decode. */
+function meshExtentOf(forge: Forge, uid: bigint): [number, number, number] | undefined {
+  const m = decodeMeshSync(forge, uid, {
+    maxLods: 1,
+    skip: { normals: true, tangents: true, uvs: true, colors: true, skin: true },
+  });
+  const b = m?.bounds;
+  if (!b) return undefined;
+  return [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]];
 }
 
 export interface FxBuildOptions {
@@ -122,6 +150,8 @@ export interface FxBuildOptions {
   decoded?: Readonly<Record<string, bigint>>;
   /** Effect sets whose light the renderer uses, by role (default FX_EFFECT_SETS). */
   sets?: Readonly<Record<string, bigint>>;
+  /** Unit 59: detonations of the blinding gadgets, by role (default FX_SCREEN_DETONATIONS). */
+  screens?: Readonly<Record<string, bigint>>;
   /** Roles in `sets` whose mesh material the renderer uses (default `muzzle`). */
   meshRoles?: readonly string[];
   /** Most cell rows the atlas may grow to (default FX_ATLAS_MAX_ROWS). */
@@ -390,6 +420,19 @@ export async function buildFxLibrary(src: FxBuildSource, opts: FxBuildOptions = 
     const m = set !== undefined ? effectSetMeshMaterial(src, set, role) : undefined;
     if (m) meshes.push(m);
   }
+  // unit 59: the blinding gadgets' screen effects and the light-less sets' curves
+  const screens: FxScreenEffect[] = [];
+  for (const [role, det] of Object.entries(opts.screens ?? FX_SCREEN_DETONATIONS)) {
+    opts.signal?.throwIfAborted();
+    const sc = readScreenEffect(src, role, det);
+    if (sc) screens.push(sc);
+  }
+  const setCurves: FxEffectSetCurves[] = [];
+  for (const role of FX_SET_CURVE_ROLES) {
+    const set = (opts.sets ?? FX_EFFECT_SETS)[role];
+    const c = set !== undefined ? readSetCurves(src, role, set) : undefined;
+    if (c) setCurves.push(c);
+  }
   // unit 52: surface family of every surface response (breakables name theirs: MapBreakable.surfaceTypes)
   const surfaces: Record<string, string> = {};
   if (src.responses && opts.responses !== false) {
@@ -430,6 +473,8 @@ export async function buildFxLibrary(src: FxBuildSource, opts: FxBuildOptions = 
     lights,
     meshes,
     surfaces,
+    screens,
+    setCurves,
     stats: {
       sprites: sprites.length,
       cells: next - FX_ATLAS_RESERVED,

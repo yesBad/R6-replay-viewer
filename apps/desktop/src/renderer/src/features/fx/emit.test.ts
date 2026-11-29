@@ -16,6 +16,7 @@ import {
   flashExposure,
   flashView,
   keyed,
+  muzzleScaleOf,
   type Particle,
   type Sink,
 } from './emit';
@@ -426,6 +427,99 @@ describe('mesh muzzle flash (unit 52)', () => {
       expect(oblique[2][1]).toBeCloseTo(Math.SQRT1_2, 3);
     } finally {
       setSprites(new SpriteTable(null));
+    }
+  });
+});
+
+describe('game data (unit 59)', () => {
+  const m = { pos: [1, 2, 3] as Vec3, fwd: [0, 1, 0] as Vec3 };
+  const sprite = (key: string, cell: number) => ({
+    key,
+    map: '1',
+    effect: '2',
+    verified: true,
+    mode: 'variants',
+    rgb: 'color',
+    cell,
+    count: 8,
+    grid: [1, 8],
+    gridSource: 'table',
+    sheetFrames: 8,
+    aspect: 1,
+    rotated: key === 'fx.muzzleSide',
+    format: 'bc3',
+    width: 256,
+    height: 1024,
+    tier: 1,
+    coverage: 'alpha',
+    lum: 0.5,
+    sat: 0.5,
+    mean: [0.9, 0.6, 0.3],
+  });
+  const lib = {
+    atlas: { uri: '', width: 2048, height: 2048, format: 'rgba8', cell: 128, grid: 16, reserved: 16, pad: 2 },
+    sprites: [sprite('fx.muzzleSide', 16), sprite('fx.muzzleMid', 24), sprite('fx.muzzleStar', 32)],
+  } as unknown as ConstructorParameters<typeof SpriteTable>[0];
+
+  it("scales a barrel's flash by its mesh against the default flash", () => {
+    expect(muzzleScaleOf(MUZZLE.meshExtent)).toEqual({ len: 1, width: 1 });
+    const small = muzzleScaleOf([0.24, 0.24, 0.4]); // a table-2 flash hider
+    expect(small.len).toBeCloseTo(0.4 / 0.7845, 4);
+    expect(small.width).toBeCloseTo(0.24 / 0.5923, 4);
+    expect(muzzleScaleOf([0, 0, 0])).toEqual({ len: 1, width: 1 });
+    setSprites(new SpriteTable(lib));
+    try {
+      const at = (r: Rec, k: number, f: keyof Particle) => r.data[k * FIELDS.length + FIELDS.indexOf(f)];
+      const a = new Rec();
+      const b = new Rec();
+      expect(emitMuzzleFlash(m, 0.01, 4, a)).toBe(3);
+      expect(emitMuzzleFlash(m, 0.01, 4, b, undefined, { len: 1, width: 1 })).toBe(3);
+      expect(b.data).toEqual(a.data);
+      const c = new Rec();
+      emitMuzzleFlash(m, 0.01, 4, c, undefined, small);
+      expect(at(c, 0, 'sy')).toBeCloseTo(MUZZLE.mesh.side[0] * small.len);
+      expect(at(c, 0, 'w')).toBeCloseTo(MUZZLE.mesh.side[1] * small.width);
+      expect(at(c, 2, 'y')).toBeCloseTo(2 + MUZZLE.mesh.starAt * small.len);
+      expect(at(c, 2, 'w')).toBeCloseTo(at(a, 2, 'w') * small.width);
+    } finally {
+      setSprites(new SpriteTable(null));
+    }
+  });
+
+  it("follows the screen set's white-out curve, its shape the same at any exposure", () => {
+    const base = recipeOf('stun').blind;
+    if (!base) throw new Error('stun blinds');
+    const spec = { ...base, curve: { t: [0, 0.6, 2.8], v: [1, 1, 0] } };
+    expect(blindAt(spec, 1, 0)).toBe(spec.max);
+    expect(blindAt(spec, 1, 0.6)).toBe(spec.max);
+    expect(blindAt(spec, 1, 1.7)).toBeCloseTo(spec.max * 0.5);
+    expect(blindAt(spec, 0.5, 0.6)).toBeCloseTo(spec.max * 0.5);
+    expect(blindAt(spec, 1, 2.8)).toBe(0);
+    expect(blindAt(spec, 1, -0.1)).toBe(0);
+    expect(blindAt(spec, 0, 0.1)).toBe(0);
+  });
+
+  it("fades a cloud in and out with the set's envelope and keeps it seek-exact", () => {
+    const base = recipeOf('smoke').cloud;
+    if (!base) throw new Error('smoke is a cloud');
+    const c = { ...base, envelope: { t: [0, 0.94, 12.04, 13.98], v: [0, 1, 1, 0] }, expand: 1e-3, drift: 0 };
+    expect(cloudEnvelope(c, 0)).toBe(0);
+    expect(cloudEnvelope(c, 0.47)).toBeCloseTo(0.5);
+    expect(cloudEnvelope(c, 11.5)).toBe(1); // the estimate (hold 9 s, fade 2.8 s) is out by then
+    expect(cloudEnvelope(c, 13.01)).toBeCloseTo(0.5);
+    expect(cloudEnvelope(c, 14)).toBe(0);
+    setDecodedRecipes(new Map([['smoke', { ...recipeOf('smoke'), cloud: c }]]));
+    try {
+      const smoke = ev('smoke', 3, 0, [0, 0, 0]);
+      const fwd = [0.5, 4, 11.5, 13.5].map((age) => snapshot(smoke, age, FLAT_ENV));
+      const back = [13.5, 11.5, 4, 0.5].map((age) => snapshot(smoke, age, FLAT_ENV)).reverse();
+      expect(back).toEqual(fwd);
+      expect(fwd[2].length).toBeGreaterThan(0);
+      // still puffs: the same place at 4 s and 11.5 s
+      const xs = (d: number[]) => d.filter((_, i) => i % FIELDS.length === 0);
+      expect(xs(fwd[2])).toEqual(xs(fwd[1]));
+    } finally {
+      setDecodedRecipes(new Map());
     }
   });
 });

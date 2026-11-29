@@ -253,6 +253,103 @@ export interface FxEffectLight {
   curve?: { t: number[]; v: number[] };
   /** Every keyed curve of the set: class hash, key times (s) and values. */
   curves: { cls: string; t: number[]; v: number[] }[];
+  /**
+   * Unit 59: luminous intensity (cd) at a curve value of 1: the entity's power / 4π × the luminance of the
+   * colour as stored (the set's `Light Color`, else the entity's) × the set's multiplier. The light at an
+   * age is `candela × curve(age)` (values as stored). Same convention as the map's lamps (unit 47:
+   * Φ / 4π × lum(colour)), so it goes through the map's lamp scale (`LAMP_GI_PER_LUX`) and the exposure.
+   */
+  candela?: number;
+  /** Unit 59: the multiplier in `candela` (`Light Intensity` / `Light_Intensity_Multiplier`, else 1). */
+  multiplier?: number;
+  /** Unit 59: the colour the luminance was taken from, as stored (linear RGB, not normalised). */
+  colorRaw?: [number, number, number];
+}
+
+/**
+ * Unit 59: the screen effect of a blinding gadget (stun grenade, flash pop). Its detonation (kind D62F1595)
+ * gives the radii and names a status effect (9A3EB4E8) that places a screen effect set (shared by the stun
+ * and the flash pop, 297391108844) and carries a fade-by-time value.
+ */
+export interface FxScreenEffect {
+  /** Renderer role (`stun`, `flashPop`). */
+  role: string;
+  detonation: U64;
+  status: U64;
+  set: U64;
+  /** Detonation radii (m, f32 @42 / @46). */
+  inner: number;
+  outer: number;
+  /** The status effect's `…FadeByTimeStrengthModifier` value (s): 2.8 for the stun, 1.6 for the flash pop. */
+  fadeTime?: number;
+  /** The screen set's white-out curve (the one that starts at 1 and ends at 0), key times in s. */
+  curve?: { t: number[]; v: number[] };
+  /** Every keyed curve of the screen set. */
+  curves: { cls: string; t: number[]; v: number[] }[];
+}
+
+/** Unit 59: keyed curves of an effect set the renderer uses without a light (the smoke grenade's fade). */
+export interface FxEffectSetCurves {
+  role: string;
+  set: U64;
+  curves: { cls: string; t: number[]; v: number[] }[];
+}
+
+/**
+ * Unit 59: barrel slots of a weapon's muzzle table (kind A4E78159): the barrel item's name picks the slot.
+ * Slots 6–11 of a table hold the same flash meshes, spawned by rate and without the flash light; they are
+ * not used.
+ */
+export const FX_MUZZLE_SLOTS = [
+  'none',
+  'suppressor',
+  'flashHider',
+  'compensator',
+  'muzzleBrake',
+  'heavy',
+] as const;
+export type FxMuzzleSlotName = (typeof FX_MUZZLE_SLOTS)[number];
+
+/** Unit 59: one barrel slot of a muzzle table: its effect set, light and flash mesh. */
+export interface FxMuzzleSlot {
+  slot: number;
+  set: U64;
+  light?: FxEffectLight;
+  /** The flash mesh (binding 7DFEB735 → mesh ABEB2DFB); absent: no flash mesh (the suppressor). */
+  mesh?: {
+    uid: U64;
+    /** Bounding-box size (m): x, y across the barrel, z along it. */
+    extent: [number, number, number];
+  };
+}
+
+/** Unit 59: a weapon's muzzle table (weapon item → appearance → visual set → entity → fire record 4FD6E6D3). */
+export interface FxMuzzleTable {
+  uid: U64;
+  /** The fire record (4FD6E6D3) that names the table. */
+  fire: U64;
+  /** Slots 0–5 (`FX_MUZZLE_SLOTS`); null where the table has no set. */
+  slots: (FxMuzzleSlot | null)[];
+}
+
+export interface FxMuzzleRequest {
+  /** Weapon item uids (1C5C0E2D) or loadout weapon part uids (7FF0E4DF). */
+  weapons: U64[];
+  /** Loadout barrel part uids (8AA20BD3). */
+  barrels: U64[];
+}
+
+export interface FxMuzzleAnswer {
+  weapons: Record<U64, FxMuzzleTable | null>;
+  /** Barrel uid → its name and slot (`FX_MUZZLE_SLOTS` index); null when unreadable or unnamed. */
+  barrels: Record<U64, { name?: string; slot: number } | null>;
+}
+
+declare module './ipc' {
+  interface IpcInvokeMap {
+    /** Unit 59: muzzle tables of the given weapons and slots of the given barrels (empty under R6_MOCK). */
+    'assets:fxMuzzles': { args: [FxMuzzleRequest]; result: FxMuzzleAnswer };
+  }
 }
 
 /**
@@ -338,5 +435,9 @@ export interface FxLibrary {
    * the families the renderer draws.
    */
   surfaces?: Record<U64, string>;
+  /** Unit 59: the stun's and the flash pop's screen effects. */
+  screens?: FxScreenEffect[];
+  /** Unit 59: keyed curves of effect sets without a light (the smoke grenade). */
+  setCurves?: FxEffectSetCurves[];
   stats: FxLibraryStats;
 }

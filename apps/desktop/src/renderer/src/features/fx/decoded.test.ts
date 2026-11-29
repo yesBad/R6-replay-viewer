@@ -4,6 +4,7 @@ import type {
   FxEmitterInfo,
   FxLibrarySprite,
   FxMeshMaterial,
+  FxScreenEffect,
   FxSpriteKey,
 } from '@r6/shared';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -14,9 +15,12 @@ import {
   effectLayers,
   emitterLayer,
   meshTint,
+  screenBlind,
+  smokeSetCloud,
   spawnCount,
   tileOf,
   withoutUnit52,
+  withoutUnit59,
 } from './decoded';
 import { emitEvent, eventLight, FLAT_ENV, type Particle, type Sink } from './emit';
 import {
@@ -586,5 +590,105 @@ describe('effect-set lights (unit 52)', () => {
     setDecodedRecipes(buildDecodedRecipes(withoutUnit52(lib)));
     expect(muzzleFlashTint()).toEqual({ side: MUZZLE.petal, core: MUZZLE.core });
     setDecodedRecipes(new Map());
+  });
+});
+
+describe('game data (unit 59)', () => {
+  const light = (role: string, over: Partial<FxEffectLight> = {}): FxEffectLight => ({
+    role,
+    set: '5',
+    entity: '6',
+    color: [1, 0.4524, 0.2143],
+    radius: 5,
+    lumens: 137325,
+    entityColor: [1, 1, 1],
+    params: { 'Light Intensity': 18 },
+    curve: { t: [0, 0.0417, 0.3], v: [0.72, 1.0115, 0] },
+    curves: [],
+    candela: 91144,
+    multiplier: 18,
+    colorRaw: [0.84, 0.38, 0.18],
+    ...over,
+  });
+  const screen = (over: Partial<FxScreenEffect> = {}): FxScreenEffect => ({
+    role: 'stun',
+    detonation: '1',
+    status: '2',
+    set: '3',
+    inner: 3,
+    outer: 15,
+    fadeTime: 2.8,
+    curve: { t: [0, 0.6, 2.8], v: [1, 1, 0] },
+    curves: [],
+    ...over,
+  });
+  const ENVELOPE = { t: [0, 0.94, 12.04, 13.98], v: [0, 1, 1, 0] };
+  const SMOKE_CURVES = [
+    { cls: 'b99ea01c', t: [0, 0.99], v: [0, 1] },
+    { cls: 'b99ea01c', t: [0, 0.94, 12.04, 13.98], v: [0, 1, 1, 0] },
+  ];
+
+  it("carries the light's peak in candela (× the curve's stored peak)", () => {
+    const base = estimateOf('frag').light;
+    if (!base) throw new Error('frag has a light');
+    expect(decodedLight(light('frag'), base).cd).toBeCloseTo(91144 * 1.0115);
+    expect(decodedLight(light('frag', { curve: undefined }), base).cd).toBe(91144);
+    expect(decodedLight(light('frag', { candela: undefined }), base).cd).toBeUndefined();
+    expect(decodedLight(light('frag'), base).peak).toBe(base.peak); // the estimate stays the fallback
+  });
+
+  it("takes the white-out's radii and curve, stretched to the status effect's fade time", () => {
+    const base = estimateOf('stun').blind;
+    if (!base) throw new Error('stun blinds');
+    const stun = screenBlind(screen(), base);
+    expect(stun).toMatchObject({ near: 3, far: 15, hold: 0.6, curve: { t: [0, 0.6, 2.8], v: [1, 1, 0] } });
+    expect(stun.fade).toBeCloseTo(2.2);
+    expect(stun.max).toBe(base.max);
+    const pop = screenBlind(screen({ role: 'flashPop', fadeTime: 1.6 }), base);
+    expect(pop.curve?.t).toEqual([0, 0.3429, 1.6]);
+    expect(pop.hold).toBe(0.3429);
+    // no curve: the radii only; bad radii: the estimate
+    const bare = screenBlind(screen({ curve: undefined, fadeTime: undefined }), base);
+    expect(bare).toEqual({ ...base, near: 3, far: 15 });
+    expect(screenBlind(screen({ inner: 5, outer: 2, curve: undefined }), base)).toEqual(base);
+  });
+
+  it("takes the smoke set's envelope and still puffs; other curves leave the cloud", () => {
+    const base = estimateOf('smoke').cloud;
+    if (!base) throw new Error('smoke is a cloud');
+    const c = smokeSetCloud(base, SMOKE_CURVES);
+    expect(c.envelope).toEqual(ENVELOPE);
+    expect(c.expand).toBe(1e-3);
+    expect(c.drift).toBe(0);
+    expect(smokeSetCloud(base, [SMOKE_CURVES[0]])).toBe(base);
+  });
+
+  it('applies screens and set curves to the recipes; the A/B library drops them', () => {
+    const lib = {
+      sprites: SPRITES,
+      effects: [],
+      lights: [light('frag')],
+      screens: [screen(), screen({ role: 'flashPop', fadeTime: 1.6 }), screen({ role: 'frag' })],
+      setCurves: [{ role: 'smoke', set: '9', curves: SMOKE_CURVES }],
+    };
+    setDecodedRecipes(buildDecodedRecipes(lib));
+    try {
+      expect(recipeOf('stun').blind?.far).toBe(15);
+      expect(recipeOf('flashPop').blind?.curve?.t.at(-1)).toBe(1.6);
+      expect(recipeOf('frag').blind).toBeUndefined(); // a role without a white-out gains none
+      expect(recipeOf('smoke').cloud?.envelope).toEqual(ENVELOPE);
+      expect(recipeOf('frag').light?.cd).toBeCloseTo(91144 * 1.0115);
+      const off = withoutUnit59(lib);
+      expect(off.screens).toBeUndefined();
+      expect(off.setCurves).toBeUndefined();
+      expect(off.lights?.[0]).not.toHaveProperty('candela');
+      expect(off.lights?.[0].radius).toBe(5);
+      setDecodedRecipes(buildDecodedRecipes(off));
+      expect(recipeOf('stun').blind).toEqual(estimateOf('stun').blind);
+      expect(recipeOf('smoke').cloud).toEqual(estimateOf('smoke').cloud);
+      expect(recipeOf('frag').light?.cd).toBeUndefined();
+    } finally {
+      setDecodedRecipes(new Map());
+    }
   });
 });

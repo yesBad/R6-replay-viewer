@@ -26,9 +26,10 @@ import type {
   FxLibrarySprite,
   FxMeshMaterial,
   FxRand,
+  FxScreenEffect,
 } from '@r6/shared';
 import type { FxKind } from './catalog';
-import type { Dir, Layer, LightSpec, Range, Recipe } from './recipes';
+import type { BlindSpec, CloudSpec, Dir, Layer, LightSpec, Range, Recipe } from './recipes';
 import { estimateOf, L, MUZZLE_LIGHT, TILE } from './recipes';
 
 /**
@@ -446,7 +447,48 @@ export function decodedLight(l: FxEffectLight, base: LightSpec): LightSpec {
     out.rise = 0;
     out.flicker = 0;
   }
+  // unit 59: the game's peak (cd): candela at a curve value of 1 × the curve's peak as stored
+  if (l.candela !== undefined && Number.isFinite(l.candela)) out.cd = l.candela * (c && max > 0 ? max : 1);
   return out;
+}
+
+/**
+ * Unit 59: a blinding gadget's white-out from its screen effect: the detonation's radii and the screen set's
+ * white-out curve, stretched to the status effect's fade-by-time value (the stun's 2.8 s is the curve's own
+ * length, so only the flash pop's 1.6 s rescales it: an interpretation). The facing law and the peak stay
+ * the estimate.
+ */
+export function screenBlind(sc: FxScreenEffect, base: BlindSpec): BlindSpec {
+  const out: BlindSpec = { ...base };
+  if (sc.outer > sc.inner && sc.inner >= 0) {
+    out.near = sc.inner;
+    out.far = sc.outer;
+  }
+  const c = sc.curve;
+  const end = c?.t[c.t.length - 1] ?? 0;
+  if (c && end > 0) {
+    const k = sc.fadeTime && sc.fadeTime > 0 ? sc.fadeTime / end : 1;
+    const t = c.t.map((x) => Math.round(x * k * 1e4) / 1e4);
+    out.curve = { t, v: [...c.v] };
+    let hold = 0;
+    for (let i = 0; i < c.v.length && c.v[i] >= 0.999; i++) hold = t[i];
+    out.hold = hold;
+    out.fade = Math.max(1 / 120, t[t.length - 1] - hold);
+  }
+  return out;
+}
+
+/**
+ * Unit 59: the smoke grenade's cloud as the set animates it: the fade (keyed curve 0 → 1 over 0.94 s, held,
+ * → 0 from 12.0 to 14.0 s) and still puffs (its 31 emitters spawn every puff at t = 0 in place, speed
+ * 0.001 m/s, no acceleration or drag, no spin).
+ */
+export function smokeSetCloud(c: CloudSpec, curves: readonly { t: number[]; v: number[] }[]): CloudSpec {
+  const env = curves.find(
+    (k) => k.v.length >= 3 && k.v[0] <= 0.01 && Math.max(...k.v) >= 0.99 && k.v[k.v.length - 1] <= 0.01,
+  );
+  if (!env) return c;
+  return { ...c, envelope: { t: [...env.t], v: [...env.v] }, expand: 1e-3, drift: 0 };
 }
 
 /** Light roles the renderer takes from the library (others keep the estimate; see docs/research/fx.md). */
@@ -463,7 +505,8 @@ export const DECODED_LIGHT_ROLES: readonly string[] = [
 
 /** Decoded recipes by role from a loaded library (kinds whose effect is missing keep their estimate). */
 export function buildDecodedRecipes(
-  lib: Pick<FxLibrary, 'effects' | 'sprites'> & Pick<Partial<FxLibrary>, 'lights' | 'meshes'>,
+  lib: Pick<FxLibrary, 'effects' | 'sprites'> &
+    Pick<Partial<FxLibrary>, 'lights' | 'meshes' | 'screens' | 'setCurves'>,
 ): Map<string, Recipe> {
   const sprites = new Map(lib.sprites.map((s) => [s.key as string, s]));
   const out = new Map<string, Recipe>();
@@ -497,7 +540,30 @@ export function buildDecodedRecipes(
   // unit 52: the muzzle flash mesh's colour, from its material
   const flash = lib.meshes?.find((m) => m.role === 'muzzle');
   if (flash) out.set('muzzle', { ...(out.get('muzzle') ?? { layers: [], scale: 1 }), tint: meshTint(flash) });
+  // unit 59: the blinding gadgets' white-out and the smoke grenade's fade
+  for (const sc of lib.screens ?? []) {
+    const r = out.get(sc.role) ?? estimateOf(sc.role as FxKind);
+    if (r.blind) out.set(sc.role, { ...r, blind: screenBlind(sc, r.blind) });
+  }
+  const smoke = lib.setCurves?.find((c) => c.role === 'smoke');
+  const sr = out.get('smoke') ?? estimateOf('smoke');
+  if (smoke && sr?.cloud) out.set('smoke', { ...sr, cloud: smokeSetCloud(sr.cloud, smoke.curves) });
   return out;
+}
+
+/**
+ * Test A/B (unit 59): the library as unit 52 read it: no candela, screen effects or set curves (the
+ * estimated peaks, white-out and smoke motion).
+ */
+export function withoutUnit59<T extends Pick<Partial<FxLibrary>, 'lights' | 'screens' | 'setCurves'>>(
+  lib: T,
+): T {
+  return {
+    ...lib,
+    lights: lib.lights?.map(({ candela: _c, multiplier: _m, colorRaw: _r, ...l }) => l),
+    screens: undefined,
+    setCurves: undefined,
+  };
 }
 
 /**

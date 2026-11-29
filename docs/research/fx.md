@@ -1,6 +1,6 @@
-# Particle effects in the forge (units 44, 50, 52)
+# Particle effects in the forge (units 44, 50, 52, 59)
 
-This note covers how the game stores particle effects and their sprite sheets, and how the viewer finds them. Unit 42 built the fx system with procedural sprites. Unit 44 replaces those sprites with the game's own textures. Unit 50 decodes the emitters (counts, lifetimes, sizes, motion, colour per emitter) and drives the recipes from them, and adds the player-hit (blood) effect. Unit 52 decodes the renderer flags (blend, emissive, distortion), the sub-emitter links, the effect sets' lights, the muzzle-flash mesh and the impact surface of the breakables, and grows the atlas so no sheet is dropped.
+This note covers how the game stores particle effects and their sprite sheets, and how the viewer finds them. Unit 42 built the fx system with procedural sprites. Unit 44 replaces those sprites with the game's own textures. Unit 50 decodes the emitters (counts, lifetimes, sizes, motion, colour per emitter) and drives the recipes from them, and adds the player-hit (blood) effect. Unit 52 decodes the renderer flags (blend, emissive, distortion), the sub-emitter links, the effect sets' lights, the muzzle-flash mesh and the impact surface of the breakables, and grows the atlas so no sheet is dropped. Unit 59 takes the lights' peaks, the white-out, the smoke grenade's fade and motion, and per-weapon and per-barrel muzzle flashes from the game data (see [Game data](#game-data-unit-59)).
 
 All numbers are from the Y11S3 install (forge index `.fixtures/forge-index.bin`).
 
@@ -424,7 +424,7 @@ The effect set per role (`FX_EFFECT_SETS`) and what it gives:
 | muzzle          | 145062899709 | 141709032485 | —                                                       | (1, 0.724, 0.41), the entity's | 2.4    | 0 / 0.05 / 0.058 / 0.5 → 0.1 / 0.1 / 0 / 0                               |
 
 - Colour is the set's `Light Color` when it has one, else the entity's colour normalised to a maximum of 1. Radius is the set's `Light Radius`, else the entity's range.
-- The intensity curve is the set's first keyed curve. The renderer uses its shape normalised to peak 1 and ends the light at the first key after the last lit one (`decodedLight`). The peak stays unit 42's estimate: `Light Intensity` 18, `Light_Intensity_Multiplier` 25 and the entity's 137,325 lm have no known relation to the viewer's light units.
+- The intensity curve is the set's first keyed curve. The renderer uses its shape normalised to peak 1 and ends the light at the first key after the last lit one (`decodedLight`). Unit 52 kept unit 42's estimated peak. Unit 59 puts the peak on the map lamps' scale (see [Light peaks](#light-peaks)).
 - Applied: frag, nitro, breach, hard breach, stun, flash pop, EMP and the muzzle (`DECODED_LIGHT_ROLES`). Not applied, so these keep the estimate:
   - the breaching round: its set has two shaped curves and `RADIUS` instead of the `Light …` parameters, so which curve drives the light is not known;
   - fire: its set's first curve is the frag's 0.3 s flash, while the fire burns for seconds, and its `INTENSITY` / `Intensity` / `RADIUS 1` parameters are not mapped;
@@ -460,7 +460,7 @@ The muzzle set 145062899709 places no particle effect for the flash itself. Its 
   That makes ≈ (0.9, 0.69, 0.19), a yellow-orange flash. Both the strength's unit and the alpha's meaning are interpretations. Without the material the flash takes unit 42's `MUZZLE.petal` (5, 2.9, 1.1) and `MUZZLE.core` (7, 5, 2.4). Those blow the 0.70 × 0.48 m sheet out to a cream cloud in the real-data shots, and so would the sheet drawn as stored.
 - The side-flame streak was invisible in the first real-data shots. Every velocity-stretched particle had been culled since unit 42; see [Streak particles](#streak-particles-unit-52).
 - Third person: the characters system (unit 39) draws its own procedural flash sprite at the weapon model's muzzle. While the game's flash is drawn, fx hides those sprites' materials (`CharacterMuzzles.setHidden`, depth-tested sprites only) and draws the mesh flash at the same position. The first-person viewmodel keeps its own flash (not depth-tested, drawn by the characters system).
-- One flash for every weapon: each weapon checked names the same muzzle set. Suppressed weapons and shotguns were not checked separately.
+- Unit 52 drew this flash for every weapon. The set is slot 0 (no barrel) of table 147090060255, the rifles' table. Unit 59 picks the set per weapon and barrel (see [Muzzle flashes per weapon](#muzzle-flashes-per-weapon)).
 
 ## Streak particles (unit 52)
 
@@ -471,6 +471,107 @@ Velocity-stretched particles were never drawn. These are particles with a streak
 - What was missing: 19 layers of the recipes in use, 16 decoded and 3 estimated. These are the 150 sparks of the frag, nitro, breach, hard breach and breaching round (glow sheet, 3–7 m/s, streak 0.035 s); their sub-emitter streaks (10 each); the stun's 15 flecks; the sparks of the metal impact (15), plaster (18), foliage (3) and snow (30); and the blood droplets (18). The estimated ones are fire's embers (26 + 10) and flash pop's 10 sparks. Unit 42's estimates had streak layers in 8 kinds as well.
 - Found with the `fx.records` test hook on the muzzle flash's side streak. In Outback R02 its screen ends were (0.32, −0.01) → (−0.31, −0.19) in NDC, yet nothing was drawn. The same particle drawn camera-facing showed the sheet.
 - Fix: `ay = (ax.y, −ax.x)` (`render.ts`; `render.test.ts` reads the shader's basis and checks the winding).
+
+## Game data (unit 59)
+
+Unit 59 replaces several of unit 52's estimates with values from the game's data: the effect lights' peaks, the blinding gadgets' white-out, the smoke grenade's fade and motion, and per-weapon and per-barrel muzzle flashes. Library v4 stores them (`lights[].candela`, `screens`, `setCurves`). The weapons' muzzle tables are resolved per round over IPC (`assets:fxMuzzles`). `fx.unit59(false)` switches the additions off for A/B.
+
+### Light peaks
+
+The light component's f32 at +113 is luminous flux in lumens. The map lamps use the same field (docs/research/lighting.md). The viewer lights a map lamp at Φ · lum(colour as stored) / 4π candela × `LAMP_GI_PER_LUX` (1.0e-4 GI units per lux, measured in the GI bakes by unit 47) × the eye adaptation. An effect light now goes through the same conversion:
+
+- candela at a curve value of 1 = Φ / 4π × lum(colour) × multiplier (`effectSetLight`, forge);
+- colour = the set's `Light Color` as stored (not normalised), else the entity's colour;
+- multiplier = the set's `Light Intensity`, else `Light_Intensity_Multiplier`, else 1;
+- intensity(t) = candela × the curve as stored (not normalised), so the peak is candela × the curve's maximum.
+
+The renderer multiplies this by `LAMP_GI_PER_LUX × r6GiScale`, the same factor the lamp pool gets (`adapt × tn.lamps`; `tn.gi` = `tn.lamps` = 1 by default), and only when the map has GI probes. Without probes, or with the A/B switch off, the estimate stays. The attenuation is the same as for the lamps, 1/d² × (1 − (d/r)⁴)².
+
+| role               | light entity | Φ (lm)  | colour as stored      | lum    | multiplier | peak (cd)  | estimate |
+| ------------------ | ------------ | ------- | --------------------- | ------ | ---------- | ---------- | -------- |
+| frag, nitro        | 2759142626   | 137,325 | (0.84, 0.38, 0.18)    | 0.4634 | 18         | 91,144     | 140, 168 |
+| breach, hard       | 2759142626   | 137,325 | (0.84, 0.38, 0.18)    | 0.4634 | 18         | 92,192 (*) | 140, 182 |
+| stun               | 28469945339  | 137,325 | (1, 1, 1)             | 1      | 25         | 273,200    | 320      |
+| flash pop          | 57444771944  | 137,325 | (0.071, 0.218, 1) (†) | 0.2429 | 1          | 2,654      | 130      |
+| EMP                | 261875605    | 137,325 | (1, 1, 1)             | 1      | 1 (‡)      | 10,928     | 80       |
+| muzzle (unit 52's) | 141709032485 | 50.27   | (0.029, 0.021, 0.012) | 0.0220 | 1          | 0.0089     | 6        |
+
+(*) the breach curve peaks at 1.0115. (†) the entity's colour, the set has none. (‡) `IntensityExposure` 6 is not applied: its meaning is unknown.
+
+- Scale on screen: in Oregon R04 the lamp factor was 0.108 per cd at the round start, 0.041 in the frag's view and 0.0088 in the stun's (the adaptation follows the scene). So at the same moments the frag's light is 26–32× the estimate (3,421 against 129 at 0.03 s), the nitro's 37×, the hard breach's 39×, the EMP's 14× and the stun's 7–8×. The frag now lights its room orange and the stun floods its room white for its 0.2 s gate. A white 500 lm map lamp gives 40 cd, so the frag peaks at about 2,300 such lamps, for a few frames.
+- The breaching round and the fire keep the estimate (unit 52 does not apply their curves).
+- Muzzle lights are effectively off: 0.0004–0.0089 cd at their peak, with curve peaks of 0.1 at most (0.1005, 0.05, 0.0212, 0.0148, 0.0043 across the tables). Their sets also carry `Intensity Mult` 0. On the lamp scale that is below 0.001 viewer units, under the light pool's 0.01 threshold. The A/B shows the estimated 6-unit, 2.4 m light gone.
+
+### Stun white-out
+
+A blinding gadget's detonation (kind `D62F1595`, reached archetype → `7FE5F877` → `E261EA92` → projectile `3ADFCF6C` → detonation) holds two radii: f32 @42 and @46. It names a status effect (`9A3EB4E8`), which names the screen effect set (`5903F0D0`) and carries a `<Name>FadeByTimeStrengthModifier` block. Its value is the f32 13 B after the u32 `0x808F658B` that follows the name (`packages/forge/src/fx/screen.ts`).
+
+| gadget    | detonation   | radii (m) | status effect | screen set   | fade-by-time |
+| --------- | ------------ | --------- | ------------- | ------------ | ------------ |
+| stun      | 104281054832 | 3 / 15    | (first ref)   | 297391108844 | 2.8 s        |
+| flash pop | 104281054995 | 3 / 15    | (first ref)   | 297391108844 | 1.6 s        |
+
+- The screen set has seven keyed curves. One starts at 1 and ends at 0: t 0 / 0.183 / 0.6 / 0.85 / 1.275 / 1.958 / 2.8 s → 1 / 1 / 1 / 0.88 / 0.48 / 0.14 / 0. That is read as the white-out. It ends at the stun's 2.8 s exactly.
+- The renderer (`screenBlind`) takes near / far from the radii (the estimates were 3 / 10 m for the stun and 2 / 6 m for the flash pop) and this curve times the exposure instead of the exponential fade. The flash pop's curve is the same curve compressed to 1.6 s, which is an interpretation. The facing and line-of-sight law and the peak (1 for the stun, 0.85 for the flash pop) stay unit 42's.
+- Not used: the other six curves (0 → 1 → 0.5 and similar) and the status effects' own keyed curves (stun: 1 / 0.5 / 0 at 0 / 2.49 / 3.5 s; Ying: 1 / 0.49 / 0 at 0 / 2.5 / 2.8 s). Their targets are not known.
+- The flash pop's particle effect (57476737950) still does not parse, so its particles stay estimated.
+
+### Smoke and gas
+
+The smoke grenade's set 27012166679 has two gate curves: t 0 / 0.94 / 12.04 / 13.98 s → 0 / 1 / 1 / 0, and t 0 / 13 / 16 → 1 / 1 / 0. The first matches its particles' fade, so it is read as the cloud's envelope (`smokeSetCloud`). The second is not used.
+
+- Motion: the 31 emitters of its effect spawn every puff at t = 0 where they are, at speed 0.001 m/s, with no acceleration, drag or spin. The puffs stand still. The renderer sets the cloud's spread time to 1 ms (`expand`) and drift, rise, breathing and spin to 0 (`drift`).
+- The envelope replaces both the 0.3 s fade-in and the staggered fade-out (unit 50's hold of 11.2 s ± 0.8 s, outer puffs up to 1.2 s earlier, then 2.8 s of fade). The cloud is now full from 0.94 s to 12.04 s and gone at 13.98 s, inside the timeline's 14.5 s.
+- Size: only emitter E0 has a size curve (0 → 1 over 0.99 s, base 1 m). The other 30 keep their size from birth (1–2 m, one 4 × 5 m), so the cloud stands at full size from the start and only fades in. The renderer draws every puff at full size from the start (real data: Clubhouse R03, smoke at 0.3 s).
+- Still estimated: the puffs' positions (the cloud model's distribution, not the 31 emitters' offsets), their sizes and their opacity.
+- Gas: no lingering cloud effect was found, only the canister puff. The cloud stays estimated, and the A/B leaves it unchanged.
+
+### Size-curve domains
+
+Colour curves run on normalised life: their domains stay within [0, 1] and sub-second particles end exactly at 1. Size curves do not. About 20 % of their domains end past 1.05, which normalised life never reaches. In the commonest size mode (2: 1,988 emitters, 896 with a shaped curve), 248 curves end at 1. The others' end over the particle's maximum life has a median of 0.80, with 10th / 90th percentiles of 0.08 / 3.45. That is only weakly tied to the life, so unit 50's reading (age in seconds, holding the last key) is kept but remains unproven.
+
+### Debris
+
+- Frag and nitro: the sets place no mesh. Their debris is the 75 chips of the decoded effect (sheet 3117347197, 3–7 m/s in a 45° cone, gravity), already drawn since unit 50.
+- Breach (2439242220): seven mesh entities. Each has a mesh binding, materials and a physics body (kind `B30B3A82`): mass 1.0 at @32, a 3 × 3 inertia tensor, a centre, then a convex hull (15 points at @100 on the first). The meshes are 3–4 cm thick and 11–27 cm across: pieces of the charge.
+- Hard breach (285380329407): four such entities of 40 × 68 × 9, 28 × 62 × 8, 30 × 15 × 6 and 30 × 11 × 6 cm.
+- They are not drawn. No launch speed, direction or lifetime was found in the set or the bodies, and drawing them would need a mesh path in the fx renderer.
+
+### Muzzle flashes per weapon
+
+The muzzle set is chosen per weapon and per barrel (`packages/forge/src/fx/muzzle.ts`):
+
+```
+weapon item 1C5C0E2D → appearance 7FE5F877 → visual set E261EA92 → entity 3ADFCF6C
+  → fire record 4FD6E6D3 (128 B; u64 @4) → muzzle table A4E78159 (u32 class, 12 × u64 effect sets)
+```
+
+- 1,989 of the install's 2,244 weapon items reach a fire record. The 101 fire records name six tables: 147090060255 (487 items), 147090059544 (500), 147090163326 (474), 147090239737 (259), 248612685411 (84) and 367536327113 (5).
+- Slots 0–5 carry the flash light (entity 141709032485) and a burst puff. Slots 6–11 repeat the meshes of slots 0, 2, 3, 4 and 5 with rate-spawned puffs and no light curve; they are not used.
+- The barrel item (`8AA20BD3`) picks the slot by its name record (`5D2F43CC`): `REMOVE` 0, `Suppressor` 1, `Flash` 2, `Compensator` 3, `Muzzle Brake` 4, `Heavy` 5.
+  - Slots 1 and 2 follow from the data: no suppressor set has a flash mesh, and the flash hider's mesh and light are the smallest and it has its own parameter FE94F0A5.
+  - Slots 3, 4 and 5 follow the barrel items' uid order, an inference. Compensator and muzzle brake share parameter 987DBEB1.
+- In Oregon R04 the tables split by class: 147090239737 for the SMGs (SMG-11, P90, MP5, MPX), 147090060255 for the rifles (M4, R4-C, 556XI, F2, C8-SFW), 147090059544 for the Commando 9 and MK1 9mm, and 147090163326 for the M590A1 shotgun and the D-50.
+- The flash meshes differ in size per slot. The renderer scales unit 52's flash by the mesh's bounding box against the default 0.59 × 0.59 × 0.78 m (`muzzleScaleOf`): along the barrel and across it.
+
+  | weapon (table, barrel)     | scale (along × across) |
+  | -------------------------- | ---------------------- |
+  | SMG-11 / P90 (flash hider) | 0.28 × 0.26            |
+  | MP5 / MPX (compensator)    | 0.50 × 0.43            |
+  | M4 / 556XI (compensator)   | 1.31 × 1.36            |
+  | R4-C / F2 / C8-SFW (flash) | 0.59 × 0.69            |
+  | D-50 (muzzle brake)        | 1.45 × 1.29            |
+  | MK1 9mm (muzzle brake)     | 0.45 × 0.37            |
+  | M590A1, no barrel (slot 0) | 1 × 1 (the default)    |
+  | suppressor (any table)     | no flash               |
+
+- A suppressed weapon draws no flash. The shotgun's table slot 0 is the default flash, so shotguns look as before (without the light).
+- The held weapon is found per shot: the snapshot's weapon entity → its inventory slot (`WeaponTrack.slot`) → the round loadout's weapon and barrel (`roundWeaponLoadouts`). Weapons the loadout does not cover keep the default flash.
+- First person: the viewmodel keeps its own procedural flash (unit 39, in the characters system). Per-barrel scale there needs the characters system (see docs/units/59-fx-data.md).
+
+### Third-person flash sprites
+
+Unit 52 found the characters system's third-person flash sprites by object name (`muzzle-flash`) and hid their materials while fx drew the game's mesh flash. `setFlashSpriteProvider` (features/fx) is the explicit replacement: the characters system registers a provider with its third-person sprites and a hide switch, and fx stops scanning. Until a provider is registered, the scan by name stays.
 
 ## The sprite table (`packages/forge/src/fx/sprites.ts`)
 
@@ -547,15 +648,16 @@ There are 47 entries (26 from unit 44, 12 from unit 50, 9 from unit 52). Every s
 
 - **Soft particles.** 124 of the 165 decoded emitters carry the soft flag (@80). The viewer has no depth texture, so big puffs that cross a wall show a hard edge there (seen on the nitro's smoke in Outback R02).
 - **Distortion.** The refraction map 2822343254 and the 3.7 m ring 38859515 are distortion emitters. The viewer has no refraction pass, so they are not drawn.
-- **Light peak.** Colour, radius and curve shape are the game's. The peak stays unit 42's estimate, because `Light Intensity` 18, `Light_Intensity_Multiplier` 25 and the entity's lumens have no known relation to the viewer's units. The breaching round's and the fire's lights keep the estimate (see [Effect lights](#effect-lights-unit-52)).
+- **Light peak.** Unit 59 takes it from the data on the lamps' scale (see [Light peaks](#light-peaks)). The breaching round's and the fire's lights keep the estimate, and the EMP's `IntensityExposure` 6 is not applied. Without GI probes (or in the A/B) the estimate stays.
 - **Size-curve time base.** Size curves are read as age in seconds (see [Interpretations](#interpretations)). This reading follows from the survey and is not stored in the data. The frag-family flare spawner (size curve over 93 s, no lifetime or colour module) is not drawn.
 - **Streak length, spawn shape on the surface.** Streak sparks keep unit 42's length. Box shapes are drawn as spheres of their radius. A sub-emitter's velocity mode 7 is read as "along the parent's direction", and the type 1 event's float (0.13 + 0.24 on the metal impact) is not mapped.
 - **Not decoded.**
   - Flash pop (57476737950) does not parse, so its particles stay estimated; only its light comes from the data.
   - Gas: the effect found is the canister puff, so the cloud stays estimated.
-  - Smoke grenade: the spread motion and opacity stay estimated (the cloud's size, hold and fade are decoded).
-  - The stun white-out, the blind overlay and the event durations stay unit 42's.
+  - Smoke grenade: the fade and the still puffs are the game's (unit 59). The puffs' positions, sizes and opacity stay estimated.
+  - The white-out's radii and curve are the game's (unit 59). Its facing law, its peak and the event durations stay unit 42's.
   - Destruction debris (`debris` events): the breakable's surface response gives the impact puff (slot 0). The table's other slots were not tied to the break itself, so the chunks stay estimated.
-- **Muzzle flash.** It is drawn from the game's mesh and texture, but its brightness is an estimate and its star faces the camera. Every weapon checked uses the same muzzle set, so there is one flash for all.
+  - Gadget debris meshes: the breach's 7 and the hard breach's 4 rigid-body chunks are not drawn (see [Debris](#debris)).
+- **Muzzle flash.** It is drawn from the game's mesh and texture, sized per weapon and barrel (unit 59), but its brightness is an estimate and its star faces the camera. Slots 3–5 of the tables are matched to the barrels by uid order. The first-person viewmodel keeps its own flash.
 - **Breakable surfaces.** 18 surface responses resolve to effects the renderer has no family for (27330808686 × 9, the flesh hit × 3, …), and 12 have no slot-0 effect. Their breakables keep the concrete puff (114 of Outback R02's 483 destruction puffs).
 - **Reference footage.** The game's hub videos (`videos/ui/*.webm`) are map backdrops, an operator render and an esports trailer. The other folders hold trailers and tutorials. Only one shot shows a gadget up close: `y10s2_dual_front_tutorial.webm` at ≈ 86.7 s shows a remote charge as a saturated yellow-orange fireball for ≈ 0.2 s (peak ≈ 0.13 s), then wide sparks and thin grey smoke. That fits the emissive `fx.ball` and the 0.3 s light. Its muzzle shots (≈ 85.5 s) are stylised tracers and were not used.

@@ -51,6 +51,17 @@ export {
   readFxLibrary,
   writeFxLibraryDir,
 } from './library';
+// unit 59: muzzle tables per weapon and barrel, blinding gadgets' screen effects
+export {
+  BARREL_SLOT,
+  barrelSlot,
+  type FxMuzzleSource,
+  readMuzzleTable,
+  resolveMuzzles,
+  weaponFireRecord,
+  weaponMuzzleTable,
+} from './muzzle';
+export { FX_SCREEN_DETONATIONS, readScreenEffect, readSetCurves, statusFadeTime } from './screen';
 export {
   FX_BLOOD_EFFECTS,
   FX_DECODED_EFFECTS,

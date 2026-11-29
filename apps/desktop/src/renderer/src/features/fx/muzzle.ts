@@ -64,16 +64,38 @@ export function muzzleAt(round: RoundData, player: number, t: number): MuzzlePos
  * is not) are not rendered (`material.visible` off, the object stays visible so its position still
  * counts); `setHidden(false)` gives them back.
  */
+/**
+ * Unit 59: the characters system's third-person flash sprites through an explicit API instead of the
+ * lookup by object name. The characters system registers a provider (`setFlashSpriteProvider`); without
+ * one, fx keeps unit 52's scan for objects named `muzzle-flash`.
+ */
+export interface FlashSpriteProvider {
+  /** The third-person flash sprites (one per character weapon, depth-tested; not the viewmodel's). */
+  thirdPerson(): readonly THREE.Object3D[];
+  /** fx draws the game's flash mesh at their positions (true), or gives them back (false). */
+  setHidden(hidden: boolean): void;
+}
+
+let flashProvider: FlashSpriteProvider | null = null;
+
+/** Register (or with null, remove) the provider of the third-person flash sprites. */
+export function setFlashSpriteProvider(p: FlashSpriteProvider | null): void {
+  flashProvider = p;
+}
+
 export class CharacterMuzzles {
-  private sprites: THREE.Object3D[] = [];
+  private sprites: readonly THREE.Object3D[] = [];
   private scanned = Number.NEGATIVE_INFINITY;
   private readonly v = new THREE.Vector3();
   private hidden = false;
+  /** The provider in use (null: the scan by name). */
+  private via: FlashSpriteProvider | null = null;
 
   setHidden(on: boolean): void {
     if (on === this.hidden) return;
     this.hidden = on;
-    this.apply();
+    if (this.via) this.via.setHidden(on);
+    else this.apply();
   }
 
   private apply(): void {
@@ -85,13 +107,25 @@ export class CharacterMuzzles {
 
   collect(world: THREE.Object3D, now: number, out: Vec3[]): Vec3[] {
     out.length = 0;
-    if (now - this.scanned > 1000) {
-      this.scanned = now;
+    const p = flashProvider;
+    if (p !== this.via) {
+      // switching between the provider and the scan: the old source gets its sprites back
+      if (this.via) this.via.setHidden(false);
+      else this.showScanned();
+      this.via = p;
       this.sprites = [];
+      this.scanned = Number.NEGATIVE_INFINITY;
+      p?.setHidden(this.hidden);
+    }
+    if (p) this.sprites = p.thirdPerson();
+    else if (now - this.scanned > 1000) {
+      this.scanned = now;
+      const found: THREE.Object3D[] = [];
       const group = world.getObjectByName('characters');
       group?.traverse((o) => {
-        if (o.name === 'muzzle-flash') this.sprites.push(o);
+        if (o.name === 'muzzle-flash') found.push(o);
       });
+      this.sprites = found;
       this.apply();
     }
     for (const s of this.sprites) {
@@ -105,6 +139,13 @@ export class CharacterMuzzles {
 
   reset(): void {
     this.scanned = Number.NEGATIVE_INFINITY;
+  }
+
+  private showScanned(): void {
+    const h = this.hidden;
+    this.hidden = false;
+    this.apply();
+    this.hidden = h;
   }
 
   /** Give the characters system its sprites back (fx disposed). */
