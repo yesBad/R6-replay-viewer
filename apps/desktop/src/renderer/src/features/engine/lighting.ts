@@ -312,9 +312,9 @@ export interface LightingTune {
   /** Research scale on every map emissive (unit 65; 1 = the data). */
   emissive: number;
   /**
-   * Unit 65, research: 1 lets the material's exposure weight (header A0 − 53) make its emissive scene-referred
-   * (× the exposure per game HDR unit); 0 (default) keeps every map emissive exposure-compensated. The weight
-   * alone does not select the game's mode (docs/research/lighting.md § Unit 65 on the registered frame).
+   * Scale on the scene-referred emissive term (unit 66; 1 = the data, 0 = every map emissive
+   * exposure-compensated). The term is the material's `emissiveSceneStrength` (strength × weight A0 − 53 ×
+   * scene factor A0 − 45) × the exposure per game HDR unit (docs/research/lighting.md § Unit 66).
    */
   emissiveScene: number;
 }
@@ -348,7 +348,7 @@ export const DEFAULT_TUNE: LightingTune = {
   sunBounce: 3,
   fill: 1,
   emissive: 1,
-  emissiveScene: 0,
+  emissiveScene: 1,
 };
 
 /** Height of the casters whose shadows the sun shadow map must hold around the core (trees, two storeys). */
@@ -417,8 +417,8 @@ export interface LightingStats {
   exposureL?: { meter?: number; estimate?: number; gi?: number; lamps?: number };
   lampScale: number;
   /**
-   * Unit 65: map emissive gain: x = the factor on scene-referred materials (1, or the exposure per game HDR unit
-   * with `tune.emissiveScene` 1), y = `tune.emissive`.
+   * Units 65 / 66: map emissive gain: x = the factor on the scene-referred term (the exposure per game HDR unit
+   * × `tune.emissiveScene`), y = `tune.emissive`.
    */
   emissiveGain: [number, number];
   pool: PoolStats;
@@ -988,11 +988,8 @@ export class LightingRig {
     this.hemi.intensity = this.envRT ? 0 : a * tn.gi;
     this.scene.environmentIntensity = a * tn.gi;
     lightingUniforms.r6GiScale.value = a * tn.gi;
-    // unit 65: scene-referred emissive × the exposure per game HDR unit (GI units × 2^scale); off by default
-    mapEmissiveUniforms.r6EmissiveGain.value.set(
-      1 + (a * 2 ** -tn.expoScale - 1) * tn.emissiveScene,
-      tn.emissive,
-    );
+    // units 65 / 66: the scene-referred emissive term × the exposure per game HDR unit (GI units × 2^scale)
+    mapEmissiveUniforms.r6EmissiveGain.value.set(a * 2 ** -tn.expoScale * tn.emissiveScene, tn.emissive);
     // overhead / tactical: interiors seen through clipped floors get a floor of the open-air irradiance
     const floor = ortho ? tn.floor : 0.0;
     const extE = lum([s.skyUp.r, s.skyUp.g, s.skyUp.b]) + s.sunE * Math.max(0.05, Math.sin(s.elevation));

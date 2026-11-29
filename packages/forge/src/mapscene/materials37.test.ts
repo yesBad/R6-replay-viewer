@@ -101,6 +101,7 @@ describe('toMapMaterial (unit 37 fields)', () => {
         emissiveColor: [1, 0.5, 0],
         emissiveStrength: EMISSIVE_REFERENCE * 2,
         emissiveScene: 1,
+        emissiveSceneFactor: 0.05,
         specPacking: 'r6',
         hint: 'emissive',
       },
@@ -114,6 +115,39 @@ describe('toMapMaterial (unit 37 fields)', () => {
     // unit 65: the strength as stored and its exposure mode
     expect(mm.emissiveStrength).toBeCloseTo(EMISSIVE_REFERENCE * 2, 6);
     expect(mm.emissiveScene).toBe(1);
+    // unit 66: scene-referred strength = strength × weight × scene factor (A0−45)
+    expect(mm.emissiveSceneStrength).toBeCloseTo(EMISSIVE_REFERENCE * 2 * 0.05, 8);
+    // weight 1 with a zero scene factor (the Calypso pool) stays exposure-compensated
+    const pool = toMapMaterial(
+      3,
+      3n,
+      {
+        uid: 3n,
+        color: [1, 1, 1, 1],
+        alphaMode: 'opaque',
+        emissiveStrength: 1.14,
+        emissiveScene: 1,
+        emissiveSceneFactor: 0,
+      },
+      tid,
+    );
+    expect(pool.emissiveScene).toBe(1);
+    expect(pool.emissiveSceneStrength).toBeUndefined();
+    // a scene factor without the weight (weight 0: the garage tube) is not scene-referred either
+    const tube = toMapMaterial(
+      5,
+      5n,
+      {
+        uid: 5n,
+        color: [1, 1, 1, 1],
+        alphaMode: 'opaque',
+        emissiveStrength: 0.75,
+        emissiveScene: 0,
+        emissiveSceneFactor: 0.01,
+      },
+      tid,
+    );
+    expect(tube.emissiveSceneStrength).toBeUndefined();
     const bright = toMapMaterial(
       2,
       2n,

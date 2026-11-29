@@ -266,7 +266,8 @@ last two columns come from spec 65 (`e2e65\ch-{cur,scene}.png`).
 
 **Emissive.** Material header and shaders: docs/research/map3d.md § 9.7.
 
-- **The term.** The game's emissive is (M.x / exposure + M.y) × instance terms × colour² × map²:
+- **The term.** The game's emissive is (M.x / exposure + M.y) × instance terms × colour (unit 66 corrected the
+  shader and the record; § Unit 66):
   - M.x is exposure-compensated: a fixed exposed value;
   - M.y is scene-referred: in game HDR units, × the exposure.
 
@@ -304,6 +305,8 @@ last two columns come from spec 65 (`e2e65\ch-{cur,scene}.png`).
 - **The likely cause.** The per-instance terms are not decoded: instance data at +128, TEXCOORDEMISSIVE and
   TEXCOORDEMISSIVECOLOR. These multiply both terms and carry a colour. Objects on mat 22 (yellow, s 1.5)
   glow in the viewer and are dark in the game (−6 EV), so the instance terms also switch emitters off.
+  Unit 66 corrected this: TEXCOORDEMISSIVE* are particle inputs, and the map-mesh instance terms are runtime
+  state, not map data. The selector is w × A0 − 45 (§ Unit 66).
 
 **Ceiling over the stairs (−2.1 EV, viewer too bright).** A CPU replica of the viewer's DDGI sample
 (`gi-probe.js`) was run at the ceiling point (−61.10, 69.43, 4.10) with n = −Z.
@@ -322,6 +325,87 @@ probes under the ceiling is what is 4× high. No data says how to correct it. Ca
   the bake there;
 - SSAO;
 - the ceiling material.
+
+### Unit 66: the per-instance emissive terms and the scene-referred selector
+
+Shader decode and byte layout: docs/research/map3d.md § 9.7. In short, the map-mesh emissive (G-buffer
+PSMain s03401) is (M.x · AE@20 + M.y) × I / 255 × E × C.rgb × colour. Here I is the instance record +128,
+E the GPU-scene record +144.w, and C the packed RGB in +160.w. TEXCOORDEMISSIVE* belong to particles.
+
+**I, E and C are not map data.** No component of the placed entities carries them: map3d.md § 9.7 lists the
+checks. They are runtime state, written by the engine, so the viewer takes them as identity. Each emitter
+is drawn with its own material strength, scene strength and colour.
+
+**The selector.** The material header has four candidate fields for which term an emitter gets: the weight
+w (A0 − 53), the scene factor a (A0 − 45), b41 and a12. On the four emitters fitted on registered frames:
+
+| Emitter                    | s           | w   | a    | b41 | a12  | Fits as        |
+| -------------------------- | ----------- | --- | ---- | --- | ---- | -------------- |
+| garage tube (mat 110)      | 0.750       | 0   | 0.01 | 0   | 0.01 | compensated    |
+| garage sconce (mat 82)     | 1.060       | 0   | 0.02 | 0   | 0.01 | compensated    |
+| Calypso pool (mat 711/712) | 1.14 / 2.77 | 1   | 0    | 1   | 37.3 | compensated    |
+| garage window (`mat524`)   | 0.0468      | 1   | 0.05 | 0   | 0.01 | scene-referred |
+
+- w alone fails: the pool has w = 1.
+- a alone fails: the tube (a = 0.01) scene-referred would be ×(0.01 · 21.3 · 158) ≈ 34, +5 EV, at the
+  garage's exposure. The viewer already draws it 1.26 EV too bright.
+- **w · a > 0** fits all four. So do "w = 1 and b41 = 0" and "w = 1 and a12 < 1". No other w · a > 0
+  emitter sits on a registered frame. The hub's one, mat 848 (a 7 px strip), is misregistered by about 20 px.
+- Shipped: w · a, because a is a continuous artist value (0.05, 0.1, 0.2 …) and the only candidate that can
+  scale M.y. With it, the window's fitted constant falls on a power of two of the strength reference:
+  log2(C_scene / (1024 / 24)) = −1.32 + log2(1 / 0.05) = +3.00 ± 0.09. That is weak support, not proof.
+  The flags b41 and a12 remain alternatives until a second scene-referred emitter is registered.
+
+**Renderer.** The material's compensated term stays s · K, with K fitted (±1.2 EV, unit 65). Its
+scene-referred term is s · w · a · C_scene × the exposure per game HDR unit (`emissiveSceneStrength`;
+`engine.tune({ emissiveScene: 0 })` turns it off). 41 of 268 emissive materials on Clubhouse, Calypso and
+Outback get it.
+
+**Registered frames** (spec 62 batch, `%TEMP%\r6-e2e\66\{before,after}-ch`). The region table uses unit 62's
+regions and method, log2(game / viewer) of exposed values, re-implemented in this unit's scratch scripts. It
+reproduces unit 62's game-side display means exactly; unit 65's own copy read the window 0.3 EV higher.
+
+| Region             | Before (= unit 65 shipped) | After       |
+| ------------------ | -------------------------- | ----------- |
+| window             | 3.42                       | 0.36        |
+| wallL              | 1.12                       | 1.00        |
+| brickMid           | 1.32                       | 1.32        |
+| stairWall          | 2.44                       | 2.44        |
+| ceilR              | −2.10                      | −2.10       |
+| tube               | −1.26                      | −1.26       |
+| floorFront         | 1.04                       | 1.04        |
+| floorRight         | 0.29                       | 0.29        |
+| frame              | 0.23                       | 0.14        |
+| geometry mean / sd | 0.69 / 1.40                | 0.66 / 1.39 |
+
+- The window's red clipped area: unit 65's method on this unit's HDR read-back (game chain, per-channel
+  clipped fraction 0.136 in the game) needs +7.65 EV before and +0.25 EV after.
+- Its green channel still needs +2.37 EV: the game's window is whiter than the orange material colour,
+  with red and green clipping alike. The colour term C would do that, and it is not data.
+
+Per emitter, over the before render's emissive pixels (picked material, exposed log2(game / viewer); the
+game clips none of these except the window):
+
+| Frame  | Material (uid)         | s      | w · a | Before | After |
+| ------ | ---------------------- | ------ | ----- | ------ | ----- |
+| garage | window 416095840409    | 0.0468 | 0.05  | +6.76  | +1.20 |
+| garage | tube 22406798669       | 0.750  | 0     | −1.25  | −1.25 |
+| garage | sconce 3768506460      | 1.060  | 0     | +1.51  | +1.51 |
+| garage | mat 22, 412306359575   | 1.499  | 0     | −6.49  | −6.49 |
+| hub    | pool 448466415907      | 2.774  | 0     | −1.06  | −1.06 |
+| hub    | strips 423523736310    | 0.0937 | 0     | −2.74  | −2.90 |
+| hub    | "CALYPSO" 417905836128 | 0.0234 | 0     | +1.92  | +1.92 |
+| hub    | 412399509845           | 0.0937 | 0     | +0.26  | +0.26 |
+| hub    | 430174125363           | 0.187  | 0     | −3.27  | −3.27 |
+| hub    | 437554709345           | 0.0234 | 0     | −1.16  | −1.16 |
+| hub    | mat 848, 434615746578  | 0.0117 | 0.01  | −2.19  | −5.96 |
+
+- The compensated emitters spread from −3.3 to +1.9 EV around K. That is the per-instance runtime terms
+  (and registration on thin strips), so K stays fitted.
+- The pool's rim lines (part of 423523736310) are dark in the game frame: switched off at runtime.
+- The mat-22 cubes are gameplay-device entities (component 0x832E0701, shared with the security cameras).
+  They are untextured class-16 yellow cubes, and the game frame shows the floor where they stand. No static
+  field says they are hidden.
 
 ## Environment: sun, sky, haze, tone curve, grading (unit 47)
 

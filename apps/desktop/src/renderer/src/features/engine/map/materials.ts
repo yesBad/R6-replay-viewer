@@ -21,27 +21,39 @@ import { patchMapFragment, R6_SHADER_VERSION, type R6Define } from './shaderChun
 
 /**
  * Unit 65: exposed emissive per unit of stored strength, K. An exposure-compensated material shows
- * K · strength · colour · map after the exposure. The game's term (PSMain s00985) is
- * (M.x / exposure + M.y) × instance terms × colour² × map², so M.x = K · strength.
+ * K · strength · colour · map after the exposure. The game's map-mesh term (G-buffer PSMain s03401, unit 66)
+ * is (M.x / exposure + M.y) × instance terms × colour, so M.x = K · strength.
  * Registered-frame fit, log2(K / (1024 / 24)) = −1.41, the mean of three emitters:
  * - the Clubhouse garage tube (unit 62's pose; mean display): −2.55;
  * - a sconce (clipped area): −0.25;
  * - the Calypso hub pool (unit 53's pose; mean display, 1 / 3 / 6 px dilation): −1.42 ± 0.3.
- * Error: ±1.2 EV, their spread. The game's per-instance emissive terms are not decoded and account for it.
- * Scene-referred emissive (× the exposure; `tune.emissiveScene`) is decoded but off: the Clubhouse window
- * card fits it, the Calypso pool, with the same header weight, does not.
- * docs/research/lighting.md § Unit 65 on the registered frame.
+ * Error: ±1.2 EV, their spread; unit 66's eight emitter materials on the two registered frames spread
+ * ±2 EV around it. The game's per-instance terms (instance record +128, GPU-scene record +144.w and the
+ * packed colour +160.w) are runtime state, not map data (unit 66), so K stays fitted.
+ * docs/research/lighting.md § Units 65 and 66.
  */
 export const EMISSIVE_EXPOSED_PER_STRENGTH = (1024 / 24) * 2 ** -1.41;
+
+/**
+ * Unit 66: scene-referred emissive per unit of scene strength (MapMaterial.emissiveSceneStrength = strength
+ * × weight A0−53 × scene factor A0−45), in game HDR units: the renderer multiplies it by the exposure per
+ * game HDR unit, so it is the game's M.y up to this constant. Fitted on the one scene-referred emitter on a
+ * registered frame, the Clubhouse garage window card (`mat524`, scene factor 0.05): unit 65's clipped-area
+ * fit log2(K_scene / (1024 / 24)) = −1.32 ± 0.09 at weight 1 gives log2(C / (1024 / 24)) = −1.32 +
+ * log2(1 / 0.05) = +3.00 ± 0.09. With one emitter its spread is unknown.
+ */
+export const EMISSIVE_SCENE_PER_STRENGTH = (1024 / 24) * 2 ** 3.0;
 
 /** Optional fields a MapScene material may carry beyond the frozen contract (readers ignore unknowns). */
 export interface MapMaterialExtras {
   emissive?: number;
   emissiveColor?: [number, number, number];
   emissiveIntensity?: number;
-  /** Unit 65: strength as stored and the header weight (MapMaterial; scene-referred with `tune.emissiveScene`). */
+  /** Unit 65: strength as stored and the header weight (MapMaterial). */
   emissiveStrength?: number;
   emissiveScene?: number;
+  /** Unit 66: scene-referred strength (strength × weight × A0−45; MapMaterial). */
+  emissiveSceneStrength?: number;
   detail?: number;
   depthWrite?: boolean;
   polygonOffset?: [number, number];
@@ -160,6 +172,9 @@ export function materialExtras(m: MapMaterial): MapMaterialExtras {
   if (es !== undefined && es >= 0) {
     out.emissiveStrength = es;
     out.emissiveScene = Math.min(1, Math.max(0, num(x.emissiveScene) ?? 0));
+    // unit 66: only set when present (scene-referred materials), so the others keep their exact key
+    const ss = num(x.emissiveSceneStrength);
+    if (ss !== undefined && ss > 0) out.emissiveSceneStrength = ss;
   }
   if (num(x.detailNormal) !== undefined) {
     out.detailNormal = num(x.detailNormal);
@@ -453,7 +468,14 @@ export function buildMapMaterial(m: MapMaterial, opts: MaterialBuildOptions): TH
       x.emissiveStrength !== undefined
         ? x.emissiveStrength * EMISSIVE_EXPOSED_PER_STRENGTH
         : (x.emissiveIntensity ?? (hintHas(m, 'light') ? 2.0 : 1.0));
-    if (x.emissiveScene) extra.r6EmissiveScene = { value: x.emissiveScene };
+    // unit 66: the scene-referred term relative to the compensated one (the shader adds it × the exposure
+    // per game HDR unit): K_scene · scene strength / (K · strength)
+    if (x.emissiveSceneStrength && x.emissiveStrength)
+      extra.r6EmissiveScene = {
+        value:
+          (x.emissiveSceneStrength * EMISSIVE_SCENE_PER_STRENGTH) /
+          (x.emissiveStrength * EMISSIVE_EXPOSED_PER_STRENGTH),
+      };
     const emask = emap && plan.emissiveMask ? opts.texture(x.emissiveMask) : null;
     if (emask) {
       mat.defines = { ...mat.defines, R6_EMISSIVE_MASK: '' };

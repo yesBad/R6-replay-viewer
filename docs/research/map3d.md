@@ -204,30 +204,59 @@ Emissive shaders: the albedo (or the role-3 map) glows, masked by slot 6.
   - **A0 − 49 strength**: steps of 6 · 2ⁿ / 1024 (n = 1…8 on Clubhouse; 0.75 · √2 once).
   - **A0 − 53 weight w**: 0 or 1 (once 0.6). Of the emissive materials, w > 0 on Clubhouse 22 / 98, Villa
     27 / 100, Outback 9 / 137 and Calypso 102 / 331. It is carried as `MapMaterial.emissiveScene`.
-  - **A0 − 45**: 0…1, unknown.
+  - **A0 − 45 scene factor a** (unit 66): artist decimals 0 … 1 (0.05, 0.1 and 0.2 are the most common;
+    0 on 73 of 268 emissive materials on Clubhouse, Calypso and Outback). w · a > 0 on 41 of them.
+    s · w · a is carried as `MapMaterial.emissiveSceneStrength` (absent where it is 0).
 
-  w = 1 looks like "scene-referred" (× the exposure), but it does not select the game's mode on its own
-  (lighting.md § Unit 65 on the registered frame):
-  - the Clubhouse window card `mat524` (w = 1) fits a scene-referred term;
-  - the Calypso pool (mats 711 / 712, w = 1) fits a compensated one.
-- The game's term (G-buffer PSMain s00985): (M.x / exposure + M.y) × instance data @ +128 ×
-  TEXCOORDEMISSIVE × colour² × map².
-  - M is the float4 at +80 of the 464-byte material record (t52): M.x is exposure-compensated, M.y
-    scene-referred.
-  - TEXCOORDEMISSIVE is a nointerpolation float from the vertex stage; TEXCOORDEMISSIVECOLOR is a packed int.
-  - Splash s00674 uses (flags@+384 & 4 ? M[396] / exposure : 1) × TEXCOORDEMISSIVE / 255.
-- **Renderer** (unit 65):
-  - intensity = strength × K, K = (1024 / 24) · 2^−1.41 ≈ 16.1 exposed units per strength. This is a
+  w = 1 alone does not make an emitter scene-referred (the Calypso pool, w = 1, fits compensated). On the
+  registered frames, the scene-referred term is there exactly where w · a > 0 (lighting.md § Unit 66).
+- **The game's map-mesh term** (unit 66; G-buffer PSMain s03401 writes it to SV_Target4, and the forward
+  permutation s03328 computes the same):
+
+  emissive.rgb = (M.x · AE@20 + M.y) × I / 255 × E × (C.r, C.g, C.b) × colour.rgb
+  - AE@20 is the AutoExposureAnalysis buffer's float at byte 20, 1 / exposure. M.x is therefore
+    exposure-compensated, and M.y scene-referred (× the exposure once the frame is exposed).
+  - **Material record** (656 bytes, base + 12, indexed by `ProviderFetchIndexes`): M = float2 at byte 300
+    (base + 12 + 288); colour = float4 at byte 252 (base + 12 + 240). Its .rgb is the emissive colour, and
+    its .w goes to SV_Target4.a.
+  - **I**: float at +128 of the 144-byte per-instance record (+132 is a flags word).
+  - **E**: the .w float of the vec4 at +144 of the 192-byte GPU-scene instance record.
+  - **C**: the .w word of the vec4 at +160 of the same record, packed RGBA8. R is bits 24–31, G 16–23 and
+    B 8–15, as 0 … 255 integers, not normalised: I / 255 normalises them, and I · C = 255 is identity.
+    Bits 0–7 multiply the material's .w and the emissive texture's alpha into SV_Target4.a.
+  - The rest of the record: previous-frame matrix at +64 … +112, frame stamp at +176.
+  - Only the emissive permutations read I, E and C. The RT probe update (s00281) uses I / 255 × an 8.8
+    fixed-point material intensity × an RGB8 material colour: one intensity per material, with no
+    exposure split.
+- **Unit 65's attribution was wrong.** s00985 is a particle trail pixel shader, not a map G-buffer shader.
+  TEXCOORDEMISSIVE (a nointerpolation float) and TEXCOORDEMISSIVECOLOR (a packed int) are vertex-stage
+  inputs of the particle shaders (Splash / Trail). The "+80 of the 464-byte record" was that shader's
+  particle record. Splash s00674 uses (flags@+384 & 4 ? M[396] / exposure : 1) × TEXCOORDEMISSIVE / 255.
+- **Where I, E and C come from.** They are not in the map data (unit 66). Checked on Clubhouse and Outback:
+  - every component class on the placed entities, split by emissive / non-emissive entity (per-offset value
+    statistics and float tails);
+  - the light component, which only emitters carry (170 of 514 emissive entities on Outback, none of
+    6,994 others). Its colour differs from the material's, and its lumens vary across instances of one
+    material (spots of 1,100 / 800 / 450 lm on one bulb material), so it does not drive the mesh;
+  - the graphic component 0x89EBEBE5's trailing float4: zeros or (1, 1, 1, 1) on emitters (the mat-22 cubes: ones),
+    and equal-component values 0.5 … 2 only on non-emissive entities;
+  - the tint records 0xAABDCF7C (albedo tints, unit 37);
+  - 0x832E0701, a gameplay-device component (security cameras carry it too): floats of 1.0.
+
+  So the viewer takes I · E · C as identity and draws each emitter with its material's strength, scene
+  strength and colour.
+- **Renderer** (units 65 / 66):
+  - compensated: strength × K, K = (1024 / 24) · 2^−1.41 ≈ 16.1 exposed units per strength. This is a
     registered-frame fit on three emitters, ±1.2 EV.
-  - Every map emissive is exposure-compensated. `engine.tune({ emissiveScene: 1 })` multiplies the w = 1
-    materials by the exposure per game HDR unit (research).
+  - scene-referred: s · w · a × C_scene × the exposure per game HDR unit, C_scene = (1024 / 24) · 2^3.00.
+    This is fitted on the garage window card, ±0.09 EV (one emitter). `engine.tune({ emissiveScene: 0 })`
+    turns the term off.
   - Unit 37's cap of 16 is gone.
   - Caches without the strength (`MapMaterial.emissiveStrength`) keep unit 37's display intensity.
-- **Not decoded**: the per-instance emissive intensity and colour. They explain:
-  - the ±1.2 EV spread;
-  - white game emitters over orange / teal material colours;
-  - emitters that are off in the game;
-  - and probably which mode a w = 1 material takes.
+- **Still open**: the runtime per-instance terms. They explain:
+  - the compensated spread;
+  - emitters that are off in a game frame (the Calypso pool rim lines);
+  - the colour shifts that clipping does not explain.
 
 ### 9.8 Not known
 

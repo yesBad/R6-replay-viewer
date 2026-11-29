@@ -10,14 +10,14 @@
  * - Lamps: the pool draws every frustum candidate (no global cap below `MAX_FRAME_LIGHTS`), the clustered
  *   lists stay within the per-cluster cap, and the stair-wall bulbs 407193719254 / 407193719260 (dropped by
  *   the old 16-light cap) are drawn.
- * - Emissive: by default every map emissive is exposure-compensated (gain 1). With `emissiveScene: 1` the
- *   scene-referred materials (header weight 1, e.g. the window card mat524) are × the exposure per game HDR
- *   unit (adapt · 2^−expoScale).
+ * - Emissive (unit 66): every map emissive has its exposure-compensated term. Materials with a scene strength
+ *   (weight A0−53 × scene factor A0−45 > 0, e.g. the window card mat524) add a scene-referred term × the
+ *   exposure per game HDR unit (gain.x = adapt · 2^−expoScale). `emissiveScene: 0` turns that term off.
  * - HDR shares against the `emissive: 0` and `lamps: 0` variants: the window card's emissive (both modes) and
  *   the lamps on the stair wall.
  * - Frame cost: `engine.profile` over 120 frames with and without the lamps (draws, CPU / GPU ms, pool lights).
  *
- * Writes `<out>/ch-{cur,emis0,lamps0,scene,scene0}.png` (+ `.hdr.json`), `pool.json` and `evidence.json`. Console shader /
+ * Writes `<out>/ch-{cur,emis0,lamps0,comp,comp0}.png` (+ `.hdr.json`), `pool.json` and `evidence.json`. Console shader /
  * link errors fail the test. Output: R6_65_OUT or %TEMP%\r6-e2e\65\shots\ (never commit it: replay renders
  * show player names).
  */
@@ -179,8 +179,8 @@ test('lamps and emissive at the registered Clubhouse frame', async () => {
       cur: {},
       emis0: { emissive: 0 },
       lamps0: { lamps: 0 },
-      scene: { emissiveScene: 1 },
-      scene0: { emissiveScene: 1, emissive: 0 },
+      comp: { emissiveScene: 0 },
+      comp0: { emissiveScene: 0, emissive: 0 },
     };
     for (const [name, tune] of Object.entries(variants)) {
       await hook(page, 'engine.tune', { reset: 1, ...tune });
@@ -241,9 +241,8 @@ test('lamps and emissive at the registered Clubhouse frame', async () => {
       clusters,
       stairSpots: STAIR_SPOTS.map((uid) => pool.find((p) => p.uid === uid) ?? null),
       windowEmissiveShare: 1 - L('emis0', WINDOW) / L('cur', WINDOW),
-      windowEmissiveShareScene: 1 - L('scene0', WINDOW) / L('scene', WINDOW),
-      sceneGain: shots.scene.lighting.emissiveGain,
-      sceneAdapt: shots.scene.adapt,
+      windowEmissiveShareComp: 1 - L('comp0', WINDOW) / L('comp', WINDOW),
+      compGain: shots.comp.lighting.emissiveGain,
       stairWallLampShare: 1 - L('lamps0', STAIR_WALL) / L('cur', STAIR_WALL),
       profile,
     };
@@ -256,14 +255,15 @@ test('lamps and emissive at the registered Clubhouse frame', async () => {
     expect(clusters.frameDropped).toBe(0);
     expect(clusters.maxPerCluster).toBeLessThanOrEqual(lit.lighting.pool.perCluster);
     for (const s of evidence.stairSpots) expect(s?.picked).toBe(true);
-    // default: every emissive exposure-compensated; emissiveScene 1: × the exposure per game HDR unit
-    expect(lit.lighting.emissiveGain).toEqual([1, 1]);
-    const gain = evidence.sceneAdapt * 2 ** -lit.lighting.tune.expoScale;
-    expect(Math.abs(evidence.sceneGain[0] / gain - 1)).toBeLessThan(0.05);
-    // the window card emits in both modes and the lamps reach the stair wall (unit 65 measured about 0.1,
-    // 0.95 and 0.20)
-    expect(evidence.windowEmissiveShare).toBeGreaterThan(0.03);
-    expect(evidence.windowEmissiveShareScene).toBeGreaterThan(0.8);
+    // default: the scene-referred term × the exposure per game HDR unit; emissiveScene 0: compensated only
+    const gain = lit.lighting.adapt * 2 ** -lit.lighting.tune.expoScale;
+    expect(Math.abs(lit.lighting.emissiveGain[0] / gain - 1)).toBeLessThan(0.05);
+    expect(lit.lighting.emissiveGain[1]).toBe(1);
+    expect(evidence.compGain).toEqual([0, 1]);
+    // the window card (scene-referred by its data) dominates its region by default and still emits with the
+    // term off; the lamps reach the stair wall (unit 65 measured about 0.95, 0.1 and 0.20)
+    expect(evidence.windowEmissiveShare).toBeGreaterThan(0.8);
+    expect(evidence.windowEmissiveShareComp).toBeGreaterThan(0.03);
     expect(evidence.stairWallLampShare).toBeGreaterThan(0.05);
   } finally {
     await app.close();

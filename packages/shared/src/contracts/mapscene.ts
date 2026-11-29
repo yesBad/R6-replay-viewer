@@ -167,6 +167,13 @@ export interface MapMaterial {
    */
   emissiveStrength?: number;
   emissiveScene?: number;
+  /**
+   * Unit 66: the scene-referred emissive strength, strength × weight (A0 − 53) × the header scene factor
+   * A0 − 45. The game's term is (M.x / exposure + M.y) × instance terms × colour: `emissiveStrength` scales
+   * the exposure-compensated M.x and this scales the scene-referred M.y (× the exposure), each up to one
+   * constant (docs/research/lighting.md § Unit 66). Absent = 0: exposure-compensated only.
+   */
+  emissiveSceneStrength?: number;
   /** Detail normal map (texture id, BC5) tiled `detailNormalScale` times over the main-layer UV. */
   detailNormal?: number;
   detailNormalScale?: number;
