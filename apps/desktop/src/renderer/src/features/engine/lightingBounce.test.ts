@@ -1,11 +1,20 @@
 /**
  * Unit 60: the sun bounce's CPU side (atlas rectangles, slices, the relit volume table), the probe ray
  * length read from the distance atlas, and the RSM / GI template hooks in the material shader (no GL).
+ * Unit 62: the room fills' irradiance and their data-texture rows.
  */
 import type { MapGiVolume } from '@r6/shared';
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { BOUNCE_GAMMA, sliceRects, tableWithGamma, volumeRects } from './lightingBounce';
+import {
+  BOUNCE_GAMMA,
+  fillTable,
+  MAX_FILLS,
+  roomFills,
+  sliceRects,
+  tableWithGamma,
+  volumeRects,
+} from './lightingBounce';
 import { buildGiGpu, maxRayDistance } from './lightingData';
 import {
   GI_COMMON,
@@ -177,5 +186,59 @@ describe('shader templates', () => {
     expect(fs.indexOf('r6RsmMode > 0.5')).toBeLessThan(fs.indexOf('#include <lights_fragment_begin>'));
     expect(shader.uniforms.r6RsmMode).toBe(lightingUniforms.r6RsmMode);
     expect(lightingUniforms.r6RsmMode.value).toBe(0);
+  });
+});
+
+describe('room fills (unit 62)', () => {
+  // the Clubhouse garage fill (uid 407193678669) and a lamp
+  const garage = {
+    lumens: 603149.13,
+    color: [1, 1, 1] as [number, number, number],
+    clip: {
+      min: [-63.032, 61.6, -0.498] as [number, number, number],
+      max: [-51.053, 77.231, 8.953] as [number, number, number],
+    },
+    bakeOnly: true,
+  };
+  const lamp = { lumens: 1600, color: [1, 1, 1] as [number, number, number], clip: garage.clip };
+  // Clubhouse at its minimum EV (1): log2 E = 1.35 − 3.70 + log2(0.75) + log2(5464) − 1
+  const log2EMin = 1.35 - 3.7 + Math.log2(0.75) + Math.log2(5464) - 1;
+
+  it('gives Φ / A × the lamp scale × 2^s / E_min', () => {
+    const [f] = roomFills([garage, lamp], 1e-4, log2EMin, 1.35, 1);
+    const area = 2 * (11.979 * 15.631 + 11.979 * 9.451 + 15.631 * 9.451);
+    const want = ((603149.13 / area) * 1e-4 * 2 ** 1.35) / 2 ** log2EMin;
+    expect(f.e[0]).toBeCloseTo(want, 9);
+    // 673 lx at E = 401.9: 4.3e-4 GI units
+    expect(f.e[1]).toBeGreaterThan(4.2e-4);
+    expect(f.e[1]).toBeLessThan(4.4e-4);
+    expect(f.min).toEqual(garage.clip.min);
+  });
+
+  it('skips lamps, boxless or flat fills, and returns none at gain 0 or without an exposure', () => {
+    expect(roomFills([lamp], 1e-4, log2EMin, 1.35, 1)).toEqual([]);
+    expect(roomFills([{ ...garage, clip: undefined }], 1e-4, log2EMin, 1.35, 1)).toEqual([]);
+    const flat = {
+      ...garage,
+      clip: { min: garage.clip.min, max: [-51, 77, -0.498] as [number, number, number] },
+    };
+    expect(roomFills([flat], 1e-4, log2EMin, 1.35, 1)).toEqual([]);
+    expect(roomFills([garage], 1e-4, log2EMin, 1.35, 0)).toEqual([]);
+    expect(roomFills([garage], 1e-4, Number.NaN, 1.35, 1)).toEqual([]);
+  });
+
+  it('scales the stored colour and the gain, and caps the count', () => {
+    const [a] = roomFills([garage], 1e-4, log2EMin, 1.35, 1);
+    const [b] = roomFills([{ ...garage, color: [0.5, 0.25, 1] }], 1e-4, log2EMin, 1.35, 2);
+    expect(b.e[0] / a.e[0]).toBeCloseTo(1, 9);
+    expect(b.e[1] / a.e[1]).toBeCloseTo(0.5, 9);
+    expect(b.e[2] / a.e[2]).toBeCloseTo(2, 9);
+    expect(roomFills(new Array(MAX_FILLS + 5).fill(garage), 1e-4, log2EMin, 1.35, 1)).toHaveLength(MAX_FILLS);
+  });
+
+  it('packs three texels per fill', () => {
+    const t = fillTable([{ min: [1, 2, 3], max: [4, 5, 6], e: [7, 8, 9] }]);
+    expect([...t]).toEqual([1, 2, 3, 7, 4, 5, 6, 8, 9, 0, 0, 0]);
+    expect(fillTable([])).toHaveLength(12);
   });
 });

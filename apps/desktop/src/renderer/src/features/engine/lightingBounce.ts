@@ -22,10 +22,19 @@
  *    which replaces the BC6H atlas in `lightingUniforms`.
  * Passes A/B run in slices of tile rows (a bounded scratch target); bounces iterate in place.
  *
+ * Room fills (unit 62): the maps' huge "bake-only" lights (mode 1, 137,325 lm and up, one per room, clip box
+ * = the room, default cone / range) are not in the bake (unit 47), but the game's probe update shades its
+ * probe rays with the clustered lights, and its light loop can compensate a light by the exposure (light
+ * flag bit 25: colour × AutoExposureAnalysis[20] = 1 / exposure). Which lights carry the bit is set on the
+ * CPU and not in the data; the fills are taken as compensated because uncompensated they would light the
+ * enclosed rooms ~150× (Clubhouse) above the open sky. Pass A gives every probe-ray hit inside a fill's box
+ * ρ/π · E_fill (`roomFills`); the bounces carry it on like the sun.
+ *
  * What the data does not give: the hit's normal (taken facing the probe for the second bounce), the
  * specular part of the game's hit shading (left out: F0 0.04 surfaces), and whether the game runs its
  * probe update in a match (its shader is in the bank; the bake lacks the sun, so something must add it).
  */
+import type { MapLight, Vec3 } from '@r6/shared';
 import * as THREE from 'three';
 import type { GiGpu } from './lightingData';
 import { GI_COMMON, giFunctions, lightingUniforms, MAX_GI_VOLUMES } from './lightingShader';
@@ -42,6 +51,70 @@ const TOL_PER_M = 0.1;
 /** Probe irradiance texels per tile (the bake's 6×6 + border). */
 const IT = 8;
 
+/** A room fill for Pass A: box (replay frame) and the irradiance it gives the surfaces in it (GI units). */
+export interface BounceFill {
+  min: Vec3;
+  max: Vec3;
+  e: [number, number, number];
+}
+
+/** Fill rows the Pass A data texture holds (Clubhouse has 80 fills, Outback 69). */
+export const MAX_FILLS = 512;
+
+/** A map light as `roomFills` reads it (the forge's MapLight). */
+export type FillLight = Pick<MapLight, 'lumens' | 'color' | 'clip' | 'bakeOnly'>;
+
+/**
+ * Room fills (unit 62) from the map's bake-only lights with a clip box. A fill of power Φ in a box of
+ * surface area A gives the surfaces in it the enclosure's direct irradiance Φ / A (lux; the stored colour
+ * scales the power as for the lamps, unit 47), × `giPerLux` (LAMP_GI_PER_LUX) on GI units. The game
+ * compensates it by its exposure: colour × 2^scaleLog2 / E (game units, E on GI units), taken at the map's
+ * exposure at its minimum EV (`log2EMin`, where the enclosed interiors sit: the registered Clubhouse garage
+ * meters 0.95 EV below Clubhouse's EV 1). `gain` = 1 is that prediction (`FILL_GAIN`); the registered
+ * frame does not pin a gain (docs/units/62-interior-match.md).
+ */
+export function roomFills(
+  lights: readonly FillLight[],
+  giPerLux: number,
+  log2EMin: number,
+  scaleLog2: number,
+  gain: number,
+): BounceFill[] {
+  if (!(gain > 0) || !Number.isFinite(log2EMin)) return [];
+  const k = gain * giPerLux * 2 ** (scaleLog2 - log2EMin);
+  const out: BounceFill[] = [];
+  for (const l of lights) {
+    if (!l.bakeOnly || !l.clip || !(l.lumens > 0)) continue;
+    const [x0, y0, z0] = l.clip.min;
+    const [x1, y1, z1] = l.clip.max;
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const dz = z1 - z0;
+    const area = 2 * (dx * dy + dx * dz + dy * dz);
+    if (!(dx > 0 && dy > 0 && dz > 0 && area > 0)) continue;
+    const ePerColour = (k * l.lumens) / area;
+    out.push({
+      min: [x0, y0, z0],
+      max: [x1, y1, z1],
+      e: [l.color[0] * ePerColour, l.color[1] * ePerColour, l.color[2] * ePerColour],
+    });
+    if (out.length >= MAX_FILLS) break;
+  }
+  return out;
+}
+
+/** Fill rows as an RGBA32F texture, 3 texels per fill: (min, e.r), (max, e.g), (e.b, 0, 0, 0). */
+export function fillTable(fills: readonly BounceFill[]): Float32Array {
+  const t = new Float32Array(3 * 4 * Math.max(1, fills.length));
+  fills.forEach((f, i) => {
+    t.set(
+      [f.min[0], f.min[1], f.min[2], f.e[0], f.max[0], f.max[1], f.max[2], f.e[1], f.e[2], 0, 0, 0],
+      i * 12,
+    );
+  });
+  return t;
+}
+
 export interface SunBounceInput {
   renderer: THREE.WebGLRenderer;
   scene: THREE.Scene;
@@ -56,6 +129,8 @@ export interface SunBounceInput {
   sunE: [number, number, number];
   /** 1 = sun → surface → probe; n = n − 1 more bounces through the relit probes. */
   bounces: number;
+  /** Room fills (unit 62, `roomFills`); none = the sun alone. */
+  fills?: readonly BounceFill[];
 }
 
 export interface SunBounceStats {
@@ -71,6 +146,8 @@ export interface SunBounceStats {
   size: [number, number];
   format: string;
   sunE: [number, number, number];
+  /** Room fills lit into the probes. */
+  fills: number;
 }
 
 interface Rect {
@@ -115,6 +192,8 @@ uniform vec3 uRsmTol;
 uniform vec3 uSunE;
 uniform vec3 uMeanAlbedo;
 uniform float uMulti;
+uniform highp sampler2D uFills;
+uniform int uFillCount;
 uniform int uVol;
 uniform int uRow0;
 uniform int uR;
@@ -144,6 +223,18 @@ bool r6RsmFront( ivec2 q, ivec2 size, vec3 dir ) {
 	if ( len < 1e-8 ) return true;
 	n *= ( dot( n, uToSun ) < 0.0 ? -1.0 : 1.0 ) / len;
 	return dot( n, dir ) < 0.05;
+}
+
+// irradiance of the room fills whose box holds h (unit 62)
+vec3 r6Fill( vec3 h ) {
+	vec3 e = vec3( 0.0 );
+	for ( int i = 0; i < uFillCount; i ++ ) {
+		vec4 a = texelFetch( uFills, ivec2( 0, i ), 0 );
+		vec4 b = texelFetch( uFills, ivec2( 1, i ), 0 );
+		if ( all( greaterThanEqual( h, a.xyz ) ) && all( lessThanEqual( h, b.xyz ) ) )
+			e += vec3( a.w, b.w, texelFetch( uFills, ivec2( 2, i ), 0 ).x );
+	}
+	return e;
 }
 
 void main() {
@@ -198,6 +289,7 @@ void main() {
 		L = acc.rgb * uSunE * 0.318309886;
 		if ( lit > 0.25 && acc.a > 0.02 * lit ) rho = acc.rgb / acc.a;
 	}
+	if ( uFillCount > 0 ) L += rho * 0.318309886 * r6Fill( h );
 	if ( uMulti > 0.5 ) {
 		vec3 n = -dir;
 		vec3 eB; vec3 eBr; vec3 eS; vec3 eSr;
@@ -347,6 +439,8 @@ export class SunBounce {
         uSunE: { value: new THREE.Vector3() },
         uMeanAlbedo: { value: new THREE.Vector3(0.3, 0.3, 0.3) },
         uMulti: { value: 0 },
+        uFills: { value: null },
+        uFillCount: { value: 0 },
         uVol: { value: 0 },
         uRow0: { value: 0 },
         uR: { value: 8 },
@@ -433,6 +527,7 @@ export class SunBounce {
     };
     let draws = 0;
     let rsmMeshes = 0;
+    let fillTex: THREE.DataTexture | null = null;
     try {
       rsmMeshes = this.renderRsm(i, rsm);
       // mean sunlit albedo: the RSM's last mip holds mean(ρ·N·L) and mean(N·L)
@@ -462,6 +557,18 @@ export class SunBounce {
       (uA.uRsmTol.value as THREE.Vector3).set(1 / Math.max(1e-3, cam.far - cam.near), TOL_BASE, TOL_PER_M);
       (uA.uSunE.value as THREE.Vector3).set(...i.sunE);
       (uA.uMeanAlbedo.value as THREE.Vector3).set(...meanAlbedo);
+      const fills = (i.fills ?? []).slice(0, MAX_FILLS);
+      fillTex = new THREE.DataTexture(
+        fillTable(fills),
+        3,
+        Math.max(1, fills.length),
+        THREE.RGBAFormat,
+        THREE.FloatType,
+      );
+      fillTex.minFilter = fillTex.magFilter = THREE.NearestFilter;
+      fillTex.needsUpdate = true;
+      uA.uFills.value = fillTex;
+      uA.uFillCount.value = fills.length;
       uA.uR.value = R;
       const uB = this.matB.uniforms;
       uB.r6GiIrr.value = gpu.irr;
@@ -511,6 +618,7 @@ export class SunBounce {
         size: [irrW, irrH],
         format: 'R11F_G11F_B10F',
         sunE: i.sunE.map((x) => Math.round(x * 1e4) / 1e4) as [number, number, number],
+        fills: uA.uFillCount.value as number,
       };
       return true;
     } finally {
@@ -520,6 +628,8 @@ export class SunBounce {
       renderer.setClearColor(prev.clear, prev.alpha);
       renderer.autoClear = prev.autoClear;
       scratch.dispose();
+      fillTex?.dispose();
+      this.matA.uniforms.uFills.value = null;
       rsm.depthTexture?.dispose();
       rsm.dispose();
       this.quad.material = this.matA;

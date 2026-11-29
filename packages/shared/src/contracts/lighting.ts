@@ -58,8 +58,9 @@ export interface MapLight {
    */
   clip?: { min: Vec3; max: Vec3 };
   /**
-   * Lights the game only uses for the GI bake (huge power, e.g. 137,325 lm window fills): their light
-   * is already in the probes; a renderer with GI must not add them again.
+   * Room fills (huge power, e.g. 137,325 lm; one per room, clip box = the room). They are not in the GI
+   * bake (unit 47) and are not drawn as realtime lamps; the viewer adds them to its relit probes,
+   * exposure-compensated (unit 62, docs/research/lighting.md § Room fills).
    */
   bakeOnly?: boolean;
   /** Raw fields kept for research (byte offsets relative to the light component). */

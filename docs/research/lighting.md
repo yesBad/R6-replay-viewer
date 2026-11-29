@@ -1,4 +1,4 @@
-# Map lighting in the forges (units 38, 47, 53, 57, 60)
+# Map lighting in the forges (units 38, 47, 53, 57, 60, 62)
 
 What Siege X stores for map lighting, where it is, and how the viewer uses it. Findings come from the
 real install (corpus maps: Outback, Villa, Clubhouse, Border, Oregon, Chalet, Kafe) and are checked by
@@ -50,8 +50,11 @@ Entities with the light component **`0x0D6DBCA9`**. Offsets are relative to the 
 - The **last AABB component `0x6B2336E6`** after the light component is an artist **clip box**
   (entity-local; transformed to a world AABB). It bounds the room the light belongs to and stops light
   leaking through walls. Almost every realtime light has one (Outback 227/227, Villa 571/572).
-- Lights above **20,000 lm** (typically 137,325 lm, about 70–90 per map) are GI-bake helpers (window and
-  sky fills): their light is already in the probes and they are marked `bakeOnly`.
+- Lights above **20,000 lm** (typically 137,325 lm, about 70–90 per map) are room fills, marked
+  `bakeOnly`: mode 1, flag 1, the default direction (0, 1, 0), cone half-angles 1 / 0.5, range 5 m, and a
+  clip box that is the room (Clubhouse also has 603,149 / 71,153 / 25,736 lm ones). Their light is **not**
+  in the bake (unit 47 finds no peak for them), and the realtime pool skips them. Unit 62 lights them into
+  the relit probes (§ Room fills and the probe update's light loop).
 
 | Map       | Realtime lights | Point / spot | Bake-only | GI volumes | Spacings (m) | Probes (active)   | GI data |
 | --------- | --------------- | ------------ | --------- | ---------- | ------------ | ----------------- | ------- |
@@ -163,6 +166,51 @@ Units are the bake's own linear units: open-sky irradiance looking up is about 0
   `min(albedo, 0.9)/π ·` the probes' own irradiance at the hit (further bounces, accumulated over frames).
   Whether a match runs it each frame is not known. The bake lacks the sun, so something must add it, and
   this shader is the one that would.
+
+### Room fills and the probe update's light loop (unit 62)
+
+- **The light loop.** `DDGIProbeUpdateCS` (s00281) shades a probe-ray hit with the clustered lights as
+  well as the sun and the emissive. Two per-light flag bits change a light there:
+  - bit 26 picks one of two evaluation paths. A clear bit is the other path, not a skip.
+  - bit 25 multiplies the light's colour by `AutoExposureAnalysis[20]`, the inverse of the current
+    exposure. Such a light adds a fixed exposed level, whatever the eye adaptation.
+
+  The CPU sets the bits per light. The map data does not say which lights carry them.
+- **The room fills are the candidate.** The bake-only lights (§ Local lights) are not in the bake, but a
+  probe update that runs in the match would shade its rays with them. The viewer models one fill as the
+  enclosure's direct irradiance Φ · colour / A (A = the clip box's surface area) × `LAMP_GI_PER_LUX`,
+  compensated by the exposure at the map's minimum EV (× 2^s / E_min, game units → GI units). It is
+  added to every probe-ray hit inside the box in the relight's Pass A (`lightingBounce.ts` `roomFills`),
+  so it reaches only surfaces within a probe's ray length (2.6 m in the 1 m volumes).
+- **Size.** The Clubhouse garage fill (603,149 lm, box 12.0 × 15.6 × 9.5 m) gives 0.067 GI units
+  uncompensated, about the open sky's irradiance (0.05), and 4.3e-4 compensated (Clubhouse's E_min =
+  401.9 GI units). Uncompensated, the registered garage meters EV 3.0 instead of 0.05, off the minimum
+  EV the game frame sits at, and its regions spread from 1.43 to 1.75 EV (SD of log2 game / viewer).
+  The viewer therefore takes the fills as compensated.
+- **What the registered frame says** (`docs/units/62-interior-match.md`):
+  - The compensated fills close 0.04 EV of the garage walls' 1.2 EV gap.
+  - They leave the regions' spread at 1.45 EV (1.43 without).
+  - By the shader they are a real missing term, but a small one. No gain is fitted.
+
+### Interiors against a registered game frame (unit 62)
+
+One hub-video frame is registered to a viewer pose: the Clubhouse garage of `y10s2_hub_core_playgo.webm`
+at 5.0 s (12.9 px RMS tile residual at 2560 × 1440). Exposed values come from the inverse of the game's
+SDR chain on both displays. In log2(game / viewer):
+
+- **The exposure is not the gap.** Both frames sit at Clubhouse's minimum EV:
+  - the viewer meters EV 0.05 against the minimum of 1;
+  - the game's exposed log-mean, −5.06, is 0.95 EV under the in-range key level of −4.1.
+
+  The whole-frame exposed log-means differ by 0.32 EV.
+- **GI.** The GI-lit walls are +1.2 / +1.3 EV, and the ceiling above the stairs is −2.0 EV. The bake's
+  frame-wide level is close, but its distribution is not (too much on that ceiling, too little on
+  the walls). One GI scale cannot fit both.
+- **Lamps.** The floor that the pool's lamps light (18.5 % of its HDR) is +1.1 EV, the same as the GI-only
+  walls next to it. The lamp convention is not the low term. A bulb pool on the stair wall (+2.7 EV) is
+  missing from the viewer.
+- **Emissive.** The window card (`mat524`, forge intensity 2.0) is +3.3 EV (a lower bound, the game
+  clips) and a fluorescent tube is −1.6 EV. One emissive scale cannot fit both.
 
 ## Environment: sun, sky, haze, tone curve, grading (unit 47)
 
@@ -423,7 +471,9 @@ They are not registered to a pose, so they bound the interior display level (0.0
 a fitted exposure. Outback's interiors meter below its min EV (1) in the viewer and are held there; they
 display at 0.015–0.031 (unit 53: 0.021–0.036). Under the decoded model an interior below min EV gets
 2^(max − min) = 8× the exposure of a sunlit view on Outback, so if the game's interiors are brighter
-than ours, our interior radiance (relative to the exterior) is what is low, not the exposure.
+than ours, our interior radiance (relative to the exterior) is what is low, not the exposure. Unit 62
+registered the garage frame (§ Interiors against a registered game frame). The exposure is clamped in both,
+and the radiance gap is in how the light is distributed, not in its scale.
 
 ## Reflection probes
 
@@ -438,7 +488,7 @@ come from:
 - the GI irradiance along the reflection vector inside probe volumes;
 - a prefiltered analytic sky (PMREM) outside them.
 
-## How the viewer renders it (units 38, 47, 53, 57, 60)
+## How the viewer renders it (units 38, 47, 53, 57, 60, 62)
 
 - **Cache**: the MapScene build writes `lighting.json` (lights, volumes, sky estimate, environment) and
   `lighting-gi.bin` (atlases + per-probe summaries, then the 16 KiB LUT strip) next to the scene
@@ -519,6 +569,10 @@ come from:
   downward irradiance rises 2.3–4× (0.12–0.15 × the horizontal sun on the most open ones, about the red
   dirt's albedo). Sky directions and enclosed probes stay within 1–2 % of the bake. After 3 bounces,
   probes under roofs near openings gain 1.1–1.3× upward.
+- **Room fills** (unit 62, `lightingBounce.ts` `roomFills`): the relight's Pass A adds each bake-only
+  light's Φ · colour / A (A = its clip box's surface) × `LAMP_GI_PER_LUX` × 2^s / E_min to the probe-ray hits
+  in its box (§ Room fills and the probe update's light loop); `engine.tune({ fill })` is a gain on it
+  (`FILL_GAIN` 1, the prediction). Only where the sun bounce runs.
 - **SSAO in first person** (unit 60): the viewmodel clears the depth buffer mid-frame; the chain keeps
   the world's depth just before that clear and runs the SSAO over two layers, the arms and weapon with
   their own projection and a 0.08 m radius, the world with the camera's.
