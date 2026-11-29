@@ -95,6 +95,12 @@ export interface RigInput {
    * (0 = in front, +π/2 = to the right). The upper body snaps away from it.
    */
   flinch?: { amount: number; dir: number } | null;
+  /**
+   * Unit 64: the game's 3P aim clips lay the aim, lean and hold over the pose afterwards (`tpAim.ts`), so
+   * the clip locomotion skips its procedural aim, lean and weapon IK and hands the weapon to the clips'
+   * own 3P socket (the nav carry). The procedural rig ignores it.
+   */
+  clipAim?: boolean;
 }
 
 export interface RigPose {

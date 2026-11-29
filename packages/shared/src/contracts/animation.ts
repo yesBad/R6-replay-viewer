@@ -214,6 +214,28 @@ export interface FpWeaponAnims {
   set?: U64;
   /** Indices into `FpAnimAsset.clips`. */
   clips: Partial<Record<FpWeaponRole, number>>;
+  /** Unit 64 (version 5): third-person clips, indices into `FpAnimAsset.clips`. */
+  clips3p?: Partial<Record<TpWeaponRole, number>>;
+}
+
+/**
+ * Unit 64: third-person weapon clip roles (the weapon set's substitute, else the machine's own clip).
+ * `ready`, `leanRight`, `readyProne`: 80-tick pitch sweeps at 2.25°/tick about tick 40: the 3P aim
+ * machine 0x404D72D69C's "Master_PitchSweep" master sweep 0x224C47D2FF, its right-lean sweep
+ * 0x235418A05B (the left lean is its mirror, `FpAnimAsset.mirror`) and "Master_PitchSweep_prone"'s
+ * 0x279FB8CDE8. `adsOffset`: the Match Replay (theater) machine 0x5EB9FAC77A's "Theater_ADS_Offset"
+ * 0x60946D67BC (40 ticks, hip → ADS), which moves only the 3P socket; the hands follow it by IK.
+ */
+export type TpWeaponRole = 'ready' | 'leanRight' | 'readyProne' | 'adsOffset';
+
+/**
+ * Unit 64: the game's bone mirror table (skeleton 0x63E98316, linked to the 3P anim skeleton 0x5BAB9657
+ * by the pawn animation record 0x5C7752AD). Entry: bone hash, mirror bone hash, mode (1: Root, camera
+ * and b_22E53C03; 2: Hips; 4: every other bone). Bones not listed mirror onto themselves.
+ */
+export interface AnimMirrorTable {
+  skeleton: U64;
+  pairs: [number, number, number][];
 }
 
 /**
@@ -292,6 +314,8 @@ export interface FpAnimAsset {
   weapons: FpWeaponAnims[];
   /** Unit 58 (version 3): the held items (gadgets, drone, drone phone). */
   items?: FpItemAnims[];
+  /** Unit 64 (version 5): the bone mirror table the 3P left lean uses. */
+  mirror?: AnimMirrorTable;
 }
 
 export interface AnimLibrary {

@@ -26,10 +26,12 @@ import {
   type ClipWorldPose,
   clipCanonDeltas,
   clipSkeleton,
+  clipSocketLocal,
   qmulInto,
   qrotInto,
   samplePosInto,
   sampleRotInto,
+  socketWorld,
 } from './anim';
 import { actionStats, type DeathInfo, type DownState, deathClipPose, downPose } from './animActions';
 import type { DriveState } from './drive';
@@ -468,6 +470,8 @@ export interface LocoInfo {
   clips: number;
   /** Phase source. */
   phase: 'feet' | 'distance';
+  /** Unit 64: share of the blend weight on sprint cycles (0..1). */
+  sprint?: number;
 }
 
 export interface LocoInfoAction {
@@ -563,13 +567,79 @@ export function locoPose(sk: RigSkeleton, inp: RigInput, ctx: LocoContext, info?
   }
   const world = sampleBlend(cs, samples, ratio);
   const D = clipCanonDeltas(sk, cs, world);
-  return dressPose(sk, D, inp, ratio);
+  if (info) info.sprint = sprintShare(samples);
+  return dressPose(sk, D, inp, ratio, inp.clipAim ? locoSocket(cs, samples, world) : null);
 }
 
-/** Aim, lean, flinch, weapon hold and foot IK on top of a clip body (canonical deltas, body frame). */
-export function dressPose(sk: RigSkeleton, D: Delta[], inp: RigInput, ratio: number): RigPose {
+/** Unit 64: share of a blend's weight on sprint cycles. */
+export function sprintShare(samples: readonly ClipSampleRef[]): number {
+  let w = 0;
+  let s = 0;
+  for (const x of samples) {
+    w += x.w;
+    if (x.loco?.gait === 'sprint') s += x.w;
+  }
+  return w > 0 ? s / w : 0;
+}
+
+/**
+ * Unit 64: the blend's own 3P weapon socket (body frame): the clips' socket locals (weighted, sign-aligned
+ * rotation sum) on the blended Spine2. Null when no clip carries the socket.
+ */
+export function locoSocket(
+  cs: ClipSkeleton,
+  samples: readonly ClipSampleRef[],
+  world: ClipWorldPose,
+): { q: Quat; p: Vec3 } | null {
+  const sp2 = cs.canonBone[B.Spine2];
+  if (sp2 < 0) return null;
+  const q = new Float64Array(4);
+  const p = new Float64Array(3);
+  const lq = new Float64Array(4);
+  const lp = new Float64Array(3);
+  let w = 0;
+  for (const s of samples) {
+    if (s.w <= 0 || !clipSocketLocal(s.data, s.t, lq, lp)) continue;
+    const sgn = q[0] * lq[0] + q[1] * lq[1] + q[2] * lq[2] + q[3] * lq[3] < 0 ? -s.w : s.w;
+    for (let c = 0; c < 4; c++) q[c] += sgn * lq[c];
+    for (let c = 0; c < 3; c++) p[c] += s.w * lp[c];
+    w += s.w;
+  }
+  if (w <= 0) return null;
+  const l = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+  for (let c = 0; c < 4; c++) q[c] /= l;
+  for (let c = 0; c < 3; c++) p[c] /= w;
+  return socketWorld(world.q, 4 * sp2, world.p, 3 * sp2, q, p);
+}
+
+/**
+ * Aim, lean, flinch, weapon hold and foot IK on top of a clip body (canonical deltas, body frame). Unit 64:
+ * with `inp.clipAim` only the foot IK runs and the weapon is `socket` (the clips' own carry), since the 3P
+ * aim layer (`tpAim.ts`) lays the game's aim, lean and hold over the pose.
+ */
+export function dressPose(
+  sk: RigSkeleton,
+  D: Delta[],
+  inp: RigInput,
+  ratio: number,
+  socket: { q: Quat; p: Vec3 } | null = null,
+): RigPose {
   const C = sk.canon;
   const s = ratio;
+  if (inp.clipAim) {
+    const before = D[B.Spine2].p;
+    if (clamp(inp.prone, 0, 1) <= 0.5) legsOnto(sk, D, inp.feet && validFeet(inp.feet) ? inp.feet : null);
+    const after = D[B.Spine2].p;
+    const weapon =
+      socket && inp.weapon.kind !== 'none' ? { q: socket.q, p: vadd(socket.p, vsub(after, before)) } : null;
+    return {
+      deltas: D,
+      weapon,
+      eye: deltaApply(D[B.Head], sk.eye),
+      headTop: deltaApply(D[B.HeadTop_End], C[B.HeadTop_End]),
+      chest: deltaApply(D[B.Spine2], C[B.Spine2]),
+    };
+  }
   const prone = clamp(inp.prone, 0, 1);
   const lying = prone > 0.5;
   const fl = inp.flinch ? clamp(inp.flinch.amount, 0, 1) : 0;
@@ -625,6 +695,25 @@ export function dressPose(sk: RigSkeleton, D: Delta[], inp: RigInput, ratio: num
     headTop: deltaApply(D[B.HeadTop_End], C[B.HeadTop_End]),
     chest: deltaApply(D[B.Spine2], C[B.Spine2]),
   };
+}
+
+/**
+ * Unit 64: the melee-hit flinch of `dressPose` alone (upper body pushed and turned away from the attacker),
+ * for poses whose aim comes from the 3P aim clips. In place on the canonical deltas.
+ */
+export function applyFlinch(D: Delta[], inp: RigInput, ratio: number): void {
+  const fl = inp.flinch ? clamp(inp.flinch.amount, 0, 1) : 0;
+  if (fl <= 0 || clamp(inp.prone, 0, 1) > 0.5) return;
+  const flBack = fl * Math.cos(inp.flinch?.dir ?? 0);
+  const flSide = fl * Math.sin(inp.flinch?.dir ?? 0);
+  translate(D, UPPER, [-0.035 * flSide * ratio, -0.035 * flBack * ratio, 0]);
+  let prev: Quat = [0, 0, 0, 1];
+  for (let k = 0; k < CHAIN.length; k++) {
+    const Q = qypr(0, 0.35 * flBack * FLINCH[k], -0.22 * flSide * ROLL[k]);
+    const R = qmul(Q, qconj(prev));
+    prev = Q;
+    rotateSubtree(D, CHAIN[k], R, D[CHAIN[k]].p);
+  }
 }
 
 /** Two-bone IK of both legs onto targets (body frame), knee bend and foot orientation from the clip. */

@@ -80,6 +80,7 @@ import { type RigInput, type RigPose, solveRig, solveViewmodel, staticInput } fr
 import { type RigSkeleton, resolveSkeleton } from './skeleton';
 import { disposeSharedTextures } from './textures';
 import { buildTimeline, FLASH_TIME, flashAt, lastShot, meleeClipAt, type RoundTimeline } from './timeline';
+import { leanAt, tpAimCategory, tpAimFlags, tpAimHook, tpAimLayer, tpAimRecord, tpAimStats } from './tpAim';
 import { HAND_GAP_MAX, tpItemFlags, tpItemLayer, tpItemPlan, tpStats } from './tpItems';
 import { Viewmodel, vmPass } from './viewmodel';
 import { probeSight } from './vmProbe';
@@ -275,6 +276,11 @@ class CharacterSystem {
           last: this.tpLast,
           pitch: { gun: [...this.tpPitches.gun], item: [...this.tpPitches.item] },
         };
+      }),
+      // unit 64: the game's 3P aim / lean / ADS clips on / off (A/B shots), counters, weapon pitch samples
+      registerTestHook('characters.tpAim', (on?: boolean) => {
+        const r = tpAimHook(on);
+        return { ...r, ms: Math.round(r.ms * 100) / 100 };
       }),
       // unit 51: death / DBNO / revive clips on / off (A/B shots) and the death clips chosen
       registerTestHook('characters.animActions', (on?: boolean) => ({
@@ -484,11 +490,24 @@ class CharacterSystem {
           // a game melee clip replaces the procedural swing (the rig solves the plain hold under it)
           const play = view.tier === 2 ? this.meleePlay(view.skeleton, p, d, t) : null;
           const input = play ? { ...d.input, weapon: { ...d.input.weapon, melee: -1 } } : d.input;
+          // unit 64: the gun's 3P aim clips replace the procedural aim, lean and hold (alive, upright or
+          // prone, not swinging, not down or reviving)
+          const down =
+            view.tier === 2 ? downStateAt(round, tl, p.index, t, reviveTail(animLibrary.lib)) : null;
+          const aim3p =
+            view.tier === 2 && p.alive && !p.dbno && !held3p && !play && !down
+              ? this.weapon3p(p, d)
+              : undefined;
           if (view.tier === 2 && ((d.input.weapon.melee ?? -1) >= 0 || play)) this.melees++;
           if (view.tier === 2 && d.input.flinch) this.flinches++;
           // unit 49: the game's locomotion / death clips on tier 2, else the procedural rig; unit 51: the
           // death machine's clip for the kill, DBNO entry / idle / crawl and revive clips
-          const info: { clips: number; phase: 'feet' | 'distance'; action?: 'death' | 'down' } = {
+          const info: {
+            clips: number;
+            phase: 'feet' | 'distance';
+            action?: 'death' | 'down';
+            sprint?: number;
+          } = {
             clips: 0,
             phase: 'feet',
           };
@@ -496,14 +515,14 @@ class CharacterSystem {
             view.tier === 2
               ? animatePose(
                   view.skeleton,
-                  input,
+                  aim3p ? { ...input, clipAim: true } : input,
                   {
                     store: animLibrary,
                     time: t,
                     phase: footPhase(footMarks(round, p.index), t),
                     st,
                     death: p.alive ? null : deathInfo(round, tl, p.index),
-                    down: downStateAt(round, tl, p.index, t, reviveTail(animLibrary.lib)),
+                    down,
                   },
                   info,
                 )
@@ -512,6 +531,30 @@ class CharacterSystem {
           if (clipPose && info.action === 'death') this.animDeath++;
           if (clipPose && info.action === 'down') this.animDown++;
           let pose = clipPose ?? solveRig(view.skeleton, view.tier === 1 ? staticInput(input) : input);
+          if (clipPose && aim3p && !info.action) {
+            const a0 = performance.now();
+            const sprint = info.sprint ?? 0;
+            const a = {
+              pitch: input.aimPitch,
+              aimYaw: input.aimYaw,
+              lean: leanAt(round, p.index, t),
+              prone: input.prone,
+              ads: input.weapon.ads,
+              aim: (1 - sprint) * (1 - clamp(input.weapon.lower, 0, 1)),
+            };
+            const res = tpAimLayer(view.skeleton, clipPose, aim3p.clips, aim3p.mirror, a, input);
+            tpAimStats.ms += performance.now() - a0;
+            if (res) {
+              pose = res.pose;
+              tpAimRecord(tpAimCategory(input, sprint), input.aimPitch, pose.weapon, res, {
+                player: p.index,
+                t,
+                a,
+                pos: d.pos,
+                yaw: d.yaw,
+              });
+            }
+          }
           if (play) {
             pose = meleeLayer(view.skeleton, pose, play, input.aimYaw);
             this.animClips++;
@@ -990,6 +1033,18 @@ class CharacterSystem {
     fpStats.weapon = fp.d.weapon.itemUid;
     fpStats.ms += performance.now() - t0;
     return true;
+  }
+
+  /** Unit 64: the held gun's 3P aim clips (fpanim version 5) and the hero's mirror table. */
+  private weapon3p(p: PlayerSnapshot, d: DriveResult) {
+    const k = d.input.weapon.kind;
+    // the FP section (absent in mock mode) and a loaded character, else no fpanim.json request
+    if (!tpAimFlags.on || (k !== 'rifle' && k !== 'pistol') || !animLibrary.lib?.fp) return undefined;
+    const hero = p.operator.heroName;
+    if (!hero || !this.loaded.has(hero)) return undefined;
+    fpAnims.poll(hero);
+    const clips = fpAnims.weapon3p(hero, d.weapon.itemUid, d.weapon.slot);
+    return clips ? { clips, mirror: fpAnims.mirror(hero) } : undefined;
   }
 
   /** Unit 54: the third-person reload clip at t (the hero's weapon clip, else the generic reload). */

@@ -23,16 +23,19 @@ import {
   type AnimClipData,
   type AnimClipInfo,
   type AnimFpLibrary,
+  type AnimMirrorTable,
   characterUrl,
   decodeAnimClip,
   FP_ANIM_FILE,
   type FpAnimAsset,
   type FpItemAnims,
   type FpItemRole,
+  type FpWeaponAnims,
   type FpWeaponRole,
   type Quat,
   type RoundData,
   type TpItemRole,
+  type TpWeaponRole,
   type Vec3,
 } from '@r6/shared';
 import { adsPolish } from './adsPolish';
@@ -196,14 +199,38 @@ export class FpAnimStore {
     return { item: it, clips, clips3p };
   }
 
+  private weaponEntry(e: HeroEntry | undefined, itemUid?: string, slot?: number): FpWeaponAnims | undefined {
+    if (e?.state !== 'ready' || !e.asset) return undefined;
+    return (
+      (itemUid ? e.asset.weapons.find((x) => x.itemUid === itemUid) : undefined) ??
+      (slot !== undefined ? e.asset.weapons.find((x) => x.slot === slot) : undefined)
+    );
+  }
+
+  /** Unit 64: the held weapon's third-person clips (fpanim version 5); undefined until loaded or absent. */
+  weapon3p(hero: string, itemUid?: string, slot?: number): Partial<Record<TpWeaponRole, FpClip>> | undefined {
+    const e = this.heroes.get(hero);
+    const w = this.weaponEntry(e, itemUid, slot);
+    if (!e || !w?.clips3p) return undefined;
+    const out: Partial<Record<TpWeaponRole, FpClip>> = {};
+    for (const [role, index] of Object.entries(w.clips3p) as [TpWeaponRole, number][]) {
+      const c = this.clip(e, index);
+      if (c) out[role] = c;
+    }
+    return out.ready ? out : undefined;
+  }
+
+  /** Unit 64: the hero file's bone mirror table (fpanim version 5). */
+  mirror(hero: string): AnimMirrorTable | undefined {
+    const e = this.heroes.get(hero);
+    return e?.state === 'ready' ? e.asset?.mirror : undefined;
+  }
+
   /** The held weapon's clips (by item uid, else slot); undefined until loaded or without a set. */
   weapon(hero: string, itemUid?: string, slot?: number): FpWeaponClips | undefined {
     const e = this.heroes.get(hero);
-    if (e?.state !== 'ready' || !e.asset) return undefined;
-    const w =
-      (itemUid ? e.asset.weapons.find((x) => x.itemUid === itemUid) : undefined) ??
-      (slot !== undefined ? e.asset.weapons.find((x) => x.slot === slot) : undefined);
-    if (!w) return undefined;
+    const w = this.weaponEntry(e, itemUid, slot);
+    if (!e || !w) return undefined;
     const out: FpWeaponClips = {};
     let selfHip = false;
     for (const [role, index] of Object.entries(w.clips) as [FpWeaponRole, number][]) {
