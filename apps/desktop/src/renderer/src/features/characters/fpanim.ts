@@ -32,6 +32,7 @@ import {
   type FpWeaponRole,
   type Quat,
   type RoundData,
+  type TpItemRole,
   type Vec3,
 } from '@r6/shared';
 import { adsPolish } from './adsPolish';
@@ -110,6 +111,8 @@ interface HeroEntry {
 export interface FpItemClips {
   item: FpItemAnims;
   clips: Partial<Record<FpItemRole, FpClip>>;
+  /** Unit 61: the item's third-person clips (fpanim version 4). */
+  clips3p: Partial<Record<TpItemRole, FpClip>>;
 }
 
 /** `characters/<hero>/fpanim.json` per hero (missing files are retried every `retryMs`). */
@@ -185,7 +188,12 @@ export class FpAnimStore {
       const c = this.clip(e, index);
       if (c) clips[role] = c;
     }
-    return { item: it, clips };
+    const clips3p: FpItemClips['clips3p'] = {};
+    for (const [role, index] of Object.entries(it.clips3p ?? {}) as [TpItemRole, number][]) {
+      const c = this.clip(e, index);
+      if (c) clips3p[role] = c;
+    }
+    return { item: it, clips, clips3p };
   }
 
   /** The held weapon's clips (by item uid, else slot); undefined until loaded or without a set. */

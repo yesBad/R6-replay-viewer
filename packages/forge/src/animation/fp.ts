@@ -15,7 +15,14 @@
  * The weapon item's appearance record (kind 0x7FE5F877, the u64 at item payload +8) references exactly
  * the `to` clips of its set, so the set of a weapon is the one whose `to` side the appearance holds.
  */
-import type { AnimFpClipKind, AnimMeleeKind, AnimMeleeOutcome, FpItemRole, FpWeaponRole } from '@r6/shared';
+import type {
+  AnimFpClipKind,
+  AnimMeleeKind,
+  AnimMeleeOutcome,
+  FpItemRole,
+  FpWeaponRole,
+  TpItemRole,
+} from '@r6/shared';
 import { forEachSubOfForge, kindOf, readSub } from '../character/forgeRead';
 import { parseSkeleton, type SkeletonNode } from '../character/records';
 import type { Forge } from '../core/forge';
@@ -117,6 +124,64 @@ export const FP_PHONE_CLIPS: Readonly<Partial<Record<FpItemRole, bigint>>> = {
   hold: 0x254ce1a2n,
   unequip: 0x254ce1a6n,
 };
+
+/**
+ * Unit 61: third-person placeholders that the gadgets' animation sets replace → role. The comment is the
+ * 3P machine and state that play the placeholder (graph root 0xBD168A52D, datapc64.forge). The aim
+ * sweeps are 0.667 s (80 ticks) pitch sweeps, frame 0 a reference pose, the crouched one with the socket
+ * 0.55 m lower. Claymore set 0xBD168A428: aim 0x30ACF6DA40, equip 0x909E05536, deploy 0x909E05252;
+ * Tubarão's canister set 0x5D5EB3BDB3 (item 399508320710): aim 0x5D5EB3C4F0, throw 0x5D5EB3C505.
+ */
+export const TP_ITEM_ROLES: ReadonlyMap<bigint, TpItemRole> = new Map<bigint, TpItemRole>([
+  [0x2354181c07n, 'aim'], // 0x30ACF6CC19 GadgetAim / Throwable / EHealMonitor; 0x2BA06426E5 Nav_FragGrenade_Cook
+  [0x30acf6cc1bn, 'aimCrouch'], // 0x30ACF6CC19 GadgetAim (crouched)
+  [0x654ec1a5n, 'equip'], // 0x2BA06426E5 Default / Equip
+  [0x10c70b84c9n, 'throw'], // 0x2BA06426E5 ThrowHigh
+  [0x10c70b84cen, 'throwLow'], // 0x2BA06426E5 ThrowLow
+  [0x76225cn, 'deploy'], // 0x28C22BBC68 DeployGroundStand
+  [0x654ed34an, 'deployCrouch'], // 0x28C22BBC68 DeployGroundCrouch
+  [0x654ed346n, 'deployProne'], // 0x28C22BBC68 DeployGroundProne
+]);
+
+/**
+ * Unit 61: the 3P drone-use clips (machine 0x2BA06426E5 state group "Drone": Idle / StartUsing /
+ * StopUsing → Stand_Cr_ProneBelly 0x254CCDE3 8.6 s, prone 0x3296094F8 2.667 s), played while the player
+ * is on the drone phone. The 3P camera-device machine 0x3465065303 (Equipping_Camera 0x254CEE2B) turns
+ * the weapon socket 60–85° sideways: not the phone hold.
+ */
+export const TP_PHONE_CLIPS: Readonly<Partial<Record<TpItemRole, bigint>>> = {
+  hold: 0x254ccde3n,
+  holdProne: 0x3296094f8n,
+};
+
+/**
+ * Unit 61: the 3P machine 0x2BA06426E5's own standing throws (ThrowHigh 0x10C70B84C9, ThrowLow
+ * 0x10C70B84CE, both 0.5 s). They are real throws: the right hand is 0.76 m from the socket at 0.2 s,
+ * like Tubarão's substitute 0x5D5EB3C505 (0.70 m). The nitro cell set 0xBD168A40E substitutes the 3P aim,
+ * the trigger and the prone throws but not these, so its standing throw plays them.
+ */
+export const TP_THROW_CLIPS: Readonly<Partial<Record<TpItemRole, bigint>>> = {
+  throw: 0x10c70b84c9n,
+  throwLow: 0x10c70b84cen,
+};
+
+/**
+ * Unit 61: role → 3P clip of a set (the first pair per role, `TP_ITEM_ROLES`). A `throwable` whose set
+ * substitutes any 3P clip but leaves a standing throw alone gets the machine's own (`TP_THROW_CLIPS`).
+ */
+export function tpItemRoles(
+  pairs: readonly [bigint, bigint][],
+  throwable = false,
+): Partial<Record<TpItemRole, bigint>> {
+  const out: Partial<Record<TpItemRole, bigint>> = {};
+  for (const [from, to] of pairs) {
+    const r = TP_ITEM_ROLES.get(from);
+    if (r && out[r] === undefined) out[r] = to;
+  }
+  if (throwable && Object.keys(out).length)
+    for (const [r, u] of Object.entries(TP_THROW_CLIPS) as [TpItemRole, bigint][]) out[r] ??= u;
+  return out;
+}
 
 /** Unit 58: role → item clip of a set (the first pair per role, `FP_ITEM_ROLES`). */
 export function itemRoles(pairs: readonly [bigint, bigint][]): Partial<Record<FpItemRole, bigint>> {

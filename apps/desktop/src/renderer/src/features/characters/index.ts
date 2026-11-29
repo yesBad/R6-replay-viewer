@@ -19,6 +19,7 @@
 import {
   type AnimClipData,
   type PlayerSnapshot,
+  type Quat,
   type RoundData,
   sampleStep,
   sampleVec3,
@@ -37,7 +38,7 @@ import { adsPolish, adsPolishHook } from './adsPolish';
 import { animLibrary, clipSkeleton, type MeleePlay, meleeLayer, meleePosture } from './anim';
 import { animActionsHook, deathInfo, downStateAt, reviveTail } from './animActions';
 import { animatePose, animLocoHook, footMarks, footPhase, LocoLibraryPoll } from './animLoco';
-import { clearGltfCache, type LoadedCharacter, loadRoundCharacters } from './assets';
+import { clearGltfCache, type LoadedCharacter, type LoadedWeapon, loadRoundCharacters } from './assets';
 import { CharacterView, disposeCapsuleGeometry, disposeSharedWeaponResources, showFlash } from './character';
 import { DeviceProxies } from './devices';
 import { type DriveResult, type DriveState, drivePlayer, newDriveState, weaponIndex } from './drive';
@@ -56,7 +57,15 @@ import {
   sprintAt,
   THROW_LEAD,
 } from './fpanim';
-import { fpItemFlags, type HeldItemState, heldItemAt, itemClips, itemWeapon, SOCKET_MODELS } from './fpItems';
+import {
+  fpItemFlags,
+  type HeldItemState,
+  heldItemAt,
+  itemClips,
+  itemClips3p,
+  itemWeapon,
+  SOCKET_MODELS,
+} from './fpItems';
 import {
   createTeamMaterials,
   disposeTeamMaterials,
@@ -64,12 +73,14 @@ import {
   setTeamColor,
   type TeamMaterials,
 } from './materials';
+import { clamp, qrot } from './math3';
 import { isMockRound, mockMeleeEvents } from './mockMelee';
 import { isBodyVisible, isSelfHidden, selectPoseKind, selectTier, stanceIndex, type Tier } from './pose';
-import { solveRig, solveViewmodel, staticInput } from './rig';
-import { resolveSkeleton } from './skeleton';
+import { type RigInput, type RigPose, solveRig, solveViewmodel, staticInput } from './rig';
+import { type RigSkeleton, resolveSkeleton } from './skeleton';
 import { disposeSharedTextures } from './textures';
 import { buildTimeline, FLASH_TIME, flashAt, lastShot, meleeClipAt, type RoundTimeline } from './timeline';
+import { HAND_GAP_MAX, tpItemFlags, tpItemLayer, tpItemPlan, tpStats } from './tpItems';
 import { Viewmodel, vmPass } from './viewmodel';
 import { probeSight } from './vmProbe';
 
@@ -162,6 +173,9 @@ class CharacterSystem {
         layers?: Record<string, number>;
       })
     | null = null;
+  /** Unit 61: the last 3P item frame per player and weapon / socket pitch samples (`characters.tpItems`). */
+  private tpLast: Record<number, Record<string, unknown>> = {};
+  private readonly tpPitches: { gun: [number, number][]; item: [number, number][] } = { gun: [], item: [] };
   /** Unit 58: item frames drawn and their solve time (ms). */
   private itemFrames = 0;
   private itemMs = 0;
@@ -243,6 +257,23 @@ class CharacterSystem {
           frames: this.itemFrames,
           ms: Math.round(this.itemMs * 100) / 100,
           last: this.itemLast,
+        };
+      }),
+      // unit 61: 3P held items on / off (A/B shots), their counters, last frame per player, pitch samples
+      registerTestHook('characters.tpItems', (flags?: { items?: boolean; reset?: boolean }) => {
+        if (typeof flags?.items === 'boolean') tpItemFlags.items = flags.items;
+        if (flags?.reset) {
+          Object.assign(tpStats, { frames: 0, ms: 0, drawn: 0, roles: {} });
+          this.tpLast = {};
+          this.tpPitches.gun.length = 0;
+          this.tpPitches.item.length = 0;
+        }
+        return {
+          items: tpItemFlags.items,
+          ...tpStats,
+          ms: Math.round(tpStats.ms * 100) / 100,
+          last: this.tpLast,
+          pitch: { gun: [...this.tpPitches.gun], item: [...this.tpPitches.item] },
         };
       }),
       // unit 51: death / DBNO / revive clips on / off (A/B shots) and the death clips chosen
@@ -439,12 +470,17 @@ class CharacterSystem {
           view.applyCapsule(stanceIndex(p.stance), p.alive, p.deadFor, d.pos, d.yaw);
           view.flash.visible = false;
         } else {
-          view.setWeapon(
-            d.weapon.kind,
-            d.weapon.slot,
-            d.weapon.itemUid,
-            this.optics.weapon(p.index, d.weapon.slot, d.weapon.kind),
-          );
+          // unit 61: a held gadget / drone phone plays its 3P clips with its model on the 3P socket
+          const held3p = view.tier === 2 && p.alive && !p.dbno ? this.heldItem3p(p, t) : undefined;
+          if (held3p)
+            view.setWeapon(held3p.model ? 'rifle' : 'none', undefined, held3p.model?.itemUid, held3p.model);
+          else
+            view.setWeapon(
+              d.weapon.kind,
+              d.weapon.slot,
+              d.weapon.itemUid,
+              this.optics.weapon(p.index, d.weapon.slot, d.weapon.kind),
+            );
           // a game melee clip replaces the procedural swing (the rig solves the plain hold under it)
           const play = view.tier === 2 ? this.meleePlay(view.skeleton, p, d, t) : null;
           const input = play ? { ...d.input, weapon: { ...d.input.weapon, melee: -1 } } : d.input;
@@ -491,9 +527,14 @@ class CharacterSystem {
               if (pose !== before) fpStats.reload3p++;
             }
           }
+          if (held3p && !play) pose = this.tpItemPose(view.skeleton, pose, p.index, held3p, input, t, d);
+          else if (view.tier === 2 && p.alive && pose.weapon)
+            this.tpPitch('gun', input.aimPitch, pose.weapon.q);
           view.applyPose(pose, d.pos, d.yaw);
           const fl =
-            p.alive && pose.weapon && shots && !view.weapon.info.suppressed ? flashAt(shots, t) : null;
+            !held3p && p.alive && pose.weapon && shots && !view.weapon.info.suppressed
+              ? flashAt(shots, t)
+              : null;
           if (fl && pose.weapon) {
             showFlash(
               view.flash,
@@ -684,6 +725,90 @@ class CharacterSystem {
     const shots = this.timeline.players[p.index]?.shots;
     const quiet = this.viewmodel.weapon.info.suppressed;
     this.viewmodel.update(ctx.activeCamera, pose, shots && !quiet ? flashAt(shots, ctx.time) : null);
+  }
+
+  /** Unit 61: the held item of a third-person player at t with its 3P clips and the model to draw. */
+  private heldItem3p(
+    p: PlayerSnapshot,
+    t: number,
+  ):
+    | { state: HeldItemState; clips: NonNullable<ReturnType<typeof itemClips3p>>; model?: LoadedWeapon }
+    | undefined {
+    const round = this.ctx.round;
+    const hero = p.operator.heroName;
+    if (
+      !tpItemFlags.items ||
+      !fpItemFlags.items ||
+      !fpStats.enabled ||
+      !round ||
+      !hero ||
+      !this.loaded.has(hero)
+    )
+      return undefined;
+    const state = heldItemAt(round, p.index, t, this.timeline?.players[p.index]?.throws);
+    if (!state) return undefined;
+    fpAnims.poll(hero);
+    const clips = itemClips3p(hero, state);
+    if (!clips) return undefined;
+    const it = clips.item;
+    const model = it.model && SOCKET_MODELS.has(it.kind) ? itemWeapon(it.model) : undefined;
+    return { state, clips, model };
+  }
+
+  /** Unit 61: lay a held item's 3P clips over a pose; the model on the socket while the hand holds it. */
+  private tpItemPose(
+    sk: RigSkeleton,
+    pose: RigPose,
+    player: number,
+    held: NonNullable<ReturnType<CharacterSystem['heldItem3p']>>,
+    input: RigInput,
+    t: number,
+    root: Pick<DriveResult, 'pos' | 'yaw'>,
+  ): RigPose {
+    const t0 = performance.now();
+    const plan = tpItemPlan(held.state, held.clips.clips3p, input, t);
+    const res = plan ? tpItemLayer(sk, pose, plan, input.aimYaw) : null;
+    let out: RigPose = { ...pose, weapon: null };
+    if (res && plan) {
+      // a throw's swing leaves the socket behind (the item is in the hand); a deploy carries the socket
+      // (the item) to the floor even where the hand lets go
+      const throwing = plan.plays.some((x) => x.role.startsWith('throw') && x.w > 0);
+      const show = !!held.model && held.state.model && (!throwing || res.gap - res.gap0 <= HAND_GAP_MAX);
+      out = { ...res.pose, weapon: show ? res.socket : null };
+      tpStats.frames++;
+      if (show) tpStats.drawn++;
+      for (const pl of plan.plays) tpStats.roles[pl.role] = (tpStats.roles[pl.role] ?? 0) + 1;
+      if (res.socket && plan.plays[0]?.role.startsWith('aim') && plan.plays.length === 1)
+        this.tpPitch('item', input.aimPitch, res.socket.q);
+      this.tpLast[player] = {
+        t,
+        kind: held.state.kind,
+        item: held.clips.item.itemUid,
+        itemKind: held.clips.item.kind,
+        plays: plan.plays.map((x) => ({
+          role: x.role,
+          t: Math.round(x.t * 1000) / 1000,
+          w: Math.round(x.w * 100) / 100,
+        })),
+        fade: Math.round(plan.fade * 100) / 100,
+        drawn: show,
+        gap: Math.round(res.gap * 1000) / 1000,
+        gap0: Math.round(res.gap0 * 1000) / 1000,
+        pos: root.pos.map((v) => Math.round(v * 1000) / 1000),
+        yaw: Math.round(root.yaw * 1000) / 1000,
+        socket: res.socket ? res.socket.p.map((v) => Math.round(v * 1000) / 1000) : null,
+      };
+    }
+    tpStats.ms += performance.now() - t0;
+    return out;
+  }
+
+  /** Unit 61: weapon (socket) pitch against the replay's view pitch, last samples per kind (deg). */
+  private tpPitch(kind: 'gun' | 'item', aim: number, q: Readonly<Quat>) {
+    const f = qrot(q, [0, 1, 0]);
+    const list = this.tpPitches[kind];
+    list.push([(aim * 180) / Math.PI, (Math.asin(clamp(f[2], -1, 1)) * 180) / Math.PI]);
+    if (list.length > 400) list.shift();
   }
 
   /** Unit 58: the held item of a player at t with its clips (undefined: a weapon, or no item data). */
