@@ -161,7 +161,41 @@ export interface MapToneCurve {
    * f(x) / f(w). Clubhouse and Chalet use Hable's published set; most maps share a much flatter one.
    */
   hable: { a: number; b: number; c: number; d: number; e: number; f: number; w: number };
-  /** The component's other floats (exposure / adaptation; meaning unknown): f32 #0, #1, #9..#17. */
+  /**
+   * The component's other floats: f32 #0, #1, #9..#17 (meaning unknown). Unit 57: the game's SDR
+   * colour-correction shaders do not use the Hable curve either (it has a fixed curve, see
+   * docs/research/lighting.md § Display chain); #0 (500) is likely the HDR-output peak in nits.
+   */
+  raw: number[];
+}
+
+/**
+ * Auto-exposure block of the world's post settings (unit 57): the tone component's tail, in the order the
+ * game's exposure shader (`AutoExposure` constant buffer, docs/research/lighting.md § Auto-exposure) reads
+ * it. The shader meters EV = log2(5464 · Y) over the HDR frame (mean log luminance, EV100), adds
+ * `compensation` lerped between whole EVs, clamps to [`minEv`, `maxEv`], and sets the exposure to
+ * key · 5464 / 2^EV'. It then moves log2 exposure with a damped spring (ω = 6 / T), T = `adaptTimes[0]`
+ * while the exposure falls and `adaptTimes[1]` while it rises; T ≤ 0 snaps.
+ */
+export interface MapExposure {
+  /** Compensation in EV added to the metered EV, one entry per whole EV100 from −10 to 21 (32 entries). */
+  compensation: number[];
+  /** EV100 range of the compensated exposure. */
+  minEv: number;
+  maxEv: number;
+  /** Adaptation times (s): [exposure falling (scene brighter), exposure rising (scene darker)]; 0 = instant. */
+  adaptTimes: [number, number];
+  /**
+   * The value after the times, read as the shader's exposure key (0.75 on most maps, 0.6 on Villa, Kanal,
+   * Lair and three others, 1 on Calypso): the one constant the shader takes from the CPU that the block
+   * does not otherwise fill, and it matches the Villa / Calypso offset of the game frames. Relative: the
+   * absolute factor is fitted (unit 57).
+   */
+  key: number;
+  /**
+   * Values not decoded: the flag byte before the block (1 on every map), the float before the 32 entries
+   * (0 on every PvP map), and the third value after the range (5 … 14 on most maps; the manual-EV slot?).
+   */
   raw: number[];
 }
 
@@ -223,6 +257,8 @@ export interface MapEnvironment {
   /** Haze colour (artists' 8-bit picks / 255, i.e. sRGB-encoded) and the component's other floats. */
   haze?: { color: Vec3; raw: number[] };
   tone?: MapToneCurve;
+  /** Auto-exposure settings (lighting v4, unit 57). */
+  exposure?: MapExposure;
   lut?: MapColorLut;
   /** Sky panorama (lighting v3, unit 53). */
   sky?: MapSkyPanorama;

@@ -107,11 +107,29 @@ function domeMaterial(spec: bigint): Uint8Array {
   return new Bytes().u32(MATERIAL_KIND).pad(142).u64(spec).pad(162).f32(17, 0.03, 0, -0.13).pad(1200).done();
 }
 
-function postSettings(spec: bigint | null): Uint8Array {
+/** Outback's exposure compensation (unit 57): a bump at EV 1 … 9. */
+const OUTBACK_COMP = [
+  ...Array(11).fill(0),
+  0.15,
+  0.6,
+  0.6,
+  1.2,
+  1.2,
+  0.8,
+  0.6,
+  0.6,
+  0.15,
+  ...Array(12).fill(0),
+];
+
+function postSettings(spec: bigint | null, exposure = false): Uint8Array {
   const b = new Bytes().u32(POST_SETTINGS_KIND).pad(40);
   if (spec) b.u16(0).marker(GRADING_COMPONENT).u32(LUT_SELECTOR).zeros(8).u64(spec).zeros(4);
   b.u16(1).marker(TONE_COMPONENT).u8(1).u32(6);
-  b.f32(500, 1, 0.002, 0.075, 0.25, 0.02, 0.175, 5, 100, 1, 0, 0.05, 1, 0, 0.18, 0.18, 1, 0.99, 0, 0);
+  b.f32(500, 1, 0.002, 0.075, 0.25, 0.02, 0.175, 5, 100, 1, 0, 0.05, 1, 0, 0.18, 0.18, 1, 0.99);
+  // the exposure block: flag, lead, 32 compensation entries, min / max EV, ?, adaptation times, key
+  if (exposure) b.u8(1).f32(0, ...OUTBACK_COMP, 1, 4, 5, 0.5, 0.25, 0.75);
+  else b.f32(0, 0);
   return b.zeros(8).done();
 }
 
@@ -218,6 +236,18 @@ describe('environment settings', () => {
     expect(p.tone?.hable).toEqual({ a: 0.002, b: 0.075, c: 0.25, d: 0.02, e: 0.175, f: 5, w: 100 });
     expect(p.lutSpec).toBe(20n);
     expect(parsePostSettings(postSettings(null)).lutSpec).toBeUndefined();
+    expect(p.exposure).toBeUndefined(); // block cut short
+  });
+
+  it('reads the auto-exposure block after the tone curve (unit 57)', () => {
+    const x = parsePostSettings(postSettings(20n, true)).exposure;
+    expect(x?.compensation).toHaveLength(32);
+    expect(x?.compensation[15]).toBe(1.2); // EV 5
+    expect(x?.compensation.reduce((a, v) => a + v, 0)).toBeCloseTo(5.9, 5);
+    expect([x?.minEv, x?.maxEv]).toEqual([1, 4]);
+    expect(x?.adaptTimes).toEqual([0.5, 0.25]);
+    expect(x?.key).toBe(0.75);
+    expect(x?.raw).toEqual([1, 0, 5]);
   });
 
   it('picks the settings in the world forge, then the GI manager, then the lowest entity', () => {

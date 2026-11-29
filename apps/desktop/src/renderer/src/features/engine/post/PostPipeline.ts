@@ -42,8 +42,8 @@ export interface PostStats {
   exposure: number;
   /** Last metered log2 average luminance of the HDR frame (before post exposure). */
   meterLog2?: number;
-  /** Map look in use: tone curve ('hable' from the map, else 'aces') and grading LUT. */
-  tone: 'hable' | 'aces';
+  /** Map look in use: the game's display chain (unit 57), the map's Hable curve (unit 53) or 'aces'. */
+  tone: 'game' | 'hable' | 'aces';
   lut: boolean;
   /** Hable exposure scale (anchor of the metered key). */
   toneScale?: number;
@@ -207,6 +207,7 @@ export class PostPipeline {
       vignette: { value: 0 },
       resolution: { value: new THREE.Vector2(1, 1) },
       useHable: { value: 0 },
+      useGameTone: { value: 0 },
       hableA: { value: new THREE.Vector4() },
       hableB: { value: new THREE.Vector4() },
       useLut: { value: 0 },
@@ -493,7 +494,10 @@ export class PostPipeline {
   /** Map tone curve / LUT uniforms (post/look.ts); the ACES path and the unit-38 grade without them. */
   private applyLook(c: Record<string, THREE.IUniform>) {
     const look = getPostLook(this.renderer);
-    const h = this.dataTone ? (look?.hable ?? null) : null;
+    // unit 57: the game's display chain whenever the map has lighting data (no Hable curve needed)
+    const game = this.dataTone && !!look && look.curve === 'game';
+    c.useGameTone.value = game ? 1 : 0;
+    const h = this.dataTone && !game ? (look?.hable ?? null) : null;
     this.hableKey = h;
     this.hableS = h ? (look?.scale ?? 1) : 1;
     c.useHable.value = h ? 1 : 0;
@@ -538,7 +542,11 @@ export class PostPipeline {
       size: [this.w, this.h],
       exposure: Math.round(this.exposure * 1e4) / 1e4,
       meterLog2: this.reading ? Math.round(Math.log2(this.reading.luminance) * 100) / 100 : undefined,
-      tone: this.compMat.uniforms.useHable.value ? 'hable' : 'aces',
+      tone: this.compMat.uniforms.useGameTone.value
+        ? 'game'
+        : this.compMat.uniforms.useHable.value
+          ? 'hable'
+          : 'aces',
       lut: this.compMat.uniforms.useLut.value === 1,
       toneScale: this.hableKey ? Math.round(this.hableS * 1e3) / 1e3 : undefined,
     };
