@@ -102,6 +102,7 @@ Tooling: `ELECTRON_OVERRIDE_DIST_PATH` points the e2e harness at another Electro
 - **Unit tests** are colocated `*.test.ts` files run with Vitest (`bun run test`). Gate them as `R6_WORKER=1 bun run test` together with `bun run typecheck && bun run lint`.
 - **Real-data tests** check against the research numbers (scoreboard kills, kill-aim error, bank counts and so on). Opt in per package: `R6_REAL=1 bunx vitest run --project forge`. They read the game install and never write to it.
 - **Fixtures** (`.fixtures/`, gitignored) are built by `bun run fixtures:build`: the full forge index, a mock map scene, and per-map pawn position clouds.
+- **CI** (`.github/workflows/ci.yml`) runs the install, typecheck, lint, unit tests and the build on `windows-latest` for every push to `master` and every pull request. Real-data tests and the e2e suite stay local, because they need the game install, its replays and a GPU.
 
 ### E2E harness (Playwright + Electron)
 

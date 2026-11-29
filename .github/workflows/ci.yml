@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Typecheck, lint, test, build
+    # the app is Windows-only (Electron + the game's install layout); test on what it ships on
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      # unit tests and the renderer build need no Electron binary; the e2e suite (apps/desktop/e2e) does,
+      # and it also wants a GPU and the game's replays, so it runs locally (docs/DEVELOPMENT.md)
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+      R6_WORKER: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      # bunfig.toml points the package cache at a local drive; CI keeps its own, cached across runs
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/bun-cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Install
+        run: bun install --frozen-lockfile --cache-dir "${{ runner.temp }}/bun-cache"
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Lint
+        run: bun run lint
+
+      - name: Unit tests
+        run: bun run test
+
+      - name: Build
+        run: bun run build
