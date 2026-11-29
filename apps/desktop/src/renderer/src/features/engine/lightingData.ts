@@ -314,7 +314,8 @@ export function buildGiGpu(vols: MapGiVolume[], bin: Uint8Array, o: BuildGiOptio
             );
       }
     }
-    // volume table: origin+gamma, replay→local rows + spacing, counts + bias, tile origin
+    // volume table: origin+gamma, replay→local rows + spacing, counts + normal bias, tile origin + reach +
+    // view bias
     const R = v.rotation;
     const row = i * 6 * 4;
     const put = (k: number, a: number, b: number, c: number, d: number) => {
@@ -329,9 +330,11 @@ export function buildGiGpu(vols: MapGiVolume[], bin: Uint8Array, o: BuildGiOptio
     put(1, R[0], R[3], R[6], v.spacing[0]);
     put(2, R[1], R[4], R[7], v.spacing[1]);
     put(3, R[2], R[5], R[8], v.spacing[2]);
-    put(4, nx, ny, nz, 0.25 * Math.min(...v.spacing));
+    // unit 70: the volume's own probe biases (RTXGI probeNormalBias / probeViewBias, metres); the game's
+    // GI resolve offsets the lookup point by N · normal bias − camera forward · view bias
+    put(4, nx, ny, nz, v.params.normalBias);
     // unit 60: the bake's ray length (the largest stored distance; rays that end there missed)
-    put(5, ox, oy, maxRayDistance(v, dv), 0);
+    put(5, ox, oy, maxRayDistance(v, dv), v.params.viewBias);
   });
   const irrTex = new THREE.CompressedTexture(
     [{ data: irr, width: irrW, height: irrH }],
