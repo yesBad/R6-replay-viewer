@@ -88,6 +88,16 @@ export const lightingUniforms = {
   r6GiTexels: { value: new THREE.Vector2(8, 16) },
   /** GI units → scene units (exposure is applied later). */
   r6GiScale: { value: 1 },
+  /**
+   * Unit 70: 1 = each volume's own probe biases (its normal and view bias, as the game's GI resolve applies
+   * them), 0 = unit 38's fixed 0.25 × spacing split 0.2 normal / 0.8 view.
+   */
+  r6GiBiasData: { value: 1 },
+  /**
+   * Unit 70: surfaces rougher than this read the probes along the normal instead of the reflection vector
+   * (unit 38: 0.6, half the fetches). The game reflects along R at every roughness; above 1 every surface does.
+   */
+  r6SpecRough: { value: 0.6 },
   /** Lower bound on indirect irradiance (tactical readability), scene units. */
   r6AmbientFloor: { value: new THREE.Color(0, 0, 0) },
   /**
@@ -143,6 +153,7 @@ uniform int r6GiCount;
 uniform vec4 r6GiAtlas;
 uniform vec2 r6GiTexels;
 uniform float r6GiScale;
+uniform float r6GiBiasData;
 
 vec2 r6OctEncode( vec3 d ) {
 	d /= ( abs( d.x ) + abs( d.y ) + abs( d.z ) );
@@ -166,8 +177,8 @@ void r6SampleVolume__S__( int v, vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, o
 	vec4 t1 = __VOLROW_1__; // replay→local row 0, spacing.x
 	vec4 t2 = __VOLROW_2__; // row 1, spacing.y
 	vec4 t3 = __VOLROW_3__; // row 2, spacing.z
-	vec4 t4 = __VOLROW_4__; // counts.xyz, bias
-	vec4 t5 = __VOLROW_5__; // tile origin.xy
+	vec4 t4 = __VOLROW_4__; // counts.xyz, normal bias
+	vec4 t5 = __VOLROW_5__; // tile origin.xy, ray reach, view bias
 	mat3 toLocal = mat3( t1.x, t2.x, t3.x, t1.y, t2.y, t3.y, t1.z, t2.z, t3.z ); // rows t1..t3
 	vec3 spacing = vec3( t1.w, t2.w, t3.w );
 	vec3 counts = t4.xyz;
@@ -182,7 +193,10 @@ void r6SampleVolume__S__( int v, vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, o
 	vec3 nL = toLocal * n;
 	vec3 rL = toLocal * r;
 	vec3 vL = toLocal * V;
-	vec3 biased = local + ( nL * 0.2 + vL * 0.8 ) * t4.w;
+	// unit 70: the volume's own biases (the game: N · normal bias − camera forward · view bias)
+	vec3 biased = local + ( r6GiBiasData > 0.5
+		? nL * t4.w + vL * t5.w
+		: ( nL * 0.2 + vL * 0.8 ) * ( 0.25 * min( spacing.x, min( spacing.y, spacing.z ) ) ) );
 	vec3 gb = biased / spacing + 0.5 * ( counts - 1.0 );
 	ivec3 ic = ivec3( counts ) - 1;
 	ivec3 base = clamp( ivec3( floor( gb ) ), ivec3( 0 ), ic );
@@ -482,6 +496,7 @@ const PARS = /* glsl */ `
 uniform mat4 r6ViewToReplay;
 uniform vec3 r6AmbientFloor;
 uniform float r6RsmMode;
+uniform float r6SpecRough;
 #if R6_GI > 0 || R6_LIGHTS > 0
 ${CLUSTER_PARS}
 #endif
@@ -520,7 +535,7 @@ const BODY = /* glsl */ `
 		vec3 r6R = reflect( -r6V, r6N );
 		vec3 r6En; vec3 r6Er;
 		#if defined( RE_IndirectSpecular )
-			bool r6WantR = material.roughness < 0.6; // half the probe fetches on rough surfaces
+			bool r6WantR = material.roughness < r6SpecRough; // unit 70: r6SpecRough
 		#else
 			bool r6WantR = false;
 		#endif

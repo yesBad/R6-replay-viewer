@@ -430,6 +430,8 @@ export class SunBounce {
         r6GiAtlas: { value: new THREE.Vector4() },
         r6GiTexels: { value: new THREE.Vector2() },
         r6GiScale: { value: 1 },
+        // unit 70: the same probe-bias mode as the materials
+        r6GiBiasData: lightingUniforms.r6GiBiasData,
         uRsm: { value: null },
         uRsmDepth: { value: null },
         uRsmFromReplay: { value: new THREE.Matrix4() },

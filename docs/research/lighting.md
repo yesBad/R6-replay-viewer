@@ -137,13 +137,22 @@ volume.
 **Volume entity.** It has the volume component **`0xF385E96C`**. Inside it, the tag **`0xC624543E`** is
 followed (+6) by the probe spacing (3 × f32). Bake parameters follow, relative to the tag:
 
-| Offset from tag | Parameter (RTXGI meaning, best guess) | Typical value |
-| --------------- | ------------------------------------- | ------------- |
-| +31             | normal bias                           | 0.025         |
-| +35             | view bias                             | —             |
-| +44             | hysteresis                            | 0.9           |
-| +56             | distance exponent                     | 50            |
-| +60             | irradiance gamma                      | 5             |
+| Offset from tag | Parameter (RTXGI meaning, best guess)                | Typical value                        |
+| --------------- | ---------------------------------------------------- | ------------------------------------ |
+| +27             | max ray distance (m; unit 70)                        | 20 … 50 (1 m), 100 (4 m), 5 (0.35 m) |
+| +31             | normal bias (m)                                      | 0.025 … 0.16                         |
+| +35             | view bias (m)                                        | 0.025 … 0.1                          |
+| +39             | f32, 1 on all 81 volumes of six maps (unit 70)       | 1                                    |
+| +44             | hysteresis                                           | 0.9                                  |
+| +48 / +52       | f32, constant on every volume read (unit 70)         | 0.25 / 0.1                           |
+| +56             | distance exponent                                    | 50                                   |
+| +60             | irradiance gamma                                     | 5                                    |
+| +68             | u32 0 … 18 with repeats (likely a priority; unit 70) | 0 on the 4 m exterior volumes        |
+| +85 … +93       | f32 × 3, likely the blend fade distances (unit 70)   | 1 (1 m), 10 (4 m), 1.5 once          |
+| +97 … +105      | f32 × 3, likely blend offsets (unit 70)              | 0; 0.1 or 0.8 on a few               |
+
+Unit 70 read these on all volumes of Clubhouse, Kanal, Fortress, Villa, Outback and Calypso. The game's
+GI resolve applies the two biases (§ Unit 70), and since unit 70 the viewer does too.
 
 The entity's AABB (`0x6B2336E6`) is the grid extent in the entity's local frame:
 
@@ -454,6 +463,39 @@ unit 66's mat-22 cubes; with the panels in, −0.71 ± 0.52. C_scene keeps its o
 - Kanal's bright ceiling band (+4.2 EV) is specular: glossy ceiling panels reflect the windows in the game
   (§ Reflection probes), and the viewer draws them matte.
 
+### Unit 70: the game's GI resolve, and where the interior gap is not
+
+**The GI resolve** (compute s00265 … s00284, `CSMain` 8 × 8, checkerboard half resolution) is RTXGI's
+`DDGIGetVolumeIrradiance` per pixel:
+
+- volumes from a clustered list, front to back, blend weight with rotation and fade distances;
+- lookup point **P + N · desc[52] − F · desc[56]**: the volume's normal and view bias (`DDGIVolumeDescGPUPacked`
+  slots), F the camera's forward vector, N a second normal buffer (no normal bias where it is zero);
+- wrap weight, Chebyshev³ (its floor a CPU constant; RTXGI 0.05), crush below 0.2, trilinear floor 0.001,
+  `irr^(γ/2)` blend and square;
+- × 2π, or 2π / 0.91 for format-0 volumes (a CPU flag; RTXGI's R10G10B10A2 compensation). The bake is BC6H;
+- ÷ desc[124], a field the game adds. No volume-entity float varies across the 81 volumes read
+  (§ Baked GI), so it is 1 or set on the CPU;
+- below full coverage, a fallback octahedral probe blended by coverage, then a far-distance fade to a
+  constant colour. Inside volumes neither applies: no ambient term.
+
+The viewer's sampler matched it except for the bias (unit 38: 0.25 × spacing, split 0.2 normal / 0.8
+view). It now uses each volume's own biases. On the three registered frames that moves the regions by
+≤ 0.09 EV.
+
+**The exposure on the hub frames.** All four hub frames (garage, Kanal, Fortress, Calypso) are held at their
+map's minimum EV in the viewer (metered 0.19 / −0.69 / 1.80 / 1.58). Garage and Kanal show the viewer's
+exposed log-mean within 0.13 EV of the game, about 1 … 1.5 EV under the in-range key level, so the exposure
+is right there. Fortress' game frame is 1.1 EV _above_ its key level (−3.02 against −4.12), which no
+metering gives under the decoded model; the hub scene's exposure or lighting differs from the map's.
+
+**Contrast.** The game frames' exposed log2 luminance spreads 6.4 / 10.8 / 4.2 EV (p5 … p95) against the
+viewer's 3.0 / 7.3 / 2.9, around matching medians on the garage and Kanal. Lit surfaces are brighter and
+occluded ones darker in the game. It is not a display transform: the log slope differs per frame (2.3,
+1.2, 1.4), and the videos are full-range VP8 (BT.601, codes 0 … 255). The candidates the shaders show are
+screen-space and local reflections (§ Reflection probes), the AO (CPU strength and power) and the probe
+contents after the game's run-time update. None of them is in the data.
+
 ## Environment: sun, sky, haze, tone curve, grading (unit 47)
 
 The GI manager entity of the world (the one carrying the `0x45D40DE0` volume links) names two settings
@@ -719,15 +761,35 @@ and the radiance gap is in how the light is distributed, not in its scale.
 
 ## Reflection probes
 
-Searched for and not found (unit 47). In Outback's forge, none of the 304 TextureMap headers (`0x07CA0C90`)
+**What the game does (unit 70, deferred resolve s00443 / s00459 / s00504 / s00566 / s00584 / s00599).**
+Specular = (SSLR · envBRDF · w + (1 − w) · envBRDF · probes) · specular occlusion:
+
+- **SSLR** (`SSLR` 4,616 B, `SSLRMultiBlurProvider`, `SSLRDownscaleProvider`): a blurred screen-space
+  reflection buffer at LOD 7 − 0.37 · log2(2 / max(0.02, g)⁴ − 2). Its weight is the reflectance fade × a
+  per-material enable bit (G-buffer alpha bit 32) × the alpha × a cbuffer strength × a near fade. It returns
+  to scene units through the auto-exposure buffer.
+- **Local probes**: clustered items (80-byte list entries, 192-byte records with three oriented influence
+  boxes and fades, plus matrices). Each is a box-projected cube in a cube array (t52) at a roughness mip,
+  accumulated front to back. The remaining weight goes to **slice 1, a global probe**.
+- All of them are sampled along **R = reflect(view, N) at every roughness**, with the mip by roughness.
+- envBRDF = (F0 · A + B) · sat(mean(F0) · 50) from a DFG LUT at (N·V, sat(1.035 − 1.15 g)). Specular
+  occlusion = sat(sat(AO + N·V)^sat(1.035 − 1.15 g) − 1 + AO).
+
+**Not in the data.** Unit 47 searched first: In Outback's forge, none of the 304 TextureMap headers (`0x07CA0C90`)
 has a depth or face count above 1: no cube or cube-array texture. Byte 10 of the header is a usage
 category. The HDR (BC6H) textures are the sky panorama `447053687717` (4096×2048) and 3 others, none
 referenced from the GI manager, the volume entities, or a per-room entity. The settings resources (sky,
 post) name no reflection texture. The game probably builds its specular captures at run time, or takes them
-from the DDGI volumes plus screen-space reflections, but that is a guess. Reflections in the viewer still
-come from:
+from the DDGI volumes plus screen-space reflections, but that is a guess. Unit 70 scanned the entities of
+Kanal and Clubhouse (13,144 / 13,833; 106 / 107 inline component classes). No component has the three-box
+/ fade layout next to a texture reference. The few-instance, mesh-less classes (0x47BEA731, 0x87DC064A,
+0x1A63E3FE, 0x98B697F7, 0xC3B45850) hold identity matrices, flags or spline points. The captures are
+most likely made at run time. Reflections in the viewer still come from:
 
-- the GI irradiance along the reflection vector inside probe volumes;
+- the GI irradiance along the reflection vector inside probe volumes, below roughness 0.6 (unit 38; the
+  normal above it). The game looks up along R at every roughness; `engine.tune({ specRough: 1.01 })` does
+  that too, but moved the registered frames by 0.05 EV at most for an extra fetch per probe, so unit 70
+  kept 0.6 (a judgement);
 - a prefiltered analytic sky (PMREM) outside them.
 
 ## How the viewer renders it (units 38, 47, 53, 57, 60, 62, 65)
@@ -741,7 +803,10 @@ come from:
   - the distance atlases are resampled from 16² to 8² per probe on low, medium and high (native 16² on
     ultra). Every preset keeps the visibility test: without it the exterior probes leak sky light
     through walls;
-  - all volumes are packed into one atlas set and sampled per fragment with the RTXGI weights;
+  - all volumes are packed into one atlas set and sampled per fragment with the RTXGI weights, at each
+    volume's own normal and view bias (unit 70; `engine.tune({ giBias: 0 })` restores unit 38's fixed one);
+  - reflections read the probes along R below roughness 0.6 and along N above it (unit 38; since unit 70
+    the cutoff is the `specRough` tune key, above 1 = R everywhere as in the game);
   - the shader patch goes in after three's `lights_fragment_maps` (`lightingShader.ts`).
 - **Sun and sky** (unit 47): the map's sun when its sky settings have one (direction, colour, π · lum(colour)
   in GI units), else the unit-38 estimate from the GI sky (`sunFromSky`); Tower (night) and the private
