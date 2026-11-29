@@ -12,6 +12,7 @@ import {
   patchLightingShader,
   setLightingShaderConfig,
 } from '../engine/lightingShader';
+import { VOL_FETCH } from '../engine/lightingClusters';
 import type { LightOcclusion } from './occlusion';
 import { LightPool, type PointLightReq } from './render';
 
@@ -132,7 +133,9 @@ describe('effect-light shader', () => {
     // the miss rule at FX_MISS of the ray reach (the bake's, volume row 5.z, else RTXGI's); a miss short of
     // the fragment hands the probe's vote to the far end, ramped over FX_FAR_RAMP
     expect(fs).toContain('float miss = r6FxMissOf( v, vec3( t1.w, t2.w, t3.w ) );');
-    expect(fs).toContain('float reach = texelFetch( r6GiVol, ivec2( 5, v ), 0 ).z;');
+    // the GI volume table comes from unit 65's light texture, like the GI functions' (no r6GiVol sampler)
+    const volRow = (k: number) => VOL_FETCH.replaceAll('(K)', `(${k})`).replaceAll('(V)', '(v)');
+    expect(fs).toContain(`float reach = ${volRow(5)}.z;`);
     expect(fs).toContain(
       `return ${FX_MISS.toFixed(3)} * ( reach > 0.0 ? reach : ${GI_RAY_REACH.toFixed(5)} * max( spacing.x,`,
     );
@@ -143,11 +146,13 @@ describe('effect-light shader', () => {
     expect(fs).toContain('r6FxCageVol = r6FxCage( r6Pos + r6FxN * r6FxBias,');
     expect(fs).toContain('r6Far = r6FxFarEnd( fp.xyz,');
     expect(fs).toContain('float r6Vis = r6Vt.x - ( 1.0 - r6Far ) * r6Vt.y;');
-    // the cage reads only textures every GI program already samples
+    // the cage reads only textures every GI program already samples (the volume rows through the light texture)
     const cage = fs.slice(fs.indexOf('int r6FxCage('), fs.indexOf('float r6FxFarEnd('));
     const fetched = [...cage.matchAll(/texelFetch\( (\w+)/g)].map((m) => m[1]);
     expect(fetched.length).toBeGreaterThan(0);
-    expect(new Set(fetched)).toEqual(new Set(['r6GiVol', 'r6GiProbe']));
+    expect(new Set(fetched)).toEqual(new Set(['r6GiProbe']));
+    expect(cage).toContain(volRow(0));
+    expect(cage).not.toContain('r6GiVol');
   });
 
   it('keeps the lights without the GI distance atlas', () => {
