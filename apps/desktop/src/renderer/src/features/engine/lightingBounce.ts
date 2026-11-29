@@ -12,8 +12,9 @@
  * 1. RSM: the map from the sun's shadow camera with every hooked material writing diffuse colour · N·L
  *    (`r6RsmMode`), with depth. Only shadow-casting, opaque, hooked map meshes are drawn.
  * 2. Pass A (per probe ray = per distance-atlas texel): hit = probe + direction · mean distance; texels at
- *    the bake's ray length are misses (sky, already in the bake). A hit the RSM sees (depth test) gets
- *    radiance ρ·N·L · E_sun/π; from the second bounce on, every hit also gets min(ρ, 0.9)/π · the sun-bounce
+ *    the bake's ray length are misses (sky, already in the bake). A hit the RSM sees (depth test) on a face
+ *    turned towards the probe (the RSM normal from its depth; the game's shadow ray hits the front face, so
+ *    a sunlit roof seen from the room under it gives nothing) gets radiance ρ·N·L · E_sun/π; from the second bounce on, every hit also gets min(ρ, 0.9)/π · the sun-bounce
  *    irradiance there (the relit probes minus the bake, sampled like the materials do, normal towards the
  *    probe; ρ = the RSM's albedo where the sun sees the hit, its sunlit mean elsewhere).
  * 3. Pass B (per irradiance-atlas texel): E = bake + Σ L · max(0, n·ω) · dω over the probe's rays, written to
@@ -108,6 +109,8 @@ ${OCT}
 uniform sampler2D uRsm;
 uniform highp sampler2D uRsmDepth;
 uniform mat4 uRsmFromReplay;
+uniform mat4 uReplayFromRsm;
+uniform vec3 uToSun;
 uniform vec3 uRsmTol;
 uniform vec3 uSunE;
 uniform vec3 uMeanAlbedo;
@@ -116,6 +119,32 @@ uniform int uVol;
 uniform int uRow0;
 uniform int uR;
 out vec4 fragColor;
+
+// replay position of an RSM texel's surface
+vec3 r6RsmPos( ivec2 q, vec2 size ) {
+	vec2 xy = ( vec2( q ) + 0.5 ) / size * 2.0 - 1.0;
+	vec4 w = uReplayFromRsm * vec4( xy, texelFetch( uRsmDepth, q, 0 ).r * 2.0 - 1.0, 1.0 );
+	return w.xyz / w.w;
+}
+
+// true when the RSM surface at q faces a ray along dir (its normal from the depth: per axis the smaller
+// one-sided step, so a depth edge does not bend it)
+bool r6RsmFront( ivec2 q, ivec2 size, vec3 dir ) {
+	vec2 sz = vec2( size );
+	ivec2 c = clamp( q, ivec2( 1 ), size - 2 );
+	vec3 p = r6RsmPos( c, sz );
+	vec3 x0 = r6RsmPos( c + ivec2( 1, 0 ), sz ) - p;
+	vec3 x1 = p - r6RsmPos( c - ivec2( 1, 0 ), sz );
+	vec3 y0 = r6RsmPos( c + ivec2( 0, 1 ), sz ) - p;
+	vec3 y1 = p - r6RsmPos( c - ivec2( 0, 1 ), sz );
+	vec3 ex = abs( dot( x0, uToSun ) ) < abs( dot( x1, uToSun ) ) ? x0 : x1;
+	vec3 ey = abs( dot( y0, uToSun ) ) < abs( dot( y1, uToSun ) ) ? y0 : y1;
+	vec3 n = cross( ex, ey );
+	float len = length( n );
+	if ( len < 1e-8 ) return true;
+	n *= ( dot( n, uToSun ) < 0.0 ? -1.0 : 1.0 ) / len;
+	return dot( n, dir ) < 0.05;
+}
 
 void main() {
 	ivec2 px = ivec2( gl_FragCoord.xy );
@@ -148,9 +177,9 @@ void main() {
 	vec3 rho = uMeanAlbedo;
 	vec4 c = uRsmFromReplay * vec4( h, 1.0 );
 	vec3 ndc = c.xyz / c.w;
-	if ( all( lessThan( abs( ndc.xy ), vec2( 1.0 ) ) ) ) {
-		ivec2 size = textureSize( uRsm, 0 );
-		vec2 f = ( ndc.xy * 0.5 + 0.5 ) * vec2( size ) - 0.5;
+	ivec2 size = textureSize( uRsm, 0 );
+	vec2 f = ( ndc.xy * 0.5 + 0.5 ) * vec2( size ) - 0.5;
+	if ( all( lessThan( abs( ndc.xy ), vec2( 1.0 ) ) ) && r6RsmFront( ivec2( floor( f + 0.5 ) ), size, dir ) ) {
 		ivec2 b = ivec2( floor( f ) );
 		vec2 a = f - vec2( b );
 		float depth = ndc.z * 0.5 + 0.5;
@@ -312,6 +341,8 @@ export class SunBounce {
         uRsm: { value: null },
         uRsmDepth: { value: null },
         uRsmFromReplay: { value: new THREE.Matrix4() },
+        uReplayFromRsm: { value: new THREE.Matrix4() },
+        uToSun: { value: new THREE.Vector3(0, 0, 1) },
         uRsmTol: { value: new THREE.Vector3() },
         uSunE: { value: new THREE.Vector3() },
         uMeanAlbedo: { value: new THREE.Vector3(0.3, 0.3, 0.3) },
@@ -423,6 +454,11 @@ export class SunBounce {
       (uA.uRsmFromReplay.value as THREE.Matrix4)
         .multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse)
         .multiply(i.world.matrixWorld);
+      (uA.uReplayFromRsm.value as THREE.Matrix4).copy(uA.uRsmFromReplay.value as THREE.Matrix4).invert();
+      // the shadow camera looks down its −z: +z points at the sun (three world → replay)
+      (uA.uToSun.value as THREE.Vector3)
+        .setFromMatrixColumn(cam.matrixWorld, 2)
+        .transformDirection(new THREE.Matrix4().copy(i.world.matrixWorld).invert());
       (uA.uRsmTol.value as THREE.Vector3).set(1 / Math.max(1e-3, cam.far - cam.near), TOL_BASE, TOL_PER_M);
       (uA.uSunE.value as THREE.Vector3).set(...i.sunE);
       (uA.uMeanAlbedo.value as THREE.Vector3).set(...meanAlbedo);

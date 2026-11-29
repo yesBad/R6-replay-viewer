@@ -25,13 +25,16 @@ export const EV_MAX = 21;
 
 /**
  * log2 of (game HDR units per GI unit), fitted with the key factor in the viewer on three of unit 53's
- * frames (Villa art and Calypso hub inside their EV range, Outback art held at max EV). The Calypso map
- * art is left out: its rendered level barely follows the exposure (night sky). The lamp constant
- * suggests 3.9 if the game's HDR units are W/m²/sr (docs/research/lighting.md § Fit).
+ * frames. Villa art sits inside its EV range and fixes the key alone; Outback art (held at max EV) and
+ * the Calypso hub (held at min EV) see only scale + key and pull it in opposite directions, so the sum
+ * sits between them (± 0.14 EV). The Calypso map art is left out: its rendered level barely follows the
+ * exposure (night sky). The lamp constant suggests 3.9 if the game's HDR units are W/m²/sr
+ * (docs/research/lighting.md § Fit). Unit 57 fitted 1.5 / −3.94; unit 60 refitted 1.35 / −3.70 after the
+ * terrain blend and the sun bounce changed the frames (docs/units/60-light-balance.md).
  */
-export const GAME_EXPO_SCALE_LOG2 = 1.5;
+export const GAME_EXPO_SCALE_LOG2 = 1.35;
 /** log2 of the factor on the map's key (`MapExposure.key`), fitted with the scale. */
-export const GAME_EXPO_KEY_LOG2 = -3.94;
+export const GAME_EXPO_KEY_LOG2 = -3.7;
 
 /**
  * Exposure law for maps without exposure data, refitted to the same frames through the game's display
