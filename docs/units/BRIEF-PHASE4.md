@@ -90,6 +90,7 @@ Engine systems `features/destruction` (unit 35) and `features/decals` (unit 41) 
 | 65  | lamps-emissive     | Every lamp the game lights (the pool draws 16 of 76 candidates in the Clubhouse garage), scene-referred emissive from the material data, and the GI on the registered frame's over-bright ceiling; measured on unit 62's registered Clubhouse frame (base `phase4-lamps`)                  |
 | 66  | emissive-instance  | The per-instance emissive terms (instance data @ +128, TEXCOORDEMISSIVE, TEXCOORDEMISSIVECOLOR) and which emitters the game draws scene-referred; the garage window, the Calypso pool, Outback's signs and vending machines; a second registered interior frame (base `phase4-emissive`)   |
 | 67  | reference-frames   | Identify and register the remaining hub-video interiors (y10s4 control room and the others) to viewer poses; with them pick the emissive selector, refit the scene and compensated constants, and settle Outback's vending machine and Villa's scene-referred emitters (base `phase4-ref`) |
+| 68  | tp-weapons         | The rest of third-person weapon handling from the game's clips: holster and draw on switches, shotguns, LMGs, shields and launchers, the pistol sweeps, prone yaw blending, the mirror damp time and the reload during a left lean (base `phase4-tpw`)                                     |
 
 Owned paths are in `ownership.json` (units 32–41). Several units share a file on purpose (for example
 `mapscene/builder.ts` for 34, 38 and 41; `engine/mapSystem.ts` for 32 and 35; `data/**` for 32 and 36):
