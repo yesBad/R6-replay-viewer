@@ -203,6 +203,16 @@ describe('compose weapon', () => {
     expect(socketOf(weapon.asset, holo.asset)?.p[2]).toBe(0.1459);
   });
 
+  it('flags a suppressor barrel by its item name (no muzzle flash), other barrels not', () => {
+    const named = (name: string): LoadedAttachment => ({
+      ...suppressor,
+      asset: { ...suppressor.asset, name },
+    });
+    expect(composeWeapon(2, weapon, [holo, named('Suppressor')], tex)?.suppressed).toBe(true);
+    expect(composeWeapon(2, weapon, [holo, named('Flash')], tex)?.suppressed).toBe(false);
+    expect(composeWeapon(2, weapon, [holo], tex)?.suppressed).toBe(false);
+  });
+
   it('unit 56: draws the scope tube interior unlit black (no environment sheen)', () => {
     const tubeMat = new THREE.MeshStandardMaterial({ color: 0x000000, roughness: 0.9 });
     tubeMat.userData = { r6: { optic: 'tube' } };

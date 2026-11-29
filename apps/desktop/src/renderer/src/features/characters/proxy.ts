@@ -184,6 +184,8 @@ export interface WeaponModelInfo {
   aim?: Vec3;
   magnification?: number;
   eyepiece?: number;
+  /** A suppressor on the barrel: no muzzle flash (the game's muzzle set for it has no flash mesh). */
+  suppressed?: boolean;
 }
 
 /** Proxy rifle holo-sight line height above the grip (centre of the open sight window). */

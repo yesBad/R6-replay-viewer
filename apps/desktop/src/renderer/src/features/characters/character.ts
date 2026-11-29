@@ -407,6 +407,7 @@ export class WeaponHolder {
         aim: glb.aim,
         magnification: glb.magnification,
         eyepiece: glb.eyepiece,
+        suppressed: glb.suppressed,
       };
       return;
     }

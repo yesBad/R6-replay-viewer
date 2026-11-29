@@ -58,6 +58,8 @@ export interface LoadedWeapon {
   magnification?: number;
   /** Holder-frame Y of the sight's rear lens (eyepiece / rear window), for the ADS eye distance. */
   eyepiece?: number;
+  /** The barrel attachment is a suppressor: the game draws no muzzle flash (unit 59's muzzle data). */
+  suppressed?: boolean;
 }
 
 export interface WeaponOptic {

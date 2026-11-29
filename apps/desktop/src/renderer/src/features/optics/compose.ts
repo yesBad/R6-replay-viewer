@@ -298,6 +298,7 @@ export function composeWeapon(
   let eyepiece: number | undefined;
   let magnification: number | undefined;
   let sightModel = false;
+  let suppressed = false;
   let wantsOptic = false;
   const reticles: Reticle[] = [];
   const glass: Glass[] = [];
@@ -339,6 +340,7 @@ export function composeWeapon(
       } else rigid.push({ geometry: r.geometry, material, matrix: m, socket: asset.mount });
     }
     if (asset.role === 'barrel') {
+      if (/suppressor/i.test(asset.name ?? '')) suppressed = true;
       const n = asset.nodes?.['092BA12D'];
       if (n)
         muzzle = toHolder(
@@ -468,6 +470,7 @@ export function composeWeapon(
     aim,
     magnification,
     eyepiece,
+    suppressed,
     stats,
   };
 }

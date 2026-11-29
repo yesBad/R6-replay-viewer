@@ -31,6 +31,7 @@ import { markReady, registerTestHook } from '../../test/r6test';
 import { eyeHeight, sampleView } from '../camera';
 import type { EngineContext } from '../engine/context';
 import { registerSystem } from '../engine/registry';
+import { setFlashSpriteProvider } from '../fx/muzzle';
 import { OpticsLibrary } from '../optics';
 import { adsPolish, adsPolishHook } from './adsPolish';
 import { animLibrary, clipSkeleton, type MeleePlay, meleeLayer, meleePosture } from './anim';
@@ -175,6 +176,26 @@ class CharacterSystem {
     this.overlay.add(this.kills.group, this.devices.group);
     ctx.world.add(this.group, this.overlay);
     ctx.scene.add(this.viewmodel.root, this.viewmodel.light);
+    // unit 59: fx asks for the third-person flash sprites through this provider (not a scan by name); while
+    // it draws the game's flash mesh at their positions it hides them (the object stays visible, so its
+    // position still counts)
+    let flashHidden = false;
+    const thirdPerson: THREE.Sprite[] = [];
+    setFlashSpriteProvider({
+      thirdPerson: () => {
+        thirdPerson.length = 0;
+        for (const v of this.views) {
+          (v.flash.material as THREE.SpriteMaterial).visible = !flashHidden;
+          thirdPerson.push(v.flash);
+        }
+        return thirdPerson;
+      },
+      setHidden: (h) => {
+        flashHidden = h;
+        for (const v of this.views) (v.flash.material as THREE.SpriteMaterial).visible = !h;
+      },
+    });
+    this.offs.push(() => setFlashSpriteProvider(null));
     this.offs.push(
       ctx.on('round', (r) => this.setRound(r)),
       ctx.on('seek', () => {
@@ -471,7 +492,8 @@ class CharacterSystem {
             }
           }
           view.applyPose(pose, d.pos, d.yaw);
-          const fl = p.alive && pose.weapon && shots ? flashAt(shots, t) : null;
+          const fl =
+            p.alive && pose.weapon && shots && !view.weapon.info.suppressed ? flashAt(shots, t) : null;
           if (fl && pose.weapon) {
             showFlash(
               view.flash,
@@ -660,7 +682,8 @@ class CharacterSystem {
       this.viewmodel.sightHeight,
     );
     const shots = this.timeline.players[p.index]?.shots;
-    this.viewmodel.update(ctx.activeCamera, pose, shots ? flashAt(shots, ctx.time) : null);
+    const quiet = this.viewmodel.weapon.info.suppressed;
+    this.viewmodel.update(ctx.activeCamera, pose, shots && !quiet ? flashAt(shots, ctx.time) : null);
   }
 
   /** Unit 58: the held item of a player at t with its clips (undefined: a weapon, or no item data). */
@@ -833,7 +856,8 @@ class CharacterSystem {
       this.ctx.activeCamera,
       { index: rig.index, q: pose.world.q, p: pose.world.p },
       noWeapon ? null : pose.weapon,
-      shots && !noWeapon ? flashAt(shots, t) : null,
+      // a suppressed weapon shows no flash (unit 59: its muzzle set has no flash mesh)
+      shots && !noWeapon && !this.viewmodel.weapon.info.suppressed ? flashAt(shots, t) : null,
     );
     fpStats.frames++;
     fpStats.layers = pose.layers;
