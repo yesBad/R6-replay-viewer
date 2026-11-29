@@ -13,8 +13,9 @@
  *    (like the melee layer); legs stay on the locomotion.
  *  - Equip from the switch, the deploy clip ending at the deploy event, the throw clip with the release
  *    `THROW_LEAD` into it (the 3P throws hold no release key), all seek-exact on the replay's events.
- *  - The drone phone: the 3P drone-use loop (0x254CCDE3, prone 0x3296094F8) on replay time; its model is
- *    not drawn (no attach bone for it in the data, see fpItems.ts).
+ *  - The drone phone: the 3P drone-use loop (0x254CCDE3, prone 0x3296094F8) on replay time. Unit 71: its
+ *    model (the operator's phone object) is drawn on the socket: the loop keys both hands' 3P attach bones
+ *    (b_53A4F2D1 SOCKET_ATT_LHandGun, b_3A95D1C8 SOCKET_ATT_RHandGun) onto it (fpItems.ts `SOCKET_MODELS`).
  *  - The model is drawn on the socket until the replay's release / deploy event. During a throw it is drawn
  *    only while the clip's right hand stays on the socket (the swing leaves the socket behind: the hand is
  *    0.7 m from it 0.2 s into Tubarão's ThrowHigh); a deploy carries the socket, the item, to the floor.

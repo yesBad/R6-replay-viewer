@@ -568,7 +568,8 @@ the first state name after the placeholder:
   same mesh under another category), 10 the drone phone, 12 the knife. The phone's model is not the
   slot-10 item's own model. Its appearance → prefab ref → entity lists object items, and the phone is the
   skinned one (405370985221, 7 × 12 × 1.6 cm, skinned to its own Root → `b_22E53C03`, the FP rig's camera
-  parent).
+  parent). **Unit 71 correction:** slot 10 is the rappel (descriptor "RAPPEL") and 405370985221 is its
+  carabiner; the drone phone is slot 16 or the pawn's phone (see unit 71 below).
 - **Replay loadout ids.** `round.loadouts` entries name an item by its UI records (kind `0x87CE3D94`):
   `itemUid` and `weaponHash`. The item references them directly, through its base item or through its
   descriptor (kind `0x39FA6E4A`). The replay's own slot numbers are 1 for the drone and 4 / 5 for the
@@ -651,7 +652,8 @@ Read by `packages/forge/src/animation/fp.ts` (`TP_ITEM_ROLES`, `TP_PHONE_CLIPS`)
   ProneBack plays `0x32960A0D1`. The camera-device machine `0x3465065303` (Equipping_Camera /
   Camera_Equipped `0x254CEE2B`, `0x10A60A30D`) turns the socket 60–85° sideways, so it is not the phone
   hold.
-- **Phone attach: not in the data.** The phone object 405370985221 is a rigid mesh on its own skeleton
+- **Phone attach: not in the data** (unit 71: 405370985221 is the rappel's carabiner, not the phone; the
+  phone and its frames are in the unit 71 section). The phone object 405370985221 is a rigid mesh on its own skeleton
   `0x5E3D12D166` (Root → `b_22E53C03`, identity). It sits in entity `0x1B1803E3` together with a rappel
   device, its skeleton `0x1B180614` (9 nodes) and its graph `0xBD168A51A` (Core_RappelDevice_SM). The
   entity's matrix is a 90° turn about Z, and no bone hash is stored. `b_45C1DF21` is not in any skeleton
@@ -660,7 +662,8 @@ Read by `packages/forge/src/animation/fp.ts` (`TP_ITEM_ROLES`, `TP_PHONE_CLIPS`)
 - **Knife: model found, attach not.** The slot-12 item (Thermite 243887658309) has a model: mesh
   `0x670DE9FE76`, bound to its own Root. Its records hold no bone hash. The knife clips key the left-hand
   prop bones: 3P Knife_Hit `0x75683002` keys `b_D5ADDA99` pos (8 values) and `b_D450C1AE`; FP `0x7568227D`
-  keys the same two. No record ties the knife to one of them.
+  keys the same two. No record ties the knife to one of them (unit 71: `b_D5ADDA99` is
+  `SOCKET_ATT_LHand` by name, and the knife is drawn on it).
 - **Lean.** Machine `0x30ACF6CC19` has `Master_PitchSweep_LeanRight` `0x235418A05B`, and
   `0x2FAECB2387` has `Leaning_Mirrored`. Lean is a right-lean pitch sweep that the game mirrors for the
   left. Unit 64 decoded it: see the next section.
@@ -803,6 +806,47 @@ and `tpAim.ts`.
   (`6A 4E 2D B8 03 60 00 10 <f32>`; `PawnRotation_Aim_BodyPitchSpeed` 0.12). In the parameter block it is
   followed by `f(999999) 00 01 00 f(0) 00 01` and `f(999999) 00 01 00 f(0.8) 00 01`; their meaning is
   not decoded.
+
+### Held models: knife, drone phone, shield (unit 71)
+
+- **Attach bone names.** Record `50757935782` (kind `0xD6FFC33C`, 21 669 B) holds attach names such as
+  `SOCKET_ATT_RHand_To_SOCKET_ATT_LHand`, `GunBone_To_SOCKET_ATT_LhandGun`, `HackerTablet_To_SOCKET_ATT_RHand`
+  and `Shield_To_SOCKET_FP_Shield`. Bone hashes are CRC32 of the names: `b_D5ADDA99` = `SOCKET_ATT_LHand`,
+  `b_0A7DF37A` = `SOCKET_ATT_RHand` (both in the FP / combined skeleton `0x5BAB946D`, under the hands),
+  `b_53A4F2D1` = `SOCKET_ATT_LHandGun`, `b_3A95D1C8` = `SOCKET_ATT_RHandGun` (3P skeleton `0x5BAB9657`; the
+  record spells them `Lhand` / `Rhand`, the hash matches the capitalised form) and `b_59B3A6EA` =
+  `SOCKET_FP_Shield` (`0x5BAB946D`, Root → `b_22E53C03` → `b_A9CEFD4A` (camera) → `b_88A408A0` → it).
+- **Knife (data).** The operator's slot-12 item (a weapon item, kind `0x1C5C0E2D`; Thermite 243887658309,
+  Tubarão 399508305160: one rigid mesh bound to its Root with an identity inverse bind, 0.247 × 0.05 ×
+  0.02 m along x, 1500 triangles). Every melee clip keys `SOCKET_ATT_LHand` to one constant grip: 3P
+  Knife_Hit `0x75683002` pos (0.072, 0.030, 0.054) rot (0.450, 0.484, −0.483, 0.575), FP `0x7568227D`
+  (0.067, 0.030, 0.051) (0.502, 0.421, −0.507, 0.561); bind (0.053, 0.028, 0.005) (0.714, 0.699, −0.019,
+  −0.023). The knife's model frame is that bone's frame.
+- **Drone phone (data).** Slot 10 of an attacker's operator record is the rappel: its base item's
+  descriptor `423856378` reads "RAPPEL", and its entity `454558691` holds the grappling hook
+  387135447037 (0.31 × 0.43 × 0.31 m), an object without a mesh and the carabiner 405370985221 (skinned
+  to `b_22E53C03`). The phone is an object item (kind `0x39FF90CE`): the pawn config `664322146` (kind
+  `0x85B0AF13`) references 292559241702 @3991, defenders' operator records hold a slot-16 phone
+  (e.g. 307636113268) that references 292559241702 @115, and attackers' records have no slot 16. The
+  appearance `84704896344` → prefab ref `84704943305` → entity `91863584200`, whose graph is
+  `Dokkaebi_LogicBomb_HackedPhone_FPTP_SM` (`81595905763`). The model: 0.08 × 0.14 × 0.02 m, 2499
+  triangles, screen normal along model z, long axis along model y, its own 10-bone skeleton (root
+  `b_B1D7F50A`). Only the hacked-phone clip `0x15C03B89E1` keys its bones (no pawn bone).
+- **Drone phone frames (data + judgement).** FP DroneTablet hold `0x254CE1A2` (camera frame, t = 1 s): the
+  FP socket `b_DF9A0D3A` at (0.003, 0.143, −0.011), x (0.01, 0.06, 1.00), y (−1.00, −0.01, 0.01), z (0.02,
+  −1.00, 0.06); `SOCKET_ATT_LHand` (−0.093, 0.162, −0.089), `SOCKET_ATT_RHand` (0.084, 0.153, −0.097); the
+  wrists 0.26 m apart. The phone on the socket is landscape, its screen towards the eye, between the
+  attach bones. 3P drone-use loop `0x254CCDE3` (root frame): both gun attach bones on the 3P socket
+  `b_02325860` within 1 mm at (0.09, 0.22, 1.27), axis-aligned: the phone lies screen up at the chest.
+  That the phone's frame is the socket's is the judgement every socket item makes.
+- **Shield (not in the data).** The shield item (Blitz 303618727677, 0.69 × 0.17 × 1.09 m, plate in the
+  model x–z plane) has a held prefab whose skeleton `3312494874` places the plate bones `b_F34D556A`
+  (bottom), `b_6A4404D0` (top) and `b_AC29D80B` at rot (−0.335, 0.386, 0.555, 0.656) about its Root. With
+  that Root on `SOCKET_FP_Shield` the plate lies flat in Blitz's clips: FP hip `0x10A607F7D` bottom (−0.42,
+  0.36, 0.11) top (0.50, −0.08, −0.18) normal (0.17, −0.26, 0.95); FP ADS likewise; 3P ready / drawShield
+  leave the FP socket at its bind (1.98 m up). `SOCKET_FP_Shield` and `b_D450C1AE` coincide in the FP hip
+  (0.110, 0.127, −0.094). No clip keys the plate bones (only `b_80643B9A`, a hinged part, in 5 clips of
+  `datapc64_ondemand_playgo.forge`), and no decoded record carries the socket-to-shield offset.
 
 ## 4. Packed library (`anims/`, contract `packages/shared/src/contracts/animation.ts`)
 

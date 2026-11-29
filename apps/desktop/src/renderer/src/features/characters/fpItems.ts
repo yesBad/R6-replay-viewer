@@ -12,7 +12,7 @@
  *    the drone phone until the next switch, its unequip clip ending at that switch.
  *  - Before a drone owner's first switch (the preparation phase is spent on the drone): the phone, its
  *    unequip ending at the first switch (Ash, Outback R02: present from 45.5 s, first switch 46.02 s).
- *    The phone's clips only: its model is not drawn (`SOCKET_MODELS`).
+ *    Unit 71: the phone's model on the socket (`SOCKET_MODELS`).
  *
  * Where the replay has no trigger (no equip time for a hand throw, no detonation of a nitro cell, no use of
  * the phone besides holding it) nothing is invented: the clips above are the only ones played.
@@ -25,16 +25,23 @@ import { type FpItemClips, fpAnims, THROW_LEAD } from './fpanim';
 import { THROW_SWITCH_AFTER, THROW_SWITCH_BEFORE } from './timeline';
 
 /**
- * Item kinds whose gadget model is drawn on the FP weapon socket. The drone phone's is not: its model is
- * skinned to its own Root → b_22E53C03 (the FP rig's camera parent), not to the socket, and no data ties
- * it to a bone of the FP clips (the DroneTablet clips hold the hands 0.35 m apart, the phone is 7 cm
- * wide). Drawn on the socket it stood upright between the open hands, so only its clips play.
+ * Item kinds whose gadget model is drawn on the FP weapon socket (and the 3P socket, unit 61). Unit 71:
+ * the drone phone too. Unit 58 left it out: its model then was the rappel's carabiner (slot 10), skinned
+ * to b_22E53C03 and lying sideways on the socket. The phone (forge fpitems.ts `PAWN_PHONE`) is a
+ * smartphone, screen normal along its model z, long axis along model y. In the FP DroneTablet hold
+ * 0x254CE1A2 the socket sits between the hands' attach bones (SOCKET_ATT_LHand / RHand, 0.18 m apart),
+ * 0.14 m ahead of the eye, its z axis on the view's −Y: the phone is landscape, its screen towards the
+ * eye. In the 3P drone-use loop 0x254CCDE3 both hands' 3P attach bones (SOCKET_ATT_LHandGun / RHandGun)
+ * meet on the socket, axis-aligned with the body: the phone lies screen up at the chest. That the phone's
+ * frame is the socket's (no offset in the data) is the judgement every socket item makes. The knife is not
+ * a socket model (heldModels.ts); the phone is switchable (heldModels.ts `socketModel`).
  */
 export const SOCKET_MODELS: ReadonlySet<FpItemKind> = new Set<FpItemKind>([
   'throwable',
   'deployable',
   'gadget',
   'drone',
+  'phone',
 ]);
 
 /** Unit 58 switch (e2e A/B): false = unit 54's empty-handed gadgets (no item clips, no models). */
@@ -197,12 +204,29 @@ export function itemClips3p(hero: string, s: HeldItemState): FpItemClips | undef
 }
 
 /**
- * Largest model drawn in the hands (m, bounding-box edge). A gadget world model is its rest pose: for a
- * skinned gadget that unfolds on deployment the rest pose is the deployed form (Gridlock's Trax 238373641084:
- * nine mat pieces over 1.21 × 1.39 m), not the bundle in the hands, so it is not drawn. Held models measured
- * on Outback R02: claymore, drone, Grzmot, jammer ≤ 0.53 m.
+ * Largest model drawn in the hands (m, bounding-box edge). Held models measured on Outback R02: claymore,
+ * drone, Grzmot, jammer ≤ 0.53 m. Unit 71: measured on the model as the holder draws it (`drawnSize`: every
+ * mesh rigid, its stored vertices = the bind pose the gadget build bakes), not on the skinned template.
+ * Unit 58 measured the template (`Box3.setFromObject`, which skins with the bones' current matrices) before
+ * any `updateMatrixWorld` and took Gridlock's Trax 238373641084 for its deployed mat (1.21 × 1.39 m); its
+ * bind pose is the folded canister, 0.174 × 0.174 × 0.19 m (`heldSizes`; the template measures the same
+ * once `gadgetWeapon` has updated its matrices), so it is drawn like the other throwables.
  */
 export const HELD_MAX = 1;
+
+/** Unit 71: per gadget uid, the model as drawn and the skinned template (bounding-box edges, m). */
+export const heldSizes = new Map<string, { drawn: number[]; template: number[]; held: boolean }>();
+
+/** Unit 71: bounding-box size of a holder source as drawn (every part rigid, in the model frame). */
+export function drawnSize(w: LoadedWeapon): THREE.Vector3 {
+  const box = new THREE.Box3();
+  const part = new THREE.Box3();
+  for (const r of w.part.rigid) {
+    if (!r.geometry.boundingBox) r.geometry.computeBoundingBox();
+    if (r.geometry.boundingBox) box.union(part.copy(r.geometry.boundingBox).applyMatrix4(r.matrix));
+  }
+  return box.isEmpty() ? new THREE.Vector3() : box.getSize(new THREE.Vector3());
+}
 
 const weapons = new Map<string, LoadedWeapon | null>();
 const requested = new Set<string>();
@@ -221,8 +245,13 @@ export function itemWeapon(uid: string | undefined): LoadedWeapon | undefined {
   }
   const m = readyGadgetModel(uid);
   if (!m) return undefined;
-  const size = new THREE.Box3().setFromObject(m.template).getSize(new THREE.Vector3());
-  const w = Math.max(size.x, size.y, size.z) <= HELD_MAX ? gadgetWeapon(uid, m) : null;
+  const g = gadgetWeapon(uid, m);
+  const size = drawnSize(g);
+  const tpl = new THREE.Box3().setFromObject(m.template).getSize(new THREE.Vector3());
+  const held = Math.max(size.x, size.y, size.z) <= HELD_MAX;
+  const r3 = (v: THREE.Vector3) => [v.x, v.y, v.z].map((x) => Math.round(x * 1000) / 1000);
+  heldSizes.set(uid, { drawn: r3(size), template: r3(tpl), held });
+  const w = held ? g : null;
   weapons.set(uid, w);
   return w ?? undefined;
 }

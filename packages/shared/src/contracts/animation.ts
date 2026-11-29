@@ -294,14 +294,20 @@ export type TpItemRole =
   | 'hold'
   | 'holdProne';
 
-/** Unit 58: what a held item is (from its clip roles and operator slot). */
-export type FpItemKind = 'throwable' | 'deployable' | 'gadget' | 'drone' | 'phone';
+/**
+ * Unit 58: what a held item is (from its clip roles and operator slot). Unit 71 (fpanim version 7):
+ * `knife`, the melee knife (operator slot 12; no clips of its own, the melee clips are the library's).
+ */
+export type FpItemKind = 'throwable' | 'deployable' | 'gadget' | 'drone' | 'phone' | 'knife';
 
 /** Unit 58: one held item of a character (gadget, drone or drone phone). */
 export interface FpItemAnims {
   /** Operator item (forge uid). */
   itemUid: U64;
-  /** Operator record slot (5 / 6 gadgets, 8 drone, 10 drone phone). */
+  /**
+   * Operator record slot (5 / 6 gadgets, 8 drone, 12 knife, 16 drone phone; unit 71: the phone is the
+   * slot-16 object or the pawn's own phone, slot 10 is the rappel that unit 58 read).
+   */
   slot?: number;
   kind: FpItemKind;
   /** Loadout ids of the item (replay `loadout[].itemUid` / `weaponHash`, kind 0x87CE3D94 records). */

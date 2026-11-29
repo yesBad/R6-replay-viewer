@@ -508,6 +508,8 @@ export class CharacterView {
   readonly character?: LoadedCharacter;
   readonly flash: THREE.Sprite;
   readonly weapon: WeaponHolder;
+  /** Unit 71: the left hand's item (the knife during a melee swing), body frame. */
+  readonly held: WeaponHolder;
   private rig?: SkinnedRig;
   private capsule?: { inner: THREE.Group; hull: THREE.Mesh; xray: THREE.Mesh };
   /** Last applied pose (body frame) and root transform. */
@@ -523,6 +525,7 @@ export class CharacterView {
     this.root.userData.playerIndex = o.index;
     const adapt = (m: THREE.Material) => cloneForCharacter(m, o.mats.rim);
     this.weapon = new WeaponHolder(false, adapt, RENDER_ORDER.body);
+    this.held = new WeaponHolder(false, adapt, RENDER_ORDER.body);
     this.flash = createFlashSprite(RENDER_ORDER.flash - 990, false);
     if (o.tier === 0) {
       capsuleGeo ??= buildCapsule();
@@ -550,7 +553,7 @@ export class CharacterView {
         if (c.head) rig.addPart(c.head, 5);
       } else rig.addProxy(o.mats.body);
       this.rig = rig;
-      this.root.add(rig.group, this.weapon.group);
+      this.root.add(rig.group, this.weapon.group, this.held.group);
     }
     this.root.add(this.flash);
   }
@@ -567,6 +570,14 @@ export class CharacterView {
   setWeapon(kind: WeaponKind, slot?: number, itemUid?: string, real?: LoadedWeapon): void {
     if (this.tier === 0) return;
     this.weapon.set(kind, real ?? pickWeapon(this.character, slot, itemUid, kind));
+  }
+
+  /** Unit 71: the left hand's item model and its frame (body frame; null / no model: hidden). */
+  setHeld(model: LoadedWeapon | undefined, frame: RigPose['weapon']): void {
+    if (this.tier === 0) return;
+    // no model: hidden, the meshes kept (no rebuild when the next swing shows it again)
+    if (model) this.held.set('rifle', model);
+    this.held.place(model ? frame : null);
   }
 
   /** T1/T2: apply a rig pose at the root (feet position, body yaw). */
@@ -618,6 +629,7 @@ export class CharacterView {
   dispose(): void {
     this.rig?.dispose();
     this.weapon.dispose();
+    this.held.dispose();
     (this.flash.material as THREE.Material).dispose();
     this.root.clear();
   }

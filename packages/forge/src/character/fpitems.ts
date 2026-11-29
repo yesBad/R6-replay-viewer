@@ -2,17 +2,27 @@
  * Unit 58: the items a character holds in first person besides its weapons (the `items` section of
  * fpanim.json): its gadgets, its drone and the drone phone.
  *
- *  - Items: the operator's gadget slots (5, 6), drone (8) and drone phone (10) over every record of the
- *    operator (variants and events add items with the same loadout ids).
+ *  - Items: the operator's gadget slots (5, 6), drone (8), drone phone (16, else the pawn's phone) and
+ *    melee knife (12) over every record of the operator (variants and events add items with the same
+ *    loadout ids).
  *  - Loadout ids: the replay loadout names an item by its UI records (kind 0x87CE3D94), which the item
  *    references directly, through its base item or through its descriptor (kind 0x39FA6E4A).
  *  - Clips: a gadget's animation set substitutes its own clips for the FP gadget machine's placeholders
  *    (`FP_ITEM_ROLES`); the drone and the phone play the machine's own clips (`FP_DRONE_CLIPS`,
  *    `FP_PHONE_CLIPS`).
- *  - Model: the gadget world model of the item (`assets:ensureGadgets`). The drone phone is not the slot-10
- *    item's own appearance: its prefab entity lists object items, and the phone is the skinned one
- *    (405370985221: 7 × 12 × 1.6 cm, skinned to its own Root → b_22E53C03, not to the FP weapon socket;
- *    the renderer does not draw it, see the renderer's fpItems.ts).
+ *  - Model: the gadget world model of the item (`assets:ensureGadgets`).
+ *  - Unit 71, the drone phone: an object item (kind 0x39FF90CE), the operator record's slot 16 (defenders)
+ *    or the pawn's own phone `PAWN_PHONE` (the pawn config 664322146, kind 0x85B0AF13, @3991; every
+ *    slot-16 phone references it @115 and shares its appearance 84704896344 → prefab 84704943305 →
+ *    entity 91863584200, the entity of the "Dokkaebi_LogicBomb_HackedPhone_FPTP_SM" state machine). Its
+ *    model is a smartphone: 8 × 14 × 2 cm, screen normal along model z, long axis along model y. Unit 58
+ *    took slot 10 for the phone: slot 10 is the rappel (descriptor 423856378 "RAPPEL"; its entity
+ *    454558691 holds the grappling hook 387135447037, an empty object and the carabiner 405370985221 that
+ *    unit 58 drew as the phone). The phone plays the machine's DroneTablet clips (`FP_PHONE_CLIPS`).
+ *  - Unit 71, the melee knife (slot 12, a weapon item, kind 0x1C5C0E2D): its model only (Thermite's
+ *    243887658309: one rigid mesh bound to Root, identity inverse bind, 24 × 4 × 2 cm along x). The melee
+ *    clips key the left hand's attach bone b_D5ADDA99 = crc32("SOCKET_ATT_LHand") to the knife grip (the
+ *    renderer's heldModels.ts).
  */
 import type { FpItemKind, FpItemRole, TpItemRole } from '@r6/shared';
 import {
@@ -41,8 +51,15 @@ const KIND = {
   entity: 0x3adfcf6c,
 } as const;
 
-/** Operator record slots of the held items. */
-export const FP_ITEM_SLOTS = { gadgets: [5, 6], drone: 8, phone: 10 } as const;
+/** Operator record slots of the held items (slot 10 is the rappel, not the phone). */
+export const FP_ITEM_SLOTS = { gadgets: [5, 6], drone: 8, phone: 16, knife: 12 } as const;
+
+/**
+ * The pawn's drone phone (object item 292559241702): the pawn config 664322146 (kind 0x85B0AF13)
+ * references it @3991, and every operator's slot-16 phone derives from it. Held by operators whose
+ * records have no slot 16 (the attackers).
+ */
+export const PAWN_PHONE = 292559241702n;
 
 export interface FpItemSource {
   itemUid: bigint;
@@ -97,25 +114,6 @@ export function itemUiIds(src: WorldSource, itemUid: bigint): bigint[] {
   return [...out].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-/**
- * The drone phone of a slot-10 item: its appearances' prefab entities list object items; the phone is
- * the first whose gadget model has a skinned part.
- */
-export function phoneModel(src: WorldSource, itemUid: bigint): bigint | undefined {
-  for (const app of refsOf(src, itemUid).filter((x) => x.kind === KIND.appearance))
-    for (const pre of refsOf(src, app.uid).filter((x) => x.kind === KIND.prefabRef))
-      for (const ent of refsOf(src, pre.uid).filter((x) => x.kind === KIND.entity))
-        for (const obj of refsOf(src, ent.uid).filter((x) => x.kind === KIND.itemObject)) {
-          try {
-            const g = resolveGadget(src, obj.uid);
-            if (g.prefabs.some((p) => p.parts.some((q) => q.bones.length > 0))) return obj.uid;
-          } catch {
-            // unresolvable object: next one
-          }
-        }
-  return undefined;
-}
-
 /** The held items of an operator (hero name uid), every record of the operator; never throws. */
 export function fpItemSources(forge: Forge, heroUid: bigint, log?: (m: string) => void): FpItemSource[] {
   const src = sourceOf(forge);
@@ -125,10 +123,16 @@ export function fpItemSources(forge: Forge, heroUid: bigint, log?: (m: string) =
       const r = src.read(op);
       const rec = r ? parseOperator(r.payload) : undefined;
       for (const s of rec?.slots ?? []) {
+        // one phone: the first slot-16 object of the operator's records
+        const phone =
+          s.slot === FP_ITEM_SLOTS.phone &&
+          src.kindOf(s.itemUid) === KIND.itemObject &&
+          ![...bySlot.values()].includes(FP_ITEM_SLOTS.phone);
         const wanted =
           (FP_ITEM_SLOTS.gadgets as readonly number[]).includes(s.slot) ||
           s.slot === FP_ITEM_SLOTS.drone ||
-          s.slot === FP_ITEM_SLOTS.phone;
+          s.slot === FP_ITEM_SLOTS.knife ||
+          phone;
         if (wanted && !bySlot.has(s.itemUid)) bySlot.set(s.itemUid, s.slot);
       }
     }
@@ -136,21 +140,30 @@ export function fpItemSources(forge: Forge, heroUid: bigint, log?: (m: string) =
     log?.(`fp items: ${(e as Error).message}`);
     return [];
   }
+  if (![...bySlot.values()].includes(FP_ITEM_SLOTS.phone)) bySlot.set(PAWN_PHONE, FP_ITEM_SLOTS.phone);
   const out: FpItemSource[] = [];
   for (const [itemUid, slot] of bySlot) {
     try {
       if (slot === FP_ITEM_SLOTS.phone) {
-        const model = phoneModel(src, itemUid);
-        if (model !== undefined)
+        // an object item: no animation set, the machine's DroneTablet clips
+        const g = resolveGadget(src, itemUid);
+        if (g.prefabs.some((p) => p.parts.length))
           out.push({
             itemUid,
             slot,
             kind: 'phone',
             ui: [],
-            model,
+            model: itemUid,
             roles: { ...FP_PHONE_CLIPS },
             roles3p: { ...TP_PHONE_CLIPS },
           });
+        continue;
+      }
+      if (slot === FP_ITEM_SLOTS.knife) {
+        // a weapon item: no animation set of its own, only the model
+        const g = resolveGadget(src, itemUid);
+        if (g.prefabs.some((p) => p.parts.length))
+          out.push({ itemUid, slot, kind: 'knife', ui: itemUiIds(src, itemUid), model: itemUid, roles: {} });
         continue;
       }
       if (src.kindOf(itemUid) !== KIND.itemGadget) continue;
