@@ -82,6 +82,7 @@ Engine systems `features/destruction` (unit 35) and `features/decals` (unit 41) 
 | 57  | exposure-data      | The game's auto-exposure from data (the 33-value exposure-compensation block, EV range, adaptation), interiors and Outback's saturation against game references (base `phase4-wave3`)                                      |
 | 58  | fp-gadgets         | First person complete: gadgets, drone controller, throwables, knife and shields in the hands with their FP clips; the viewmodel drawn with its own near plane so sights sit where the game puts them (base `phase4-wave3`) |
 | 59  | fx-data            | The remaining effect estimates from data: light peak units, stun white-out, smoke and gas cloud motion, flash pop, debris, per-weapon muzzle flashes (suppressors, shotguns) (base `phase4-wave3`)                         |
+| 60  | light-balance      | Interior light against the sun from data (the sun strength convention, GI and lamp scale), Outback's terrain colour, bloom after the curve, the world's SSAO in first person (base `phase4-light3`)                        |
 
 Owned paths are in `ownership.json` (units 32–41). Several units share a file on purpose (for example
 `mapscene/builder.ts` for 34, 38 and 41; `engine/mapSystem.ts` for 32 and 35; `data/**` for 32 and 36):

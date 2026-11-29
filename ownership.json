@@ -431,6 +431,21 @@
         "docs/research/fx.md"
       ]
     },
+    "60": {
+      "slug": "light-balance",
+      "paths": [
+        "packages/forge/src/lighting/**",
+        "packages/forge/src/mapscene/**",
+        "packages/forge/src/material/**",
+        "apps/desktop/src/renderer/src/features/engine/lighting*.ts",
+        "apps/desktop/src/renderer/src/features/engine/post/**",
+        "apps/desktop/src/renderer/src/features/engine/map/**",
+        "apps/desktop/src/renderer/src/features/characters/viewmodel.ts",
+        "packages/shared/src/contracts/{lighting,mapscene}.ts",
+        "apps/desktop/e2e/{47,53,57,60}-*.ts",
+        "docs/research/{lighting,map3d}.md"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
