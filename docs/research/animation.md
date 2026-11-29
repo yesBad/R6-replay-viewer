@@ -534,6 +534,51 @@ and (0.3, 3.4, 0.01, 1). Stairs and gadget states have (0.3, 3.4, 0.01, 1). Spri
 min speed, reference speed, then rate clamps. The node type that would decide between them is not
 identified, so the nav sway stays on the procedural gait phase.
 
+### First-person items (unit 58)
+
+The FP gadget machine `0x3A46030D56` plays placeholders that a gadget's animation set replaces with its
+own clips, the same way weapon sets do (`FP_ITEM_ROLES`, `packages/forge/src/animation/fp.ts`). The role is
+the first state name after the placeholder:
+
+| Placeholder   | Role         | State(s)             | Kind       |
+| ------------- | ------------ | -------------------- | ---------- |
+| `0x7624E7`    | equip        | Equip, Equip_Settle  | throwable  |
+| `0x7624F3`    | hold         | Cook                 | throwable  |
+| `0x7624EB`    | throw        | High                 | throwable  |
+| `0x7624EF`    | throwLow     | Low                  | throwable  |
+| `0x329604405` | throwProne   | Prone                | throwable  |
+| `0x94A45126`  | trigger      | Trigger, PostTrigger | throwable  |
+| `0x6D761C9F`  | equip        | Equip, Equip1        | deployable |
+| `0x6D761CAB`  | hold         | NullState, Cook      | deployable |
+| `0x762262`    | deploy       | StandDeployFloor     | deployable |
+| `0xB1C599C9`  | deployCrouch | CrouchDeployFloor    | deployable |
+| `0xB1C5A5B9`  | deployProne  | ProneDeployFloor     | deployable |
+| `0xB1C5ABFA`  | deployWall   | StandDeployWall      | deployable |
+| `0x94D940B8`  | toDeploy     | Idle_tr_Deploy       | deployable |
+| `0x94D940C0`  | fromDeploy   | Deploy_tr_Idle       | deployable |
+
+- **The drone and the drone phone** have no set. They play the machine's own clips: the drone
+  `FP_Nav_Stand_Drone_Equip` `0x254CD79D` (1.833 s), its idle `0x254CD7A1` (4.7 s) and the throw `High`
+  `0x254CD7A5` (0.6 s; the hand opens at about 0.4 s). The phone (state `ControlTablet_Stand`) plays
+  `DroneTablet_Equip` `0x254CE812` (0.9 s), `_Idle` `0x254CE1A2` (9.133 s) and `_Unequip` `0x254CE1A6`
+  (0.4 s). The tablet clips hold the hands about 0.35 m apart. They also key two bones that are not in
+  the FP rig, `0x1E6431BA` and `0x45C1DF21`; `0x1E6431BA` sits under the spine chain of the 3P skeletons
+  1537971799 / 1537971709.
+- **Operator record slots:** 5 and 6 are the gadgets, 8 the drone (attackers; defenders' slot 8 has the
+  same mesh under another category), 10 the drone phone, 12 the knife. The phone's model is not the
+  slot-10 item's own model. Its appearance → prefab ref → entity lists object items, and the phone is the
+  skinned one (405370985221, 7 × 12 × 1.6 cm, skinned to its own Root → `b_22E53C03`, the FP rig's camera
+  parent).
+- **Replay loadout ids.** `round.loadouts` entries name an item by its UI records (kind `0x87CE3D94`):
+  `itemUid` and `weaponHash`. The item references them directly, through its base item or through its
+  descriptor (kind `0x39FA6E4A`). The replay's own slot numbers are 1 for the drone and 4 / 5 for the
+  gadgets, and `weaponSwitch` events carry that `slot`.
+- **Model frame.** A gadget's world GLB frame is the FP weapon socket `b_DF9A0D3A` frame (claymore,
+  drone, Grzmot, jammer checked on screen). The claymore's deploy clip (1.30 s) carries the socket out of
+  the right hand from 0.6 s, and at its end the socket is 1.475 m below the eye. So the clip ends at the
+  replay's deploy event.
+- **Shields** (Blitz 303618727677) have no animation set.
+
 ## 4. Packed library (`anims/`, contract `packages/shared/src/contracts/animation.ts`)
 
 - **`library.json`** (`AnimLibrary`):

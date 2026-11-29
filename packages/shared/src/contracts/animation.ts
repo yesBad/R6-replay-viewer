@@ -216,6 +216,50 @@ export interface FpWeaponAnims {
   clips: Partial<Record<FpWeaponRole, number>>;
 }
 
+/**
+ * Unit 58: first-person clip roles of a held item. Gadgets: the clips the item's animation set
+ * substitutes for the placeholders of the FP gadget machine 0x3A46030D56 (role = the state that plays
+ * the placeholder: Equip, Cook, High, Low, Prone, Trigger, StandDeployFloor, …); the drone and the drone
+ * phone: the machine's own FP_Nav_Stand_Drone_* / FP_Nav_Stand_DroneTablet_* clips.
+ */
+export type FpItemRole =
+  | 'equip'
+  | 'hold'
+  | 'throw'
+  | 'throwLow'
+  | 'throwProne'
+  | 'trigger'
+  | 'deploy'
+  | 'deployCrouch'
+  | 'deployProne'
+  | 'deployWall'
+  | 'toDeploy'
+  | 'fromDeploy'
+  | 'unequip';
+
+/** Unit 58: what a held item is (from its clip roles and operator slot). */
+export type FpItemKind = 'throwable' | 'deployable' | 'gadget' | 'drone' | 'phone';
+
+/** Unit 58: one held item of a character (gadget, drone or drone phone). */
+export interface FpItemAnims {
+  /** Operator item (forge uid). */
+  itemUid: U64;
+  /** Operator record slot (5 / 6 gadgets, 8 drone, 10 drone phone). */
+  slot?: number;
+  kind: FpItemKind;
+  /** Loadout ids of the item (replay `loadout[].itemUid` / `weaponHash`, kind 0x87CE3D94 records). */
+  ui: U64[];
+  /**
+   * Gadget model to draw in the hands: a uid for `assets:ensureGadgets` (its model frame = the FP weapon
+   * socket, like a weapon's). Absent: no model found.
+   */
+  model?: U64;
+  /** Forge uid of the item's animation set (kind 0x4E940857). */
+  set?: U64;
+  /** Indices into `FpAnimAsset.clips`. */
+  clips: Partial<Record<FpItemRole, number>>;
+}
+
 export interface FpAnimAsset {
   format: 'r6-fpanim';
   /** Builder version; a reader treats another value as stale. */
@@ -225,6 +269,8 @@ export interface FpAnimAsset {
   bin: string;
   clips: AnimClipInfo[];
   weapons: FpWeaponAnims[];
+  /** Unit 58 (version 3): the held items (gadgets, drone, drone phone). */
+  items?: FpItemAnims[];
 }
 
 export interface AnimLibrary {

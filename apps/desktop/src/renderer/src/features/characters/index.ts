@@ -44,6 +44,7 @@ import { type AimEntry, AimIndicators, KILL_LINE_S, type KillLine, KillLines, Na
 import {
   animFpHook,
   type FpFrame,
+  type FpWeaponClips,
   fpAnims,
   fpRig,
   fpStats,
@@ -54,6 +55,7 @@ import {
   sprintAt,
   THROW_LEAD,
 } from './fpanim';
+import { fpItemFlags, type HeldItemState, heldItemAt, itemClips, itemWeapon, SOCKET_MODELS } from './fpItems';
 import {
   createTeamMaterials,
   disposeTeamMaterials,
@@ -67,7 +69,7 @@ import { solveRig, solveViewmodel, staticInput } from './rig';
 import { resolveSkeleton } from './skeleton';
 import { disposeSharedTextures } from './textures';
 import { buildTimeline, FLASH_TIME, flashAt, lastShot, meleeClipAt, type RoundTimeline } from './timeline';
-import { Viewmodel } from './viewmodel';
+import { Viewmodel, vmPass } from './viewmodel';
 import { probeSight } from './vmProbe';
 
 export { solveTwoBone } from './ik';
@@ -139,7 +141,7 @@ class CharacterSystem {
   private readonly optics = new OpticsLibrary();
   /** Unit 56: how the last first-person frame was drawn (`characters.vmSight`). */
   private vmLast: {
-    path: 'clip' | 'procedural' | 'hidden';
+    path: 'clip' | 'procedural' | 'hidden' | 'item';
     reason?: string;
     weapon?: DriveResult['weapon'];
     layers?: Record<string, number>;
@@ -149,6 +151,19 @@ class CharacterSystem {
   } = { path: 'hidden', reason: 'no frame' };
   private fpWeaponHipFrom: string | undefined;
   private fpShift: Vec3 | undefined;
+  /** Unit 58: the last first-person item frame (`characters.fpGadgets`). */
+  private itemLast:
+    | (HeldItemState & {
+        item?: string;
+        itemKind?: string;
+        modelUid?: string;
+        drawn: boolean;
+        layers?: Record<string, number>;
+      })
+    | null = null;
+  /** Unit 58: item frames drawn and their solve time (ms). */
+  private itemFrames = 0;
+  private itemMs = 0;
   private tagCount = 0;
 
   constructor(private readonly ctx: EngineContext) {
@@ -196,6 +211,19 @@ class CharacterSystem {
       // unit 56: ADS polish switches (A/B shots) and the first-person sight diagnostics of this frame
       registerTestHook('characters.adsPolish', adsPolishHook),
       registerTestHook('characters.vmSight', () => this.vmSight()),
+      // unit 58: held items and the viewmodel's own near plane on / off (A/B shots), last item frame
+      registerTestHook('characters.fpGadgets', (flags?: { items?: boolean; ownNear?: boolean }) => {
+        if (typeof flags?.items === 'boolean') fpItemFlags.items = flags.items;
+        if (typeof flags?.ownNear === 'boolean') vmPass.ownNear = flags.ownNear;
+        return {
+          items: fpItemFlags.items,
+          ownNear: vmPass.ownNear,
+          swaps: this.viewmodel.swaps,
+          frames: this.itemFrames,
+          ms: Math.round(this.itemMs * 100) / 100,
+          last: this.itemLast,
+        };
+      }),
       // unit 51: death / DBNO / revive clips on / off (A/B shots) and the death clips chosen
       registerTestHook('characters.animActions', (on?: boolean) => ({
         ...animActionsHook(on),
@@ -561,6 +589,9 @@ class CharacterSystem {
     // release, so the weapon is still "held" during the wind-up), and a held gadget shows them meanwhile
     const held = !!fp && fp.d.weapon.kind !== 'none';
     const throwing = !!fp && this.gadgetThrow(fp.p.index, ctx.time);
+    // unit 58: a gadget, the drone or the drone phone in the hands (the replay's switches, throws, deploys)
+    const fpMode = ctx.cameraMode === 'fpv' || ctx.cameraMode === 'device';
+    const item = fp && fpMode && v?.mode === 'pawn' ? this.heldItem(fp.p, ctx.time) : undefined;
     // fpv, or device mode while the player is not on a device (the camera sits in the pawn eye)
     if (
       (ctx.cameraMode !== 'fpv' && ctx.cameraMode !== 'device') ||
@@ -570,7 +601,7 @@ class CharacterSystem {
       v.playerIndex !== fp.p.index ||
       !fp.p.alive ||
       !fp.p.present ||
-      (!held && !throwing) ||
+      (!held && !throwing && !item) ||
       !this.timeline
     ) {
       this.vmLast = {
@@ -579,7 +610,7 @@ class CharacterSystem {
           ? 'no player'
           : !fp.p.alive || !fp.p.present
             ? 'not alive / present'
-            : !held && !throwing
+            : !held && !throwing && !item
               ? `nothing held (${fp.d.weapon.entityId ?? 'none'})`
               : 'camera',
         weapon: fp?.d.weapon,
@@ -592,6 +623,11 @@ class CharacterSystem {
     this.viewmodel.configure(hero ? this.loaded.get(hero) : undefined, this.team[p.teamIndex].color);
     // unit 56: the game's viewmodel FOV (50° × the replay zoom); off = unit 26's fixed 62° framing
     this.viewmodel.zoom = adsPolish.vmFov ? (fp.p.zoom ?? 1) : Number.NaN;
+    if (item && hero && this.fpItemFrame(item)) {
+      this.vmLast = { path: 'item', weapon: fp.d.weapon, layers: this.itemLast?.layers };
+      return;
+    }
+    this.itemLast = null;
     if (held)
       this.viewmodel.setWeapon(
         fp.d.weapon.kind,
@@ -625,6 +661,92 @@ class CharacterSystem {
     );
     const shots = this.timeline.players[p.index]?.shots;
     this.viewmodel.update(ctx.activeCamera, pose, shots ? flashAt(shots, ctx.time) : null);
+  }
+
+  /** Unit 58: the held item of a player at t with its clips (undefined: a weapon, or no item data). */
+  private heldItem(
+    p: PlayerSnapshot,
+    t: number,
+  ): { state: HeldItemState; clips: NonNullable<ReturnType<typeof itemClips>> } | undefined {
+    const round = this.ctx.round;
+    const hero = p.operator.heroName;
+    if (!fpItemFlags.items || !fpStats.enabled || !round || !hero || !this.loaded.has(hero)) return undefined;
+    const state = heldItemAt(round, p.index, t, this.timeline?.players[p.index]?.throws);
+    if (!state) return undefined;
+    fpAnims.poll(hero);
+    const clips = itemClips(hero, state);
+    return clips?.clips.hold ? { state, clips } : undefined;
+  }
+
+  /**
+   * Unit 58: the arms from a held item's FP clips (base = its hold loop; equip from the switch, throw,
+   * deploy and unequip at their replay events) and its gadget model on the FP weapon socket.
+   */
+  private fpItemFrame(item: {
+    state: HeldItemState;
+    clips: NonNullable<ReturnType<typeof itemClips>>;
+  }): boolean {
+    const fp = this.fp;
+    const round = this.ctx.round;
+    const lib = animLibrary.lib?.fp;
+    if (!fp || !round || !lib || !this.viewmodel.armsGlb) return false;
+    const rig = fpRig(lib);
+    if (!rig) return false;
+    const t0 = performance.now();
+    const t = this.ctx.time;
+    const c = item.clips.clips;
+    const s = item.state;
+    const hold = c.hold;
+    if (!hold) return false;
+    const w: FpWeaponClips = {
+      hip: hold,
+      ads: hold,
+      draw: c.equip,
+      throw: c.throw,
+      deploy: c.deploy,
+      unequip: c.unequip,
+      oneHanded: true,
+      loopBase: true,
+    };
+    const equip = c.equip?.data.duration ?? 0;
+    const frame: FpFrame = {
+      t,
+      ads: 0,
+      speed: fp.d.input.speed,
+      gait: fp.d.input.gait,
+      sprint: sprintAt(round, fp.p.index, t, lib.sprintSpeed ?? 4.5),
+      sightHeight: 0,
+      drawYield: false,
+      baseT: s.since !== undefined ? s.since - equip : t,
+    };
+    if (s.since !== undefined && c.equip) frame.drawFor = s.since;
+    if (s.throwFor !== undefined) frame.throwFor = s.throwFor;
+    if (s.deployFor !== undefined) frame.deployFor = s.deployFor;
+    if (s.unequipFor !== undefined) frame.unequipFor = s.unequipFor;
+    const pt = this.timeline?.players[fp.p.index];
+    if (pt?.melees.length) frame.melee = this.fpMelee(lib, pt.melees, pt.meleeHit, t);
+    const pose = solveFp(rig, lib, animLibrary, w, frame);
+    const model =
+      s.model && SOCKET_MODELS.has(item.clips.item.kind) ? itemWeapon(item.clips.item.model) : undefined;
+    if (model) this.viewmodel.setWeapon('rifle', undefined, model.itemUid, model);
+    else this.viewmodel.setWeapon('none');
+    fpStats.joints = this.viewmodel.updateJoints(
+      this.ctx.activeCamera,
+      { index: rig.index, q: pose.world.q, p: pose.world.p },
+      model ? pose.weapon : null,
+      null,
+    );
+    this.itemFrames++;
+    this.itemMs += performance.now() - t0;
+    this.itemLast = {
+      ...s,
+      item: item.clips.item.itemUid,
+      itemKind: item.clips.item.kind,
+      modelUid: item.clips.item.model,
+      drawn: !!model,
+      layers: { ...pose.layers },
+    };
+    return true;
   }
 
   /** Unit 54: the generic throw clip is playing for player i at t (release THROW_LEAD s into it). */
@@ -691,7 +813,8 @@ class CharacterSystem {
       aim: this.viewmodel.weapon.info.aim,
       eyepiece: this.viewmodel.weapon.info.eyepiece,
       drawYield: adsPolish.drawYield,
-      // unit 56: an aimed sight in front of the near plane (the viewmodel zoom is set above)
+      // unit 56: an aimed sight in front of the near plane (the viewmodel zoom is set above); unit 58:
+      // undefined with the viewmodel's own near plane (no push)
       nearClear: this.viewmodel.nearClear(this.ctx.activeCamera),
     };
     // no draw clip on a switch to a gadget, nor under a throw

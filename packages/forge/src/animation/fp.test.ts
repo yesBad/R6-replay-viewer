@@ -9,9 +9,13 @@ import { type AnimClip, CURVE_EVENTS, clipEvents } from './clip';
 import {
   clipOwners,
   clipRefsOf,
+  FP_DRONE_CLIPS,
+  FP_ITEM_ROLES,
+  FP_PHONE_CLIPS,
   FP_WEAPON_ROLES,
   fpMeleeClips,
   fpSprintSpeed,
+  itemRoles,
   parseAnimSet,
   pickAnimSet,
   weaponRoles,
@@ -159,6 +163,36 @@ describe('animation sets', () => {
       ]),
     ).toEqual({ reload: 2n, fireAds: 3n, fireHip: 5n });
     expect(new Set(FP_WEAPON_ROLES.values()).size).toBe(7);
+  });
+
+  it('maps the FP gadget machine placeholders to item roles (unit 58)', () => {
+    // Ash's claymore set (deployable) and the nitro cell set (throwable), first pair per role
+    expect(
+      itemRoles([
+        [0x6d761c9fn, 1n],
+        [0x6d761cabn, 2n],
+        [0x762262n, 3n],
+        [0xb1c599c9n, 4n],
+        [0x94d940b8n, 5n],
+        [0x94d940c0n, 6n],
+        [0x654ec1a5n, 7n],
+        [0x762262n, 8n],
+      ]),
+    ).toEqual({ equip: 1n, hold: 2n, deploy: 3n, deployCrouch: 4n, toDeploy: 5n, fromDeploy: 6n });
+    expect(
+      itemRoles([
+        [0x7624e7n, 1n],
+        [0x7624f3n, 2n],
+        [0x7624ebn, 3n],
+        [0x7624efn, 4n],
+        [0x329604405n, 5n],
+        [0x94a45126n, 6n],
+      ]),
+    ).toEqual({ equip: 1n, hold: 2n, throw: 3n, throwLow: 4n, throwProne: 5n, trigger: 6n });
+    // weapon placeholders are not item roles and vice versa
+    for (const k of FP_ITEM_ROLES.keys()) expect(FP_WEAPON_ROLES.has(k)).toBe(false);
+    expect(Object.keys(FP_DRONE_CLIPS)).toEqual(['equip', 'hold', 'throw']);
+    expect(Object.keys(FP_PHONE_CLIPS)).toEqual(['equip', 'hold', 'unequip']);
   });
 
   it('collects clip refs once each', () => {

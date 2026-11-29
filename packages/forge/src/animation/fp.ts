@@ -15,7 +15,7 @@
  * The weapon item's appearance record (kind 0x7FE5F877, the u64 at item payload +8) references exactly
  * the `to` clips of its set, so the set of a weapon is the one whose `to` side the appearance holds.
  */
-import type { AnimFpClipKind, AnimMeleeKind, AnimMeleeOutcome, FpWeaponRole } from '@r6/shared';
+import type { AnimFpClipKind, AnimMeleeKind, AnimMeleeOutcome, FpItemRole, FpWeaponRole } from '@r6/shared';
 import { forEachSubOfForge, kindOf, readSub } from '../character/forgeRead';
 import { parseSkeleton, type SkeletonNode } from '../character/records';
 import type { Forge } from '../core/forge';
@@ -81,6 +81,52 @@ export const FP_WEAPON_ROLES: ReadonlyMap<bigint, FpWeaponRole> = new Map<bigint
   [0xbbe535ecn, 'fireAds'],
   [0x94a44ddbn, 'draw'],
 ]);
+
+/**
+ * Unit 58: placeholders of the FP gadget machine 0x3A46030D56 that the gadgets' animation sets replace
+ * → role; the comment is the machine state that plays the placeholder (the first state name after the
+ * reference). Throwables (Mute's / Tubarão's nitro cell set 0xBD168A40E) and deployables (Ash's claymore
+ * set 0xBD168A428) use different placeholders.
+ */
+export const FP_ITEM_ROLES: ReadonlyMap<bigint, FpItemRole> = new Map<bigint, FpItemRole>([
+  [0x7624e7n, 'equip'], // Equip, Equip_Settle (1.5 s)
+  [0x7624f3n, 'hold'], // Cook (4.733 s)
+  [0x7624ebn, 'throw'], // High (0.6 s)
+  [0x7624efn, 'throwLow'], // Low
+  [0x329604405n, 'throwProne'], // Prone
+  [0x94a45126n, 'trigger'], // Trigger, PostTrigger
+  [0x6d761c9fn, 'equip'], // Equip, Equip1 (deployables, 1.2 s)
+  [0x6d761cabn, 'hold'], // NullState, Cook (3.333 s)
+  [0x762262n, 'deploy'], // StandDeployFloor (2.5 s)
+  [0xb1c599c9n, 'deployCrouch'], // CrouchDeployFloor
+  [0xb1c5a5b9n, 'deployProne'], // ProneDeployFloor
+  [0xb1c5abfan, 'deployWall'], // StandDeployWall
+  [0x94d940b8n, 'toDeploy'], // Idle_tr_Deploy
+  [0x94d940c0n, 'fromDeploy'], // Deploy_tr_Idle
+]);
+
+/** Unit 58: the FP gadget machine's own drone clips (FP_Nav_Stand_Drone_Equip / _Idle, High). */
+export const FP_DRONE_CLIPS: Readonly<Partial<Record<FpItemRole, bigint>>> = {
+  equip: 0x254cd79dn,
+  hold: 0x254cd7a1n,
+  throw: 0x254cd7a5n,
+};
+/** Unit 58: the drone phone's (FP_Nav_Stand_DroneTablet_Equip / _Idle / _Unequip). */
+export const FP_PHONE_CLIPS: Readonly<Partial<Record<FpItemRole, bigint>>> = {
+  equip: 0x254ce812n,
+  hold: 0x254ce1a2n,
+  unequip: 0x254ce1a6n,
+};
+
+/** Unit 58: role → item clip of a set (the first pair per role, `FP_ITEM_ROLES`). */
+export function itemRoles(pairs: readonly [bigint, bigint][]): Partial<Record<FpItemRole, bigint>> {
+  const out: Partial<Record<FpItemRole, bigint>> = {};
+  for (const [from, to] of pairs) {
+    const r = FP_ITEM_ROLES.get(from);
+    if (r && out[r] === undefined) out[r] = to;
+  }
+  return out;
+}
 
 /** `from → to` clip pairs of an animation set payload. */
 export function parseAnimSet(p: Uint8Array): [bigint, bigint][] {
@@ -169,11 +215,11 @@ export function weaponRoles(pairs: readonly [bigint, bigint][]): Partial<Record<
   return out;
 }
 
-/** Weapon item → its animation set and role clips (undefined: no appearance / no set). */
-export function weaponAnimSet(
+/** Item → the animation set whose `to` side its appearance's clips cover (undefined: none). */
+export function itemAnimSet(
   forge: Forge,
   itemUid: bigint,
-): { set: bigint; roles: Partial<Record<FpWeaponRole, bigint>> } | undefined {
+): { set: bigint; pairs: [bigint, bigint][] } | undefined {
   const item = readSub(forge, itemUid);
   if (!item || item.payload.length < 16) return undefined;
   const app = new DataView(
@@ -185,7 +231,16 @@ export function weaponAnimSet(
   if (!ar) return undefined;
   const clips = clipRefsOf(ar.payload, (u) => kindOf(forge, u) === KIND_ANIM_CLIP);
   const set = pickAnimSet(clips, animSetIndex(forge));
-  return set ? { set: set.uid, roles: weaponRoles(set.pairs) } : undefined;
+  return set ? { set: set.uid, pairs: set.pairs } : undefined;
+}
+
+/** Weapon item → its animation set and role clips (undefined: no appearance / no set). */
+export function weaponAnimSet(
+  forge: Forge,
+  itemUid: bigint,
+): { set: bigint; roles: Partial<Record<FpWeaponRole, bigint>> } | undefined {
+  const set = itemAnimSet(forge, itemUid);
+  return set ? { set: set.set, roles: weaponRoles(set.pairs) } : undefined;
 }
 
 /**
