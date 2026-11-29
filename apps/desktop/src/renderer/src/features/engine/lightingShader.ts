@@ -9,8 +9,8 @@
  *   - `radiance` (indirect specular input) ← DDGI irradiance along the reflection vector / π inside
  *     volumes (the sky env map, `scene.environment`, outside);
  *   - an ambient floor (`r6AmbientFloor`) for the overhead / tactical views;
- *   - local lights (`RE_Direct`) from the nearest-N pool with range windowing, spot cones and the
- *     artists' clip boxes.
+ *   - local lights (`RE_Direct`) from the clustered light list (unit 65, lightingClusters.ts) with range
+ *     windowing, spot cones and the artists' clip boxes.
  * All uniforms are shared objects (`lightingUniforms`), so one update per frame reaches every material.
  * The Engine applies the hook to every standard material passed to `renderer.compileAsync` (the map
  * system compiles each scene before showing it), so map programs are built once, already hooked.
@@ -20,6 +20,7 @@
  * visibility, irradiance gamma, ×2π). Atlas layout: docs/research/lighting.md / MapGiVolume.
  */
 import * as THREE from 'three';
+import { CLUSTER_LOOP, CLUSTER_PARS, clusterUniforms, VOL_FETCH } from './lightingClusters';
 
 /** Max volumes the shader loops over (more are dropped, coarsest last). */
 export const MAX_GI_VOLUMES = 32;
@@ -27,14 +28,14 @@ export const MAX_GI_VOLUMES = 32;
 export interface LightingShaderConfig {
   /** 0 = no GI, 1 = irradiance only (no visibility), 2 = irradiance + Chebyshev visibility. */
   gi: 0 | 1 | 2;
-  /** Size of the local light pool (0 = none). */
+  /** Lights per cluster (unit 65; unit 38: the size of the local light pool), 0 = none. */
   lights: number;
 }
 
 let config: LightingShaderConfig = { gi: 2, lights: 16 };
 const hooked = new Set<WeakRef<THREE.Material>>();
 
-const v4s = (n: number) => Array.from({ length: n }, () => new THREE.Vector4());
+/** Per-cluster light cap of the shader loop (lightingClusters.ts holds up to 32 per cluster). */
 const MAX_POOL = 32;
 
 /** Shared uniform objects (values updated by the lighting rig every frame). */
@@ -58,17 +59,10 @@ export const lightingUniforms = {
    * material then writes its diffuse colour × N·L (rgb) and N·L (a) instead of shading.
    */
   r6RsmMode: { value: 0 },
+  /** Lights listed this frame (the records live in `r6LightTex`). */
   r6LightCount: { value: 0 },
-  /** view-space position, range */
-  r6LightPos: { value: v4s(MAX_POOL) },
-  /** rgb × intensity, source radius */
-  r6LightColor: { value: v4s(MAX_POOL) },
-  /** view-space spot direction, cos(outer) (−2 = point light) */
-  r6LightDir: { value: v4s(MAX_POOL) },
-  /** clip box min (replay frame), cos(inner) */
-  r6LightMin: { value: v4s(MAX_POOL) },
-  /** clip box max (replay frame), unused */
-  r6LightMax: { value: v4s(MAX_POOL) },
+  /** Unit 65: the light texture (records, cluster headers, index lists, GI volume table) and the grid. */
+  ...clusterUniforms,
 };
 
 export function lightingShaderConfig(): LightingShaderConfig {
@@ -87,7 +81,7 @@ export function setLightingShaderConfig(c: LightingShaderConfig): void {
   }
 }
 
-const cacheKey = () => `r6lit-2|${config.gi}|${config.lights}`;
+const cacheKey = () => `r6lit-3|${config.gi}|${config.lights}`;
 
 /** Program cache-key derivations of hooked materials (three's getProgram; `engine.profile`). */
 export const programKeyCalls = { n: 0, names: null as Map<string, number> | null };
@@ -123,12 +117,12 @@ vec2 r6ProbeUV( ivec2 tile, vec2 oct, float texels, vec2 atlasSize ) {
 const GI_FUNCS = /* glsl */ `
 // One volume: irradiance towards n (and r, the reflection vector), RTXGI-style.
 void r6SampleVolume__S__( int v, vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out vec3 irrN, out vec3 irrR, out float blend ) {
-	vec4 t0 = texelFetch( __VOL__, ivec2( 0, v ), 0 ); // origin.xyz, gamma
-	vec4 t1 = texelFetch( __VOL__, ivec2( 1, v ), 0 ); // replay→local row 0, spacing.x
-	vec4 t2 = texelFetch( __VOL__, ivec2( 2, v ), 0 ); // row 1, spacing.y
-	vec4 t3 = texelFetch( __VOL__, ivec2( 3, v ), 0 ); // row 2, spacing.z
-	vec4 t4 = texelFetch( __VOL__, ivec2( 4, v ), 0 ); // counts.xyz, bias
-	vec4 t5 = texelFetch( __VOL__, ivec2( 5, v ), 0 ); // tile origin.xy
+	vec4 t0 = __VOLROW_0__; // origin.xyz, gamma
+	vec4 t1 = __VOLROW_1__; // replay→local row 0, spacing.x
+	vec4 t2 = __VOLROW_2__; // row 1, spacing.y
+	vec4 t3 = __VOLROW_3__; // row 2, spacing.z
+	vec4 t4 = __VOLROW_4__; // counts.xyz, bias
+	vec4 t5 = __VOLROW_5__; // tile origin.xy
 	mat3 toLocal = mat3( t1.x, t2.x, t3.x, t1.y, t2.y, t3.y, t1.z, t2.z, t3.z ); // rows t1..t3
 	vec3 spacing = vec3( t1.w, t2.w, t3.w );
 	vec3 counts = t4.xyz;
@@ -220,10 +214,17 @@ float r6SampleGI__S__( vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out vec3 ir
 /**
  * The DDGI sampler functions (`r6SampleVolume` / `r6SampleGI` + suffix `s`) over irradiance atlas `irr` and
  * volume table `vol`; the other GI uniforms are shared (`GI_COMMON`). Unit 60 compiles a second copy over the
- * sun-bounce atlas (lightingBounce.ts).
+ * sun-bounce atlas (lightingBounce.ts). `volFetch` (unit 65) reads row K of volume V some other way (GLSL with
+ * the tokens K and V): the materials read the table from the light texture (`VOL_FETCH`).
  */
-export function giFunctions(irr: string, vol: string, s: string): string {
-  return GI_FUNCS.replaceAll('__IRR__', irr).replaceAll('__VOL__', vol).replaceAll('__S__', s);
+export function giFunctions(irr: string, vol: string, s: string, volFetch?: string): string {
+  const row = (k: number) =>
+    volFetch
+      ? volFetch.replaceAll('(K)', `(${k})`).replaceAll('(V)', '(v)')
+      : `texelFetch( ${vol}, ivec2( ${k}, v ), 0 )`;
+  return GI_FUNCS.replace(/__VOLROW_([0-5])__/g, (_, k: string) => row(Number(k)))
+    .replaceAll('__IRR__', irr)
+    .replaceAll('__S__', s);
 }
 
 const PARS = /* glsl */ `
@@ -232,18 +233,12 @@ const PARS = /* glsl */ `
 uniform mat4 r6ViewToReplay;
 uniform vec3 r6AmbientFloor;
 uniform float r6RsmMode;
+#if R6_GI > 0 || R6_LIGHTS > 0
+${CLUSTER_PARS}
+#endif
 #if R6_GI > 0
 ${GI_COMMON}
-${giFunctions('r6GiIrr', 'r6GiVol', '')}
-#endif
-
-#if R6_LIGHTS > 0
-uniform int r6LightCount;
-uniform vec4 r6LightPos[ R6_LIGHTS ];
-uniform vec4 r6LightColor[ R6_LIGHTS ];
-uniform vec4 r6LightDir[ R6_LIGHTS ];
-uniform vec4 r6LightMin[ R6_LIGHTS ];
-uniform vec4 r6LightMax[ R6_LIGHTS ];
+${giFunctions('r6GiIrr', 'r6GiVol', '', VOL_FETCH)}
 #endif
 #endif
 `;
@@ -303,32 +298,7 @@ const BODY = /* glsl */ `
 		radiance = max( radiance, r6AmbientFloor * RECIPROCAL_PI );
 	#endif
 	#if R6_LIGHTS > 0
-	for ( int i = 0; i < R6_LIGHTS; i ++ ) {
-		if ( i >= r6LightCount ) break;
-		vec4 lp = r6LightPos[ i ];
-		vec3 lv = lp.xyz - geometryPosition;
-		float d2 = dot( lv, lv );
-		if ( d2 >= lp.w * lp.w ) continue;
-		vec4 lmin = r6LightMin[ i ];
-		vec4 lmax = r6LightMax[ i ];
-		vec3 o = max( lmin.xyz - r6Pos, r6Pos - lmax.xyz );
-		float clipW = 1.0 - smoothstep( 0.0, 0.3, max( o.x, max( o.y, o.z ) ) );
-		if ( clipW <= 0.0 ) continue;
-		float d = sqrt( d2 );
-		vec3 L = lv / max( d, 1e-4 );
-		vec4 lc = r6LightColor[ i ];
-		float att = 1.0 / max( d2, max( 0.01, lc.w * lc.w ) );
-		float win = clamp( 1.0 - pow4( d / lp.w ), 0.0, 1.0 );
-		att *= win * win * clipW;
-		vec4 ld = r6LightDir[ i ];
-		if ( ld.w > -1.5 ) att *= smoothstep( ld.w, lmin.w, dot( -L, ld.xyz ) );
-		if ( att <= 0.0 ) continue;
-		IncidentLight r6Light;
-		r6Light.color = lc.rgb * att;
-		r6Light.direction = L;
-		r6Light.visible = true;
-		RE_Direct( r6Light, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
-	}
+${CLUSTER_LOOP}
 	#endif
 }
 #endif

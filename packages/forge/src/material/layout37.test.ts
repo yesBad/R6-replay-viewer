@@ -41,7 +41,7 @@ interface LayoutOpts {
   detail?: { spec: bigint; tiling: number }[];
   blend?: [number, number, number];
   tints?: number[][];
-  emissive?: { color: [number, number, number]; intensity: number };
+  emissive?: { color: [number, number, number]; intensity: number; scene?: number };
 }
 
 function layoutMaterial(o: LayoutOpts = {}): Uint8Array {
@@ -97,6 +97,7 @@ function layoutMaterial(o: LayoutOpts = {}): Uint8Array {
   const e = o.emissive ?? { color: [0.5, 0.5, 0.5], intensity: 1 };
   for (const [i, f] of e.color.entries()) d.setFloat32(A0 - 65 + i * 4, f, true);
   d.setFloat32(A0 - 49, e.intensity, true);
+  d.setFloat32(A0 - 53, e.scene ?? 0, true);
   return p;
 }
 
@@ -175,7 +176,7 @@ describe('anchored material layout', () => {
         [0.25, 0.25, 0.25, 1],
         [0.73, 0.73, 0.73, 1],
       ],
-      emissive: { color: [1, 0.5, 0], intensity: 0.0234375 },
+      emissive: { color: [1, 0.5, 0], intensity: 0.0234375, scene: 1 },
     });
     const l = parseMaterialLayout(p);
     expect(l).toBeDefined();
@@ -195,6 +196,7 @@ describe('anchored material layout', () => {
     expect(l.tints[0][0]).toBe(0.25);
     expect(l.emissive.color).toEqual([1, 0.5, 0]);
     expect(l.emissive.intensity).toBeCloseTo(0.0234375);
+    expect(l.emissive.scene).toBe(1); // unit 65: A0−53, the scene-referred weight
   });
 
   it('shifts with the variable header block (all anchors move together)', () => {

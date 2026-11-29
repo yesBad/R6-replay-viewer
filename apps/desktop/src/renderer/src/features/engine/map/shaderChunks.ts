@@ -18,13 +18,27 @@
  *   `vertexColors`), so meshes without colours use `material.defaultAttributeValues.color` (white).
  * - `R6_DETAIL_NORMAL`: detail normal map tiled over the main-layer UV (UDN blend).
  * - `R6_EMISSIVE_MASK`: emissive × mask R.
+ * - Emissive exposure (unit 65, always on): emissive × mix(1, gain.x, `r6EmissiveScene`) × gain.y, with
+ *   `r6EmissiveGain` shared by every map material. gain.x is 1 unless `tune.emissiveScene` makes it the exposure
+ *   per game HDR unit, and gain.y is a research scale. Scene 0, the default, keeps the emissive
+ *   exposure-compensated.
  * - `R6_DETAIL`: colour detail texture over the albedo, normalised by its own 1×1 mip.
  * - Spec-pack materials without a scene environment reflect the ambient light (metals aren't black).
  * The patch text depends only on the defines, so materials with the same feature set share a program.
  */
-import type * as THREE from 'three';
+import * as THREE from 'three';
 
-export const R6_SHADER_VERSION = 'r6map-7';
+/**
+ * Unit 65: shared emissive gain of the map materials, set by the lighting rig every frame.
+ * - x: the factor on the scene-referred term. It is 1 by default, and the exposure per game HDR unit with
+ *   `tune.emissiveScene` 1.
+ * - y: a research scale (`tune.emissive`).
+ */
+export const mapEmissiveUniforms = {
+  r6EmissiveGain: { value: new THREE.Vector2(1, 1) },
+};
+
+export const R6_SHADER_VERSION = 'r6map-8';
 
 /** The feature defines a map material may set (bounded: at most 2^8 combinations, a few dozen in practice). */
 export const R6_DEFINES = [
@@ -84,6 +98,8 @@ export const R6_UV_VERTEX = /* glsl */ `
 /** Fragment helpers (inserted after `#include <common>`). */
 export const R6_FRAGMENT_HEADER = /* glsl */ `
 uniform float r6AoStrength;
+uniform float r6EmissiveScene;
+uniform vec2 r6EmissiveGain;
 float r6Cavity = 1.0;
 float r6Metal = 0.0;
 float r6Reflect = 0.5;
@@ -259,6 +275,7 @@ export const EMISSIVE_MASK_CHUNK = /* glsl */ `
 #ifdef R6_EMISSIVE_MASK
 	totalEmissiveRadiance *= texture2D( r6EmissiveMask, vR6Uv ).r;
 #endif
+	totalEmissiveRadiance *= mix( 1.0, r6EmissiveGain.x, r6EmissiveScene ) * r6EmissiveGain.y;
 `;
 
 /** Appended after `#include <aomap_fragment>`: attenuate indirect light only. */
@@ -345,6 +362,8 @@ export function patchMapFragment(
   shader.fragmentShader = fs;
   shader.uniforms.r6AoStrength = { value: u.aoStrength };
   shader.uniforms.r6UvA ??= { value: [1, 1, 0, 0] };
+  shader.uniforms.r6EmissiveScene ??= { value: 0 };
+  shader.uniforms.r6EmissiveGain = mapEmissiveUniforms.r6EmissiveGain;
   if (u.detailMap) {
     shader.uniforms.r6DetailMap = { value: u.detailMap };
     shader.uniforms.r6DetailScale = { value: u.detailScale ?? 6 };

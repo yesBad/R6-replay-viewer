@@ -200,7 +200,34 @@ The normals blend with the same weight; then albedo = saturate(lerp(B, A, w_A) �
 Emissive shaders: the albedo (or the role-3 map) glows, masked by slot 6.
 
 - Colour is the header RGB (sRGB → linear).
-- Intensity = strength / (24/1024), capped at 16. 24/1024 is the common value; this scale is a guess.
+- Header (unit 65):
+  - **A0 − 49 strength**: steps of 6 · 2ⁿ / 1024 (n = 1…8 on Clubhouse; 0.75 · √2 once).
+  - **A0 − 53 weight w**: 0 or 1 (once 0.6). Of the emissive materials, w > 0 on Clubhouse 22 / 98, Villa
+    27 / 100, Outback 9 / 137 and Calypso 102 / 331. It is carried as `MapMaterial.emissiveScene`.
+  - **A0 − 45**: 0…1, unknown.
+
+  w = 1 looks like "scene-referred" (× the exposure), but it does not select the game's mode on its own
+  (lighting.md § Unit 65 on the registered frame):
+  - the Clubhouse window card `mat524` (w = 1) fits a scene-referred term;
+  - the Calypso pool (mats 711 / 712, w = 1) fits a compensated one.
+- The game's term (G-buffer PSMain s00985): (M.x / exposure + M.y) × instance data @ +128 ×
+  TEXCOORDEMISSIVE × colour² × map².
+  - M is the float4 at +80 of the 464-byte material record (t52): M.x is exposure-compensated, M.y
+    scene-referred.
+  - TEXCOORDEMISSIVE is a nointerpolation float from the vertex stage; TEXCOORDEMISSIVECOLOR is a packed int.
+  - Splash s00674 uses (flags@+384 & 4 ? M[396] / exposure : 1) × TEXCOORDEMISSIVE / 255.
+- **Renderer** (unit 65):
+  - intensity = strength × K, K = (1024 / 24) · 2^−1.41 ≈ 16.1 exposed units per strength. This is a
+    registered-frame fit on three emitters, ±1.2 EV.
+  - Every map emissive is exposure-compensated. `engine.tune({ emissiveScene: 1 })` multiplies the w = 1
+    materials by the exposure per game HDR unit (research).
+  - Unit 37's cap of 16 is gone.
+  - Caches without the strength (`MapMaterial.emissiveStrength`) keep unit 37's display intensity.
+- **Not decoded**: the per-instance emissive intensity and colour. They explain:
+  - the ±1.2 EV spread;
+  - white game emitters over orange / teal material colours;
+  - emitters that are off in the game;
+  - and probably which mode a w = 1 material takes.
 
 ### 9.8 Not known
 

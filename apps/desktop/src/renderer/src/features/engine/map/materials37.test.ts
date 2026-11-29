@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import {
   buildMapMaterial,
+  EMISSIVE_EXPOSED_PER_STRENGTH,
   MATERIAL_SAMPLER_BUDGET,
   materialExtras,
   materialKey,
@@ -17,6 +18,7 @@ import {
   EMISSIVE_MASK_CHUNK,
   LAYER_CHUNK,
   METALNESS_CHUNK,
+  mapEmissiveUniforms,
   patchMapFragment,
   patchMapVertex,
   R6_DEFINES,
@@ -282,6 +284,43 @@ describe('buildMapMaterial (unit 37 features)', () => {
     expect(mat.defines?.R6_EMISSIVE_MASK).toBe('');
     expect(mat.emissiveIntensity).toBe(0.25);
     expect(mat.emissive.g).toBeCloseTo(0.5);
+  });
+
+  it('emissive strength and exposure mode (unit 65)', () => {
+    const base = {
+      id: 3,
+      color: [1, 1, 1, 1] as [number, number, number, number],
+      alphaMode: 'opaque' as const,
+      albedo: 1,
+      emissive: 1,
+      emissiveColor: [1, 1, 1] as [number, number, number],
+      emissiveIntensity: 16,
+      emissiveStrength: 0.75,
+      hint: 'emissive',
+    };
+    const comp = buildMapMaterial(base, { texture: all, msaa: false });
+    // the strength replaces unit 37's capped display intensity
+    expect(comp.emissiveIntensity).toBeCloseTo(0.75 * EMISSIVE_EXPOSED_PER_STRENGTH, 6);
+    const shader = {
+      vertexShader: THREE.ShaderLib.standard.vertexShader,
+      fragmentShader: THREE.ShaderLib.standard.fragmentShader,
+      uniforms: {} as Record<string, THREE.IUniform>,
+    };
+    comp.onBeforeCompile(shader as never, {} as never);
+    expect(shader.uniforms.r6EmissiveScene.value).toBe(0);
+    expect(shader.uniforms.r6EmissiveGain).toBe(mapEmissiveUniforms.r6EmissiveGain);
+    expect(shader.fragmentShader).toContain('mix( 1.0, r6EmissiveGain.x, r6EmissiveScene )');
+    const scene = buildMapMaterial({ ...base, emissiveScene: 1 }, { texture: all, msaa: false });
+    const s2 = {
+      vertexShader: THREE.ShaderLib.standard.vertexShader,
+      fragmentShader: THREE.ShaderLib.standard.fragmentShader,
+      uniforms: {} as Record<string, THREE.IUniform>,
+    };
+    scene.onBeforeCompile(s2 as never, {} as never);
+    expect(s2.uniforms.r6EmissiveScene.value).toBe(1);
+    // without a strength (older caches) the display-referred intensity stays
+    const old = buildMapMaterial({ ...base, emissiveStrength: undefined }, { texture: all, msaa: false });
+    expect(old.emissiveIntensity).toBe(16);
   });
 
   it('extras, texture ids and keys cover the new fields', () => {

@@ -98,6 +98,8 @@ declare module '../contracts' {
     /** Emissive colour (sRGB RGB as stored) and raw strength (emissive shaders only). */
     emissiveColor?: [number, number, number];
     emissiveStrength?: number;
+    /** Emissive header weight (unit 65, A0−53): looks like the scene-referred share (1 = × exposure). */
+    emissiveScene?: number;
     /** Detail normal map (BC5) and its tiling relative to the main-layer UV. */
     detailNormal?: bigint;
     detailTiling?: number;
@@ -215,6 +217,7 @@ export function resolveMaterial(
       if (def.emissive && shader?.emissive) {
         def.emissiveColor ??= layout.emissive.color;
         def.emissiveStrength ??= layout.emissive.intensity;
+        def.emissiveScene ??= layout.emissive.scene;
       }
     }
   } else {
@@ -329,6 +332,7 @@ function applyLayout(
     if (!def.emissive && def.albedo) def.emissive = def.albedo;
     def.emissiveColor = l.emissive.color;
     def.emissiveStrength = l.emissive.intensity;
+    def.emissiveScene = l.emissive.scene;
   }
 
   // layer B + heights (layered shaders only; the other shaders leave these records empty on maps)

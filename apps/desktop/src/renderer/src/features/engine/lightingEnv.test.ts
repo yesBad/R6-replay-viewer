@@ -3,6 +3,7 @@ import type { MapEnvironment, MapLight } from '@r6/shared';
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { LAMP_GI_PER_LUX, shIrradiance, sunDirection, sunFromEnvironment } from './lighting';
+import { CLUSTER_LAYOUT } from './lightingClusters';
 import { LightPool } from './lightingPool';
 import { lightingUniforms } from './lightingShader';
 
@@ -89,8 +90,10 @@ describe('lamp colours', () => {
     cam.updateMatrixWorld();
     pool.setLights([blue], true);
     pool.update(cam, world, [0, 0, 0], 4, 1);
-    const c = lightingUniforms.r6LightColor.value[0];
-    if (c.z > 0) expect(c.x / c.z).toBeCloseTo(0.006, 4);
+    const d = lightingUniforms.r6LightTex.value?.image.data as Float32Array;
+    const o = (CLUSTER_LAYOUT.lightBase + 1) * 4; // light 0, texel 1: colour × intensity
+    expect(d[o + 2]).toBeGreaterThan(0);
+    expect(d[o] / d[o + 2]).toBeCloseTo(0.006, 4);
   });
 
   it('use one GI-units-per-lux constant', () => {
