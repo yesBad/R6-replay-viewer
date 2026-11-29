@@ -573,6 +573,84 @@ weapon item 1C5C0E2D → appearance 7FE5F877 → visual set E261EA92 → entity 
 
 Unit 52 found the characters system's third-person flash sprites by object name (`muzzle-flash`) and hid their materials while fx drew the game's mesh flash. `setFlashSpriteProvider` (features/fx) is the explicit replacement: the characters system registers a provider with its third-person sprites and a hide switch, and fx stops scanning. Until a provider is registered, the scan by name stays.
 
+## Effect-light shadows and clipping (unit 63)
+
+On the lamps' scale (unit 59) the effect lights are 6–96× unit 52's estimate. Drawn as unshadowed point lights, they light what lies behind a wall within their 5 or 8 m radius. In Oregon R03, stun #684 lights the extinguisher and the wall-mounted gadgets on the near side of its wall. Unit 63 checked whether the game shadows or clips effect lights.
+
+### What the data holds
+
+**The light entities.** The comparison covers the light component (`0x0D6DBCA9`, offsets from marker + 10 as in docs/research/lighting.md) of the five effect light entities against the 1,584 lamps of Outback, Oregon, Clubhouse and Villa. These bytes differ:
+
+| offset | type | lamps                              | frag, nitro, breach (2759142626), EMP (261875605) | stun (28469945339), flash pop (57444771944) | muzzle (141709032485) |
+| ------ | ---- | ---------------------------------- | ------------------------------------------------- | ------------------------------------------- | --------------------- |
+| +0     | u8   | 0 (1,569), 1 (15)                  | 0                                                 | 1                                           | 0                     |
+| +9     | f32  | 2.0 (1,569)                        | 1.0                                               | 1.0                                         | 2.0                   |
+| +13    | f32  | 2.0 (all)                          | 1.0                                               | 1.61                                        | 2.0                   |
+| +17    | f32  | 1.0 (1,569)                        | 1.0                                               | 1.48                                        | 1.0                   |
+| +93    | u8   | mode 2 (970), 1 (582), 0 (32)      | 1                                                 | 1                                           | 1                     |
+| +117   | u8   | 0 (all 1,584)                      | 1                                                 | 1                                           | 0                     |
+| +122   | u8   | 1 (1,518), 0 (66)                  | 1                                                 | 0                                           | 1                     |
+| +276   | u8   | 1 (all)                            | 1                                                 | 1                                           | 1                     |
+| clip   | AABB | the lamp's room (docs/lighting.md) | (0, 0, 0)–(5, 1, 1)                               | (0, 0, 0)–(8, 1, 1)                         | (0, 0, 0)–(2.4, 1, 1) |
+
+- **+117** is set on every gadget light and on no lamp or muzzle. It fits a "run-time / effect light" flag better than a shadow flag.
+- **+122** is the only bool that splits the gadgets: 1 on the frag family, the EMP and the muzzle, 0 on the stun and the flash pop, and 1 on 96 % of the lamps. If it means "casts shadows", the stun would leak and the frag would not. Nothing else in the data says what it means, and the viewer cannot test it against the game, so it is not used.
+- **+0, +13, +17** differ only on the blinding gadgets. They are a flag and two scales of unknown meaning.
+- **The clip box** (the last AABB `0x6B2336E6`) of every effect entity is (0, 0, 0)–(range, 1, 1) in entity space. A spot points along +Y, so this box would cut the cone at 1 m and drop everything at x < 0. It is a default, not a room bound: the template is placed anywhere at run time, so no room can be authored into it.
+
+**The effect sets.** The 10 sets (frag, nitro, breach, hard breach, breaching round, stun, flash pop, EMP, fire, muzzle) declare 21 parameters with unrecovered names. Every one is type `0x0A` (f32) or `0x0D` (4 × f32), and none holds a 0 / 1 on the frag or the stun. 882 spellings of shadow, clip, volume, room and light words were hashed with CRC32 (`Cast Shadows`, `CastShadow`, `Shadow`, `Light Shadows`, `Clip Box`, `Volumetric`, `Room`, `Portal`, … in plain, `_`, camel, upper and lower case). None matched.
+
+**Rooms.** No room, portal or cell record is known for the maps. Unit 47's search for a per-room entity found none (docs/research/lighting.md, Reflection probes). The lamps' clip boxes are per lamp, so they do not apply to a light placed at run time.
+
+So the data shows neither a confirmed shadow flag nor any clipping for effect lights. Whether the game ray-traces, shadow-maps or leaks them cannot be read from the files.
+
+### What the viewer does
+
+Following the brief ("stop the leak the cheapest way that matches the data"), a light stops at the walls the map's GI probes know. The DDGI distance atlas holds, per probe and direction, the mean and mean² distance to the first surface. The GI already uses it for its own visibility. Every lit material samples it, so the term needs no new texture unit. A cube shadow map would need one: the map's heaviest programs use all 16 (`MATERIAL_SAMPLER_BUDGET`, unit 53; on Oregon 4 of 355 programs sit at 16). It would also cost up to 6 extra renders of the map around the light per frame of the flash.
+
+**The atlas's reach.** Every texel stops at RTXGI's ray length, 1.5 · √3 · spacing (2.598 m in the 1 m volumes; docs/research/lighting.md, Probe rays). A texel at the reach is a miss, not a surface. A first version read it as a wall 2.6 m out, so everything farther than that from the light's probes went dark: on Oregon R03 the room view of breaching round #370 kept 0.72 of its light where rays say 0.90 reaches it, and lit surfaces beyond 2.6 m kept 0.18 (table below). The direction convention was checked the same way: from each probe, 64 rays against its texels under all 48 signed axis permutations. The identity fits best on every probe (median |log(texel / ray)| 0.11–0.19).
+
+So the test runs from the light's end, and from the fragment's end only where the light's probes cannot see:
+
+- **The light's end** (`features/fx/occlusion.ts` `pickProbes`, a pure function of the light's position and the GI data, cached per position):
+  - the finest volume holding the light;
+  - the 8 probes of its cell, each weighted by its trilinear weight × how well it sees the light (its own texel towards the light, Chebyshev as RTXGI does it, ≥ 0.25); if none sees it, the 4 × 4 × 4 block around the cell, weighted by visibility / (1 + d²);
+  - the group of those probes that see each other with the most weight (an 8² texel spans about 30°, so a probe behind a wall can "see" a light 0.2 m in front of it);
+  - the best 4.
+  - Breaching gadgets (breach, hard breach, breaching round, pellet, thermite) sit on the wall they open, so their light is in its plane. They take the two heaviest groups of the block, 2 probes each, and the better side wins per fragment (`split`).
+- **The surface's own plane first:** a light behind it is dropped whatever the normal map says (three's `nonPerturbedNormal`; the test point's offsets use it too). On Oregon R03 the craters of the bullet-hole decals on the near face of stun #684's wall faced the stun through their normal maps. The probes beside the wall's hole half saw them, so they stayed as lit as without the term.
+- **Per probe:** the texel towards the fragment's test point (moved `r6FxBias`, 0.1 m, towards the light and off the surface). Nearer than the texel: visible. A texel short of the point: Chebyshev (c³), unless it is a miss (at or above 0.9 of the reach, `FX_MISS`: the 8² texels blur hits into misses). Then the probe cannot tell, and its vote goes to the far end, ramped in over the first 0.5 m past the texel (`FX_FAR_RAMP`, so there is no seam at the reach).
+- **The far end** (`fragmentCage`, `farEnd`; shader `r6FxCage`, `r6FxFarEnd`): the 8 probes around the fragment (0.1 m off the surface along the normal) in the finest volume holding it, as the GI samples them, each weighted by trilinear weight × how well it sees the fragment. Their texels towards the light say whether it is in view, with the same miss rule. A fragment needs it only for the lights whose probes hand it a vote, so most fragments never set it up; when one does, it is set up once and shared by every light.
+- **Per fragment:** the probes' weighted mean (two-sided: the better side). The reach comes from the volume table (row 5 z, the bake's measured `maxRayDistance`, unit 60), else RTXGI's formula.
+
+**Tuning (Oregon R03: frag #745, breaching round #370, stun #684).** Ground truth comes from rays:
+
+- 96 rays from the light (seen and hidden surfaces);
+- the leak test's points (the wall's lit face next to the light, the floor in front of it and the room behind it);
+- a 24 × 14 grid of view rays in the room and leak views.
+
+Each point is classified by a ray from the light. Its surface normal comes from two parallel rays 2 cm beside the hit (the raycast hook gives none), and each point is weighted by the light's falloff × max(0, n·l). From the probes' raw samples (`R6_63_PARTS=shots`, `cost.json`), the scratch scripts scored the light end's miss share (0.8–1) and bias (0.1, 0.2). They also scored the cage's offset (0.1–0.4 m, along the normal or towards the light), its weight (trilinear × sees, squared or not, and the GI's own wrap / Chebyshev / crush weight), the far end's miss share and tolerance, and the ramp (0–1 m). The four versions:
+
+| version                                         | within 2.6 m: lit kept / unlit kept | beyond: lit kept / unlit kept | the wall's lit face by the light | the room behind the wall | room view kept (frag / breach / stun; rays: 0.76 / 0.90 / 0.97) |
+| ----------------------------------------------- | ----------------------------------- | ----------------------------- | -------------------------------- | ------------------------ | --------------------------------------------------------------- |
+| light end only, texel at the reach = a wall     | 0.99 / 0.63                         | 0.18 / 0.01                   | 0.96                             | 0.00                     | 0.89 / 0.72 / 0.90                                              |
+| light end only, misses at 0.9 of the reach      | 0.99 / 0.63                         | 0.75 / 0.12                   | 0.96                             | 0.00                     | 0.91 / 0.87 / 0.93                                              |
+| both ends multiplied, cage weight (tri · sees)² | 0.97 / 0.51                         | 0.62 / 0.08                   | 0.69                             | 0.00                     | 0.56 / 0.80 / 0.91                                              |
+| light end, the far end past a miss (shipped)    | 0.99 / 0.63                         | 0.63 / 0.06                   | 0.96                             | 0.00                     | 0.90 / 0.84 / 0.92                                              |
+
+- Within the reach the light's own probes are the best judges. Every cage weighting darkened the lit face of the wall next to the light: the cage of a point 0.1 m off a wall holds probes behind it that cannot see the light, and the frag's wall face fell to 0.06.
+- Beyond the reach the far end halves the unreachable light kept (0.12 → 0.06) for 0.12 of the reachable.
+- The unreachable light kept within the reach (0.63) is almost all behind small things next to the light. The heaviest point of the frag's room view is the closet's back wall behind a wire shelf: all four probes see it at the surface, and one ray from the light hits the shelf. 1 m probes cannot resolve such occluders, and a single ray overstates a wire rack.
+- The leak tests' rooms behind the wall get no light in any version.
+- The ray truth is the engine raycast's scene, which is not always the rendered one. In Clubhouse R05's leak views, the shader's pixels (the e2e `pixels` part) show fragments 1–2 m nearer the light than the grid ray's hit, and those fragments are lit, correctly. Scores on views across rounds are in docs/units/63-fx-light-occlusion.md.
+
+On the synthetic wall of `occlusion.test.ts` (1 m probes, 8² texels):
+
+- The light side is 0.95–1 lit, and so is the wall's lit face.
+- Behind the wall the light is < 0.2 at 0.3 m, < 0.03 at 0.6 m and < 0.01 at 1 m.
+- With every texel at the reach, open space stays lit 6 m from the light.
+- A wall 3.5 m from the light, beyond its probes' reach, still stops it (< 0.05 behind) through the far end.
+
 ## The sprite table (`packages/forge/src/fx/sprites.ts`)
 
 There are 47 entries (26 from unit 44, 12 from unit 50, 9 from unit 52). Every sheet was looked at by hand, and every entry names the effect it was taken from. At each build, `buildFxLibrary` re-reads that effect and sets `verified` when the effect still references the map; for the muzzle sheets it checks the effect set's mesh materials instead (`set`). 47 / 47 on Y11S3.

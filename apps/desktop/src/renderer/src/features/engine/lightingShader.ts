@@ -10,7 +10,11 @@
  *     volumes (the sky env map, `scene.environment`, outside);
  *   - an ambient floor (`r6AmbientFloor`) for the overhead / tactical views;
  *   - local lights (`RE_Direct`) from the clustered light list (unit 65, lightingClusters.ts) with range
- *     windowing, spot cones and the artists' clip boxes.
+ *     windowing, spot cones and the artists' clip boxes;
+ *   - unit 63: the effect lights (`R6_FX` fixed slots written by the fx system, replay frame), each with a
+ *     visibility term from the GI probes' distance atlas (the probes next to the light that can see it vote
+ *     on whether they see the fragment, Chebyshev as in RTXGI), so a flash does not light what lies behind
+ *     a wall. The slot count is a compile-time constant: a flash never changes a program.
  * All uniforms are shared objects (`lightingUniforms`), so one update per frame reaches every material.
  * The Engine applies the hook to every standard material passed to `renderer.compileAsync` (the map
  * system compiles each scene before showing it), so map programs are built once, already hooked.
@@ -38,6 +42,38 @@ const hooked = new Set<WeakRef<THREE.Material>>();
 /** Per-cluster light cap of the shader loop (lightingClusters.ts holds up to 32 per cluster). */
 const MAX_POOL = 32;
 
+/**
+ * Unit 63: effect-light slots in every hooked program (the fx system's point lights). Fixed, so the
+ * program set never depends on how many effects are lit.
+ */
+export const FX_LIGHT_SLOTS = 4;
+/** GI probes per effect light for its visibility term. */
+export const FX_LIGHT_PROBES = 4;
+/**
+ * vec4s per effect-light slot in `r6FxLights`:
+ *  0: position (replay frame), radius (m);
+ *  1: colour × intensity (scene units), GI volume index of the probes + 64 × split (−1: no visibility
+ *     term; split > 0: two-sided, probes [0, split) and the rest are two sides of a wall, the better wins);
+ *  2 … 2 + FX_LIGHT_PROBES − 1: probe position in that volume's local frame, weight (0: unused);
+ *  then FX_LIGHT_PROBES / 2 vec4s of atlas tiles (probe 2k in xy, 2k + 1 in zw).
+ */
+export const FX_LIGHT_STRIDE = 2 + FX_LIGHT_PROBES + FX_LIGHT_PROBES / 2;
+/**
+ * The distance atlas's ray reach per metre of probe spacing: RTXGI's `probeMaxRayDistance` = 1.5 · √3 ·
+ * spacing (2.598 m for the 1 m volumes, docs/research/lighting.md). Texels at the reach are misses.
+ */
+export const GI_RAY_REACH = 1.5 * Math.sqrt(3);
+/**
+ * Unit 63: a distance texel at or above this share of the reach is a miss (nothing within the probe's reach
+ * that way, so it blocks nothing; the 8² texels blur hits into misses, hence below 1). Tuned on Oregon R03.
+ */
+export const FX_MISS = 0.9;
+/**
+ * Unit 63: past a miss texel the light's probe cannot tell, and the fragment's own GI cage decides (the far
+ * end), ramped in over this many metres past the texel's distance (no seam at the reach). Tuned on Oregon R03.
+ */
+export const FX_FAR_RAMP = 0.5;
+
 /** Shared uniform objects (values updated by the lighting rig every frame). */
 export const lightingUniforms = {
   r6ViewToReplay: { value: new THREE.Matrix4() },
@@ -63,6 +99,15 @@ export const lightingUniforms = {
   r6LightCount: { value: 0 },
   /** Unit 65: the light texture (records, cluster headers, index lists, GI volume table) and the grid. */
   ...clusterUniforms,
+  /**
+   * Unit 63: effect lights drawn this render (0 for every camera but the main one: the fx system sets it
+   * per render, since the slots are in the replay frame and `r6ViewToReplay` is the main camera's).
+   */
+  r6FxCount: { value: 0 },
+  /** Unit 63: effect-light slots, `FX_LIGHT_STRIDE` vec4s each (a flat array: three uploads it as is). */
+  r6FxLights: { value: new Float32Array(FX_LIGHT_SLOTS * FX_LIGHT_STRIDE * 4) },
+  /** Unit 63: offset (m) of the visibility test point towards the light and along the normal. */
+  r6FxBias: { value: 0.1 },
 };
 
 export function lightingShaderConfig(): LightingShaderConfig {
@@ -81,7 +126,7 @@ export function setLightingShaderConfig(c: LightingShaderConfig): void {
   }
 }
 
-const cacheKey = () => `r6lit-3|${config.gi}|${config.lights}`;
+const cacheKey = () => `r6lit-4|${config.gi}|${config.lights}|${FX_LIGHT_SLOTS}`;
 
 /** Program cache-key derivations of hooked materials (three's getProgram; `engine.profile`). */
 export const programKeyCalls = { n: 0, names: null as Map<string, number> | null };
@@ -227,6 +272,210 @@ export function giFunctions(irr: string, vol: string, s: string, volFetch?: stri
     .replaceAll('__S__', s);
 }
 
+/**
+ * Unit 63: effect-light uniforms and their visibility term. The probes (picked on the CPU per light,
+ * `features/fx/occlusion.ts`) are the GI probes next to the light that can see it; each one's distance
+ * texel towards the fragment says whether the fragment is nearer than the first surface the probe sees in
+ * that direction (RTXGI's Chebyshev test on the stored mean and mean² distance, as the GI uses it for
+ * itself). The test point moves `r6FxBias` towards the light and off the surface, so the lit face of a
+ * wall does not shadow itself. A texel at the probes' ray reach is a miss: when the fragment lies beyond it,
+ * the probe cannot tell, and the fragment's own GI cage looks back at the light instead (the far end).
+ */
+/** Unit 63 on unit 65: row k of GI volume v from the light texture (the materials sample no r6GiVol). */
+const fxVol = (k: number) => VOL_FETCH.replaceAll('(K)', `(${k})`).replaceAll('(V)', '(v)');
+
+const FX_PARS = /* glsl */ `
+#if R6_FX > 0
+uniform int r6FxCount;
+uniform float r6FxBias;
+uniform vec4 r6FxLights[ R6_FX * ${FX_LIGHT_STRIDE} ];
+#if R6_GI > 1
+// Chebyshev visibility of the local point x from a probe (RTXGI's test, c³); texels at or above 'miss' m
+// are misses (pass a huge value for the plain test)
+float r6FxSees( ivec2 tile, vec3 probe, vec3 x, float miss ) {
+	vec3 bv = x - probe;
+	float bd = length( bv );
+	vec2 duv = r6ProbeUV( tile, r6OctEncode( bv / max( bd, 1e-4 ) ), r6GiTexels.y, r6GiAtlas.zw );
+	vec2 fd = 2.0 * textureLod( r6GiDist, duv, 0.0 ).rg;
+	if ( bd <= fd.x || fd.x >= miss ) return 1.0;
+	float variance = abs( fd.x * fd.x - fd.y );
+	float vd = bd - fd.x;
+	float c = variance / ( variance + vd * vd );
+	return c * c * c;
+}
+
+// Texels at or above FX_MISS of the probes' ray reach are misses: the bake's own reach (volume row 5.z,
+// unit 60's maxRayDistance), else RTXGI's 1.5 sqrt(3) spacing
+float r6FxMissOf( int v, vec3 spacing ) {
+	float reach = ${fxVol(5)}.z;
+	return ${FX_MISS.toFixed(3)} * ( reach > 0.0 ? reach : ${GI_RAY_REACH.toFixed(5)} * max( spacing.x, max( spacing.y, spacing.z ) ) );
+}
+
+// The fragment's GI cage at xb (replay frame): the 8 probes around it in the finest volume holding it,
+// weighted by trilinear × how well each sees it. Returns the volume (−1: none, or no probe sees xb).
+int r6FxCage( vec3 xb, out mat3 toLocal, out vec3 origin, out float miss, out vec3 p[ 8 ], out ivec2 t[ 8 ], out float w[ 8 ] ) {
+	for ( int v = 0; v < ${MAX_GI_VOLUMES}; v ++ ) {
+		if ( v >= r6GiCount ) break;
+		vec4 t0 = ${fxVol(0)};
+		vec4 t1 = ${fxVol(1)};
+		vec4 t2 = ${fxVol(2)};
+		vec4 t3 = ${fxVol(3)};
+		vec4 t4 = ${fxVol(4)};
+		vec3 spacing = vec3( t1.w, t2.w, t3.w );
+		vec3 counts = t4.xyz;
+		mat3 tl = mat3( t1.x, t2.x, t3.x, t1.y, t2.y, t3.y, t1.z, t2.z, t3.z );
+		vec3 local = tl * ( xb - t0.xyz );
+		vec3 g = local / spacing + 0.5 * ( counts - 1.0 );
+		vec3 edge = min( g + 0.5, counts - 0.5 - g );
+		if ( min( edge.x, min( edge.y, edge.z ) ) <= 0.0 ) continue;
+		toLocal = tl;
+		origin = t0.xyz;
+		miss = r6FxMissOf( v, spacing );
+		ivec2 tile0 = ivec2( ${fxVol(5)}.xy );
+		ivec3 ic = ivec3( counts ) - 1;
+		ivec3 base = clamp( ivec3( floor( g ) ), ivec3( 0 ), ic );
+		vec3 alpha = clamp( g - vec3( base ), 0.0, 1.0 );
+		int ny = int( counts.y );
+		float wsum = 0.0;
+		for ( int i = 0; i < 8; i ++ ) {
+			ivec3 off = ivec3( i, i >> 1, i >> 2 ) & 1;
+			ivec3 pc = clamp( base + off, ivec3( 0 ), ic );
+			t[ i ] = tile0 + ivec2( pc.x, pc.z * ny + pc.y );
+			vec4 pd = texelFetch( r6GiProbe, t[ i ], 0 );
+			p[ i ] = ( vec3( pc ) - 0.5 * ( counts - 1.0 ) + pd.xyz ) * spacing;
+			w[ i ] = 0.0;
+			if ( pd.w > 0.5 ) continue;
+			vec3 tri = mix( 1.0 - alpha, alpha, vec3( off ) );
+			w[ i ] = max( 0.001, tri.x * tri.y * tri.z ) * r6FxSees( t[ i ], p[ i ], local, 1e9 );
+			wsum += w[ i ];
+		}
+		return wsum < 1e-3 ? -1 : v;
+	}
+	return -1;
+}
+
+// The far end: how well the fragment's cage sees the light at lp (replay frame)
+float r6FxFarEnd( vec3 lp, mat3 toLocal, vec3 origin, float miss, vec3 p[ 8 ], ivec2 t[ 8 ], float w[ 8 ] ) {
+	vec3 ll = toLocal * ( lp - origin );
+	float vis = 0.0;
+	float wsum = 0.0;
+	for ( int i = 0; i < 8; i ++ ) {
+		if ( w[ i ] <= 0.0 ) continue;
+		vis += w[ i ] * r6FxSees( t[ i ], p[ i ], ll, miss );
+		wsum += w[ i ];
+	}
+	return wsum > 0.0 ? vis / wsum : 1.0;
+}
+
+// The light end: how well the light's probes see the fragment, per side (two-sided lights: probes [0, split)
+// see one side of their wall, the rest the other). x, z: the weighted mean of the probes' own tests; y, w:
+// the weight share whose texel ends at the reach short of the fragment (a miss: the probe cannot tell),
+// ramped in over FX_FAR_RAMP m past the texel, which the far end decides. z < 0: one side only.
+vec4 r6FxVisibility( int s, vec3 pos, vec3 n, vec3 toL ) {
+	// volume + 64 × split
+	int code = int( r6FxLights[ s * ${FX_LIGHT_STRIDE} + 1 ].w );
+	if ( code < 0 ) return vec4( 1.0, 0.0, -1.0, 0.0 );
+	int v = code & 63;
+	int split = code >> 6;
+	if ( v >= r6GiCount ) return vec4( 1.0, 0.0, -1.0, 0.0 );
+	vec4 t0 = ${fxVol(0)};
+	vec4 t1 = ${fxVol(1)};
+	vec4 t2 = ${fxVol(2)};
+	vec4 t3 = ${fxVol(3)};
+	mat3 toLocal = mat3( t1.x, t2.x, t3.x, t1.y, t2.y, t3.y, t1.z, t2.z, t3.z );
+	vec3 x = toLocal * ( pos + ( n * 0.3 + toL * 0.7 ) * r6FxBias - t0.xyz );
+	float miss = r6FxMissOf( v, vec3( t1.w, t2.w, t3.w ) );
+	vec3 side1 = vec3( 0.0 ); // weighted visibility, weighted hand-over, weight
+	vec3 side2 = vec3( 0.0 );
+	for ( int k = 0; k < ${FX_LIGHT_PROBES}; k ++ ) {
+		vec4 pk = r6FxLights[ s * ${FX_LIGHT_STRIDE} + 2 + k ];
+		if ( pk.w <= 0.0 ) continue;
+		vec4 tt = r6FxLights[ s * ${FX_LIGHT_STRIDE} + ${2 + FX_LIGHT_PROBES} + ( k >> 1 ) ];
+		ivec2 tile = ivec2( ( k & 1 ) == 0 ? tt.xy : tt.zw );
+		vec3 bv = x - pk.xyz;
+		float bd = length( bv );
+		vec2 duv = r6ProbeUV( tile, r6OctEncode( bv / max( bd, 1e-4 ) ), r6GiTexels.y, r6GiAtlas.zw );
+		vec2 fd = 2.0 * textureLod( r6GiDist, duv, 0.0 ).rg;
+		float c = 1.0;
+		float h = 0.0;
+		if ( bd > fd.x ) {
+			if ( fd.x >= miss ) {
+				h = min( 1.0, ( bd - fd.x ) * ${(1 / FX_FAR_RAMP).toFixed(3)} );
+			} else {
+				float variance = abs( fd.x * fd.x - fd.y );
+				float vd = bd - fd.x;
+				c = variance / ( variance + vd * vd );
+				c = c * c * c;
+			}
+		}
+		vec3 e = vec3( c, h, 1.0 ) * pk.w;
+		if ( split > 0 && k >= split ) side2 += e;
+		else side1 += e;
+	}
+	vec2 a = side1.z > 0.0 ? side1.xy / side1.z : vec2( 1.0, 0.0 );
+	vec2 b = side2.z > 0.0 ? side2.xy / side2.z : vec2( -1.0, 0.0 );
+	return vec4( a, b );
+}
+#endif
+#endif
+`;
+
+/**
+ * Unit 63: the effect lights, after the lamps. Same falloff as three's point light (decay 2, 0.1 m near
+ * clamp, range window), so with the visibility term off they shade exactly as the PointLights they replace.
+ */
+const FX_BODY = /* glsl */ `
+	#if R6_FX > 0
+	#if R6_GI > 1
+	// the fragment's GI cage, set up on the first light that needs it (-2: not yet)
+	int r6FxCageVol = -2;
+	mat3 r6FxCageToLocal = mat3( 1.0 );
+	vec3 r6FxCageOrigin = vec3( 0.0 );
+	float r6FxCageMiss = 0.0;
+	vec3 r6FxCageP[ 8 ];
+	ivec2 r6FxCageT[ 8 ];
+	float r6FxCageW[ 8 ];
+	// the surface's own normal (before normal maps), for the offsets off the surface
+	vec3 r6FxN = normalize( mat3( r6ViewToReplay ) * nonPerturbedNormal );
+	#endif
+	for ( int i = 0; i < R6_FX; i ++ ) {
+		if ( i >= r6FxCount ) break;
+		vec4 fp = r6FxLights[ i * ${FX_LIGHT_STRIDE} ];
+		vec3 lr = fp.xyz - r6Pos;
+		float d2 = dot( lr, lr );
+		if ( d2 >= fp.w * fp.w ) continue;
+		float d = sqrt( d2 );
+		vec3 toL = lr / max( d, 1e-4 );
+		// replay → view: the transpose of r6ViewToReplay's rotation
+		vec3 L = normalize( ( vec4( toL, 0.0 ) * r6ViewToReplay ).xyz );
+		// the shading normal faces the light, and so does the surface itself: a light behind a surface's plane
+		// lights none of its normal-mapped bumps or decals (a wall's far side through its near face)
+		if ( dot( geometryNormal, L ) <= 0.0 || dot( nonPerturbedNormal, L ) <= 0.0 ) continue;
+		float win = clamp( 1.0 - pow4( d / fp.w ), 0.0, 1.0 );
+		float att = win * win / max( d2, 0.01 );
+		#if R6_GI > 1
+			// the light's probes see the fragment; where their texels end short of it, the fragment's cage
+			// looks back at the light (lights without a term: x = 1, y = 0, drawn as before)
+			vec4 r6Vt = r6FxVisibility( i, r6Pos, r6FxN, toL );
+			float r6Far = 1.0;
+			if ( max( r6Vt.y, r6Vt.w ) > 0.0 ) {
+				if ( r6FxCageVol == -2 ) r6FxCageVol = r6FxCage( r6Pos + r6FxN * r6FxBias, r6FxCageToLocal, r6FxCageOrigin, r6FxCageMiss, r6FxCageP, r6FxCageT, r6FxCageW );
+				if ( r6FxCageVol >= 0 ) r6Far = r6FxFarEnd( fp.xyz, r6FxCageToLocal, r6FxCageOrigin, r6FxCageMiss, r6FxCageP, r6FxCageT, r6FxCageW );
+			}
+			float r6Vis = r6Vt.x - ( 1.0 - r6Far ) * r6Vt.y;
+			if ( r6Vt.z >= 0.0 ) r6Vis = max( r6Vis, r6Vt.z - ( 1.0 - r6Far ) * r6Vt.w );
+			att *= r6Vis;
+		#endif
+		if ( att <= 0.0 ) continue;
+		IncidentLight r6FxL;
+		r6FxL.color = r6FxLights[ i * ${FX_LIGHT_STRIDE} + 1 ].rgb * att;
+		r6FxL.direction = L;
+		r6FxL.visible = true;
+		RE_Direct( r6FxL, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+	}
+	#endif
+`;
+
 const PARS = /* glsl */ `
 #ifndef R6_LIGHTING_PARS
 #define R6_LIGHTING_PARS
@@ -240,6 +489,7 @@ ${CLUSTER_PARS}
 ${GI_COMMON}
 ${giFunctions('r6GiIrr', 'r6GiVol', '', VOL_FETCH)}
 #endif
+${FX_PARS}
 #endif
 `;
 
@@ -300,6 +550,7 @@ const BODY = /* glsl */ `
 	#if R6_LIGHTS > 0
 ${CLUSTER_LOOP}
 	#endif
+${FX_BODY}
 }
 #endif
 `;
@@ -312,7 +563,7 @@ export function patchLightingShader(shader: {
   const fs = shader.fragmentShader;
   if (!fs.includes('#include <lights_fragment_maps>') || !fs.includes('void main()')) return false;
   if (fs.includes('R6_LIGHTING_PARS')) return true;
-  const defines = `#define R6_LIGHTING\n#define R6_GI ${config.gi}\n#define R6_LIGHTS ${config.lights}\n`;
+  const defines = `#define R6_LIGHTING\n#define R6_GI ${config.gi}\n#define R6_LIGHTS ${config.lights}\n#define R6_FX ${FX_LIGHT_SLOTS}\n`;
   shader.fragmentShader = fs
     .replace('void main() {', `${defines}${PARS}\nvoid main() {`)
     .replace('#include <lights_fragment_maps>', `#include <lights_fragment_maps>\n${BODY}`)
