@@ -289,6 +289,7 @@ export function decodeWeaponGraph(g: WeaponGraph, ctx: DecodeContext): WeaponsRe
         if (sw.from !== undefined) ev.from = sw.from;
         if (sw.fromSlot !== undefined) ev.fromSlot = sw.fromSlot;
         if (sw.initial) ev.initial = true;
+        if (sw.holsterAt !== undefined) ev.holsterAt = f32(sw.holsterAt);
         events.push(ev);
         stats.switches++;
       }

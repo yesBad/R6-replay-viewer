@@ -8,6 +8,7 @@ import { buildTimeline } from './timeline';
 import {
   DRAW_FADE,
   HOLSTER_SPAN,
+  HOLSTER_SPAN_MAX,
   holsterStart,
   holsters,
   SWITCH_BLEND,
@@ -32,6 +33,13 @@ describe('switch phases', () => {
     expect(sw.map(holsters)).toEqual([false, true, true, false, false]);
     expect(holsterStart(sw[1])).toBeCloseTo(10 - HOLSTER_SPAN[3], 9);
     expect(holsterStart(sw[2])).toBe(19.5);
+    // an empty-hand span longer than a holster (reinforcing, a drone in between) falls back to the median
+    expect(
+      holsterStart({ t: 30, to: 'a', slot: 2, fromSlot: 3, holsterAt: 30 - HOLSTER_SPAN_MAX - 0.01 }),
+    ).toBeCloseTo(30 - HOLSTER_SPAN[2], 9);
+    expect(
+      holsterStart({ t: 30, to: 'a', slot: 2, fromSlot: 3, holsterAt: 30 - HOLSTER_SPAN_MAX + 0.01 }),
+    ).toBeCloseTo(30 - HOLSTER_SPAN_MAX + 0.01, 9);
     expect(HOLSTER_SPAN).toEqual({ 2: 1.024, 3: 0.706 });
   });
 

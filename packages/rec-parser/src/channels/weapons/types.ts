@@ -69,6 +69,11 @@ declare module '@r6/shared' {
     fromSlot?: number;
     /** First item in hand this round (round start / attacker spawn); `from` is undefined. */
     initial?: boolean;
+    /**
+     * Start of the empty-hand span (held slot 0) this switch ends, i.e. when the previous item began to
+     * holster; absent on direct switches and item re-creations.
+     */
+    holsterAt?: number;
   }
   interface WeaponTrack {
     /** Magazine capacity without the chambered round. */

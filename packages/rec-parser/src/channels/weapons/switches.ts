@@ -15,6 +15,12 @@ export interface SlotSwitch {
   from?: string;
   /** First item in hand this round (no previous item). */
   initial: boolean;
+  /**
+   * Start of the empty-hand span (held slot 0) that this switch ends: the holster of the previous item.
+   * Only on a non-initial switch made at the held-slot sample that ended the span; a direct switch (no 0
+   * between the slots) or one made by an item re-creation has none.
+   */
+  holsterAt?: number;
 }
 
 /**
@@ -33,21 +39,31 @@ export function deriveSwitches(
   let cur: number | undefined;
   let lastSlot: number | undefined;
   let lastItem: string | undefined;
+  /** First 0 sample after an item (the open empty-hand span). */
+  let zeroStart: number | undefined;
   for (const t of times) {
+    /** Start of the span closed by a held-slot sample at this time step. */
+    let spanStart: number | undefined;
     while (hi < held.length && held[hi].t <= t) {
-      if (held[hi].v !== 0) cur = held[hi].v;
+      if (held[hi].v !== 0) {
+        cur = held[hi].v;
+        spanStart = zeroStart;
+        zeroStart = undefined;
+      } else if (cur !== undefined && zeroStart === undefined) zeroStart = held[hi].t;
       hi++;
     }
     if (cur === undefined) continue;
     const item = itemAt(cur, t);
     if (item === undefined || (cur === lastSlot && item === lastItem)) continue;
+    const initial = lastSlot === undefined;
     out.push({
       t,
       slot: cur,
       ...(lastSlot !== undefined ? { fromSlot: lastSlot } : {}),
       to: item,
       ...(lastItem !== undefined ? { from: lastItem } : {}),
-      initial: lastSlot === undefined,
+      initial,
+      ...(!initial && spanStart !== undefined ? { holsterAt: spanStart } : {}),
     });
     lastSlot = cur;
     lastItem = item;

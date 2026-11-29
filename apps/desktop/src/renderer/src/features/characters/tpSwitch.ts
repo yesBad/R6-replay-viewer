@@ -9,8 +9,8 @@
  * switch time. The draw starts on the event; the earliest shot after a switch is 0.42 s later (Chalet R02),
  * so the gun is up by then.
  *
- *  - Holster: over [start, switch], start = the event's `holsterAt` when the parser gives it (integration
- *    need), else the corpus median of the empty span (`HOLSTER_SPAN`).
+ *  - Holster: over [start, switch], start = the event's `holsterAt` (rec-parser: the start of the empty-hand
+ *    span) when it is a holster's length (`HOLSTER_SPAN_MAX`), else the corpus median span (`HOLSTER_SPAN`).
  *  - Draw: from the switch, at the clip's own rate (judgement: the game's draw total time is not in the
  *    replay); it fades out over its last `DRAW_FADE` and yields to the first shot after the switch.
  *  - The holster's end blends into the draw over the machine's 0.1 s transition.
@@ -27,7 +27,7 @@ export interface SwitchKey {
   slot?: number;
   fromSlot?: number;
   initial?: boolean;
-  /** Start of the empty-hand span before the switch (s). Not in RoundData yet: integration need. */
+  /** Start of the empty-hand span before the switch (s), from rec-parser (`WeaponSwitchEvent.holsterAt`). */
   holsterAt?: number;
 }
 
@@ -39,6 +39,12 @@ export interface SwitchKey {
  * could give is better (integration need). Gadget → weapon switches have 0.14–0.18 s, weapon → gadget none.
  */
 export const HOLSTER_SPAN: Readonly<Record<2 | 3, number>> = { 2: 1.024, 3: 0.706 };
+/**
+ * Longest empty-hand span taken as a holster (s). Over 12 rounds of 6 matches (487 switches with a span),
+ * weapon → weapon spans run 0.67–1.18 s (p90; unit 68's clean maximum 1.27 s); the longer ones (1.7–52 s)
+ * are reinforcing, drones and gadgets in between, where the median holster is used instead (judgement).
+ */
+export const HOLSTER_SPAN_MAX = 1.3;
 /** The machine's Holster → Draw transition blend (0x3465065304, f32 0.1). */
 export const SWITCH_BLEND = 0.1;
 /** Judgement: the draw fades into the aim over its last 0.2 s (the FP draw's fade, fpanim.ts). */
@@ -68,7 +74,8 @@ export function holsters(s: SwitchKey): boolean {
 /** Start of a switch's holster (s). */
 export function holsterStart(s: SwitchKey): number {
   const span = isGun(s.slot) ? HOLSTER_SPAN[s.slot] : 0;
-  return s.holsterAt !== undefined && s.holsterAt < s.t ? s.holsterAt : s.t - span;
+  const own = s.holsterAt !== undefined ? s.t - s.holsterAt : 0;
+  return own > 0 && own <= HOLSTER_SPAN_MAX ? (s.holsterAt as number) : s.t - span;
 }
 
 export interface SwitchClipRef {

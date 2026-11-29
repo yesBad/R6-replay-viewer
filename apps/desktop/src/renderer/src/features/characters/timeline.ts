@@ -52,7 +52,7 @@ export interface PlayerTimeline {
   /** Melee hits taken, ascending by t. */
   meleeHits: MeleeHit[];
   reloads: ReloadSpan[];
-  /** Unit 68: with rec-parser's slot fields (and `holsterAt` once the parser gives it). */
+  /** Unit 68: with rec-parser's slot fields and `holsterAt`. */
   switches: SwitchKey[];
   dbno: number[];
   revive: number[];
@@ -115,7 +115,7 @@ export function buildTimeline(round: RoundData): RoundTimeline {
       }
       case 'weaponSwitch':
         if (valid(e.player)) {
-          // unit 68: rec-parser augments the event with the slots; `holsterAt` is an integration need
+          // unit 68: rec-parser augments the event with the slots and the holster start
           const x = e as typeof e & MaybeSlotted;
           const k: SwitchKey = { t: e.t, to: e.to };
           if (typeof x.slot === 'number') k.slot = x.slot;

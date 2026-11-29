@@ -331,7 +331,32 @@ describe('deriveSwitches', () => {
       { t: 0.03, slot: 2, to: '2', initial: true },
       { t: 7, slot: 3, fromSlot: 2, to: '3', from: '2', initial: false },
       { t: 8, slot: 4, fromSlot: 3, to: '4', from: '3', initial: false },
-      { t: 9.2, slot: 3, fromSlot: 4, to: '3', from: '4', initial: false },
+      { t: 9.2, slot: 3, fromSlot: 4, to: '3', from: '4', initial: false, holsterAt: 9 },
+    ]);
+  });
+
+  it('holsterAt: the start of the empty-hand span a switch ends, only on that switch', () => {
+    const items = (slot: number, t: number) => (slot === 2 ? (t < 30 ? 'rifleA' : 'rifleB') : `s${slot}`);
+    const s = deriveSwitches(
+      [
+        { t: 1, v: 2 },
+        { t: 10, v: 0 }, // holster starts
+        { t: 10.4, v: 0 }, // a repeated 0 keeps the span's start
+        { t: 10.7, v: 3 }, // drawn: switch 2 → 3 with holsterAt 10
+        { t: 20, v: 0 },
+        { t: 21, v: 3 }, // back to the same item: no switch, and the span is spent
+        { t: 25, v: 2 }, // direct switch: no span
+        { t: 35, v: 0 },
+        { t: 36, v: 2 }, // same slot, but the item was re-created at 30 (switch at 30, below)
+      ],
+      items,
+      [30],
+    );
+    expect(s.map((x) => [x.t, x.to, x.holsterAt])).toEqual([
+      [1, 'rifleA', undefined],
+      [10.7, 's3', 10],
+      [25, 'rifleA', undefined],
+      [30, 'rifleB', undefined],
     ]);
   });
 
