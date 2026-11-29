@@ -237,6 +237,25 @@ export type FpItemRole =
   | 'fromDeploy'
   | 'unequip';
 
+/**
+ * Unit 61: third-person clip roles of a held item. Gadgets: the clips the item's animation set substitutes
+ * for the placeholders of the 3P action machines (role = the state that plays the placeholder: `aim` /
+ * `aimCrouch` the GadgetAim pitch sweeps of machine 0x30ACF6CC19, `equip` the gadget Equip of
+ * 0x2BA06426E5, `throw` / `throwLow` its ThrowHigh / ThrowLow, `deploy*` the DeployGround* states of
+ * 0x28C22BBC68). The drone phone: the 3P "Drone" use states' own clips (`hold`, `holdProne`).
+ */
+export type TpItemRole =
+  | 'aim'
+  | 'aimCrouch'
+  | 'equip'
+  | 'throw'
+  | 'throwLow'
+  | 'deploy'
+  | 'deployCrouch'
+  | 'deployProne'
+  | 'hold'
+  | 'holdProne';
+
 /** Unit 58: what a held item is (from its clip roles and operator slot). */
 export type FpItemKind = 'throwable' | 'deployable' | 'gadget' | 'drone' | 'phone';
 
@@ -258,6 +277,8 @@ export interface FpItemAnims {
   set?: U64;
   /** Indices into `FpAnimAsset.clips`. */
   clips: Partial<Record<FpItemRole, number>>;
+  /** Unit 61 (version 4): third-person clips, indices into `FpAnimAsset.clips`. */
+  clips3p?: Partial<Record<TpItemRole, number>>;
 }
 
 export interface FpAnimAsset {

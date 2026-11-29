@@ -185,6 +185,18 @@ export function itemClips(hero: string, s: HeldItemState): FpItemClips | undefin
 }
 
 /**
+ * Unit 61: the fpanim item with third-person clips that a held state names (the drone throw has none:
+ * undefined, as before fpanim version 4).
+ */
+export function itemClips3p(hero: string, s: HeldItemState): FpItemClips | undefined {
+  if (s.kind === 'phone')
+    return fpAnims.item(hero, (it) => it.kind === 'phone' && it.clips3p?.hold !== undefined);
+  if (s.kind === 'drone') return undefined;
+  const ids = s.ids ?? [];
+  return fpAnims.item(hero, (it: FpItemAnims) => !!it.clips3p && it.ui.some((u) => ids.includes(u)));
+}
+
+/**
  * Largest model drawn in the hands (m, bounding-box edge). A gadget world model is its rest pose: for a
  * skinned gadget that unfolds on deployment the rest pose is the deployed form (Gridlock's Trax 238373641084:
  * nine mat pieces over 1.21 × 1.39 m), not the bundle in the hands, so it is not drawn. Held models measured

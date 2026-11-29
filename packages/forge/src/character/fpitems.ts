@@ -14,8 +14,15 @@
  *    (405370985221: 7 × 12 × 1.6 cm, skinned to its own Root → b_22E53C03, not to the FP weapon socket;
  *    the renderer does not draw it, see the renderer's fpItems.ts).
  */
-import type { FpItemKind, FpItemRole } from '@r6/shared';
-import { FP_DRONE_CLIPS, FP_PHONE_CLIPS, itemAnimSet, itemRoles } from '../animation/fp';
+import type { FpItemKind, FpItemRole, TpItemRole } from '@r6/shared';
+import {
+  FP_DRONE_CLIPS,
+  FP_PHONE_CLIPS,
+  itemAnimSet,
+  itemRoles,
+  TP_PHONE_CLIPS,
+  tpItemRoles,
+} from '../animation/fp';
 import type { Forge } from '../core/forge';
 import { resolveGadget } from '../gadget/resolve';
 import { scanUids } from '../world/scan';
@@ -45,6 +52,8 @@ export interface FpItemSource {
   model?: bigint;
   set?: bigint;
   roles: Partial<Record<FpItemRole, bigint>>;
+  /** Unit 61: third-person clips (the set's 3P substitutes; the phone: the 3P drone-use clips). */
+  roles3p?: Partial<Record<TpItemRole, bigint>>;
 }
 
 const sources = new WeakMap<Forge, WorldSource>();
@@ -133,7 +142,15 @@ export function fpItemSources(forge: Forge, heroUid: bigint, log?: (m: string) =
       if (slot === FP_ITEM_SLOTS.phone) {
         const model = phoneModel(src, itemUid);
         if (model !== undefined)
-          out.push({ itemUid, slot, kind: 'phone', ui: [], model, roles: { ...FP_PHONE_CLIPS } });
+          out.push({
+            itemUid,
+            slot,
+            kind: 'phone',
+            ui: [],
+            model,
+            roles: { ...FP_PHONE_CLIPS },
+            roles3p: { ...TP_PHONE_CLIPS },
+          });
         continue;
       }
       if (src.kindOf(itemUid) !== KIND.itemGadget) continue;
@@ -147,7 +164,8 @@ export function fpItemSources(forge: Forge, heroUid: bigint, log?: (m: string) =
       const set = itemAnimSet(forge, itemUid);
       const roles = set ? itemRoles(set.pairs) : {};
       const kind: FpItemKind = roles.deploy ? 'deployable' : roles.throw ? 'throwable' : 'gadget';
-      out.push({ itemUid, slot, kind, ui, model, set: set?.set, roles });
+      const roles3p = set ? tpItemRoles(set.pairs, kind === 'throwable') : {};
+      out.push({ itemUid, slot, kind, ui, model, set: set?.set, roles, roles3p });
     } catch (e) {
       log?.(`fp item ${itemUid}: ${(e as Error).message}`);
     }

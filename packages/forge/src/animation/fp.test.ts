@@ -18,6 +18,10 @@ import {
   itemRoles,
   parseAnimSet,
   pickAnimSet,
+  TP_ITEM_ROLES,
+  TP_PHONE_CLIPS,
+  TP_THROW_CLIPS,
+  tpItemRoles,
   weaponRoles,
 } from './fp';
 
@@ -193,6 +197,60 @@ describe('animation sets', () => {
     for (const k of FP_ITEM_ROLES.keys()) expect(FP_WEAPON_ROLES.has(k)).toBe(false);
     expect(Object.keys(FP_DRONE_CLIPS)).toEqual(['equip', 'hold', 'throw']);
     expect(Object.keys(FP_PHONE_CLIPS)).toEqual(['equip', 'hold', 'unequip']);
+  });
+
+  it('maps the 3P action machines placeholders to third-person item roles (unit 61)', () => {
+    // Ash's claymore set 0xBD168A428 and Tubarão's canister set 0x5D5EB3BDB3 (3P pairs, first per role)
+    expect(
+      tpItemRoles([
+        [0x6d761c9fn, 1n],
+        [0x654ec1a5n, 0x909e05536n],
+        [0x76225cn, 0x909e05252n],
+        [0x654ed34an, 0x909e05256n],
+        [0x654ed346n, 0x909e05256n],
+        [0x2354181c07n, 0x30acf6da40n],
+        [0x30acf6cc1bn, 0x30acf6dbacn],
+        [0x2354181c07n, 9n],
+      ]),
+    ).toEqual({
+      equip: 0x909e05536n,
+      deploy: 0x909e05252n,
+      deployCrouch: 0x909e05256n,
+      deployProne: 0x909e05256n,
+      aim: 0x30acf6da40n,
+      aimCrouch: 0x30acf6dbacn,
+    });
+    expect(
+      tpItemRoles([
+        [0x10c70b84c9n, 0x5d5eb3c505n],
+        [0x10c70b84cen, 0x5d5eb3c50cn],
+      ]),
+    ).toEqual({ throw: 0x5d5eb3c505n, throwLow: 0x5d5eb3c50cn });
+    // a throwable keeps its own throws; one whose set leaves them alone (nitro cell set 0xBD168A40E) gets
+    // the machine's; a set without 3P clips (and a non-throwable) gets none
+    const canister: [bigint, bigint][] = [
+      [0x2354181c07n, 0x5d5eb3c4f0n],
+      [0x10c70b84c9n, 0x5d5eb3c505n],
+    ];
+    expect(tpItemRoles(canister, true)).toEqual({
+      aim: 0x5d5eb3c4f0n,
+      throw: 0x5d5eb3c505n,
+      throwLow: 0x10c70b84cen,
+    });
+    const nitro: [bigint, bigint][] = [
+      [0x2354181c07n, 0x39f6fa11d7n],
+      [0x61240c63n, 0x2bc17ee4n],
+    ];
+    expect(tpItemRoles(nitro, true)).toEqual({ aim: 0x39f6fa11d7n, ...TP_THROW_CLIPS });
+    expect(tpItemRoles(nitro)).toEqual({ aim: 0x39f6fa11d7n });
+    expect(tpItemRoles([[0x7624e7n, 1n]], true)).toEqual({});
+    for (const u of Object.values(TP_THROW_CLIPS)) expect(TP_ITEM_ROLES.has(u as bigint)).toBe(true);
+    // 3P placeholders are neither FP item nor weapon roles
+    for (const k of TP_ITEM_ROLES.keys()) {
+      expect(FP_ITEM_ROLES.has(k)).toBe(false);
+      expect(FP_WEAPON_ROLES.has(k)).toBe(false);
+    }
+    expect(TP_PHONE_CLIPS).toEqual({ hold: 0x254ccde3n, holdProne: 0x3296094f8n });
   });
 
   it('collects clip refs once each', () => {

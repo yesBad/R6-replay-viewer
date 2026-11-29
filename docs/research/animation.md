@@ -579,6 +579,92 @@ the first state name after the placeholder:
   replay's deploy event.
 - **Shields** (Blitz 303618727677) have no animation set.
 
+### Third-person items (unit 61)
+
+Read by `packages/forge/src/animation/fp.ts` (`TP_ITEM_ROLES`, `TP_PHONE_CLIPS`) into fpanim.json
+`items[].clips3p` (version 4). Played by `apps/desktop/src/renderer/src/features/characters/tpItems.ts`.
+
+- **Attach bone.** Operator entities (kind `0x3ADFCF6C`) carry property `0x9E110DE3` (type 1). Its value is
+  `b_C4C3F53F` in all 40 entities that have it, for example Thermite's `0x5C7752AD` at +6160. In the 3P
+  animation skeleton `0x5BAB9657` (datapc64.forge, 63 nodes), `b_C4C3F53F` sits under Spine2 with an
+  identity local. Under it is the 3P weapon socket `b_02325860`, bind t (0.170, 0.351, 0.008)
+  q (0.043, 0.724, 0.011, 0.688). The operator body models do not have these bones: their skeletons are
+  `0x97B6DE48` (107 nodes), `0x1FE7E5975E` and `0x170CB39D82`. Every 3P item clip keys the socket in full
+  (rot + pos), so its world transform is Spine2 · socket local.
+- **Hands on the socket.** In Ash's claymore 3P hold the hands are rigid in the socket frame: right
+  (0.148, −0.042, −0.001), left (−0.182, −0.065, 0.008) m. In Tubarão's GadgetAim sweep the right hand is
+  at (0.05, −0.07, −0.06), about 0.10 m from the socket. The item model frame is the socket frame, as in
+  first person.
+- **Roles.** The gadget sets also substitute 3P placeholders. The machines below are under graph root
+  `0xBD168A52D`.
+
+  | Placeholder    | State (machine)                                           | Role           |
+  | -------------- | --------------------------------------------------------- | -------------- |
+  | `0x2354181C07` | GadgetAim / Throwable / EHealMonitor (`0x30ACF6CC19`)     | `aim`          |
+  | `0x30ACF6CC1B` | GadgetAim, crouched: socket 0.55 m lower (`0x30ACF6CC19`) | `aimCrouch`    |
+  | `0x654EC1A5`   | Default / Equip (`0x2BA06426E5`)                          | `equip`        |
+  | `0x10C70B84C9` | ThrowHigh (`0x2BA06426E5`)                                | `throw`        |
+  | `0x10C70B84CE` | ThrowLow (`0x2BA06426E5`)                                 | `throwLow`     |
+  | `0x76225C`     | DeployGroundStand (`0x28C22BBC68`)                        | `deploy`       |
+  | `0x654ED34A`   | DeployGroundCrouch (`0x28C22BBC68`)                       | `deployCrouch` |
+  | `0x654ED346`   | DeployGroundProne (`0x28C22BBC68`)                        | `deployProne`  |
+
+  Claymore set `0xBD168A428`: aim `0x30ACF6DA40`, equip `0x909E05536` (0.8 s), deploy `0x909E05252`
+  (1.3 s). Tubarão's canister set `0x5D5EB3BDB3` (item 399508320710): aim `0x5D5EB3C4F0`, throw
+  `0x5D5EB3C505` (0.5 s). The claymore's
+  `0x654EC19D` → `0x909E05532` (3.7 s, hands rigid on the socket) is not referenced by any graph record.
+  It is left out.
+- **Aim sweeps.** These are 0.667 s (80 ticks) and frame 0 is a reference pose. The weapon sweeps follow
+  socket pitch = 2.25° × (tick − 40) to within 1.2°:
+
+  | Tick | Master `0x224C47D2FF` | 556xi `0x23541BAD9E` | 2.25° × (tick − 40) |
+  | ---- | --------------------- | -------------------- | ------------------- |
+  | 10   | −68.7°                | −68.6°               | −67.5°              |
+  | 20   | −45.6°                | −45.6°               | −45.0°              |
+  | 30   | −22.1°                | −22.1°               | −22.5°              |
+  | 50   | 21.7°                 | 21.7°                | 22.5°               |
+  | 60   | 45.0°                 | 45.0°                | 45.0°               |
+  | 70   | 68.4°                 | 68.3°                | 67.5°               |
+  | 80   | 90.0°                 | 89.9°                | 90.0°               |
+
+  The weapon sets substitute the master sweeps (556xi: `0x224C47D2FF` → `0x23541BAD9E`, `0x224C47CAAE` →
+  `0x23541BAAD8`). The gadget sweeps do not hold the item level: Tubarão's socket goes from −14° to +28°.
+  Its head rises evenly, about 1.4° per tick. They are sampled with the weapon mapping.
+- **Throws.** The 3P throws have no release key; their only event is `0x8800001` at tick 0. The right
+  hand leaves the socket between 0.1 and 0.2 s (0.7 m away at 0.2 s).
+- **Throws a set leaves alone.** The nitro cell set `0xBD168A40E` (item 399508304869) substitutes the 3P
+  aim, the trigger (`0x61240C63`) and the prone throws (`0x10C70B84C4`, `0x42093618`, `0x32960B2C8`, under
+  the machine's Throw group: Stand_Cr_ProneBelly, ProneBelly, ProneBack). It does not substitute
+  ThrowHigh or ThrowLow. The placeholders are real throws: in `0x10C70B84C9` (0.5 s) the right hand is
+  0.76 m from the socket at 0.2 s, like the canister's `0x5D5EB3C505` (0.70 m). A throwable whose set
+  has 3P clips but no standing throw therefore plays the machine's own (`TP_THROW_CLIPS`). Ela's Grzmot set
+  has a ThrowHigh but no ThrowLow, so its low throw is the placeholder too. The throwables' 3P equip
+  gets no such fallback. The machine also has an Equip_And_Cook state, and which equip state a throwable
+  takes is not decoded. The Default / Equip placeholder `0x654EC1A5` holds the item in both hands.
+- **Right-hand target `b_2E1DC9B9`.** It is a child of the socket (bind t (0.099, −0.008, 0.001)) and
+  stays 0.04–0.11 m from the right hand in every 3P item clip checked (the canister, nitro and claymore
+  aim sweeps, both throws and the equip). In the claymore hold the item is centred between the hands on
+  the socket while `b_2E1DC9B9` is at the right hand, so it is the hand's target, not the item's attach.
+  In the canister's aim sweep it sits on the socket (the item is in the right hand).
+- **Drone phone (3P).** Machine `0x2BA06426E5` has a state group "Drone" (Idle / StartUsing / StopUsing).
+  Its Stand_Cr_ProneBelly state plays `0x254CCDE3` (8.6 s) and the prone `0x3296094F8` (2.667 s).
+  ProneBack plays `0x32960A0D1`. The camera-device machine `0x3465065303` (Equipping_Camera /
+  Camera_Equipped `0x254CEE2B`, `0x10A60A30D`) turns the socket 60–85° sideways, so it is not the phone
+  hold.
+- **Phone attach: not in the data.** The phone object 405370985221 is a rigid mesh on its own skeleton
+  `0x5E3D12D166` (Root → `b_22E53C03`, identity). It sits in entity `0x1B1803E3` together with a rappel
+  device, its skeleton `0x1B180614` (9 nodes) and its graph `0xBD168A51A` (Core_RappelDevice_SM). The
+  entity's matrix is a 90° turn about Z, and no bone hash is stored. `b_45C1DF21` is not in any skeleton
+  record of the datapc64 forges. The FP DroneTablet hold keys it constant at (0.224, −0.170, 0)
+  q (−0.236, 0.667, 0.236, 0.667), and keys `b_1E6431BA` at identity.
+- **Knife: model found, attach not.** The slot-12 item (Thermite 243887658309) has a model: mesh
+  `0x670DE9FE76`, bound to its own Root. Its records hold no bone hash. The knife clips key the left-hand
+  prop bones: 3P Knife_Hit `0x75683002` keys `b_D5ADDA99` pos (8 values) and `b_D450C1AE`; FP `0x7568227D`
+  keys the same two. No record ties the knife to one of them.
+- **Lean.** Machine `0x30ACF6CC19` has `Master_PitchSweep_LeanRight` `0x235418A05B`, and
+  `0x2FAECB2387` has `Leaning_Mirrored`. Lean is a right-lean pitch sweep that the game mirrors for the
+  left. It is not decoded here.
+
 ## 4. Packed library (`anims/`, contract `packages/shared/src/contracts/animation.ts`)
 
 - **`library.json`** (`AnimLibrary`):

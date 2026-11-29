@@ -5,7 +5,7 @@
  * base poses, the full and tactical reloads and the fire kicks, packed like the animation library.
  *
  * Unit 58: the `items` section (version 3): the operator's gadgets, drone and drone phone with their FP clips
- * and the gadget model to draw (character/fpitems.ts).
+ * and the gadget model to draw (character/fpitems.ts). Unit 61 (version 4): their third-person clips.
  *
  * The file has its own version (`FP_ANIM_VERSION`): a character build that is otherwise cached only
  * rebuilds this file (~0.5 s), so adding it does not rebuild every character.
@@ -19,6 +19,7 @@ import type {
   FpItemRole,
   FpWeaponAnims,
   FpWeaponRole,
+  TpItemRole,
 } from '@r6/shared';
 import { FP_ANIM_FILE } from '@r6/shared';
 import { CLIP_TICK_RATE, clipEvents, clipPhases, KIND_ANIM_CLIP, parseClip } from '../animation/clip';
@@ -32,8 +33,9 @@ import { type FpItemSource, fpItemSources } from './fpitems';
  * Bump when fpanim output changes for the same install. 1 (unit 54): hip / aimed base, reloads, fire.
  * 2: the weapon's own draw clip (the set's substitute for the generic FP draw 0x94A44DDB).
  * 3 (unit 58): the held items (`items`: gadgets, drone, drone phone).
+ * 4 (unit 61): the held items' third-person clips (`items[].clips3p`).
  */
-export const FP_ANIM_VERSION = 3;
+export const FP_ANIM_VERSION = 4;
 export const FP_ANIM_BIN = 'fpanim.bin';
 
 export interface FpAnimBuild {
@@ -106,6 +108,12 @@ export function buildFpAnims(
       const ci = add(uid, `${g.kind}.${role}`);
       if (ci !== undefined) it.clips[role] = ci;
     }
+    const clips3p: NonNullable<FpItemAnims['clips3p']> = {};
+    for (const [role, uid] of Object.entries(g.roles3p ?? {}) as [TpItemRole, bigint][]) {
+      const ci = add(uid, `${g.kind}.3p.${role}`);
+      if (ci !== undefined) clips3p[role] = ci;
+    }
+    if (Object.keys(clips3p).length) it.clips3p = clips3p;
     held.push(it);
   }
   const bin = new Uint8Array(offset);
