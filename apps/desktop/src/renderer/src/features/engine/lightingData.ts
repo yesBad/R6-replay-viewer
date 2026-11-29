@@ -24,7 +24,7 @@ import type { LoadedMap } from './context';
 import { MAX_GI_VOLUMES } from './lightingShader';
 
 export const LIGHTING_FORMAT = 'r6-lighting';
-export const SUPPORTED_LIGHTING_VERSION = 3;
+export const SUPPORTED_LIGHTING_VERSION = 4;
 
 export interface GiGpu {
   irr: THREE.CompressedTexture;

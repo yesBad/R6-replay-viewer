@@ -218,6 +218,8 @@ uniform float vignette;
 uniform vec2 resolution;
 // map look (unit 47): Hable curve (a, b, c, d) + (e, f, 1 / f(W), exposure scale), grading LUT
 uniform float useHable;
+// unit 57: the game's display chain (fixed curve, 1 / 2.2 encoding, LUT in that encoding)
+uniform float useGameTone;
 uniform vec4 hableA;
 uniform vec4 hableB;
 uniform float useLut;
@@ -263,6 +265,19 @@ void main() {
 	if ( useAo > 0.5 ) c *= mix( 1.0, texture2D( tAo, vUv ).r, aoStrength );
 	c *= exposure;
 	if ( useBloom > 0.5 ) c += texture2D( tBloom, vUv ).rgb * bloomStrength;
+	vec2 q = vUv - 0.5;
+	q.x *= resolution.x / resolution.y;
+	float vig = 1.0 - vignette * smoothstep( 0.35, 1.1, length( q ) );
+	if ( useGameTone > 0.5 ) {
+		// the game's colour-correction pass: x / (0.977096 x + 1.465643) per channel (1 at x = 64), encoded
+		// with 1 / 2.2, vignette in that encoding, then the map's LUT (decoded from the shader bank)
+		c = max( c, vec3( 0.0 ) );
+		c = pow( clamp( c / ( c * 0.977096 + 1.465643 ), 0.0, 1.0 ), vec3( 1.0 / 2.2 ) ) * vig;
+		if ( useLut > 0.5 ) c = gradeLut( c );
+		c += ( hash( gl_FragCoord.xy ) - 0.5 ) / 255.0;
+		gl_FragColor = vec4( c, 1.0 );
+		return;
+	}
 	if ( useHable > 0.5 ) {
 		c = clamp( hableCurve( max( c, vec3( 0.0 ) ) * hableB.w ) * hableB.z, 0.0, 1.0 );
 	} else {
@@ -273,9 +288,7 @@ void main() {
 		float l = dot( c, vec3( 0.2126, 0.7152, 0.0722 ) );
 		c = mix( vec3( l ), c, saturation );
 	}
-	vec2 q = vUv - 0.5;
-	q.x *= resolution.x / resolution.y;
-	c *= 1.0 - vignette * smoothstep( 0.35, 1.1, length( q ) );
+	c *= vig;
 	c = toSRGB( clamp( c, 0.0, 1.0 ) );
 	if ( useLut > 0.5 ) c = gradeLut( c );
 	c += ( hash( gl_FragCoord.xy ) - 0.5 ) / 255.0;

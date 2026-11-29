@@ -2,6 +2,11 @@
  * Map look (unit 47): the tone curve and colour-grading LUT of the map's post settings, handed from the
  * lighting rig to the post chain through the renderer both share (no engine wiring needed).
  *
+ * Unit 57: the game's SDR display chain (its colour-correction pass, decoded from the shader bank) is a
+ * fixed curve, not the map's Hable curve: per channel t = x / (0.977096 x + 1.465643) (1 at x = 64),
+ * encoded t^(1/2.2), then the map's 16³ grading LUT in that encoding. `curve: 'game'` (the default with
+ * data) runs it; `'hable'` keeps unit 53's look (`dataTone: 2`).
+ *
  * Tone curve: the map's Hable / Uncharted 2 filmic curve, f(x·s) / f(W), on by default (engine.tune
  * `dataTone`, 0 = ACES + grade). Under the game exposure model (unit 53, the rig's default with a curve)
  * `s` = 1: the rig's adaptation is fitted to game frames with this curve (docs/units/53-lighting-reference.md).
@@ -18,6 +23,8 @@ export type HableParams = MapToneCurve['hable'];
 export interface PostLook {
   /** Map tone curve (null: ACES + the unit-38 grade). */
   hable: HableParams | null;
+  /** Display chain: the game's (unit 57, no Hable needed) or the map's Hable curve (unit 53). */
+  curve?: 'game' | 'hable';
   /**
    * Scale on the exposed colour before the curve: 1 under the game exposure model (unit 53, the rig's
    * adaptation is the game's exposure), `hableScale(hable)` under the key-anchored model (unit 47).
@@ -35,6 +42,15 @@ export const HABLE_TONE_TYPE = 6;
 
 /** Mid-grey key the lighting rig's adaptation targets (LightingTune.key default). */
 export const ANCHOR_KEY = 0.2;
+
+/** The game's SDR tone curve (colour-correction pass): x / (A x + B), saturating at x = 64. */
+export const GAME_TONE = { a: 0.977096, b: 1.465643, gamma: 2.2 };
+
+/** CPU reference of the game chain before the LUT: exposed linear value → display-encoded value. */
+export function gameTone(x: number): number {
+  const t = Math.min(1, Math.max(0, x / (GAME_TONE.a * x + GAME_TONE.b)));
+  return t ** (1 / GAME_TONE.gamma);
+}
 
 export function hable(p: HableParams, x: number): number {
   return (x * (p.a * x + p.c * p.b) + p.d * p.e) / (x * (p.a * x + p.b) + p.d * p.f) - p.e / p.f;

@@ -18,7 +18,15 @@
  *     component 0xDD20F8A5 (grading): u32 0x3B9A54D9, 8 bytes, u64 TextureMapSpec → TextureMap →
  *     tier: 256×16 BGRA8, a 16³ LUT (column r + 16·g, row b), absent on maps without grading.
  */
-import type { MapColorLut, MapEnvironment, MapSkyPanorama, MapSun, MapToneCurve, Vec3 } from '@r6/shared';
+import type {
+  MapColorLut,
+  MapEnvironment,
+  MapExposure,
+  MapSkyPanorama,
+  MapSun,
+  MapToneCurve,
+  Vec3,
+} from '@r6/shared';
 import { parseTexturePayload, swapRedBlue } from '../core/texture';
 import { findComponent } from './lights';
 
@@ -138,9 +146,44 @@ export function parseSkySettings(payload: Uint8Array): Pick<MapEnvironment, 'sun
 }
 
 /** Tone curve and the grading TextureMapSpec uid from a post-settings payload. */
-export function parsePostSettings(payload: Uint8Array): { tone?: MapToneCurve; lutSpec?: bigint } {
+/** Offset of the exposure block after the tone component's data start: u8, u32 operator, 18 floats. */
+export const EXPOSURE_BLOCK = 1 + 4 + 18 * 4;
+/** Compensation entries the exposure shader reads (whole EV100 −10 … 21). */
+export const EXPOSURE_BINS = 32;
+
+/**
+ * The auto-exposure block that follows the tone curve (unit 57): u8 flag, f32 lead, f32 × 32 compensation
+ * (EV −10 … 21), f32 min EV, f32 max EV, f32 (unknown), f32 × 2 adaptation times, f32 (unknown). The
+ * meaning comes from the game's exposure shader (docs/research/lighting.md § Auto-exposure); undefined when
+ * the block is short or out of range.
+ */
+export function parseExposure(payload: Uint8Array, t: number): MapExposure | undefined {
   const d = dv(payload);
-  const out: { tone?: MapToneCurve; lutSpec?: bigint } = {};
+  const s = t + EXPOSURE_BLOCK;
+  const n = 1 + EXPOSURE_BINS + 6;
+  if (t < 0 || s + 1 + n * 4 > payload.length) return undefined;
+  const v = Array.from({ length: n }, (_, i) => d.getFloat32(s + 1 + i * 4, true));
+  if (!v.every((x) => finite(x) && Math.abs(x) < 100)) return undefined;
+  const comp = v.slice(1, 1 + EXPOSURE_BINS);
+  const [minEv, maxEv, third, up, down, last] = v.slice(1 + EXPOSURE_BINS);
+  if (!(minEv < maxEv) || up < 0 || down < 0 || up > 30 || down > 30 || !(last > 0)) return undefined;
+  return {
+    compensation: comp.map((x) => round(x)),
+    minEv: round(minEv),
+    maxEv: round(maxEv),
+    adaptTimes: [round(up), round(down)],
+    key: round(last),
+    raw: [payload[s], v[0], third].map((x) => round(x)),
+  };
+}
+
+export function parsePostSettings(payload: Uint8Array): {
+  tone?: MapToneCurve;
+  exposure?: MapExposure;
+  lutSpec?: bigint;
+} {
+  const d = dv(payload);
+  const out: { tone?: MapToneCurve; exposure?: MapExposure; lutSpec?: bigint } = {};
   const t = findComponent(payload, TONE_COMPONENT, 0);
   if (t >= 0 && t + 5 + 20 * 4 <= payload.length) {
     const type = d.getUint32(t + 1, true);
@@ -163,6 +206,10 @@ export function parsePostSettings(payload: Uint8Array): { tone?: MapToneCurve; l
           finite(f(i)) ? round(f(i)) : 0,
         ),
       };
+  }
+  if (t >= 0) {
+    const x = parseExposure(payload, t);
+    if (x) out.exposure = x;
   }
   const g = findComponent(payload, GRADING_COMPONENT, 0);
   if (g >= 0) {
@@ -312,6 +359,7 @@ export function extractEnvironment(
     forges?.add(post.forge);
     const p = parsePostSettings(post.payload);
     if (p.tone) environment.tone = p.tone;
+    if (p.exposure) environment.exposure = p.exposure;
     if (p.lutSpec) {
       const lut = readGradingLut(reader, p.lutSpec, forges);
       if (lut) {

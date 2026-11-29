@@ -17,23 +17,35 @@
  * rig meters the luminance around the camera (post chain meter; probe estimate without one) and scales
  * every light source by `adapt` (exposure folded into the lights). Unlit / emissive materials (markers,
  * outlines, HUD-like meshes) therefore stay display-referred and never blow out. Two models:
- *  - game exposure (unit 53, default with a map Hable curve on the post chain): adapt = 2^A · L^−slope
- *    on the metered scene luminance L, then the map's curve unscaled. A and slope are one global fit to
- *    game frames of three maps (docs/units/53-lighting-reference.md §exposure);
+ *  - game exposure (unit 57, default with lighting data on the post chain): the game's own auto-exposure
+ *    (lightingExposure.ts) on the metered scene luminance L with the map's compensation curve, EV range
+ *    and adaptation times, then the game's display chain (post/look.ts). Maps without exposure data use
+ *    a law 2^A · L^−slope refitted through that chain; `dataTone: 2` restores unit 53's look (the map's
+ *    Hable curve with its law);
  *  - key model (units 38/47; low preset, maps without a curve, `dataTone: 0`): partial adaptation
  *    around the exterior level, mid-grey key, ACES + grade.
  * Overhead / orthographic views use the exterior level (× orthoKey) and an ambient floor so interiors
- * seen through clipped floors stay readable.
+ * seen through clipped floors stay readable; under the game exposure they take the law, not the map's
+ * auto-exposure (no game camera to match).
  *
  * The shadow map is static (`shadowMap.autoUpdate = false`): the map system re-renders it with every
  * instance visible after a load / quality change (`shadowPending`).
  */
-import type { MapEnvironment, MapSkyEstimate, Vec3 } from '@r6/shared';
+import type { MapEnvironment, MapExposure, MapSkyEstimate, Vec3 } from '@r6/shared';
 import { worldToThree } from '@r6/shared';
 import * as THREE from 'three';
 import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext, LoadedMap } from './context';
 import { loadMapLighting, type MapLightingState, type ProbeSummary } from './lightingData';
+import {
+  GAME_EXPO_KEY_LOG2,
+  GAME_EXPO_SCALE_LOG2,
+  GAME_LAW,
+  gameExposure,
+  HABLE_LAW,
+  type SpringState,
+  springStep,
+} from './lightingExposure';
 import { LightPool, type PoolStats } from './lightingPool';
 import {
   applyLightingHook,
@@ -261,14 +273,19 @@ export interface LightingTune {
   /** The map's sky panorama (unit 53; 0 = the analytic dome). */
   dataSky: number;
   /**
-   * The map's tone curve with the game exposure model (unit 53, `GAME_EXPOSURE`; 0 = ACES with the
-   * key / partial-adaptation model). Maps without a Hable curve and the low preset (no post chain) keep
-   * ACES either way. The post chain reads the same key (0 there = ACES).
+   * Display chain and exposure: 1 = the game's display chain with the game exposure (unit 57), 2 = the
+   * map's Hable curve with unit 53's law, 0 = ACES with the key / partial-adaptation model. The low preset
+   * (no post chain) keeps ACES either way. The post chain reads the same key (0 there = ACES).
    */
   dataTone: number;
-  /** Game exposure model: log2 exposure at a metered luminance of 1 GI unit, and the adaptation slope. */
+  /** The map's own auto-exposure settings when it has them (unit 57; 0 = the law below on every map). */
+  dataExpo: number;
+  /** Law for maps without exposure data: log2 exposure at a metered luminance of 1 GI unit, and slope. */
   expoA: number;
   expoSlope: number;
+  /** Fitted constants of the game exposure: log2 of game HDR units per GI unit, and log2 of the key. */
+  expoScale: number;
+  expoKey: number;
   /**
    * Sun shadow reach beyond the map core, metres (unit 53; NaN = by sun elevation, see `shadowMargin`).
    */
@@ -295,8 +312,11 @@ export const DEFAULT_TUNE: LightingTune = {
   dataHaze: 1,
   dataSky: 1,
   dataTone: 1,
-  expoA: 3.81,
-  expoSlope: 0.521,
+  dataExpo: 1,
+  expoA: GAME_LAW.a,
+  expoSlope: GAME_LAW.slope,
+  expoScale: GAME_EXPO_SCALE_LOG2,
+  expoKey: GAME_EXPO_KEY_LOG2,
   shadowReach: Number.NaN,
 };
 
@@ -350,8 +370,13 @@ export interface LightingStats {
     shadowTexelM?: number;
   };
   adapt: number;
-  /** Exposure model in use: the game model with the map curve (unit 53) or the key model with ACES. */
-  exposureModel: 'game' | 'key';
+  /**
+   * Exposure model in use: 'data' = the game's auto-exposure with the map's settings (unit 57), 'game' =
+   * the refitted law, 'hable' = unit 53 (map curve and its law), 'key' = the key model with ACES.
+   */
+  exposureModel: 'data' | 'game' | 'hable' | 'key';
+  /** Game exposure: metered EV100 (game units) and the EV after compensation and clamp. */
+  ev?: { metered: number; adapted: number };
   /** Adaptation driven by the post chain's exposure meter (else GI-probe estimate). */
   metered: boolean;
   /**
@@ -386,6 +411,10 @@ export class LightingRig {
   private hableAnchor = 1;
   /** The game exposure model drives the adaptation this frame. */
   private gameExpo = false;
+  /** The map's auto-exposure settings (unit 57) and the adaptation spring (log2 exposure). */
+  private expoData: MapExposure | null = null;
+  private readonly spring: SpringState = { x: 0, v: 0 };
+  private evStat: { metered: number; adapted: number } | undefined;
   private tune: LightingTune = { ...DEFAULT_TUNE };
   private sunDir = new THREE.Vector3(...SUN_DIR_REPLAY);
   private fogDensity = 0.0016;
@@ -583,7 +612,8 @@ export class LightingRig {
     const env = st.environment;
     const hable = env?.tone?.type === HABLE_TONE_TYPE && validHable(env.tone.hable) ? env.tone.hable : null;
     this.hableAnchor = hable ? hableScale(hable) : 1;
-    this.look = { hable, lut: st.lut ? lutTexture(st.lut) : null, scale: this.hableAnchor };
+    this.look = { hable, lut: st.lut ? lutTexture(st.lut) : null, scale: this.hableAnchor, curve: 'game' };
+    this.expoData = env?.exposure ?? null;
     setPostLook(this.renderer, this.look);
     this.adaptInit = false;
   }
@@ -621,6 +651,7 @@ export class LightingRig {
     this.hazeHue = null;
     this.setPano(null);
     this.look = null;
+    this.expoData = null;
     setPostLook(this.renderer, null);
     this.adaptInit = false;
   }
@@ -784,20 +815,33 @@ export class LightingRig {
     const lampE =
       probe && !ortho && world ? this.pool.lampIlluminance(camReplay) * this.lampScale * this.tune.lamps : 0;
     // game exposure model: the map's curve on the post chain (the low preset has none: ACES + key model)
+    // (unit 57: the game's display chain needs no Hable curve; `dataTone: 2` = unit 53's curve)
+    const hableMode = this.tune.dataTone === 2;
     this.gameExpo =
       this.tune.dataTone !== 0 &&
-      !!this.look?.hable &&
+      !!this.look &&
+      (!hableMode || !!this.look.hable) &&
       (this.quality?.post.enabled ?? true) &&
       s.source !== 'default';
-    if (this.look) this.look.scale = this.gameExpo ? 1 : this.hableAnchor;
+    if (this.look) {
+      this.look.scale = this.gameExpo ? 1 : this.hableAnchor;
+      this.look.curve = this.gameExpo && !hableMode ? 'game' : 'hable';
+    }
+    const spring = this.gameExpo && !hableMode && !!this.expoData && this.tune.dataExpo !== 0;
     const target = this.adaptTarget(probe, ortho, fresh, lampE);
     this.metered = !!fresh && !ortho;
     const lt = Math.log(target);
     this.detectCut(camera);
     if (!this.adaptInit || this.snapFrames > 0) {
       this.logAdapt = lt;
+      this.spring.x = lt / Math.LN2;
+      this.spring.v = 0;
       this.adaptInit = true;
       if (this.snapFrames > 0) this.snapFrames--;
+    } else if (spring && this.expoData) {
+      // the game's spring in log2 exposure, with the map's adaptation times (0 = instant)
+      springStep(this.spring, lt / Math.LN2, this.expoData.adaptTimes, Math.min(0.25, dt));
+      this.logAdapt = this.spring.x * Math.LN2;
     } else {
       const speed = lt > this.logAdapt ? 1.2 : 2.5; // dark adaptation is slower
       this.logAdapt += (lt - this.logAdapt) * (1 - Math.exp(-Math.min(0.25, dt) * speed));
@@ -974,9 +1018,19 @@ export class LightingRig {
       this.expo.meter = L;
     }
     const t = this.tune;
+    this.evStat = undefined;
     if (this.gameExpo) {
-      // game exposure (unit 53): E = 2^A · L^−slope on the scene luminance, no exterior anchor
-      const e = 2 ** (t.expoA - t.expoSlope * Math.log2(Math.max(1e-9, L)));
+      const l2 = Math.log2(Math.max(1e-9, L));
+      let e: number;
+      if (t.dataTone === 2)
+        e = 2 ** (HABLE_LAW.a - HABLE_LAW.slope * l2); // unit 53: E = 2^A · L^−slope
+      else if (this.expoData && t.dataExpo !== 0 && !ortho) {
+        // the game's auto-exposure with the map's settings (unit 57); overhead views are not game
+        // cameras (the map's range would hold their exterior level at max EV) and keep the law
+        const g = gameExposure(this.expoData, L, t.expoScale, t.expoKey);
+        this.evStat = { metered: Math.round(g.ev * 100) / 100, adapted: Math.round(g.evAdapted * 100) / 100 };
+        e = 2 ** g.log2E;
+      } else e = 2 ** (t.expoA - t.expoSlope * l2); // refitted law (no exposure data)
       return ortho ? e * t.orthoKey : e;
     }
     // partial adaptation: interiors stay darker than the open map (as in the game)
@@ -1025,7 +1079,14 @@ export class LightingRig {
           ) / 1000,
       },
       adapt: Math.round(this.adapt * 1000) / 1000,
-      exposureModel: this.gameExpo ? 'game' : 'key',
+      exposureModel: !this.gameExpo
+        ? 'key'
+        : this.tune.dataTone === 2
+          ? 'hable'
+          : this.expoData && this.tune.dataExpo !== 0 && this.evStat
+            ? 'data'
+            : 'game',
+      ev: this.evStat,
       metered: this.metered,
       exposureL: Object.fromEntries(
         Object.entries(this.expo).map(([k, v]) => [k, Number((v as number).toPrecision(4))]),

@@ -1,4 +1,4 @@
-# Map lighting in the forges (units 38, 47, 53)
+# Map lighting in the forges (units 38, 47, 53, 57)
 
 What Siege X stores for map lighting, where it is, and how the viewer uses it. Findings come from the
 real install (corpus maps: Outback, Villa, Clubhouse, Border, Oregon, Chalet, Kafe) and are checked by
@@ -15,7 +15,8 @@ Summary:
 | Sun, sky ambient, haze colour                    | **decoded** (unit 47): sky-settings resource `0xC0B4A68F` named by the GI manager      |
 | Tone curve, colour-grading LUT                   | **decoded** (unit 47): post-settings resource `0x06D0D040` (Hable curve, 16³ LUT)      |
 | Sky panorama                                     | **decoded** (unit 53): the sky dome's BC6H texture, rotation and intensity             |
-| Exposure / adaptation                            | not decoded; a global model fitted to game frames stands in (unit 53)                  |
+| Exposure / adaptation                            | **decoded** (unit 57) from the engine's shaders: compensation, EV range, times, key    |
+| SDR display chain (tone curve, LUT encoding)     | **decoded** (unit 57): a fixed curve, not the map's Hable curve                        |
 | Fog density                                      | raw floats kept; meaning not decoded                                                   |
 | Material blend code                              | **found** (unit 53): material header byte 33; 4 and 10 are alpha-blended cards         |
 | Reflection probes                                | **not found**; reflections come from the GI inside volumes and a sky env map outside   |
@@ -213,10 +214,8 @@ except contrast, which it overshoots by about as much as 1 undershoots (docs/uni
 - Other components: lens flares, bloom-like parameters (`0x1B7CA120`: Outback 3, 1, 0.5, 0.05, 2, 4.5) and
   a 128×128×32 volume (`0x3D4101A6`): not decoded.
 
-**Not found**: the game's exposure model (how the meter maps to the curve) and fog density in usable
-form. Unit 53 fits a global exposure law to game frames instead (§ How the viewer renders it). The
-33-float tail is still undecoded: with the frames available (3 maps, one with a non-zero bump) a
-per-EV compensation cannot be separated from the slope of the law.
+**Not found**: fog density in usable form. The exposure tail is decoded by unit 57 from the engine's
+shaders (§ The game's display chain and auto-exposure).
 
 **Material blend code** (unit 53): material header byte 33. 0 on ordinary materials; 4 on
 alpha-blended cards (hill and fog strips around the maps, glow cards, decals, one glass); 1 on glass; 6
@@ -228,6 +227,153 @@ opaque, since the scene contract has no additive mode.
 The unit-38 estimate (`sky.ts`, `MapSkyEstimate`) stays for the sky irradiance and as the fallback:
 azimuth from the brightest low sky of the coarsest volume's top probe layer, asymmetry (brightest /
 darkest horizon direction), sky up / down; `sunFromSky` turns it into a sun when a map has no settings.
+
+## The game's display chain and auto-exposure (unit 57)
+
+Source: the engine's shader bank `<game>\ekshaderspcdx12compress.bin` (read-only). It holds 816 chunks,
+each with a 12-byte header (u32 compressed size, u32 0x40000, u32 hash) and a zstd frame. Decompressed,
+that is 213.8 MB with 7,869 DXIL containers. Reflection is stripped, but struct names survive
+(`AutoExposure`, `ColorCorrections`, `ColorLUTGenerationProvider`, `FinalPostEffect`), and so do the
+source names (`ekautoexposureutils.hlsl`, `ekcolorcorrections.fx`, `ekcolorlut.fx`, `ekhdrtonemap.fx`,
+`eklocalexposure.fx`). Disassembled with the Windows SDK's `dxc -dumpbin`. Shader numbers below are
+container indices in bank order.
+
+### Auto-exposure
+
+- **Histogram** (CS 16×16): Y = dot(rgb, (0.2126, 0.7152, 0.0722)) of the HDR frame.
+  - Bin = saturate((log2(5464 · Y) + 10) / 31) · 1023: 1,024 bins over EV100 −10 … 21. Each thread
+    averages the bin index over a 4×4 pixel block.
+  - Optional weight: a texture's alpha × 255 when the constant `reg34.w` ≠ 0.
+  - 5464 = 683 lm/W × 100 / 12.5, so EV = log2(5464 · Y) is EV100 of a radiometric HDR buffer.
+- **Adaptation** (CS 1×1, constant buffer `AutoExposure`, 564 bytes):
+  - L = exp2(mean log2 Y) from a 1×1 texture (x / y); EV = log2(5464 · L).
+  - c = lerp(curve[floor(EV) + 10], curve[ceil(EV) + 10], frac(EV)), with EV held to [−10, 21]. The curve
+    is 32 entries in `reg2 … reg33.x`.
+  - EV' = clamp(EV + c, `reg1.y`, `reg1.z`): positive compensation darkens.
+  - log2 exposure = log2(`reg1.x` / (2^EV' / 5464)). `reg1.x` is the key; its value is set on the CPU and
+    is not visible in the shaders.
+  - A damped spring on log2 exposure: T = `reg34.x` when the exposure falls, `reg34.y` when it rises, dt
+    = `reg34.z`. With ω² = 36 / T² and damping 11.7 / T:
+    v += dt · (ω²(target − x) − (ω²dt + c)v) / (1 + c·dt + ω²dt²), then x += v · dt. T ≤ 0 snaps to the
+    target.
+  - Output buffer: target, log2 exposure, velocity, previous, 1 / exposure.
+- **Variants**: manual EV from `reg1.w` (s00385); a debug pass at the constant EV 9.94 = log2(0.18 · 5464)
+  (s00446). The sky dome multiplies its radiance by (a / exposure + b), which gives it an
+  exposure-independent part.
+- **The data**: the tone component's tail is this constant buffer's content. From the component's data
+  start t (u8 flag, u32 operator, 18 f32):
+  - t + 77: u8 1;
+  - f32 lead (0 on every PvP map; plane −1, a stadium −2);
+  - 32 × f32 compensation (EV −10 … 21);
+  - f32 **min EV**, f32 **max EV**, f32 (unknown: 5, 13, 14, 10, 0…; maybe the manual EV, `reg1.w`);
+  - f32 × 2 **adaptation times** (s; 0 0 on Outback and Villa, 0.5 0.5 on Calypso and the defaults);
+  - f32 **key** (0.75 on 21 of the 28 settings read; 0.6 on Villa, Kanal, Lair, Close Quarter and two
+    stadiums; 1 on Calypso only).
+
+  The 32 entries line up with the cbuffer once the lead float is set aside. On the plane and a stadium
+  the lead differs from the curve that follows (−1 then 4, −2 then 0). The order of the two times
+  follows the cbuffer (falling, rising); on Lair it reads 0 then 0.2 (brightening instantly, darkening
+  over 0.2 s).
+
+  The last float is read as the key (`reg1.x`) by elimination and by one check. Of the cbuffer fields
+  the four exposure shaders read, the key is the only one the block does not otherwise fill: `reg0.yz`
+  is the histogram size, `reg0.xw` and `reg35.x` are never read, and the rest map to the range,
+  curve and times. The check: the two game frames that sit inside their map's EV range (fully adapted,
+  so only the key sets their level) need keys 0.75 EV apart in the viewer, and log2(1 / 0.6) = 0.74
+  (§ Fit). The absolute factor is not in the data.
+
+| Map       | Range (EV) | Compensation (EV: value)                                                 | Times   | Key  |
+| --------- | ---------- | ------------------------------------------------------------------------ | ------- | ---- |
+| Outback   | 1 … 4      | +0.15 at 1, +0.6 at 2–3, +1.2 at 4–5, +0.8 at 6, +0.6 at 7–8, +0.15 at 9 | 0, 0    | 0.75 |
+| Clubhouse | 1 … 4      | similar bump, +1.2 at 4–6                                                | 0, 0    | 0.75 |
+| Villa     | 1 … 5      | none                                                                     | 0, 0    | 0.6  |
+| Calypso   | 1.9 … 6    | none                                                                     | 0.5 0.5 | 1    |
+| Border    | 1.5 … 5.5  | −0.25 … −1 at EV 2 … 12                                                  | 0, 0    | 0.75 |
+| Kafe      | 1 … 4.75   | +0.3 … +1.2 at EV 0 … 6                                                  | 0, 0    | 0.75 |
+| Fortress  | 2 … 6.5    | none                                                                     | 0, 0    | 0.75 |
+
+Not in the data: the key's absolute factor and the scale between our GI units and the game's HDR units.
+Both are fitted (below). The range is narrow, 3 to 4.5 EV on every PvP map: the game adapts fully only
+within that window and holds the exposure outside it. Inside the range only the key sets the level
+(E · L = key / 2^c); outside it only scale + key does. A scene below min EV gets 2^(max − min) times the
+exposure of one above max EV (8× on Outback), so how bright an interior looks next to the exterior
+depends only on the map's range and on the rendered radiance ratio.
+
+### SDR display chain
+
+`ColorCorrections` (49 variants; the SDR ones share one curve):
+
+1. x = HDR × exp2(log2 exposure);
+2. t = saturate(x / (0.977096 x + 1.465643)) per channel (constants in the code; t = 1 at x = 64);
+3. u = t^(1 / 2.2);
+4. vignette (× on u), dither, and bloom added to u;
+5. a 16³ LUT sampled at u (scale / offset in the constants).
+
+The HDR-output variants run Uchimura's GT curve instead, with the peak (`× 0.01`) and five shape
+constants. The tone component's 500 is likely that peak in nits.
+
+The 16³ LUT comes from `ColorLUTGenerationProvider` compute shaders. Each samples the map's 256×16 strip
+at the identity (r + 16·g, b), blends a second strip (transitions), lerps with the identity by a
+strength, and applies a 3×3 matrix. A third variant builds a procedural grade (levels, gamma, shadow and
+highlight terms). `FinalPostEffect` then applies the user's brightness: black level, scale, and a
+luminance power with hue kept.
+
+**The map's Hable curve (A–F, W) is used by none of these shaders.** It is probably left over from the
+pre-Siege X renderer. The viewer's unit 53 look ran it, and with its long shoulder (W = 100, slope ~0.55 at
+Outback's exposure) it compressed the channel ratios: that is a cause of Outback's low saturation.
+
+### Fit of the two unknown constants
+
+On unit 53's HDR read-backs and registered game frames, through an offline copy of the game chain (it
+reproduces unit 53's Hable fits within 0.15 EV and 0.01 saturation):
+
+| Frame           | log2 L (meter) | log2 E fit (game chain) | Hable chain fit | Saturation: game / game chain / Hable chain |
+| --------------- | -------------- | ----------------------- | --------------- | ------------------------------------------- |
+| Calypso hub f05 | −12.42         | 8.02                    | 10.15           | 0.30 / 0.35 / 0.37                          |
+| Calypso art     | −14.14         | 9.32                    | 11.43           | 0.39 / 0.16 / 0.18                          |
+| Outback art     | −6.96          | 5.18                    | 7.49            | 0.66 / 0.43 / 0.36                          |
+| Villa art       | −12.11         | 7.15                    | 9.57            | 0.51 / 0.41 / 0.44                          |
+
+Offline, with one key for every map, the decoded model fits log2 s (game units per GI unit) = 2.46 and
+log2 key = −4.68 (0.75 EV RMS), with ±1 EV residuals on the two map-art frames; without the Calypso art,
+1.90 / −4.83 (0.32 EV RMS). A free law log2 E = 1.24 − 0.541 log2 L fits the four frames at 0.40 EV RMS;
+the viewer keeps it for maps without exposure data.
+
+**In the viewer, with the map's key.** The workbench renders each frame at its pose with the shipped
+meter (centre-weighted, so its L differs from the offline meter by up to 0.7 EV). Two frames sit inside
+their map's range and fix the key alone: Villa art (EV 2.1 in 1 … 5) and the Calypso hub (EV 1.7 … 2.8,
+at the edge of 1.9 … 6). With one global key they need keys about 0.75 EV apart, and the maps' key values
+give log2(1 / 0.6) = 0.74. With the map's key the two agree on one factor, log2 = −3.94. Outback art is
+held at max EV and fixes scale + key: log2 s = 1.3 … 1.5. The Calypso art is left out: its rendered
+mean barely follows the exposure (log-slope 0.3 against 0.8 on the others), so it does not constrain
+it. Shipped: log2 s = 1.5, key factor 2^−3.94 (mean-luminance error 0.13 EV RMS on the three frames).
+
+| Frame (mean linear L) | Game  | Unit 57 (s 1.5) | s 1.3 | s 1.7 | Unit 53 | EMD: 57 / 53 |
+| --------------------- | ----- | --------------- | ----- | ----- | ------- | ------------ |
+| Villa art             | 0.063 | 0.063           | 0.063 | 0.063 | 0.082   | 0.88 / 1.02  |
+| Calypso hub           | 0.060 | 0.054           | 0.049 | 0.059 | 0.054   | 0.51 / 0.72  |
+| Outback art           | 0.175 | 0.195           | 0.174 | 0.219 | 0.165   | 1.67 / 1.56  |
+| Calypso art (not fit) | 0.054 | 0.038           | 0.036 | 0.039 | 0.032   | 1.36 / 1.19  |
+
+The lamp constant gives log2 s ≈ 3.9 if the game's HDR unit is W/m²/sr; the fit puts it 2.4 EV lower.
+Either the HDR unit differs, or our GI radiance is low by that factor; the key factor absorbs the
+rest. The absolute key shows the same gap: inside the range the exposed log-average is the key, 0.75 on
+Outback, where our chain needs 2^−4.36 = 0.049. A log-average of 0.75 would be far brighter than any game
+frame, so the CPU or the HDR buffer carries a further factor of about 1/16 that the shaders do not show.
+
+**Interior frames in engine.** The hub videos (`videos\ui\*_hub_core_playgo.webm`, 2560×1440, Siege X)
+include interiors:
+
+- Clubhouse garage (y10s2): mean linear luminance 0.048, saturation 0.25;
+- a control room (y10s4): 0.044;
+- Fortress' hall with sun shafts (y11s3): 0.099, saturation 0.47;
+- Calypso's night courtyard (y11s2): 0.065.
+
+They are not registered to a pose, so they bound the interior display level (0.04–0.10) but do not give
+a fitted exposure. Outback's interiors meter below its min EV (1) in the viewer and are held there; they
+display at 0.015–0.031 (unit 53: 0.021–0.036). Under the decoded model an interior below min EV gets
+2^(max − min) = 8× the exposure of a sunlit view on Outback, so if the game's interiors are brighter
+than ours, our interior radiance (relative to the exterior) is what is low, not the exposure.
 
 ## Reflection probes
 
@@ -242,7 +388,7 @@ come from:
 - the GI irradiance along the reflection vector inside probe volumes;
 - a prefiltered analytic sky (PMREM) outside them.
 
-## How the viewer renders it (units 38, 47, 53)
+## How the viewer renders it (units 38, 47, 53, 57)
 
 - **Cache**: the MapScene build writes `lighting.json` (lights, volumes, sky estimate, environment) and
   `lighting-gi.bin` (atlases + per-probe summaries, then the 16 KiB LUT strip) next to the scene
@@ -276,8 +422,14 @@ come from:
   mode-2 lamps baked into the probes (§ Local lights). Without GI: unit 38's per-map rule.
 - **Exposure**: the post chain meters the HDR frame (centre-weighted log average, async read-back,
   current for 8 chain frames). The result is folded into the light intensities, so unlit markers and
-  outlines are not exposed. Two models:
-  - **game model** (unit 53, default where the map has a Hable curve and the post chain runs):
+  outlines are not exposed. Models:
+  - **data model** (unit 57, default where the map has exposure data and the post chain runs): the
+    game's auto-exposure (§ The game's display chain and auto-exposure) with the map's compensation,
+    EV range, adaptation times and key. The scale (log2 s = 1.5) and the key factor (log2 = −3.94) are
+    fitted (`engine.tune` `expoScale`, `expoKey`); `dataExpo: 0` uses the law below on every map.
+  - **law** (unit 57, maps without exposure data): log2 E = 1.24 − 0.541 · log2 L, unit 53's form refitted
+    through the game's display chain.
+  - **unit 53** (`dataTone: 2`, for A/B):
     E = 2^A · L^−α on the metered scene luminance L (GI units), A = 3.81, α = 0.521, then the map's
     curve unscaled. One global fit to 4 game frames on 3 maps (Calypso hub gameplay, Calypso / Outback /
     Villa map art), 0.36 EV RMS; Calypso alone would give α ≈ 0.77
@@ -289,10 +441,14 @@ come from:
     over 56 player-camera frames of Outback and Villa. It is near zero because the bakes already hold
     the lamps' light.
   - Overhead / orthographic views use the exterior level (× `orthoKey`) plus an ambient floor (30 % of
-    the open-air irradiance) so floors under the clipped storeys stay readable.
+    the open-air irradiance) so floors under the clipped storeys stay readable. Under the game exposure
+    they take the law, not the map's auto-exposure: they are not a game camera, and the map's range
+    would hold their exterior level at max EV (Outback overhead 0.38 mean L against unit 53's 0.17).
 - **Haze**: fog colour = the map's haze hue (sRGB pick → linear, unit luminance) × the horizon luminance;
   density is still unit 38's guess.
-- **Tone curve**: the map's Hable curve (operator 6) with the game model (unit 53, default); ACES (Hill
+- **Tone curve**: the game's display chain (unit 57, default): x / (0.977096 x + 1.465643) per channel,
+  encoded with 1 / 2.2, vignette, then the map's LUT in that encoding. `dataTone: 2` keeps unit 53's
+  look: the map's Hable curve (operator 6); ACES (Hill
   fit, same pre-scale as three) with a mild grade on maps without one, on low and with
   `dataTone: 0`. Vignette, bloom, SSAO either way. Unit 47 kept the curve off because, anchored at the
   ACES key, the flat PvP curve halved contrast. With the fitted exposure the curve sits where the game
