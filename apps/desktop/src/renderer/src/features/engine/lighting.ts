@@ -317,6 +317,15 @@ export interface LightingTune {
    * scene factor A0 − 45) × the exposure per game HDR unit (docs/research/lighting.md § Unit 66).
    */
   emissiveScene: number;
+  /** Unit 70: probe lookup biases, 1 = each GI volume's own (the data), 0 = unit 38's fixed split. */
+  giBias: number;
+  /**
+   * Unit 70: roughness below which reflections read the probes along the reflection vector (the rest read
+   * them along the normal). 0.6 (unit 38: half the fetches); the game reflects along R at every roughness
+   * (above 1). Unit 70 kept 0.6: R everywhere moves the registered frames by at most 0.05 EV and adds the
+   * reflection fetches on every rough surface.
+   */
+  specRough: number;
 }
 
 export const DEFAULT_TUNE: LightingTune = {
@@ -349,6 +358,8 @@ export const DEFAULT_TUNE: LightingTune = {
   fill: 1,
   emissive: 1,
   emissiveScene: 1,
+  giBias: 1,
+  specRough: 0.6,
 };
 
 /** Height of the casters whose shadows the sun shadow map must hold around the core (trees, two storeys). */
@@ -988,6 +999,8 @@ export class LightingRig {
     this.hemi.intensity = this.envRT ? 0 : a * tn.gi;
     this.scene.environmentIntensity = a * tn.gi;
     lightingUniforms.r6GiScale.value = a * tn.gi;
+    lightingUniforms.r6GiBiasData.value = tn.giBias > 0.5 ? 1 : 0;
+    lightingUniforms.r6SpecRough.value = tn.specRough;
     // units 65 / 66: the scene-referred emissive term × the exposure per game HDR unit (GI units × 2^scale)
     mapEmissiveUniforms.r6EmissiveGain.value.set(a * 2 ** -tn.expoScale * tn.emissiveScene, tn.emissive);
     // overhead / tactical: interiors seen through clipped floors get a floor of the open-air irradiance

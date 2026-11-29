@@ -126,7 +126,9 @@ describe('GI atlas', () => {
     if (tilesW > 2) expect(fromHalf(probe[2 * 4 + 3])).toBe(1); // empty tile → inactive
     const vol = g.vol.image.data as Float32Array;
     expect([...vol.slice(0, 4)]).toEqual([0, 0, 0, 5]); // origin + gamma
-    expect([...vol.slice(16, 20)]).toEqual([2, 2, 1, 0.25]); // counts + bias
+    expect([...vol.slice(16, 19)]).toEqual([2, 2, 1]); // counts
+    expect(vol[19]).toBeCloseTo(0.025, 6); // + the volume's normal bias (unit 70)
+    expect(vol[23]).toBeCloseTo(0.1, 6); // row 5 w: the volume's view bias
     g.dispose();
   });
 
