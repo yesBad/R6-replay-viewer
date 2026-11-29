@@ -31,6 +31,8 @@ import * as THREE from 'three';
 import { getSettings, updateSettings, useSettingsStore } from '../../data';
 import type { EngineStats } from '../../test/r6test';
 import { markReady, registerTestHook } from '../../test/r6test';
+import { fpItemFlags } from '../characters/fpItems';
+import { vmPass } from '../characters/viewmodel';
 import { getSceneAt } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
 import {
@@ -845,8 +847,9 @@ export class Engine {
 
   /**
    * e2e / profiling switches (unit 46): post preset fields, minimap interval (ms; 0 = off), near-plane
-   * floor cut, ClipUse, instancing variants, aux cull, sky env map, lighting shader config, shadows;
-   * `reset` restores all. Returns the resulting state.
+   * floor cut, ClipUse, instancing variants, aux cull, sky env map, lighting shader config, shadows,
+   * the viewmodel's own near plane (`vmNear`) and first-person items (`fpItems`, unit 58); `reset`
+   * restores all. Returns the resulting state.
    */
   experiment(o: Record<string, unknown>): Record<string, unknown> {
     const q = qualityOf(this.ctx.settings);
@@ -858,6 +861,8 @@ export class Engine {
       this.auxOn = true;
       if (this.savedShader) setLightingShaderConfig(this.savedShader);
       this.savedShader = null;
+      vmPass.ownNear = true;
+      fpItemFlags.items = true;
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
       o = { env: true };
@@ -888,6 +893,8 @@ export class Engine {
       setLightingShaderConfig({ ...lightingShaderConfig(), ...ls });
     }
     if (typeof o.shadows === 'boolean') this.lighting.setShadows(o.shadows ? q.shadowMapSize : 0);
+    if (typeof o.vmNear === 'boolean') vmPass.ownNear = o.vmNear;
+    if (typeof o.fpItems === 'boolean') fpItemFlags.items = o.fpItems;
     return {
       post: this.post.stats(),
       minimap: { ...minimapTuning, clipUse: this.clipUseOn },
@@ -896,6 +903,8 @@ export class Engine {
       env: !!this.ctx.scene.environment,
       lighting: lightingShaderConfig(),
       shadows: this.ctx.renderer.shadowMap.enabled,
+      vmNear: vmPass.ownNear,
+      fpItems: fpItemFlags.items,
     };
   }
 
