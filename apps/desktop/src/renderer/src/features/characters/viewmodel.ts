@@ -4,7 +4,11 @@
  * recoil, ADS and reload dip from `solveViewmodel`, a muzzle flash sprite and a flash point light.
  *
  * Rendering: everything is in the transparent list at renderOrder ≥ 1000; a tiny invisible mesh at 1000
- * clears the depth buffer in `onBeforeRender`, so the weapon never clips into walls. The view frame is
+ * clears the depth buffer in `onBeforeRender`, so the weapon never clips into walls. Unit 58: the same mesh
+ * also gives the viewmodel its own near / far planes (`VM_NEAR`, `VM_FAR`): it swaps the camera's
+ * projection depth terms for the viewmodel's, and a second invisible mesh at `VM_RESTORE_ORDER` puts the
+ * camera's back (see `viewmodelProjection`). The x / y terms (the FOV) stay, so the image, the lighting
+ * and the shadows are the same; only nothing near the eye is clipped any more. The view frame is
  * depth-compressed by tan(vmFov/2)/tan(camFov/2), so the arms and weapon are drawn at their own FOV
  * whatever the camera FOV (the user's DefaultFOV may be 90). Unit 56: like the game, that FOV is a fixed
  * 50° narrowed by the sight's ADS zoom (`viewmodelFov`); unit 26 used a fixed 62°. Only the arms and weapon
@@ -45,9 +49,67 @@ export function viewmodelFov(zoom: number): number {
  * Unit 56: camera-space room (m) kept between the near plane and an aimed sight's rear lens, for the
  * housing behind the lens: 0.025 m before the 1x compression (0.48). Within 1.5 lens widths of the axis the
  * cached sights reach 0.004 (2.5x B) to 0.019 (EosHolo) to 0.04 m (RedDot, Reflex: their base, below the
- * window) behind the rear lens.
+ * window) behind the rear lens. Unit 58: used only with `vmPass.ownNear` off (the A/B "before").
  */
 export const NEAR_LENS_MARGIN = 0.012;
+/**
+ * Unit 58: the viewmodel's own near and far planes (m, camera space, after the depth compression). The
+ * camera's 0.05 m near plane clipped an aimed sight's rear housing; 0.004 m draws everything from
+ * 0.01 m ahead of the eye at the strongest compression (0.4). The far plane only has to hold the weapon
+ * (≤ 1.2 m at a compression ≤ 3); 24-bit depth over 0.004–6 m resolves 0.1 mm at 0.3 m.
+ */
+export const VM_NEAR = 0.004;
+export const VM_FAR = 6;
+/** Unit 58: render order of the mesh that restores the camera projection (after every viewmodel draw). */
+export const VM_RESTORE_ORDER = RENDER_ORDER.flash + 8;
+/** Unit 58 switch (e2e A/B): `ownNear` false = the camera's near plane and unit 56's push. */
+export const vmPass = { ownNear: true };
+
+/**
+ * Unit 58: `out` = `proj` with the depth terms of a perspective projection over [near, far] (three's
+ * OpenGL clip space). The x / y terms (FOV, view offset) stay; an orthographic projection is copied as is.
+ */
+export function viewmodelProjection(
+  out: THREE.Matrix4,
+  proj: THREE.Matrix4,
+  near = VM_NEAR,
+  far = VM_FAR,
+): THREE.Matrix4 {
+  out.copy(proj);
+  const e = out.elements;
+  if (e[11] !== -1 || e[15] !== 0) return out;
+  e[10] = -(far + near) / (far - near);
+  e[14] = (-2 * far * near) / (far - near);
+  return out;
+}
+
+/**
+ * Unit 58: a mesh drawn only for its `onBeforeRender`, with a program of its own: drawing it always
+ * switches programs, and three uploads the camera projection on every program switch, so the next draw
+ * after it sees the projection its hook set.
+ */
+function hookMesh(tag: string, order: number): THREE.Mesh {
+  const tri = new THREE.BufferGeometry();
+  tri.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute([0, 0.2, 0, 0.001, 0.2, 0, 0, 0.2, 0.001], 3),
+  );
+  const mesh = new THREE.Mesh(
+    tri,
+    new THREE.ShaderMaterial({
+      vertexShader: `// r6 viewmodel ${tag}\nvoid main() { gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }`,
+      fragmentShader: 'void main() { gl_FragColor = vec4( 0.0 ); }',
+      colorWrite: false,
+      depthWrite: false,
+      depthTest: false,
+      transparent: true,
+    }),
+  );
+  mesh.renderOrder = order;
+  mesh.frustumCulled = false;
+  mesh.name = `viewmodel-${tag}`;
+  return mesh;
+}
 const FP_SET = new Set(FP_VISIBLE);
 const R_VIEW = new THREE.Matrix4().makeRotationX(-Math.PI / 2);
 
@@ -61,6 +123,15 @@ export class Viewmodel {
   private rig: SkinnedRig | null = null;
   private armsMat: THREE.MeshStandardMaterial;
   private clear: THREE.Mesh;
+  /** Unit 58: restores the camera projection after the viewmodel (`VM_RESTORE_ORDER`). */
+  private restore: THREE.Mesh;
+  /** Unit 58: the camera the viewmodel is attached to (the projection swap applies to it only). */
+  private camera: THREE.Camera | null = null;
+  private readonly savedProj = new THREE.Matrix4();
+  private readonly vmProj = new THREE.Matrix4();
+  private swapped: THREE.PerspectiveCamera | null = null;
+  /** Unit 58: projection swaps this session (stats / e2e). */
+  swaps = 0;
   private key = '';
   skeleton: RigSkeleton = resolveSkeleton();
   character: LoadedCharacter | undefined;
@@ -93,31 +164,24 @@ export class Viewmodel {
     this.flash = createFlashSprite(RENDER_ORDER.flash, true);
     this.light = new THREE.PointLight(0xffc27a, 0, 7, 2);
     this.light.castShadow = false;
-    // depth clear trigger
-    const tri = new THREE.BufferGeometry();
-    tri.setAttribute(
-      'position',
-      new THREE.Float32BufferAttribute([0, 0.2, 0, 0.001, 0.2, 0, 0, 0.2, 0.001], 3),
-    );
-    this.clear = new THREE.Mesh(
-      tri,
-      new THREE.MeshBasicMaterial({
-        colorWrite: false,
-        depthWrite: false,
-        depthTest: false,
-        transparent: true,
-      }),
-    );
-    this.clear.renderOrder = RENDER_ORDER.viewmodelClear;
-    this.clear.frustumCulled = false;
-    this.clear.onBeforeRender = (renderer) => {
+    // depth clear trigger; unit 58: and the viewmodel's own near plane (projection swap)
+    this.clear = hookMesh('clear', RENDER_ORDER.viewmodelClear);
+    this.clear.onBeforeRender = (renderer, _scene, camera) => {
       renderer.state.buffers.depth.setMask(true);
       renderer.clearDepth();
+      const cam = camera as THREE.PerspectiveCamera;
+      if (!vmPass.ownNear || camera !== this.camera || this.swapped || !cam.isPerspectiveCamera) return;
+      this.savedProj.copy(cam.projectionMatrix);
+      cam.projectionMatrix.copy(viewmodelProjection(this.vmProj, this.savedProj));
+      this.swapped = cam;
+      this.swaps++;
     };
+    this.restore = hookMesh('restore', VM_RESTORE_ORDER);
+    this.restore.onBeforeRender = () => this.unswap();
     // the light lives directly in the scene and stays visible (intensity 0 when idle) so the scene's light
     // count never changes → no shader recompiles when switching camera modes
     this.light.name = 'viewmodel-flash-light';
-    this.scaled.add(this.clear, this.weapon.group);
+    this.scaled.add(this.clear, this.restore, this.weapon.group);
     this.root.add(this.flash);
   }
 
@@ -150,7 +214,16 @@ export class Viewmodel {
     return this.weapon.info.sightHeight;
   }
 
+  /** Unit 58: put the camera's projection back (after the viewmodel draws, or at the next attach). */
+  private unswap(): void {
+    const cam = this.swapped;
+    if (!cam) return;
+    cam.projectionMatrix.copy(this.savedProj);
+    this.swapped = null;
+  }
+
   hide(): void {
+    this.unswap();
     this.visible = false;
     this.root.visible = false;
     this.light.intensity = 0;
@@ -204,9 +277,11 @@ export class Viewmodel {
    * Unit 56: the least eye distance (m, viewmodel frame before the depth compression) that is drawn: the
    * camera's near plane plus `NEAR_LENS_MARGIN`, over the compression. Aimed at 1x (s 0.48) the 0.05 m
    * near plane clips everything closer than 0.104 m, so a sight nearer the eye loses its rear housing,
-   * lens and reticle (Maestro's ALDA holo, Outback R02: nothing of the holo drawn).
+   * lens and reticle (Maestro's ALDA holo, Outback R02: nothing of the holo drawn). Unit 58: undefined
+   * with the viewmodel's own near plane (`vmPass.ownNear`), which draws everything from `VM_NEAR` on.
    */
-  nearClear(camera: THREE.Camera): number {
+  nearClear(camera: THREE.Camera): number | undefined {
+    if (vmPass.ownNear) return undefined;
     const near = (camera as THREE.PerspectiveCamera).isPerspectiveCamera
       ? (camera as THREE.PerspectiveCamera).near
       : 0;
@@ -215,6 +290,9 @@ export class Viewmodel {
 
   /** Camera frame + depth compression; returns the compression factor. */
   private attach(camera: THREE.Camera): number {
+    // a render that never reached the restore mesh must not leave the viewmodel projection behind
+    this.unswap();
+    this.camera = camera;
     this.visible = true;
     this.root.visible = true;
     camera.updateMatrixWorld();
@@ -248,8 +326,11 @@ export class Viewmodel {
     this.weapon.dispose();
     this.armsMat.dispose();
     (this.flash.material as THREE.Material).dispose();
-    this.clear.geometry.dispose();
-    (this.clear.material as THREE.Material).dispose();
+    this.unswap();
+    for (const m of [this.clear, this.restore]) {
+      m.geometry.dispose();
+      (m.material as THREE.Material).dispose();
+    }
     this.light.dispose();
     this.root.clear();
   }

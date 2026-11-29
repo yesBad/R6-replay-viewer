@@ -4,24 +4,36 @@
  * per-weapon substitutions for the FP machines' placeholder clips, animation/fp.ts) → the hip and aimed
  * base poses, the full and tactical reloads and the fire kicks, packed like the animation library.
  *
+ * Unit 58: the `items` section (version 3): the operator's gadgets, drone and drone phone with their FP clips
+ * and the gadget model to draw (character/fpitems.ts).
+ *
  * The file has its own version (`FP_ANIM_VERSION`): a character build that is otherwise cached only
  * rebuilds this file (~0.5 s), so adding it does not rebuild every character.
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AnimClipInfo, FpAnimAsset, FpWeaponAnims, FpWeaponRole } from '@r6/shared';
+import type {
+  AnimClipInfo,
+  FpAnimAsset,
+  FpItemAnims,
+  FpItemRole,
+  FpWeaponAnims,
+  FpWeaponRole,
+} from '@r6/shared';
 import { FP_ANIM_FILE } from '@r6/shared';
 import { CLIP_TICK_RATE, clipEvents, clipPhases, KIND_ANIM_CLIP, parseClip } from '../animation/clip';
 import { weaponAnimSet } from '../animation/fp';
 import { packClip } from '../animation/library';
 import type { Forge } from '../core/forge';
 import { kindOf, readSub } from './forgeRead';
+import { type FpItemSource, fpItemSources } from './fpitems';
 
 /**
  * Bump when fpanim output changes for the same install. 1 (unit 54): hip / aimed base, reloads, fire.
  * 2: the weapon's own draw clip (the set's substitute for the generic FP draw 0x94A44DDB).
+ * 3 (unit 58): the held items (`items`: gadgets, drone, drone phone).
  */
-export const FP_ANIM_VERSION = 2;
+export const FP_ANIM_VERSION = 3;
 export const FP_ANIM_BIN = 'fpanim.bin';
 
 export interface FpAnimBuild {
@@ -29,10 +41,11 @@ export interface FpAnimBuild {
   bin: Uint8Array;
 }
 
-/** Build the per-weapon FP clips of a list of weapon items. */
+/** Build the per-weapon FP clips of a list of weapon items (unit 58: and of the held items). */
 export function buildFpAnims(
   forge: Forge,
   items: readonly { slot?: number; itemUid: bigint }[],
+  gadgets: readonly FpItemSource[] = [],
 ): FpAnimBuild {
   const clips: AnimClipInfo[] = [];
   const parts: Uint8Array[] = [];
@@ -78,6 +91,23 @@ export function buildFpAnims(
     }
     weapons.push(w);
   }
+  const held: FpItemAnims[] = [];
+  for (const g of gadgets) {
+    const it: FpItemAnims = {
+      itemUid: g.itemUid.toString(),
+      slot: g.slot,
+      kind: g.kind,
+      ui: g.ui.map(String),
+      clips: {},
+    };
+    if (g.model !== undefined) it.model = g.model.toString();
+    if (g.set !== undefined) it.set = g.set.toString();
+    for (const [role, uid] of Object.entries(g.roles) as [FpItemRole, bigint][]) {
+      const ci = add(uid, `${g.kind}.${role}`);
+      if (ci !== undefined) it.clips[role] = ci;
+    }
+    held.push(it);
+  }
   const bin = new Uint8Array(offset);
   let o = 0;
   for (const p of parts) {
@@ -92,6 +122,7 @@ export function buildFpAnims(
       bin: FP_ANIM_BIN,
       clips,
       weapons,
+      items: held,
     },
     bin,
   };
@@ -115,21 +146,26 @@ export function writeFpAnims(dir: string, build: FpAnimBuild): void {
   fs.writeFileSync(path.join(dir, FP_ANIM_FILE), JSON.stringify(build.asset));
 }
 
-/** Build and write the fpanim files of a character dir unless current ones exist; never throws. */
+/**
+ * Build and write the fpanim files of a character dir unless current ones exist; never throws. Unit 58:
+ * `heroUid` (the hero name uid) adds the operator's held items.
+ */
 export function ensureFpAnims(
   forge: Forge,
   dir: string,
   items: readonly { slot?: number; itemUid: bigint }[],
   log?: (msg: string) => void,
+  heroUid?: bigint,
 ): FpAnimAsset | undefined {
   const cur = readFpAnims(dir);
   if (cur) return cur;
   try {
     const t0 = performance.now();
-    const build = buildFpAnims(forge, items);
+    const gadgets = heroUid !== undefined ? fpItemSources(forge, heroUid, log) : [];
+    const build = buildFpAnims(forge, items, gadgets);
     writeFpAnims(dir, build);
     log?.(
-      `fpanim: ${build.asset.weapons.filter((w) => w.set).length}/${items.length} weapons with a set, ${build.asset.clips.length} clips, ${build.bin.length} B in ${Math.round(performance.now() - t0)} ms`,
+      `fpanim: ${build.asset.weapons.filter((w) => w.set).length}/${items.length} weapons with a set, ${gadgets.length} items, ${build.asset.clips.length} clips, ${build.bin.length} B in ${Math.round(performance.now() - t0)} ms`,
     );
     return build.asset;
   } catch (e) {

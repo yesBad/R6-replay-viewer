@@ -270,7 +270,13 @@ export async function buildCharacter(
     ) {
       ctx.log(`character ${hero}: cached`);
       // unit 54: the per-weapon FP clips carry their own version (no full rebuild when only they change)
-      ensureFpAnims(forge, dir, weaponItems(cached.weapons), (m) => ctx.log(`character ${hero}: ${m}`));
+      ensureFpAnims(
+        forge,
+        dir,
+        weaponItems(cached.weapons),
+        (m) => ctx.log(`character ${hero}: ${m}`),
+        nameUid,
+      );
       // the asset service treats a run that leaves manifest.json untouched as a failure
       fs.writeFileSync(manifestFile, JSON.stringify(cached));
       return cached;
@@ -550,7 +556,7 @@ export async function buildCharacter(
   };
   if (previews) writeCharacterPreviews(dir, thirdPersonPreview, bones, { prefix: 'preview_' });
   fs.rmSync(path.join(dir, FP_ANIM_FILE), { force: true });
-  ensureFpAnims(forge, dir, weaponItems(weapons), (msg) => ctx.log(`character ${hero}: ${msg}`));
+  ensureFpAnims(forge, dir, weaponItems(weapons), (msg) => ctx.log(`character ${hero}: ${msg}`), nameUid);
   const res = finish(asset);
   ctx.log(
     `character ${hero}: op ${op.operatorUid.toString(16)} body ${bodyPart?.bones ?? 0}j/${bodyPart?.triangles ?? 0}t head ${headPart?.triangles ?? 0}t fp ${fpPart?.triangles ?? 0}t weapons ${weapons.length} bones ${bones.length} in ${info.ms} ms${info.complete ? '' : ' (incomplete)'}`,

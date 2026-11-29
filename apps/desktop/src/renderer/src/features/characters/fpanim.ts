@@ -27,6 +27,8 @@ import {
   decodeAnimClip,
   FP_ANIM_FILE,
   type FpAnimAsset,
+  type FpItemAnims,
+  type FpItemRole,
   type FpWeaponRole,
   type Quat,
   type RoundData,
@@ -57,6 +59,14 @@ export interface FpClip {
 }
 
 export type FpWeaponClips = Partial<Record<FpWeaponRole, FpClip>> & {
+  /** Unit 58: a held item's own throw clip (else the generic FP throw). */
+  throw?: FpClip;
+  /** Unit 58: a held item's deploy clip (played to its end at `FpFrame.deployFor` = 0). */
+  deploy?: FpClip;
+  /** Unit 58: a held item's unequip clip (played to its end at `FpFrame.unequipFor` = 0). */
+  unequip?: FpClip;
+  /** Unit 58: the base pose is a loop played at `FpFrame.baseT` (a held item's hold clip). */
+  loopBase?: boolean;
   /** The set has no rifle bases (one-handed pistol): bases from its fire clips, no generic rifle sprint. */
   oneHanded?: boolean;
   /**
@@ -94,6 +104,12 @@ interface HeroEntry {
   bin?: Uint8Array;
   clips: Map<number, FpClip | null>;
   tried: number;
+}
+
+/** Unit 58: a held item of a hero (fpanim.json `items`) with its decoded clips. */
+export interface FpItemClips {
+  item: FpItemAnims;
+  clips: Partial<Record<FpItemRole, FpClip>>;
 }
 
 /** `characters/<hero>/fpanim.json` per hero (missing files are retried every `retryMs`). */
@@ -156,6 +172,20 @@ export class FpAnimStore {
       e.clips.set(index, c);
     }
     return c ?? undefined;
+  }
+
+  /** Unit 58: the first held item that `match` accepts, with its clips (undefined until loaded). */
+  item(hero: string, match: (it: FpItemAnims) => boolean): FpItemClips | undefined {
+    const e = this.heroes.get(hero);
+    if (e?.state !== 'ready' || !e.asset) return undefined;
+    const it = e.asset.items?.find(match);
+    if (!it) return undefined;
+    const clips: FpItemClips['clips'] = {};
+    for (const [role, index] of Object.entries(it.clips) as [FpItemRole, number][]) {
+      const c = this.clip(e, index);
+      if (c) clips[role] = c;
+    }
+    return { item: it, clips };
   }
 
   /** The held weapon's clips (by item uid, else slot); undefined until loaded or without a set. */
@@ -639,6 +669,12 @@ export interface FpFrame {
   melee?: { clip: AnimClipData; t: number } | null;
   /** Seconds relative to the last gadget throw release (u ≥ −lead). */
   throwFor?: number;
+  /** Unit 58: seconds relative to a gadget deploy event (the deploy clip ends at 0). */
+  deployFor?: number;
+  /** Unit 58: seconds relative to the switch away from a held item (the unequip clip ends at 0). */
+  unequipFor?: number;
+  /** Unit 58: time into a looping base clip (`FpWeaponClips.loopBase`). */
+  baseT?: number;
   /** Sight-line height above the weapon origin of the viewmodel's weapon. */
   sightHeight: number;
   /** Unit 56: the draw yields to the ADS ramp (default true; false = unit 54's full-weight draw). */
@@ -665,6 +701,11 @@ export interface FpPose {
   layers: Record<string, number>;
   /** Unit 56: the view-frame shift applied (`aimShift`; diagnostics). */
   shift?: Vec3;
+}
+
+/** Unit 58: `t` wrapped into [0, duration). */
+export function loopTime(t: number, duration: number): number {
+  return duration > 0 ? ((t % duration) + duration) % duration : 0;
 }
 
 /** Throw clip lead: seconds from the clip start to the release (no release key in the clip: a guess). */
@@ -784,7 +825,8 @@ export function solveFp(
   };
   // base: hip ↔ aimed
   bindLocal(rig, L);
-  sampleLocal(rig, w.hip!.data, 0, L, L);
+  const bu = w.loopBase && f.baseT !== undefined ? loopTime(f.baseT, w.hip!.data.duration) : 0;
+  sampleLocal(rig, w.hip!.data, bu, L, L);
   const ads = clamp(f.ads, 0, 1);
   if (ads > 0) {
     sampleLocal(rig, w.ads!.data, 0, L, tmp);
@@ -833,11 +875,20 @@ export function solveFp(
       f.drawFor,
       overrideWeight(draw, f.drawFor, 0, 0.2) * (f.drawYield === false ? 1 : 1 - ads),
     );
-  const thr = generic('throw');
+  const thr = w.throw?.data ?? generic('throw');
   if (thr && f.throwFor !== undefined) {
     const u = f.throwFor + THROW_LEAD;
     override('throw', thr, u, overrideWeight(thr, u, 0.1, 0.15));
   }
+  // unit 58: a held item's deploy and unequip clips end at their replay events
+  for (const [name, clip, rel] of [
+    ['deploy', w.deploy?.data, f.deployFor],
+    ['unequip', w.unequip?.data, f.unequipFor],
+  ] as const)
+    if (clip && rel !== undefined && rel <= 0 && rel >= -clip.duration) {
+      const u = clip.duration + rel;
+      override(name, clip, u, overrideWeight(clip, u, 0.15, 0.15));
+    }
   if (f.melee)
     override('melee', f.melee.clip, f.melee.t, overrideWeight(f.melee.clip, f.melee.t, 0.08, 0.15));
 
