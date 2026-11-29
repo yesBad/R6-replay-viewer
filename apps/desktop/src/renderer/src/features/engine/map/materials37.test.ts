@@ -122,8 +122,8 @@ describe('shader chunks (unit 37)', () => {
       expect(i, s).toBeGreaterThanOrEqual(0);
       return i;
     };
-    expect(at('diffuseColor *= sampledDiffuseColor')).toBeLessThan(at('r6Paint = saturate'));
-    expect(at('r6Paint = saturate')).toBeLessThan(at('r6S = mix( r6S, texture2D( r6SpecB'));
+    expect(at('diffuseColor *= sampledDiffuseColor')).toBeLessThan(at('r6Paint = 1.0 - r6W1'));
+    expect(at('r6Paint = 1.0 - r6W1')).toBeLessThan(at('r6S = mix( r6S, texture2D( r6SpecB'));
     expect(at('r6Reflect = r6S.b')).toBeLessThan(at('material.specularColor = vec3( 0.08 * r6Reflect )'));
     expect(at('float metalnessFactor = metalness')).toBeLessThan(at('metalnessFactor = r6Metal'));
     expect(at('totalEmissiveRadiance *= emissiveColor.rgb')).toBeLessThan(at('texture2D( r6EmissiveMask'));

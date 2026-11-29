@@ -7,81 +7,101 @@ void main() {
 	gl_Position = vec4( position.xy, 0.0, 1.0 );
 }`;
 
-/** View-space position from depth (works for perspective and orthographic projections). */
+/**
+ * View-space position from depth (works for perspective and orthographic projections). Unit 60: two depth
+ * layers. `tDepth` / `projInv` is the world; in first person the viewmodel clears the depth buffer
+ * mid-frame (characters/viewmodel.ts), so the chain keeps the world's depth from just before that clear and
+ * the frame's own depth holds only the arms and weapon, drawn with their own projection (`tDepthVm` /
+ * `projInvVm`, `useVm` = 1). A pixel the viewmodel covers is its layer's.
+ */
 const VIEW_POS = /* glsl */ `
 uniform sampler2D tDepth;
 uniform mat4 projInv;
-vec3 viewPos( vec2 uv ) {
-	float z = texture2D( tDepth, uv ).x;
-	vec4 v = projInv * vec4( uv * 2.0 - 1.0, z * 2.0 - 1.0, 1.0 );
+uniform sampler2D tDepthVm;
+uniform mat4 projInvVm;
+uniform float useVm;
+vec3 viewPosOf( sampler2D d, mat4 pi, vec2 uv ) {
+	float z = texture2D( d, uv ).x;
+	vec4 v = pi * vec4( uv * 2.0 - 1.0, z * 2.0 - 1.0, 1.0 );
 	return v.xyz / v.w;
+}
+bool vmAt( vec2 uv ) {
+	return useVm > 0.5 && texture2D( tDepthVm, uv ).x < 0.99999;
 }`;
 
 /**
  * Alchemy-style SSAO (McGuire et al. 2011): N spiral taps in a world-space disk, projected; normals
- * from depth. Output: AO in r (1 = open), depth-sky = 1.
+ * from depth. Output: AO in r (1 = open), depth-sky = 1. Unit 60: the viewmodel layer has its own
+ * projection, scale and radius, and its taps read only its own depth.
  */
 export const SSAO_FRAG = /* glsl */ `
 ${VIEW_POS}
 uniform vec2 texel;      // 1 / depth texture size
 uniform float radius;    // metres
 uniform float pxPerUnit; // projection scale: pixels per metre at 1 m (perspective) or absolute (ortho)
+uniform float radiusVm;
+uniform float pxPerUnitVm;
 uniform float ortho;
 uniform float intensity;
 varying vec2 vUv;
 #define TAPS 12
 float hash( vec2 p ) { return fract( sin( dot( p, vec2( 12.9898, 78.233 ) ) ) * 43758.5453 ); }
-void main() {
-	float z = texture2D( tDepth, vUv ).x;
-	if ( z >= 0.99999 ) { gl_FragColor = vec4( 1.0 ); return; }
-	vec3 P = viewPos( vUv );
-	vec3 px = viewPos( vUv + vec2( texel.x, 0.0 ) ) - P;
-	vec3 nx = P - viewPos( vUv - vec2( texel.x, 0.0 ) );
-	vec3 py = viewPos( vUv + vec2( 0.0, texel.y ) ) - P;
-	vec3 ny = P - viewPos( vUv - vec2( 0.0, texel.y ) );
+float occlusion( sampler2D d, mat4 pi, float rad, float ppu, float orth ) {
+	vec3 P = viewPosOf( d, pi, vUv );
+	vec3 px = viewPosOf( d, pi, vUv + vec2( texel.x, 0.0 ) ) - P;
+	vec3 nx = P - viewPosOf( d, pi, vUv - vec2( texel.x, 0.0 ) );
+	vec3 py = viewPosOf( d, pi, vUv + vec2( 0.0, texel.y ) ) - P;
+	vec3 ny = P - viewPosOf( d, pi, vUv - vec2( 0.0, texel.y ) );
 	vec3 dx = abs( px.z ) < abs( nx.z ) ? px : nx;
 	vec3 dy = abs( py.z ) < abs( ny.z ) ? py : ny;
 	vec3 N = normalize( cross( dx, dy ) );
-	float rpx = radius * pxPerUnit / ( ortho > 0.5 ? 1.0 : max( 0.1, -P.z ) );
+	float rpx = rad * ppu / ( orth > 0.5 ? 1.0 : max( 0.1, -P.z ) );
 	rpx = min( rpx, 120.0 );
-	if ( rpx < 1.0 ) { gl_FragColor = vec4( 1.0 ); return; }
+	if ( rpx < 1.0 ) return 1.0;
 	float a0 = hash( gl_FragCoord.xy ) * 6.2831853;
 	float sum = 0.0;
+	float r2 = rad * rad;
 	for ( int i = 0; i < TAPS; i ++ ) {
 		float t = ( float( i ) + 0.5 ) / float( TAPS );
 		float ang = a0 + t * 6.2831853 * 2.618;
 		vec2 off = vec2( cos( ang ), sin( ang ) ) * t * rpx * texel;
-		vec3 S = viewPos( vUv + off );
+		vec3 S = viewPosOf( d, pi, vUv + off );
 		vec3 v = S - P;
 		float vv = dot( v, v );
-		float r2 = radius * radius;
 		if ( vv > r2 ) continue;
 		sum += max( 0.0, dot( v, N ) + P.z * 0.002 ) / ( vv + 0.01 ) * ( 1.0 - vv / r2 );
 	}
-	float ao = max( 0.0, 1.0 - intensity * 2.0 * radius * sum / float( TAPS ) );
+	return max( 0.0, 1.0 - intensity * 2.0 * rad * sum / float( TAPS ) );
+}
+void main() {
+	float ao;
+	if ( vmAt( vUv ) ) ao = occlusion( tDepthVm, projInvVm, radiusVm, pxPerUnitVm, 0.0 );
+	else if ( texture2D( tDepth, vUv ).x >= 0.99999 ) ao = 1.0;
+	else ao = occlusion( tDepth, projInv, radius, pxPerUnit, ortho );
 	gl_FragColor = vec4( ao, ao, ao, 1.0 );
 }`;
 
-/** 5×5 depth-aware blur of the AO term. */
+/** 5×5 depth-aware blur of the AO term (unit 60: linear depth of either layer, from its projection). */
 export const BLUR_FRAG = /* glsl */ `
+${VIEW_POS}
 uniform sampler2D tAo;
-uniform sampler2D tDepth;
 uniform vec2 texel;
-uniform float near;
-uniform float far;
-uniform float ortho;
 varying vec2 vUv;
-float lin( float z ) {
-	if ( ortho > 0.5 ) return near + z * ( far - near );
-	return 2.0 * near * far / ( far + near - ( z * 2.0 - 1.0 ) * ( far - near ) );
+float linOf( mat4 pi, float z ) {
+	vec4 v = pi * vec4( 0.0, 0.0, z * 2.0 - 1.0, 1.0 );
+	return -v.z / v.w;
+}
+float lin( vec2 uv ) {
+	if ( vmAt( uv ) ) return linOf( projInvVm, texture2D( tDepthVm, uv ).x );
+	return linOf( projInv, texture2D( tDepth, uv ).x );
 }
 void main() {
-	float d0 = lin( texture2D( tDepth, vUv ).x );
+	float d0 = lin( vUv );
 	float sum = 0.0;
 	float wsum = 0.0;
 	for ( int y = -2; y <= 2; y ++ ) for ( int x = -2; x <= 2; x ++ ) {
 		vec2 uv = vUv + vec2( float( x ), float( y ) ) * texel;
-		float d = lin( texture2D( tDepth, uv ).x );
+		float d = lin( uv );
 		float w = 1.0 / ( 0.002 + abs( d - d0 ) / max( d0, 0.1 ) * 40.0 );
 		sum += texture2D( tAo, uv ).r * w;
 		wsum += w;

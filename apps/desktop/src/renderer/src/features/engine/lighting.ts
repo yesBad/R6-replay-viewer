@@ -30,12 +30,18 @@
  *
  * The shadow map is static (`shadowMap.autoUpdate = false`): the map system re-renders it with every
  * instance visible after a load / quality change (`shadowPending`).
+ *
+ * Sun bounce (unit 60, lightingBounce.ts): the GI bake holds no sunlight, the game's probe update adds it.
+ * In the frame the map system renders the shadow map (every instance visible) after a GI load or a sun /
+ * shadow change, the rig relights the probes with the sun on the GPU (`sunBounce` bounces; 0 = the bake
+ * as stored) and swaps the relit atlas into the shader uniforms.
  */
 import type { MapEnvironment, MapExposure, MapSkyEstimate, Vec3 } from '@r6/shared';
 import { worldToThree } from '@r6/shared';
 import * as THREE from 'three';
 import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext, LoadedMap } from './context';
+import { SunBounce, type SunBounceStats } from './lightingBounce';
 import { loadMapLighting, type MapLightingState, type ProbeSummary } from './lightingData';
 import {
   GAME_EXPO_KEY_LOG2,
@@ -290,6 +296,12 @@ export interface LightingTune {
    * Sun shadow reach beyond the map core, metres (unit 53; NaN = by sun elevation, see `shadowMargin`).
    */
   shadowReach: number;
+  /**
+   * Sun bounces added to the GI bake (unit 60, lightingBounce.ts): 0 = the bake as stored (sky only),
+   * 1 = sun → surface → probe, more = again through the relit probes (the game's probe update converges to
+   * all of them). Needs the sun shadow map and the post chain.
+   */
+  sunBounce: number;
 }
 
 export const DEFAULT_TUNE: LightingTune = {
@@ -318,6 +330,7 @@ export const DEFAULT_TUNE: LightingTune = {
   expoScale: GAME_EXPO_SCALE_LOG2,
   expoKey: GAME_EXPO_KEY_LOG2,
   shadowReach: Number.NaN,
+  sunBounce: 3,
 };
 
 /** Height of the casters whose shadows the sun shadow map must hold around the core (trees, two storeys). */
@@ -387,6 +400,8 @@ export interface LightingStats {
   lampScale: number;
   pool: PoolStats;
   camera?: { inside: boolean; up?: number };
+  /** The last sun-bounce relight (unit 60; null = the bake as stored). */
+  bounce?: SunBounceStats | null;
   tune: LightingTune;
 }
 
@@ -397,6 +412,10 @@ export class LightingRig {
   readonly fog: THREE.FogExp2;
   /** Set when the static shadow map must be re-rendered (map system consumes it). */
   shadowPending = true;
+  /** The probes need relighting with the sun (done in the next shadow-map frame; unit 60). */
+  private bounceDirty = false;
+  private bounce: SunBounce | null = null;
+  private bounceOn = false;
   /** Exposure the post chain applies on top of `adapt` (≈ 1: adaptation lives in the lights). */
   exposure = 1;
   /** Current adaptation factor applied to every light source. */
@@ -512,6 +531,11 @@ export class LightingRig {
         this.nearOverride = Math.max(0, Number(near) || 0);
         return this.nearOverride;
       }) as unknown as () => unknown),
+      // unit 60: a probe's relit irradiance tile (null = the bake is in use)
+      registerTestHook('lighting.bounceProbe', ((vol: number, i: number, j: number, k: number) =>
+        this.bounceOn && this.bounce
+          ? this.bounce.readProbe(this.renderer, vol, i, j, k)
+          : null) as unknown as () => unknown),
     );
   }
 
@@ -549,6 +573,7 @@ export class LightingRig {
   setQuality(q: QualityPreset): void {
     const prev = this.quality;
     this.quality = q;
+    this.bounceDirty = true; // the post chain may have gone (unit 60)
     const giOn = !!this.state?.gpu || !this.state;
     setLightingShaderConfig({ gi: giOn ? q.gi : 0, lights: q.lights });
     const reload =
@@ -638,12 +663,58 @@ export class LightingRig {
     } else this.hazeHue = null;
   }
 
+  /**
+   * Relight the GI probes with the sun (lightingBounce.ts) and swap the relit atlas in, or put the bake back
+   * (`sunBounce: 0`, no sun shadow, no post chain, the sun below the horizon, a failure).
+   */
+  private relight() {
+    const g = this.state?.gpu;
+    const root = this.map?.root;
+    const world = this.world;
+    if (!g || !root || !world) return; // stays pending until the GI is on the GPU
+    this.bounceDirty = false;
+    const t = this.tune;
+    const s = this.sunSky;
+    const k = s.sunE * t.sun;
+    const want =
+      t.sunBounce > 0 &&
+      this.sun.castShadow &&
+      (this.quality?.post.enabled ?? true) &&
+      k > 1e-4 &&
+      s.elevation > -0.02;
+    let ok = false;
+    if (want) {
+      this.bounce ??= new SunBounce();
+      try {
+        ok = this.bounce.run({
+          renderer: this.renderer,
+          scene: this.scene,
+          mapRoot: root,
+          world,
+          sun: this.sun,
+          gpu: g,
+          sunE: [s.sunColor.r * k, s.sunColor.g * k, s.sunColor.b * k],
+          bounces: t.sunBounce,
+        });
+      } catch (e) {
+        console.warn('[lighting] sun bounce failed; the bake as stored', e);
+      }
+    }
+    const b = ok ? this.bounce : null;
+    lightingUniforms.r6GiIrr.value = b?.irr ?? g.irr;
+    lightingUniforms.r6GiVol.value = b?.vol ?? g.vol;
+    this.bounceOn = !!b;
+    if (!b) this.bounce?.release();
+  }
+
   private dropState() {
     const u = lightingUniforms;
     u.r6GiCount.value = 0;
     u.r6GiIrr.value = u.r6GiDist.value = u.r6GiProbe.value = u.r6GiVol.value = null;
     u.r6LightCount.value = 0;
     this.pool.setLights([]);
+    this.bounce?.release();
+    this.bounceOn = false;
     this.state?.dispose();
     this.state = null;
     this.lampScale = 1;
@@ -709,6 +780,7 @@ export class LightingRig {
     sm.type = THREE.PCFShadowMap;
     sm.autoUpdate = false;
     this.sun.castShadow = on;
+    this.bounceDirty = true;
     if (on && this.sun.shadow.mapSize.x !== mapSize) {
       this.sun.shadow.mapSize.set(mapSize, mapSize);
       this.sun.shadow.map?.dispose();
@@ -779,6 +851,7 @@ export class LightingRig {
     this.sun.shadow.bias = -0.0002;
     this.sun.shadow.normalBias = Math.min(0.12, texel * 1.6);
     this.shadowPending = true;
+    this.bounceDirty = true;
   }
 
   /**
@@ -808,6 +881,13 @@ export class LightingRig {
       this.tmpV.setFromMatrixPosition(this.tmpM);
       camReplay = [this.tmpV.x, this.tmpV.y, this.tmpV.z];
     }
+    // sun bounce: in the frame the map system renders the shadow map (every map instance visible); at once
+    // when it is off (no sun shadow or post chain: back to the bake)
+    if (
+      this.bounceDirty &&
+      (this.renderer.shadowMap.needsUpdate || !this.sun.castShadow || !(this.quality?.post.enabled ?? true))
+    )
+      this.relight();
     // adaptation
     const s = this.sunSky;
     const probe = this.state?.sample(camReplay) ?? null;
@@ -1094,6 +1174,7 @@ export class LightingRig {
       lampScale: this.lampScale,
       pool: this.pool.stats,
       camera: this.cam,
+      bounce: this.bounceOn ? (this.bounce?.stats ?? null) : null,
       tune: { ...this.tune },
     };
   }
@@ -1103,6 +1184,8 @@ export class LightingRig {
     for (const u of this.unsubs) u();
     this.unsubs = [];
     this.dropState();
+    this.bounce?.dispose();
+    this.bounce = null;
     this.scene.remove(this.group);
     if (this.scene.fog === this.fog) this.scene.fog = null;
     this.sky.geometry.dispose();

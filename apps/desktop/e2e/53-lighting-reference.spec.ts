@@ -45,6 +45,8 @@ interface Command {
   bench?: number;
   /** Test hooks to call after the pose (e.g. ["engine.raycast", origin, dir]); results in `calls`. */
   calls?: [string, ...unknown[]][];
+  /** Unit 60: test hooks called after each variant has settled; results in that shot's `calls`. */
+  shotCalls?: [string, ...unknown[]][];
   /** Canvas-relative points (0..1) to `engine.pick` after the pose; results in `picks`. */
   pickAt?: [number, number][];
   /** Skip the screenshots (calls only). */
@@ -156,6 +158,11 @@ async function run(page: Page, out: string, c: Command, state: { world: string }
       }
     }
     if (c.bench) shot.bench = await hook(page, 'engine.bench', { frames: c.bench });
+    if (c.shotCalls) {
+      const out: unknown[] = [];
+      for (const [name, ...args] of c.shotCalls) out.push(await hook(page, name, ...args));
+      shot.calls = out;
+    }
     shots[name] = shot;
   }
   await hook(page, 'engine.tune', { reset: 1 });

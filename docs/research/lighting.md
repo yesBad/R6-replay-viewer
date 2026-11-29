@@ -1,4 +1,4 @@
-# Map lighting in the forges (units 38, 47, 53, 57)
+# Map lighting in the forges (units 38, 47, 53, 57, 60)
 
 What Siege X stores for map lighting, where it is, and how the viewer uses it. Findings come from the
 real install (corpus maps: Outback, Villa, Clubhouse, Border, Oregon, Chalet, Kafe) and are checked by
@@ -143,6 +143,26 @@ trailer: 6, 0xFFFFFFFF, 7, 2, 3, x, y, f32 nx, f32 ny, f32 nz, u32 8, u32 16
 
 Units are the bake's own linear units: open-sky irradiance looking up is about 0.03–0.08 (Outback
 0.052). The values are relative; there is no absolute photometric scale.
+
+### Probe rays and the missing sun (unit 60)
+
+- **Ray length.** The distance atlas caps every texel at one value per volume: 2.598 m for the 1 m volumes
+  and 10.39 m for the 4 m ones on every corpus map checked, i.e. 1.5 · √3 · spacing (RTXGI's
+  `probeMaxRayDistance`). 30–80 % of a volume's texels sit at the cap; they are misses (sky).
+- **Border texels.** The 1-texel octahedral border follows RTXGI's copy rule exactly (rows mirrored in x,
+  columns in y, corners from the opposite corner), checked texel for texel on Outback.
+- **The bake holds no sunlight.** On Outback (sun 50° up, π · lum(colour) = 0.443 in GI units against an
+  open-sky E_up of 0.051, so the sun is 6.6× the sky on level ground), the low probes over open ground
+  that the sun reaches (380) and those in shadow (3,749) have the same downward irradiance: medians
+  0.0151 and 0.0171. Under the sun it would be about ρ · 0.34 ≈ 0.05 (red dirt, ρ ≈ 0.14), 3–4× the bake.
+  The baker shaded its hits with the sky and the lamps (mode-2 lamps are in the probes, § Local lights)
+  but not the sun.
+- **The game's probe update** (`DDGIProbeUpdateCS`, s00281 in the DX12 bank) shades every probe ray: a
+  miss takes the sky panorama; a hit takes `diffuse · N·L · sun colour` behind a shadow ray (no 1/π:
+  the sun's irradiance is π · colour, the convention the viewer already used), plus the emissive, plus
+  `min(albedo, 0.9)/π ·` the probes' own irradiance at the hit (further bounces, accumulated over frames).
+  Whether a match runs it each frame is not known. The bake lacks the sun, so something must add it, and
+  this shader is the one that would.
 
 ## Environment: sun, sky, haze, tone curve, grading (unit 47)
 
@@ -304,10 +324,19 @@ depends only on the map's range and on the rendered radiance ratio.
 `ColorCorrections` (49 variants; the SDR ones share one curve):
 
 1. x = HDR × exp2(log2 exposure);
-2. t = saturate(x / (0.977096 x + 1.465643)) per channel (constants in the code; t = 1 at x = 64);
-3. u = t^(1 / 2.2);
-4. vignette (× on u), dither, and bloom added to u;
-5. a 16³ LUT sampled at u (scale / offset in the constants).
+2. bloom, in HDR (unit 60, s02320 lines 255–330): with B = the bloom texture (rgba),
+   x = max(x · (1 − cb7.y · B.a · saturate(cb7.x · x)^cb7.w) + B.rgb, x); then lens dirt
+   x += pow(dirt, 2.2) · cb10.x · min(max(B.rgb, 0), cb10.y). The strengths are CPU-side constants;
+3. t = saturate(x / (0.977096 x + 1.465643)) per channel (constants in the code; t = 1 at x = 64);
+4. u = t^(1 / 2.2);
+5. vignette (× on u), dither, and film grain added to u: one grain texture sampled at two UVs (lines
+   429–433; the vertex shader s02059 transposes the second, at half scale, with a per-frame offset);
+6. a 16³ LUT sampled at u (scale / offset in the constants).
+
+Unit 57 read the post-curve additive term as the bloom; it is the grain. The bloom texture comes from
+`BloomFilter` (s00322, s01888: a 15-tap Gaussian). The viewer's composite adds its bloom at
+the same point (after the exposure, before the curve), so the order already matches; its strength
+(0.06) and threshold stay unit 38's, since the game's are not in the shaders.
 
 The HDR-output variants run Uchimura's GT curve instead, with the peak (`× 0.01`) and five shape
 constants. The tone component's 500 is likely that peak in nits.
@@ -355,6 +384,27 @@ it. Shipped: log2 s = 1.5, key factor 2^−3.94 (mean-luminance error 0.13 EV RM
 | Outback art           | 0.175 | 0.195           | 0.174 | 0.219 | 0.165   | 1.67 / 1.56  |
 | Calypso art (not fit) | 0.054 | 0.038           | 0.036 | 0.039 | 0.032   | 1.36 / 1.19  |
 
+**Refit (unit 60).** The decoded terrain blend and the sun bounce change the frames: the Outback art
+mean drops (0.195 → 0.184 at unit 57's constants: redder ground), and Villa's darker gravel plus its
+bounce light leave it at 0.056. In the viewer the frames separate cleanly. Villa art is inside its
+range, so it sees only the key. Outback art (max EV) and the Calypso hub (min EV, metered 1.5–1.7 under
+1.9) see only scale + key, in opposite directions. Sweep (sun bounce 3, fog 0; mean linear L):
+
+| log2 s + key | key   | Outback art (0.175) | Calypso hub (0.060) | Villa art (0.063) |
+| ------------ | ----- | ------------------- | ------------------- | ----------------- |
+| −2.47        | −3.77 | 0.181               | 0.052               | 0.061             |
+| −2.44        | −3.94 | 0.184               | 0.052               | 0.056             |
+| −2.37        | −3.77 | 0.191               | 0.054               | 0.061             |
+| −2.37        | −3.67 | 0.191               | 0.054               | 0.064             |
+| −2.34        | −3.84 | 0.195               | 0.055               | 0.059             |
+| −2.27        | −3.77 | 0.203               | 0.057               | 0.061             |
+
+Villa fixes the key at −3.70. Outback and the hub balance at a sum of −2.35 (+0.14 / −0.13 EV), so log2 s =
+1.35. Shipped: 1.35 / −3.70, 0.11 EV RMS on the three frames (unit 57's 1.5 / −3.94 on the same renders:
+0.16). The Outback-vs-hub split is unit 57's open question: the map art may not run the in-game chain.
+The sweep ran before the bounce's front-face test (§ How the viewer renders it). With that test, the
+shipped constants give Outback 0.193, hub 0.055 and Villa 0.062, still 0.11 EV RMS.
+
 The lamp constant gives log2 s ≈ 3.9 if the game's HDR unit is W/m²/sr; the fit puts it 2.4 EV lower.
 Either the HDR unit differs, or our GI radiance is low by that factor; the key factor absorbs the
 rest. The absolute key shows the same gap: inside the range the exposed log-average is the key, 0.75 on
@@ -388,7 +438,7 @@ come from:
 - the GI irradiance along the reflection vector inside probe volumes;
 - a prefiltered analytic sky (PMREM) outside them.
 
-## How the viewer renders it (units 38, 47, 53, 57)
+## How the viewer renders it (units 38, 47, 53, 57, 60)
 
 - **Cache**: the MapScene build writes `lighting.json` (lights, volumes, sky estimate, environment) and
   `lighting-gi.bin` (atlases + per-probe summaries, then the 16 KiB LUT strip) next to the scene
@@ -425,7 +475,7 @@ come from:
   outlines are not exposed. Models:
   - **data model** (unit 57, default where the map has exposure data and the post chain runs): the
     game's auto-exposure (§ The game's display chain and auto-exposure) with the map's compensation,
-    EV range, adaptation times and key. The scale (log2 s = 1.5) and the key factor (log2 = −3.94) are
+    EV range, adaptation times and key. The scale (log2 s = 1.35) and the key factor (log2 = −3.70; unit 60) are
     fitted (`engine.tune` `expoScale`, `expoKey`); `dataExpo: 0` uses the law below on every map.
   - **law** (unit 57, maps without exposure data): log2 E = 1.24 − 0.541 · log2 L, unit 53's form refitted
     through the game's display chain.
@@ -457,3 +507,18 @@ come from:
 - **Grading**: the map's 16³ LUT is applied to the display colour after the sRGB encode (2 texture
   fetches, post pass only, so the material sampler budget is unchanged); maps without one skip it. The
   low preset (no post chain) has neither.
+- **Sun bounce** (unit 60, `lightingBounce.ts`): once per map / sun change the probes are relit with the
+  sun the way `DDGIProbeUpdateCS` does it (§ Probe rays and the missing sun): a reflective shadow map from
+  the sun's shadow camera (diffuse · N·L through the materials' own shading), the radiance of every probe
+  ray's hit (its mean distance; texels at the ray length are sky), a cosine gather into an R11G11B10F
+  atlas with the bake's layout, plus the bake; 3 bounces by default (`engine.tune({ sunBounce })`, 0 =
+  the bake). A hit gets sun only when the RSM sees it and the RSM surface faces the probe. The normal
+  comes from the RSM depth. Without that test, sun leaks through roofs thinner than the depth tolerance
+  onto the ceilings below: up to 32× on Outback's interior probes, and a lit corrugated roof underside
+  in fpv. Not on presets without the sun shadow or the post chain. On Outback the open-ground probes'
+  downward irradiance rises 2.3–4× (0.12–0.15 × the horizontal sun on the most open ones, about the red
+  dirt's albedo). Sky directions and enclosed probes stay within 1–2 % of the bake. After 3 bounces,
+  probes under roofs near openings gain 1.1–1.3× upward.
+- **SSAO in first person** (unit 60): the viewmodel clears the depth buffer mid-frame; the chain keeps
+  the world's depth just before that clear and runs the SSAO over two layers, the arms and weapon with
+  their own projection and a 0.08 m radius, the world with the camera's.

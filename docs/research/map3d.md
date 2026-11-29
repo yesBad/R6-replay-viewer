@@ -181,14 +181,19 @@ Fully interpreted materials (every texture has a use): Outback 95.8 %, Clubhouse
 - **Open:** tint 3 (rare; perhaps layer B's mask-0 colour) is not used.
 - **Black is real.** Many records are pure black (e.g. `0x0EB8527793`: flat grey albedo, all-1 mask, tints black / yellow / white across instances), so black-tinted props render black.
 
-### 9.6 Layer blend (layered shaders; estimate)
+### 9.6 Layer blend (layered shaders; decoded, unit 60)
 
-Paint p = 1 − vertex colour alpha.
+The game's generic layered pixel shaders (DX12 bank, about 615 copies of one expression; e.g. the forward variant s02695, lines 426–450) compute the layer-A weight from the vertex colour alpha a and the two layers' heights:
 
-- t = p + ((h_B − h_A)·scale + bias)·4p(1 − p)
-- w = saturate((t − ½)·max(sharpness, 1) + ½)
+- w_A = saturate((X + a + (h_A − h_B − 1)/2)·(Y + 1) + a), layer-B weight = 1 − w_A;
+- equivalently ½ + (Y + 2)(a − ½) + (Y + 1)(X + (h_A − h_B)/2): half-way at a = ½ for equal heights, slope Y + 2, a positive X favours layer A.
 
-Heights come from M0 / M1, or from the albedo alpha when a layer has no height map (BC3 / BC7 albedo). With no paint the surface stays layer A; with full paint it is layer B; the heights shape the transition. The formula is fitted by eye and is not decoded from the shader.
+The normals blend with the same weight; then albedo = saturate(lerp(B, A, w_A) × tint (record +224)) × vertex colour rgb.
+
+- **X, Y**: material record +344 .x / .y. The shader names them `Blend_Bias` / `Blend_Scale` (`UM_CustomParamVector0.xy`); the viewer takes the blend triple's `bias` (det2 + 29) and `scale` (det2 + 33). That mapping is inferred from the names and the map art, not decoded: `sharpness` (det2 + 25) has no slot in the formula, and as the bias it would make Outback's main ground (332) all layer A, against the art.
+- **Heights**: this shader family samples only six textures (albedo, normal and spec per layer), so its heights are the albedo alphas. The viewer still prefers the role-5 maps where a layer has one (Outback 233's layer B; elsewhere they are the albedo alpha already).
+- **Unit 37's estimate** (t = p + ((h_B − h_A)·scale + bias)·4p(1 − p), w = saturate((t − ½)·sharpness + ½), p = 1 − a) had the bias sign reversed (it favoured layer B, Outback's khaki) and a different curve. On Outback's art frame, 332's mean layer-B weight goes 0.78 → 0.49 (the art implies about 0.43), and the ground turns from beige to red earth.
+- **Open**: 557 (east of Outback's building) still shows beige where the art is red. Its art barely follows the blend weight under any formula tried, so its inputs may be mapped differently. 333 and 191 fit poorly and are probably on another shader; the custom family s05206–s05225 has a related formula (k = P.z·(1 − a), bias P.y, contrast P.x + 1).
 
 ### 9.7 Emissive
 

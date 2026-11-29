@@ -211,6 +211,25 @@ export function octResampler(
   };
 }
 
+/**
+ * Unit 60: a volume's probe ray length (m), the largest mean distance its distance atlas stores. The bake
+ * ends every ray there (the game's probe update traces to the volume's `probeMaxRayDistance` and gives a
+ * miss the sky), so texels at the cap are misses: 2.598 m for the 1 m volumes and 10.39 m for the 4 m ones
+ * on every corpus map checked (1.5 · √3 · spacing). A sparse scan is enough: 30–80 % of texels sit at the cap.
+ * Positive half floats order like their bit patterns, so the scan compares raw values.
+ */
+export function maxRayDistance(v: MapGiVolume, dv: DataView): number {
+  const n = Math.floor(v.distance.byteLength / 4);
+  const step = Math.max(1, Math.floor(n / 65536)) | 1;
+  let max = 0;
+  for (let i = 0; i < n; i += step) {
+    const h = dv.getUint16(v.distance.byteOffset + i * 4, true);
+    if (h < 0x7c00 && h > max) max = h;
+  }
+  const d = 2 * half(max);
+  return d > 0 ? d : 1.5 * Math.sqrt(3) * Math.max(...v.spacing);
+}
+
 export interface BuildGiOptions {
   /** 0 = skip the distance atlas, 8 = resample, 16 = native. */
   distTexels: 0 | 8 | 16;
@@ -311,7 +330,8 @@ export function buildGiGpu(vols: MapGiVolume[], bin: Uint8Array, o: BuildGiOptio
     put(2, R[1], R[4], R[7], v.spacing[1]);
     put(3, R[2], R[5], R[8], v.spacing[2]);
     put(4, nx, ny, nz, 0.25 * Math.min(...v.spacing));
-    put(5, ox, oy, 0, 0);
+    // unit 60: the bake's ray length (the largest stored distance; rays that end there missed)
+    put(5, ox, oy, maxRayDistance(v, dv), 0);
   });
   const irrTex = new THREE.CompressedTexture(
     [{ data: irr, width: irrW, height: irrH }],
