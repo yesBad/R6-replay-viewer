@@ -7,9 +7,11 @@
  * Driven by replay data only (timeline.ts). Every effect is a pure function of (now − start), so scrubbing
  * either way shows the right frame. Runs on the engine 'frame' event, after the camera controller and the
  * characters system (it reads their muzzle sprites), with one instanced draw for all particles, a fixed
- * pool of point lights and one full-screen overlay. Test hooks: `fx`, `fx.inject`, `fx.clear`,
- * `fx.opticalDepth`, `fx.decoded` (unit 50), `fx.unit52` (A/B of unit 52's additions) and `fx.unit59`
- * (A/B of unit 59's: lights on the map's lamp scale, the white-out curve, the smoke fade, per-weapon muzzles).
+ * set of effect-light slots in the lighting hook (unit 63: no PointLights; each light stops at the walls
+ * its nearest GI probes see, `occlusion.ts`) and one full-screen overlay. Test hooks: `fx`, `fx.inject`,
+ * `fx.clear`, `fx.opticalDepth`, `fx.decoded` (unit 50), `fx.unit52` (A/B of unit 52's additions),
+ * `fx.unit59` (A/B of unit 59's: lights on the map's lamp scale, the white-out curve, the smoke fade,
+ * per-weapon muzzles) and `fx.unit63` (the light slots, their visibility term and its A/B switch).
  */
 import {
   type FxLibrary,
@@ -52,6 +54,17 @@ import {
 import { FX_LIBRARY_READER_VERSION, type LoadedFxLibrary, loadFxLibrary } from './library';
 import { CharacterMuzzles, muzzleAt, nearest } from './muzzle';
 import {
+  fragmentSamples,
+  type GiView,
+  giView,
+  OcclusionCache,
+  probeReplayPos,
+  probeSamples,
+  probeVisibilities,
+  visibilityAt,
+  volumeSpacing,
+} from './occlusion';
+import {
   type BlindSpec,
   type CloudSpec,
   decodedRecipes,
@@ -86,6 +99,115 @@ export interface WeaponMuzzle {
   set: string;
   light: LightSpec | null;
   scale: MuzzleScale | null;
+}
+
+/** `fx.unit63` result: the effect-light slots and their visibility term. */
+export interface Unit63Info {
+  /** Visibility term on (default) or off (the lights unoccluded, as before unit 63). */
+  on: boolean;
+  /** Effect lights drawn at all (`lights: false`: none). */
+  lights: boolean;
+  /** Breaching gadgets' lights two-sided (default) or one-sided. */
+  twoSided: boolean;
+  /** `r6FxBias` (m). */
+  bias: number;
+  /** GI data with a distance atlas in use (the term needs it). */
+  gi: boolean;
+  /** Lights in the slots this frame. */
+  slots: {
+    kind?: string;
+    id?: number;
+    pos: Vec3;
+    radius: number;
+    intensity: number;
+    cd?: number;
+    /** GI volume and probes of the term (absent: none). */
+    vol?: number;
+    ring?: number;
+    /** Two-sided: the first `split` probes are one side of the light's wall. */
+    split?: number;
+    /** The volume's probe spacing (m). */
+    spacing?: Vec3;
+    /** `at`: the probe's replay-frame position. */
+    probes?: { w: number; sees: number; tile: [number, number]; at?: Vec3 }[];
+    /** CPU visibility at the `points` asked for (same order). */
+    vis?: number[];
+    /** With `perProbe`: each probe's own visibility at each point (point-major), for tuning. */
+    pvis?: number[][];
+    /** With `perProbe: 'raw'`: each probe's distance, texel mean and mean² at each point (point-major). */
+    raw?: [number, number, number][][];
+    /**
+     * With `perProbe: 'raw'`: the fragment end at each point (`fragmentSamples` at `cageBias`, `toward`):
+     * per cage probe its trilinear weight, wrap cosine, samples towards the cage point and the light; the
+     * volume's ray reach and GI bias (null: outside every volume).
+     */
+    fraw?: ({ reach: number; bias: number; s: number[][] } | null)[];
+  }[];
+  /** Lights this frame without a term although GI is on (no volume holds them, or no probe sees them). */
+  unoccluded: number;
+  /**
+   * With `samplers`: the compiled programs by the fragment stage's active samplers (a cube shadow map per
+   * effect light would add one to every lit program) and the GL limit on fragment texture units.
+   */
+  samplers?: {
+    /** Programs by fragment-stage sampler count. */
+    byCount: Record<number, number>;
+    max: number;
+    /** Most samplers a vertex stage uses. */
+    vertexMax: number;
+    /** Programs (by name) whose fragment stage uses every unit. */
+    atLimit: Record<string, number>;
+    programs: number;
+    limit: number;
+  };
+}
+
+const SAMPLER_TYPES = new Set([
+  0x8b5e, // SAMPLER_2D
+  0x8b5f, // SAMPLER_3D
+  0x8b60, // SAMPLER_CUBE
+  0x8b62, // SAMPLER_2D_SHADOW
+  0x8dc1, // SAMPLER_2D_ARRAY
+  0x8dc4, // SAMPLER_2D_ARRAY_SHADOW
+  0x8dc5, // SAMPLER_CUBE_SHADOW
+  0x8dca, // INT_SAMPLER_2D
+  0x8dd2, // UNSIGNED_INT_SAMPLER_2D
+]);
+
+/** Active sampler uniforms (array sizes counted) of every compiled program. */
+function samplerBudget(renderer: THREE.WebGLRenderer): NonNullable<Unit63Info['samplers']> {
+  const gl = renderer.getContext();
+  const byCount: Record<number, number> = {};
+  const atLimit: Record<string, number> = {};
+  let max = 0;
+  let vertexMax = 0;
+  const limit = gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) as number;
+  const programs = renderer.info.programs ?? [];
+  for (const p of programs) {
+    const q = p as unknown as { program?: WebGLProgram; name?: string };
+    const prog = q.program;
+    if (!prog) continue;
+    // the fragment stage's samplers: active sampler uniforms its source declares
+    const fs = (gl.getAttachedShaders(prog) ?? []).find(
+      (sh) => gl.getShaderParameter(sh, gl.SHADER_TYPE) === gl.FRAGMENT_SHADER,
+    );
+    const src = fs ? (gl.getShaderSource(fs) ?? '') : '';
+    const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS) as number;
+    let f = 0;
+    let v = 0;
+    for (let i = 0; i < n; i++) {
+      const u = gl.getActiveUniform(prog, i);
+      if (!u || !SAMPLER_TYPES.has(u.type)) continue;
+      const name = u.name.replace(/\[0\]$/, '').replace(/[.[\]]/g, '\\$&');
+      if (new RegExp(`sampler\\w*\\s+${name}\\b`).test(src)) f += u.size;
+      else v += u.size;
+    }
+    byCount[f] = (byCount[f] ?? 0) + 1;
+    if (f >= limit) atLimit[q.name ?? '?'] = (atLimit[q.name ?? '?'] ?? 0) + 1;
+    max = Math.max(max, f);
+    vertexMax = Math.max(vertexMax, v);
+  }
+  return { byCount, max, vertexMax, atLimit, programs: programs.length, limit };
 }
 
 /** Kinds whose light / white-out `fx.unit59` lists. */
@@ -169,6 +291,15 @@ export interface FxInjectSpec {
 
 const QUALITY_DENSITY: Record<string, number> = { low: 0.5, medium: 0.75, high: 1, ultra: 1 };
 
+/** Unit 63: gadgets that sit on the wall they breach (their light is in its plane: two-sided term). */
+const WALL_KINDS: ReadonlySet<string> = new Set<FxKind>([
+  'breach',
+  'hardBreach',
+  'breachRound',
+  'pellet',
+  'thermite',
+]);
+
 let live: FxSystem | null = null;
 
 /**
@@ -190,6 +321,19 @@ class FxSystem {
   private use52 = true;
   /** Test A/B: unit 59's additions on (default) or the unit 52 behaviour. */
   private use59 = true;
+  /** Unit 63: the effect lights' visibility term on (default) or off (A/B). */
+  private use63 = true;
+  /** Unit 63: visibility probes per light position (cleared with the GI data and the map). */
+  private readonly occ = new OcclusionCache();
+  /** Unit 63: GI data of the last frame (null: none, or the term is off). */
+  private gi: GiView | null = null;
+  /** Unit 63 (test hook): effect lights drawn at all (off: none, for the frame-cost A/B). */
+  private lights63 = true;
+  /** Unit 63 (test hook): breaching gadgets get the two-sided term (off: one side, for the A/B). */
+  private twoSided = true;
+  /** Unit 63: the camera the slots are drawn for (others, e.g. the minimap, get none). */
+  private mainCamera: THREE.Camera | null = null;
+  private readonly sceneBefore: THREE.Object3D['onBeforeRender'];
   /** Unit 59: muzzles of the round's player weapons by `player:slot` (empty: one flash for all). */
   private weaponMuzzles = new Map<string, WeaponMuzzle>();
   /** Unit 59: weapon entity → inventory slot (the held weapon at a shot). */
@@ -248,8 +392,17 @@ class FxSystem {
   private readonly env: EmitEnv;
 
   constructor(private readonly ctx: EngineContext) {
-    ctx.world.add(this.batch.mesh, this.pool.group);
+    ctx.world.add(this.batch.mesh);
     ctx.scene.add(this.overlay.mesh);
+    // unit 63: the effect-light slots are in the replay frame and the hook's view → replay transform is the
+    // main camera's, so every other render of the scene (minimap, sun bounce) draws them with a count of 0
+    const before = ctx.scene.onBeforeRender;
+    this.sceneBefore = before;
+    ctx.scene.onBeforeRender = (renderer, scene, camera, geometry, material, group) => {
+      before.call(ctx.scene, renderer, scene, camera, geometry, material, group);
+      lightingUniforms.r6FxCount.value =
+        !this.mainCamera || camera === this.mainCamera ? this.pool.active : 0;
+    };
     this.env = {
       ground: (ev) => this.groundOf(ev),
       reach: (ev, i, dir, len) => this.reachOf(ev, i, dir, len),
@@ -304,6 +457,17 @@ class FxSystem {
       registerTestHook('fx.decoded', ((on?: boolean) => this.decoded(on)) as unknown as () => unknown),
       registerTestHook('fx.unit52', ((on?: boolean) => this.unit52(on)) as unknown as () => unknown),
       registerTestHook('fx.unit59', ((on?: boolean) => this.unit59(on)) as unknown as () => unknown),
+      registerTestHook('fx.unit63', ((opts?: {
+        on?: boolean;
+        lights?: boolean;
+        bias?: number;
+        points?: number[][];
+        samplers?: boolean;
+        perProbe?: boolean | 'raw';
+        twoSided?: boolean;
+        cageBias?: number;
+        toward?: number;
+      }) => this.unit63(opts)) as unknown as () => unknown),
     );
     this.setRound(ctx.round);
     invoke('app:getLaunchOptions').then(
@@ -577,6 +741,7 @@ class FxSystem {
     this.sun.clear();
     this.exposure.clear();
     this.muzzles.reset();
+    this.occ.clear();
   }
 
   // ── static scene queries (cached per event: time-independent, so seeking stays exact) ──
@@ -684,12 +849,25 @@ class FxSystem {
       const l = eventLight(ev, age);
       const li = l ? l.intensity * this.lampK(l.spec) : 0;
       if (l && li > 0.01)
-        lights.push(this.lightReq([ev.pos[0], ev.pos[1], this.groundOf(ev) + 0.45], l.spec, l.intensity));
+        lights.push({
+          ...this.lightReq([ev.pos[0], ev.pos[1], this.groundOf(ev) + 0.45], l.spec, l.intensity),
+          kind: ev.kind,
+          id: ev.id,
+        });
     }
     this.batch.end();
     this.lastLights = lights;
-    this.pool.assign(lights);
-    this.batch.setPointLights(this.pool.lights);
+    // unit 63: each slot's light gets the GI probes that see it (its visibility term)
+    const gi = this.use63 ? giView() : null;
+    this.gi = gi;
+    this.pool.assign(
+      this.lights63 ? lights : [],
+      gi ? (r) => this.occ.get(gi, r.pos, this.twoSided && WALL_KINDS.has(r.kind ?? '')) : undefined,
+    );
+    this.mainCamera = cam;
+    lightingUniforms.r6FxCount.value = this.pool.active;
+    ctx.world.updateWorldMatrix(true, false);
+    this.batch.setPointLights(this.pool.slots, (v) => v.applyMatrix4(ctx.world.matrixWorld));
     const smoke = this.insideSmoke(t);
     const blind = this.blindNow(t);
     const veil = new THREE.Color(0.8, 0.8, 0.78)
@@ -819,7 +997,11 @@ class FxSystem {
               lit = true;
               const k = ml.curve ? Math.max(0, keyed(ml.curve, age)) : 1 - age / ml.dur;
               if (ml.peak * k * this.lampK(ml) > 0.01)
-                lights.push(this.lightReq([pose.pos[0], pose.pos[1], pose.pos[2]], ml, ml.peak * k));
+                lights.push({
+                  ...this.lightReq([pose.pos[0], pose.pos[1], pose.pos[2]], ml, ml.peak * k),
+                  kind: 'muzzle',
+                  id: p,
+                });
             }
           }
         }
@@ -973,6 +1155,128 @@ class FxSystem {
   }
 
   /**
+   * Unit 63: the effect-light slots and their visibility term. `on` switches the term (A/B: off draws the
+   * lights unoccluded, as before unit 63), `bias` sets `r6FxBias`, and `points` (replay frame: x y z, then
+   * optionally the surface normal) asks for the CPU visibility of each point from each slot's light, and
+   * `samplers` the compiled programs' sampler counts (the texture-unit budget a shadow map would need) and
+   * `twoSided` the breaching gadgets' two-sided pick. The
+   * switches (and `lights: false`, no effect lights at all, for the frame-cost A/B) take effect from the
+   * next frame.
+   */
+  unit63(opts?: {
+    on?: boolean;
+    lights?: boolean;
+    bias?: number;
+    points?: number[][];
+    samplers?: boolean;
+    perProbe?: boolean | 'raw';
+    twoSided?: boolean;
+    /** With `perProbe: 'raw'`: the fragment end's cage offset (m, default `bias`) and its share towards the light. */
+    cageBias?: number;
+    toward?: number;
+  }): Unit63Info {
+    if (opts?.on !== undefined) this.use63 = opts.on;
+    if (opts?.lights !== undefined) this.lights63 = opts.lights;
+    if (opts?.twoSided !== undefined) this.twoSided = opts.twoSided;
+    if (opts?.bias !== undefined && Number.isFinite(opts.bias))
+      lightingUniforms.r6FxBias.value = Math.max(0, opts.bias);
+    const bias = lightingUniforms.r6FxBias.value;
+    const gi = giView();
+    let unoccluded = 0;
+    const slots: Unit63Info['slots'] = this.pool.slots.map(({ req, occ }) => {
+      if (gi && this.use63 && !occ) unoccluded++;
+      return {
+        ...(req.kind !== undefined ? { kind: req.kind } : {}),
+        ...(req.id !== undefined ? { id: req.id } : {}),
+        pos: [...req.pos],
+        radius: req.radius,
+        intensity: req.intensity,
+        ...(req.cd !== undefined ? { cd: req.cd } : {}),
+        ...(occ
+          ? {
+              vol: occ.vol,
+              ring: occ.ring,
+              ...(occ.split ? { split: occ.split } : {}),
+              ...(gi ? { spacing: volumeSpacing(gi, occ.vol) } : {}),
+              probes: occ.probes.map((p) => ({
+                w: p.w,
+                sees: p.sees,
+                tile: p.tile,
+                ...(gi ? { at: probeReplayPos(gi, occ.vol, p.local) } : {}),
+              })),
+            }
+          : {}),
+        ...(opts?.points && occ && this.gi
+          ? {
+              vis: opts.points.map((p) =>
+                visibilityAt(
+                  this.gi as GiView,
+                  occ,
+                  req.pos,
+                  [p[0], p[1], p[2]],
+                  p.length >= 6 ? [p[3], p[4], p[5]] : null,
+                  bias,
+                ),
+              ),
+            }
+          : {}),
+        ...(opts?.points && opts.perProbe === 'raw' && this.gi
+          ? {
+              fraw: opts.points.map((p) =>
+                fragmentSamples(
+                  this.gi as GiView,
+                  req.pos,
+                  [p[0], p[1], p[2]],
+                  p.length >= 6 ? [p[3], p[4], p[5]] : null,
+                  opts.cageBias ?? bias,
+                  opts.toward ?? 0,
+                ),
+              ),
+            }
+          : {}),
+        ...(opts?.points && opts.perProbe === 'raw' && occ && this.gi
+          ? {
+              raw: opts.points.map((p) =>
+                probeSamples(
+                  this.gi as GiView,
+                  occ,
+                  req.pos,
+                  [p[0], p[1], p[2]],
+                  p.length >= 6 ? [p[3], p[4], p[5]] : null,
+                  bias,
+                ),
+              ),
+            }
+          : {}),
+        ...(opts?.points && opts.perProbe === true && occ && this.gi
+          ? {
+              pvis: opts.points.map((p) =>
+                probeVisibilities(
+                  this.gi as GiView,
+                  occ,
+                  req.pos,
+                  [p[0], p[1], p[2]],
+                  p.length >= 6 ? [p[3], p[4], p[5]] : null,
+                  bias,
+                ),
+              ),
+            }
+          : {}),
+      };
+    });
+    return {
+      on: this.use63,
+      lights: this.lights63,
+      twoSided: this.twoSided,
+      bias,
+      gi: !!gi,
+      slots,
+      unoccluded,
+      ...(opts?.samplers ? { samplers: samplerBudget(this.ctx.renderer) } : {}),
+    };
+  }
+
+  /**
    * Unit 52: switch its additions on / off (A/B against unit 50): renderer flags, sub-emitters and lights
    * in the decoded recipes, the mesh muzzle flash and the breakables' surfaces.
    */
@@ -1051,8 +1355,10 @@ class FxSystem {
     setDecodedRecipes(new Map());
     for (const o of this.offs) o();
     this.offs = [];
-    this.ctx.world.remove(this.batch.mesh, this.pool.group);
+    this.ctx.world.remove(this.batch.mesh);
     this.ctx.scene.remove(this.overlay.mesh);
+    this.ctx.scene.onBeforeRender = this.sceneBefore;
+    lightingUniforms.r6FxCount.value = 0;
     this.batch.dispose();
     this.pool.dispose();
     this.overlay.dispose();

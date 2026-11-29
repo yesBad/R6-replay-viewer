@@ -7,16 +7,20 @@
  *    sun (sampled from the scene lights) and by the fx point lights; fog and floor clipping like the map.
  *    No depth texture exists in the single-pass renderer, so instead of depth-fade soft particles the
  *    puffs fade near the camera and keep their lower edge above the floor.
- *  - `LightPool`: a fixed number of point lights (never added or removed, so map shaders never recompile)
- *    given to the brightest muzzle flashes / blasts / fires each frame.
+ *  - `LightPool`: a fixed number of effect-light slots given to the brightest muzzle flashes / blasts / fires
+ *    each frame. Unit 63: the slots are the lighting hook's (`lightingUniforms.r6FxLights`, a compile-time
+ *    count in every hooked program, so a flash never recompiles anything), not three.js PointLights: each
+ *    carries a visibility term from the GI probes (`occlusion.ts`) so a flash stops at walls.
  *  - `ScreenOverlay`: full-screen quad for being inside smoke and the stun white-out.
  */
 import * as THREE from 'three';
+import { FX_LIGHT_PROBES, FX_LIGHT_SLOTS, FX_LIGHT_STRIDE, lightingUniforms } from '../engine/lightingShader';
 import { ATLAS_GRID, ATLAS_PX, AtlasBuilder, mergeProcedural } from './atlas';
 import type { Particle, Sink } from './emit';
+import type { LightOcclusion } from './occlusion';
 
 export const STRIDE = 20;
-export const LIGHTS = 4;
+export const LIGHTS = FX_LIGHT_SLOTS;
 
 /** Particle vertex shader (exported for the winding test). */
 export const PARTICLE_VS = /* glsl */ `
@@ -192,6 +196,15 @@ export interface PointLightReq {
   weight: number;
   /** Unit 59: the game's candela this frame, when the light is on the map's lamp scale (test hook). */
   cd?: number;
+  /** Unit 63 (test hook): the effect's kind and id, or `muzzle`. */
+  kind?: string;
+  id?: number;
+}
+
+/** Unit 63: an effect light in a slot this frame, with its visibility probes (null: no term). */
+export interface FxLightSlot {
+  req: PointLightReq;
+  occ: LightOcclusion | null;
 }
 
 export class ParticleBatch implements Sink {
@@ -406,18 +419,26 @@ export class ParticleBatch implements Sink {
     (u.uSunDir.value as THREE.Vector3).copy(l.sunDir);
   }
 
-  /** Point lights for particle shading (three world positions). */
-  setPointLights(lights: readonly THREE.PointLight[]): void {
+  /**
+   * The effect lights for particle shading. `toWorld` maps a replay-frame position to three's world frame
+   * (the particle shader lights in world space).
+   */
+  setPointLights(slots: readonly FxLightSlot[], toWorld: (v: THREE.Vector3) => THREE.Vector3): void {
     const pos = this.material.uniforms.uPLPos.value as THREE.Vector3[];
     const col = this.material.uniforms.uPLCol.value as THREE.Vector4[];
     for (let i = 0; i < LIGHTS; i++) {
-      const l = lights[i];
-      if (!l || l.intensity <= 0) {
+      const r = slots[i]?.req;
+      if (!r || r.intensity <= 0) {
         col[i].set(0, 0, 0, 1);
         continue;
       }
-      l.getWorldPosition(pos[i]);
-      col[i].set(l.color.r * l.intensity, l.color.g * l.intensity, l.color.b * l.intensity, l.distance || 20);
+      toWorld(pos[i].set(r.pos[0], r.pos[1], r.pos[2]));
+      col[i].set(
+        r.color[0] * r.intensity,
+        r.color[1] * r.intensity,
+        r.color[2] * r.intensity,
+        r.radius || 20,
+      );
     }
   }
 
@@ -428,44 +449,67 @@ export class ParticleBatch implements Sink {
   }
 }
 
+/**
+ * The effect-light slots (unit 63). `assign` gives them to the highest-weight requests and writes
+ * `lightingUniforms.r6FxLights` (layout: `FX_LIGHT_STRIDE` in engine/lightingShader.ts); the fx system sets
+ * `r6FxCount` per render (the main camera only). `data` is the uniform's array by default; tests pass their
+ * own.
+ */
 export class LightPool {
-  readonly lights: THREE.PointLight[] = [];
-  readonly group = new THREE.Group();
+  /** This frame's slots, in slot order. */
+  readonly slots: FxLightSlot[] = [];
   active = 0;
 
-  constructor(n = LIGHTS) {
-    this.group.name = 'fx-lights';
-    for (let i = 0; i < n; i++) {
-      const l = new THREE.PointLight(0xffffff, 0, 10, 2);
-      l.castShadow = false;
-      l.name = `fx-light-${i}`;
-      this.lights.push(l);
-      this.group.add(l);
-    }
-  }
+  constructor(
+    readonly n = LIGHTS,
+    private readonly data: Float32Array = lightingUniforms.r6FxLights.value,
+  ) {}
 
-  /** Give the lights to the highest-weight requests (others get intensity 0; lights stay in the scene). */
-  assign(reqs: PointLightReq[]): void {
+  /**
+   * Give the slots to the highest-weight requests. `occlusion` (unit 63) picks a light's visibility probes
+   * (null or absent: the light has no visibility term).
+   */
+  assign(reqs: PointLightReq[], occlusion?: (r: PointLightReq) => LightOcclusion | null): void {
     reqs.sort((a, b) => b.weight - a.weight);
+    const a = this.data;
+    a.fill(0);
+    this.slots.length = 0;
     this.active = 0;
-    for (let i = 0; i < this.lights.length; i++) {
-      const l = this.lights[i];
+    const n = Math.min(this.n, FX_LIGHT_SLOTS);
+    for (let i = 0; i < n; i++) {
       const r = reqs[i];
-      if (!r) {
-        l.intensity = 0;
-        continue;
+      if (!r) break;
+      const occ = occlusion?.(r) ?? null;
+      const o = i * FX_LIGHT_STRIDE * 4;
+      a[o] = r.pos[0];
+      a[o + 1] = r.pos[1];
+      a[o + 2] = r.pos[2];
+      a[o + 3] = r.radius;
+      a[o + 4] = r.color[0] * r.intensity;
+      a[o + 5] = r.color[1] * r.intensity;
+      a[o + 6] = r.color[2] * r.intensity;
+      a[o + 7] = occ ? occ.vol + 64 * (occ.split ?? 0) : -1;
+      for (let k = 0; k < FX_LIGHT_PROBES; k++) {
+        const p = occ?.probes[k];
+        if (!p) continue;
+        const q = o + (2 + k) * 4;
+        a[q] = p.local[0];
+        a[q + 1] = p.local[1];
+        a[q + 2] = p.local[2];
+        a[q + 3] = p.w;
+        const t = o + (2 + FX_LIGHT_PROBES + (k >> 1)) * 4 + (k & 1) * 2;
+        a[t] = p.tile[0];
+        a[t + 1] = p.tile[1];
       }
-      l.position.set(r.pos[0], r.pos[1], r.pos[2]);
-      l.color.setRGB(r.color[0], r.color[1], r.color[2]);
-      l.intensity = r.intensity;
-      l.distance = r.radius;
+      this.slots.push({ req: r, occ });
       this.active++;
     }
   }
 
   dispose(): void {
-    for (const l of this.lights) l.dispose();
-    this.group.clear();
+    this.data.fill(0);
+    this.slots.length = 0;
+    this.active = 0;
   }
 }
 
