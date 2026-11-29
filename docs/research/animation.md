@@ -721,6 +721,89 @@ fpanim.json `weapons[].clips3p` and `mirror` (version 5). Played by
 - **Replay lean.** The view track's `lean` is 0 (none), 1 (left) or 2 (right). The FP HUD shows it as a
   step. The camera eases it (`leanKeys`, classic, 0.18 s), and the 3P lean uses the same keys.
 
+### Third-person holster, draw, shields and the mirror damp (unit 68)
+
+Read by `packages/forge/src/animation/fp.ts` (`TP_WEAPON_CLIPS`, `TP_SET_ONLY`) into fpanim.json
+`weapons[].clips3p` (version 6). Played by `apps/desktop/src/renderer/src/features/characters/tpSwitch.ts`
+and `tpAim.ts`.
+
+- **The holster / draw machine `0x3465065304`** (40,063 B, 22 variables, among them
+  `PawnWeapon_EquipState`, `PawnWeapon_Anim_Total_Time`, `PawnLean_Lean_Angle`,
+  `PawnWeapon_Shield_Is_Equiped`, `PawnPosture_Posture_Type`, `PawnGroundNav_ProneStance`).
+  - `PawnWeapon_EquipState == 1` (int condition) enters "Holster". Transitions blend 0.1 s. The
+    Holster → Draw transitions test `PawnLean_Lean_Angle` against −90 and +90.
+  - Every Holster / Draw play node binds `PawnWeapon_Anim_Total_Time`: the clip runs over the game's own
+    switch time, not at its own rate.
+  - States and clips (post-order; each state has a twin clip that poses the body within 3 mm and differs
+    only in helper bones `b_59B3A6EA` … and curves `0xFFFFFF01` / `04` / `05` / `0B` / `0C`):
+
+    | State                                | Clips                           |
+    | ------------------------------------ | ------------------------------- |
+    | Holster, Holster_M                   | `0xBDBCB102` + `0x3EE830ED89`   |
+    | Holster_Pistol, Holster_Pistol_M     | `0xBDBCB0FA` + `0x3EE830ED7B`   |
+    | Holster_Mac11, Holster_Mac11_M       | `0xBDBCB102` + `0x3EE830ED7B`   |
+    | Draw, Draw_LauncherFromBack          | `0xBDBCB106` + `0x8D174628F`    |
+    | Draw_Pistol, Draw_Mac11              | `0xBDBCB106`                    |
+    | Draw_M / Draw_Pistol_M, Draw_Mac11_M | `0x3EE830ED90` / `0x3EE830ED82` |
+    | Draw_Shield_Equipped                 | `0x3DEE7F0680`                  |
+    | prone (belly) holster                | `0xE5E9F280B`                   |
+
+  - What the clips do (all 0.833 s, on `0x5BAB946D`, the 3P socket `b_02325860`):
+    - `0xBDBCB102` (rifle holster): the socket stays on the chest (pitch 0, z 1.14 m); the right hand
+      leaves it for the hip (hand–socket 0.17 → 0.46 m).
+    - `0xBDBCB0FA` (pistol holster): the socket swings to the right thigh, pitch 0 → −73°, z 1.16 → 0.64 m.
+    - `0xBDBCB106` (draw): from a low ready (pitch −39°, yaw 21°) to level by 0.6 s, ending on the master
+      rest pose.
+    - `0xBDBCB0FE` / `0x3EE830ED82` (thigh draw): the pistol holster reversed, from pitch −76°, z 0.74 m.
+    - `0x3DEE7F0680` (shield draw): from pitch −72°, yaw −62° to level at 0.8 s.
+    - `0x8D174628B` (0.40 s) / `0x8D174628F` (0.80 s): holster onto and draw from the back (launchers).
+  - Sets: 21 replace the draw `0xBDBCB106` (11 with the thigh draw `0xBDBCB0FE`, e.g. Mute's SMG-11
+    `0xBD168A329`, Gridlock's secondary `0x1F345FA6F8`); 6 the rifle holster (`0x63DEC3CB7C` with the
+    pistol holster, the launcher set `0xBD168A3FD` with the back holster and draw); 2 the pistol holster.
+  - The variable that picks Holster / Holster_Pistol / Holster_Mac11 is not in the machine: none of its
+    variables is a weapon class. Not decoded.
+- **Replay switch timing** (Outback R02 + Chalet R02, 141 switches). The inventory's held slot
+  `0xEB28D56F` is 0 for a span before a weapon → weapon switch; the switch event comes when the new slot
+  appears. Empty spans: primary → secondary 0.687 / 0.706 / 1.018 s (min / median / max, n 12; 3 switches
+  have none), secondary → primary 0.999 / 1.024 / 1.270 s (n 11; two spans of 6.0 and 52.3 s left out),
+  gadget → weapon 0.14–0.18 s, weapon → gadget none. The spans cluster per weapon: to a handgun
+  0.687–0.709 s (8: P12, D-50, Bailiff 410 and others), to a machine pistol 0.985–1.018 s (4: SMG-11 ×2,
+  SMG-12, Bearing 9), which fits the machine's separate Holster_Mac11 state; to the primary 1.00–1.03 s (7)
+  or 1.15–1.27 s (4: IQ's G8A1 1.26–1.27 s, Noor's Commando 9, Hibana's primary). Launchers (Ash's and
+  Grim's slot 4): weapon → launcher 1.15–1.17 s, launcher → weapon 1.08–1.12 s. A
+  span that returns to the same slot (vault, reinforce) is not a switch. The first shot after a switch is
+  0.42 s later at the earliest, the first ADS zoom 0.04 s. RoundData keeps only the event: the span start
+  is not exposed (unit 02's `deriveSwitches` drops the 0 samples), and the IK track's `held` changes only
+  at spawn.
+- **Shields: the one-handed sweep.** `0x23541B7C6B` sits in "Master_PitchSweep" next to the master sweep,
+  in one node (the master and lean sweeps have two each, plain and mirrored). The placeholder turns the
+  socket −90…+90° with both hands still. 16 sets replace it; Blitz's P12 set `0xBD168A2D5` replaces only
+  it (→ `0x243CA791BE`, the right hand 74 mm from the socket over the whole sweep), so before unit 68 the
+  P12 played the two-handed master sweep. `PawnWeapon_Shield_Is_Equiped` is a variable of both machines.
+- **Shotguns, LMGs, pistols.** The aim machine has no weapon-kind branch for them: each weapon's own set
+  replaces the master sweep (Mute's M590A1 `0xBD168A311` → `0x23541BAFD5`, Ash's M1014 `0xBD168A2DB` →
+  `0x23541BAFDC`, Thermite's pistol `0xBD168A2D7` → `0x23541BAE8C`). Tubarão's secondary set `0xBD168A2E1`
+  replaces no 3P clip.
+- **The theater pistol sweep** `0x5EB9FA58EA` is only in the theater machine `0x5EB9FAC77A`
+  ("ShoulderSocket" = {`0x224C47D2FF`, `0x5EB9FA58EA`}, a transition with no variable condition, vars
+  `TheaterIsCinematic`, `TheaterAnimTime`, `TheaterAnimID`). The in-game aim machine never references it.
+- **Prone sweeps.** "Master_PitchSweep_prone" plays the handgrips `0x224C47CAAE` and each of `F6` / `EF` /
+  `E8` / `E1` twice: a play node with flag 1 (mirrored), then one with flag 0. Parameters in its block:
+  `PawnRotation_Aim_pitch` [−90, 90] → [0, 1] and `PawnRotation_Aim_pitch` [−45, 45] → [0.35, 0.65] (both on
+  the pitch, not the yaw: `PawnRotation_Aim_yaw` does not occur between offsets 45349 and 49281),
+  `PawnGroundNav_ProneStance`, `PawnWeapon_IsAimingScalar`, `PawnWeapon_MirrorDampTime`. The four are pitch
+  sweeps (2.25°/tick, frame 0 the rest pose) with the same barrel direction, so they are not yaw clips:
+  - `E8` / `E1`: on the belly (Hips 0.50 m behind the root, feet at −1.35 m, head in front);
+  - `F6` / `EF`: on the back (feet 1.1 m in front, head 0.2 m behind, torso raised, torso yaw −173°);
+  - within a pair the socket differs by up to 164 mm and its roll above +20° (at +45°: E8 roll 18°, E1
+    24°); the hands differ. Set `0x59DED8AC8C` replaces F6 and EF with one clip and E8 and E1 with
+    another; set `0x56760B55F3` only EF and E1. The pair selector is not decoded.
+  - Prone view-to-body yaw (3 rounds, 1321 prone samples): 92 % within ±7.5°, 75 samples at −105°.
+- **`PawnWeapon_MirrorDampTime`** has the declared default 0.15 s in `0x404D72D69C`'s variable table
+  (`6A 4E 2D B8 03 60 00 10 <f32>`; `PawnRotation_Aim_BodyPitchSpeed` 0.12). In the parameter block it is
+  followed by `f(999999) 00 01 00 f(0) 00 01` and `f(999999) 00 01 00 f(0.8) 00 01`; their meaning is
+  not decoded.
+
 ## 4. Packed library (`anims/`, contract `packages/shared/src/contracts/animation.ts`)
 
 - **`library.json`** (`AnimLibrary`):
@@ -750,7 +833,9 @@ fpanim.json `weapons[].clips3p` and `mirror` (version 5). Played by
   - clips packed as in `clips.bin`, with phases and events.
 
   Version 4 (unit 61) adds `items[].clips3p`. Version 5 (unit 64) adds `weapons[].clips3p` (`ready`, `leanRight`,
-  `readyProne`, `adsOffset`) and `mirror` (the bone mirror table, `[hash, mirror hash, mode][]`).
+  `readyProne`, `adsOffset`) and `mirror` (the bone mirror table, `[hash, mirror hash, mode][]`). Version 6
+  (unit 68) adds the 3P roles `holster`, `holsterPistol`, `draw`, `drawShield` and, only where the set
+  replaces it, `oneHand`.
 
   Built with the character and topped up on an otherwise cached build: about 0.3 s for the first operator (the set scan), then a few ms each. Sizes: 665 KB (Tubarão), 502 KB (Thermite).
 - **`clips.bin`**: packed clips back to back. Each clip is:
@@ -788,7 +873,10 @@ per track: u32 bone · u8 kind (0 rot, 1 pos, 2 scalar) · u8 0 · u16 K
 - The one-handed pistol sets' own sprint, idle and nav clips: the machines that play `0x6D763671` /
   `0x10B180D2E` reference them through no named state found.
 - Weapon switch to and from gadgets: the draw clip plays on any switch.
-- The 3P aim machine: how `PawnWeapon_MirrorDampTime` times the mirror switch, how the prone tree blends
-  its four sweeps (`0x279FB8CDF6` / `EF` / `E8` / `E1`, remap [−45, 45] → [0.35, 0.65]), and which pistols
-  take the theater pistol sweep `0x5EB9FA58EA` or the one-hand sweep `0x23541B7C6B`.
+- The 3P aim machine: the damp law behind `PawnWeapon_MirrorDampTime` (0.15 s; the `999999` / `0.8`
+  operands), what selects within the prone pairs (`E8` / `E1`, `F6` / `EF`) and when the back pair plays,
+  and the [−45, 45] → [0.35, 0.65] pitch remap's node. Unit 68.
+- The holster / draw machine: what picks Holster / Holster_Pistol / Holster_Mac11, and the game's
+  `PawnWeapon_Anim_Total_Time` for a draw (the replay gives the holster span only, and RoundData not even
+  that).
 - Which 3P equip state a throwable takes (`Equip_And_Cook` / `Nav_FragGrenade_Cook` in `0x2BA06426E5`).

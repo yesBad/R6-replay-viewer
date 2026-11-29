@@ -21,6 +21,7 @@ import {
   pickAnimSet,
   TP_ITEM_ROLES,
   TP_PHONE_CLIPS,
+  TP_SET_ONLY,
   TP_THROW_CLIPS,
   TP_WEAPON_CLIPS,
   tpItemRoles,
@@ -338,6 +339,22 @@ describe('3P weapon clips (unit 64)', () => {
     expect(r.readyProne).toBe(TP_WEAPON_CLIPS.readyProne);
     expect(r.adsOffset).toBe(0x60946d67bcn);
     expect(tpWeaponRoles([])).toEqual(TP_WEAPON_CLIPS);
+  });
+
+  it('unit 68: holster, draw and the one-handed sweep from the set, the shield sweep only when replaced', () => {
+    // Blitz's P12 set 0xBD168A2D5 replaces the one-handed sweep; a pistol set the draw (thigh draw)
+    const r = tpWeaponRoles([
+      [0x23541b7c6bn, 0x243ca791ben],
+      [0xbdbcb106n, 0xbdbcb0fen],
+      [0xbdbcb0fan, 0x6688b7f236n],
+    ]);
+    expect(r.oneHand).toBe(0x243ca791ben);
+    expect(r.draw).toBe(0xbdbcb0fen);
+    expect(r.holsterPistol).toBe(0x6688b7f236n);
+    expect(r.holster).toBe(0xbdbcb102n);
+    expect(r.drawShield).toBe(0x3dee7f0680n);
+    expect(TP_SET_ONLY.has('oneHand')).toBe(true);
+    expect(TP_SET_ONLY.has('draw')).toBe(false);
   });
 
   it('reads the mirror table entries (type 0x0C8755FC: hash, mirror hash, mode)', () => {

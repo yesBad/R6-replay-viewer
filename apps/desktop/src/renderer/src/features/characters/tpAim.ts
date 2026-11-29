@@ -15,6 +15,14 @@
  *    follow the socket by two-bone IK, as the machine's hand-to-gun IK weights do.
  *  - Sprint and the lowered hold (weapon switch, device use): the aim layer fades out and the locomotion
  *    clips' own upper body and socket carry the gun (the game's sprint cycles hold it −20…−34° low).
+ *
+ * Unit 68:
+ *  - Mirror: the left side's weight is damped, not tied to the lean: target 1 while the eased lean is
+ *    below 0, followed with the time constant `PawnWeapon_MirrorDampTime` (0.15 s, the variable's default
+ *    in 0x404D72D69C's table; the first-order law is a judgement). Seek-exact (`mirrorAt`).
+ *  - Holster / draw (tpSwitch.ts): the holster / draw machine's clips over the aim on weapon switches.
+ *  - Shield: the aim tree's one-handed sweep (the set's substitute) replaces the master sweep; no lean
+ *    sweep and no mirror (the tree has one one-handed node, the master and lean sweeps two each).
  */
 import type { AnimMirrorTable, Quat, RoundData, TpWeaponRole, Vec3 } from '@r6/shared';
 import { buildEaseKeys, type EaseKeys, evalEaseKeys } from '../camera/curves';
@@ -61,8 +69,14 @@ export interface TpAimStats {
   ads: number;
   /** Frames with the aim layer partly faded out (sprint, lowered). */
   carry: number;
+  /** Unit 68: frames with a holster / draw clip, with the one-handed (shield) sweep. */
+  holster: number;
+  draw: number;
+  shield: number;
   /** [view pitch, weapon pitch] (deg), the last samples per category. */
   pitch: Record<TpAimCategory, [number, number][]>;
+  /** Unit 68: [view pitch, weapon pitch] (deg) of aimed frames (stand / crouch / prone) per weapon. */
+  byWeapon: Record<string, [number, number][]>;
   /** The last aim frame per player (e2e framing and logs). */
   last: Record<string, TpAimLast>;
 }
@@ -81,6 +95,9 @@ export interface TpAimLast {
   /** Root position (world) and body yaw (rad). */
   pos: number[];
   yaw: number;
+  /** Unit 68: the holster / draw layer (switch time, top clip, its progress and weight) and the shield. */
+  sw: TpAimResult['sw'];
+  shield: boolean;
 }
 
 const PITCH_SAMPLES = 400;
@@ -95,14 +112,18 @@ export const tpAimStats: TpAimStats = {
   prone: 0,
   ads: 0,
   carry: 0,
+  holster: 0,
+  draw: 0,
+  shield: 0,
   pitch: emptyPitch(),
+  byWeapon: {},
   last: {},
 };
 
 /** `characters.tpAim(on?)`: set the switch; returns and resets the counters. */
 export function tpAimHook(on?: boolean): TpAimStats & { on: boolean } {
   if (typeof on === 'boolean') tpAimFlags.on = on;
-  const r = { ...tpAimStats, pitch: tpAimStats.pitch, on: tpAimFlags.on };
+  const r = { ...tpAimStats, pitch: tpAimStats.pitch, byWeapon: tpAimStats.byWeapon, on: tpAimFlags.on };
   tpAimStats.frames = 0;
   tpAimStats.ms = 0;
   tpAimStats.lean = 0;
@@ -110,7 +131,11 @@ export function tpAimHook(on?: boolean): TpAimStats & { on: boolean } {
   tpAimStats.prone = 0;
   tpAimStats.ads = 0;
   tpAimStats.carry = 0;
+  tpAimStats.holster = 0;
+  tpAimStats.draw = 0;
+  tpAimStats.shield = 0;
   tpAimStats.pitch = emptyPitch();
+  tpAimStats.byWeapon = {};
   tpAimStats.last = {};
   return r;
 }
@@ -129,6 +154,22 @@ export interface TpAimInput {
   ads: number;
   /** 0..1 weight of the aim layer over the locomotion carry (1 − sprint, 1 − lowered). */
   aim: number;
+  /** Unit 68: 0..1 damped mirror weight (`mirrorAt`); undefined: the lean's own share on the left. */
+  mirror?: number;
+  /** Unit 68: the one-handed (shield) sweep instead of the master sweep. */
+  shield?: boolean;
+  /** Unit 68: holster / draw clips (seconds into each), the first over the aim, each next over the last. */
+  switch?: TpSwitchLayer[];
+}
+
+export interface TpSwitchLayer {
+  clip: FpClip;
+  /** Seconds into the clip. */
+  u: number;
+  w: number;
+  role: 'holster' | 'draw';
+  /** The switch event time. */
+  at: number;
 }
 
 // ── replay lean, eased like the camera ──
@@ -140,6 +181,11 @@ const leanCache = new WeakMap<RoundData, Map<number, EaseKeys | null>>();
  * `leanMinHold` dropped, `leanDur` smoothstep), so the body leans with the view. Seek-exact.
  */
 export function leanAt(round: RoundData, player: number, t: number): number {
+  const k = leanEase(round, player);
+  return k ? clamp(evalEaseKeys(k, t), -1, 1) : 0;
+}
+
+function leanEase(round: RoundData, player: number): EaseKeys | null {
   let m = leanCache.get(round);
   if (!m) {
     m = new Map();
@@ -152,7 +198,96 @@ export function leanAt(round: RoundData, player: number, t: number): number {
     k = lk?.active ? buildEaseKeys(lk.initial, lk.keys) : null;
     m.set(player, k);
   }
-  return k ? clamp(evalEaseKeys(k, t), -1, 1) : 0;
+  return k;
+}
+
+// ── unit 68: damped mirror ──
+
+/** `PawnWeapon_MirrorDampTime`'s default in the 3P aim machine 0x404D72D69C's variable table (s). */
+export const MIRROR_DAMP = 0.15;
+
+/**
+ * Mirror weight below which the mirror is skipped (and not counted): the damped weight decays toward 0 and
+ * never reaches it, so this is where it stops costing (judgement: 0.1 % of the reflected pose).
+ */
+export const MIRROR_MIN = 0.001;
+
+/** Steps of the mirror target (1 while the eased lean is below 0) and the damped weight at each step. */
+export interface MirrorSteps {
+  t: Float64Array;
+  target: Uint8Array;
+  /** Damped weight when the step starts. */
+  m: Float64Array;
+  initial: number;
+}
+
+/** Inverse of smoothstep x²(3 − 2x) on [0, 1]. */
+const invSmooth = (y: number) => 0.5 - Math.sin(Math.asin(clamp(1 - 2 * y, -1, 1)) / 3);
+
+/** The mirror steps of a lean ease: where the eased lean crosses 0 (exported for the tests). */
+export function mirrorSteps(k: EaseKeys, tau = MIRROR_DAMP): MirrorSteps {
+  const st: number[] = [];
+  const tg: number[] = [];
+  const initial = k.initial < 0 ? 1 : 0;
+  let cur = initial;
+  const n = k.t.length;
+  for (let i = 0; i < n; i++) {
+    const s = k.start[i];
+    const g = k.target[i];
+    const end = i + 1 < n ? k.t[i + 1] : Number.POSITIVE_INFINITY;
+    let u: number | undefined;
+    if (s < 0 && g >= 0) u = invSmooth(-s / (g - s));
+    else if (s >= 0 && g < 0) u = invSmooth(s / (s - g));
+    if (u === undefined) continue;
+    const d = k.dur[i];
+    const tc = k.t[i] + (d > 0 ? u * d : 0);
+    const next = g < 0 ? 1 : 0;
+    if (tc < end && next !== cur) {
+      st.push(tc);
+      tg.push(next);
+      cur = next;
+    }
+  }
+  const m = new Float64Array(st.length);
+  let w = initial;
+  for (let i = 0; i < st.length; i++) {
+    if (i > 0) w = tg[i - 1] + (w - tg[i - 1]) * Math.exp(-(st[i] - st[i - 1]) / tau);
+    m[i] = w;
+  }
+  return { t: Float64Array.from(st), target: Uint8Array.from(tg), m, initial };
+}
+
+/** The damped mirror weight at t (first-order follow of the steps; seek-exact). */
+export function evalMirror(s: MirrorSteps, t: number, tau = MIRROR_DAMP): number {
+  let lo = 0;
+  let hi = s.t.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (s.t[mid] <= t) lo = mid + 1;
+    else hi = mid;
+  }
+  const i = lo - 1;
+  if (i < 0) return s.initial;
+  const g = s.target[i];
+  return g + (s.m[i] - g) * Math.exp(-(t - s.t[i]) / tau);
+}
+
+const mirrorStepCache = new WeakMap<RoundData, Map<number, MirrorSteps | null>>();
+
+/** Unit 68: the damped left-side (mirror) weight of a player at t (0..1). Seek-exact. */
+export function mirrorAt(round: RoundData, player: number, t: number): number {
+  let m = mirrorStepCache.get(round);
+  if (!m) {
+    m = new Map();
+    mirrorStepCache.set(round, m);
+  }
+  let s = m.get(player);
+  if (s === undefined) {
+    const k = leanEase(round, player);
+    s = k ? mirrorSteps(k) : null;
+    m.set(player, s);
+  }
+  return s ? clamp(evalMirror(s, t), 0, 1) : 0;
 }
 
 // ── mirror ──
@@ -270,6 +405,10 @@ export interface TpAimResult {
   /** Mirrored share (left lean) and the ADS socket offset applied (m, world). */
   mirrored: number;
   adsShift: number;
+  /** Unit 68: the holster / draw layer applied (switch time, top clip, its progress, weight). */
+  sw: { at: number; role: 'holster' | 'draw'; u: number; w: number } | null;
+  /** Unit 68: the one-handed (shield) sweep played. */
+  shield: boolean;
 }
 
 /**
@@ -285,24 +424,20 @@ export function tpAimLayer(
   rig?: RigInput,
 ): TpAimResult | null {
   const cs = clipSkeleton(sk);
-  const ready = clips.ready;
+  const shield = !!a.shield && !!clips.oneHand;
+  const ready = shield ? clips.oneHand : clips.ready;
   if (!cs || !ready) return null;
   const proneW = clips.readyProne ? smoothstep(0.3, 0.7, a.prone) : 0;
   const aim = clamp(a.aim, 0, 1) * (clips.readyProne ? 1 : 1 - smoothstep(0.3, 0.7, a.prone));
-  const lean = clamp(a.lean, -1, 1) * (1 - proneW);
+  const lean = shield ? 0 : clamp(a.lean, -1, 1) * (1 - proneW);
   const lw = Math.abs(lean);
-  // standing / crouched: master sweep, right-lean sweep, mirrored for the left
+  // standing / crouched: master (or one-handed) sweep and the right-lean sweep
   let acc: Sample | null = null;
-  let mirrored = 0;
   if (proneW < 1) {
     let s = sample(sk, cs, ready, sweepTime(a.pitch, ready.data.duration));
     if (lw > 0.001 && clips.leanRight) {
       const r = sample(sk, cs, clips.leanRight, sweepTime(a.pitch, clips.leanRight.data.duration));
       s = blend(s, r, lw);
-      if (lean < 0) {
-        mirrored = lw;
-        s = blend(s, mirrorSample(s, mirrorPairs(sk, cs, mirrorTable)), lw);
-      }
     }
     acc = s;
   }
@@ -311,15 +446,23 @@ export function tpAimLayer(
     acc = acc ? blend(acc, p, proneW) : p;
   }
   if (!acc) return null;
+  // the left side: the whole hold mirrored by the damped weight (the trees' mirrored twins)
+  const mirrored = shield ? 0 : clamp(a.mirror ?? (lean < 0 ? lw : 0), 0, 1);
+  const pairs = mirrored > MIRROR_MIN ? mirrorPairs(sk, cs, mirrorTable) : null;
+  const mirror = (s: Sample) => (pairs ? blend(s, mirrorSample(s, pairs), mirrored) : s);
+  acc = mirror(acc);
 
   // re-root the clip's upper body at the posed Spine, turned by the aim yaw
   const base = pose.deltas;
   const D = base.slice();
   const yawMax = 1.3 + (0.8 - 1.3) * proneW;
   const R = rotZ(clamp(a.aimYaw, -yawMax, yawMax));
-  const from = acc.C[B.Spine].p;
   const to = base[B.Spine].p;
-  const move = (p: Readonly<Vec3>): Vec3 => vadd(qrot(R, vsub(p, from)), to);
+  const mover = (s: Sample) => {
+    const from = s.C[B.Spine].p;
+    return (p: Readonly<Vec3>): Vec3 => vadd(qrot(R, vsub(p, from)), to);
+  };
+  const move = mover(acc);
   for (const c of UPPER) {
     const d = acc.C[c];
     D[c] = deltaBlend(base[c], { q: qmul(R, d.q), p: move(d.p), b: d.b }, aim);
@@ -360,6 +503,30 @@ export function tpAimLayer(
       : pose.weapon;
   }
 
+  // unit 68: holster / draw on top, by its own weight (also over the sprint carry): the first layer's
+  // weight over the aimed / carried pose, each next layer over the last
+  let sw: TpAimResult['sw'] = null;
+  const layers = a.switch?.filter((l) => l.w > 0.001) ?? [];
+  if (layers.length) {
+    const at = (l: TpSwitchLayer) => sample(sk, cs, l.clip, clamp(l.u, 0, l.clip.data.duration));
+    let S = at(layers[0]);
+    for (const l of layers.slice(1)) S = blend(S, at(l), l.w);
+    S = mirror(S);
+    const w = clamp(layers[0].w, 0, 1);
+    const mv = mover(S);
+    for (const c of UPPER) {
+      const d = S.C[c];
+      D[c] = deltaBlend(D[c], { q: qmul(R, d.q), p: mv(d.p), b: d.b }, w);
+    }
+    if (S.socket) {
+      const sq = qmul(R, S.sq);
+      const sp = mv(S.sp);
+      weapon = weapon ? { q: qslerp(weapon.q, sq, w), p: vlerp(weapon.p, sp, w) } : { q: sq, p: sp };
+    }
+    const top = layers[layers.length - 1];
+    sw = { at: top.at, role: top.role, u: top.u, w };
+  }
+
   // melee-hit flinch on top (the weapon rides on Spine2)
   if (rig?.flinch && rig.flinch.amount > 0) {
     const s0 = D[B.Spine2];
@@ -381,6 +548,8 @@ export function tpAimLayer(
     },
     mirrored,
     adsShift,
+    sw,
+    shield,
   };
 }
 
@@ -411,7 +580,7 @@ export function tpAimRecord(
   viewPitch: number,
   weapon: { q: Quat } | null,
   r: TpAimResult,
-  at?: { player: number; t: number; a: TpAimInput; pos: Readonly<Vec3>; yaw: number },
+  at?: { player: number; t: number; a: TpAimInput; pos: Readonly<Vec3>; yaw: number; weapon?: string },
 ) {
   tpAimStats.frames++;
   if (at)
@@ -427,16 +596,33 @@ export function tpAimRecord(
       aim: at.a.aim,
       pos: [at.pos[0], at.pos[1], at.pos[2]],
       yaw: at.yaw,
+      sw: r.sw,
+      shield: r.shield,
     };
   if (at && Math.abs(at.a.lean) > 0.001) tpAimStats.lean++;
-  if (r.mirrored > 0) tpAimStats.mirrored++;
+  if (r.mirrored > MIRROR_MIN) tpAimStats.mirrored++;
   if (r.adsShift > 0) tpAimStats.ads++;
   if (cat === 'prone') tpAimStats.prone++;
   if (cat === 'sprint' || cat === 'lowered') tpAimStats.carry++;
+  if (r.sw?.role === 'holster') tpAimStats.holster++;
+  if (r.sw?.role === 'draw') tpAimStats.draw++;
+  if (r.shield) tpAimStats.shield++;
   if (!weapon) return;
+  const sample: [number, number] = [(viewPitch * 180) / Math.PI, barrelPitch(weapon.q)];
   const list = tpAimStats.pitch[cat];
-  list.push([(viewPitch * 180) / Math.PI, barrelPitch(weapon.q)]);
+  list.push(sample);
   if (list.length > PITCH_SAMPLES) list.splice(0, list.length - PITCH_SAMPLES);
+  // unit 68: aimed frames (no holster / draw) per weapon
+  if (at?.weapon && !r.sw && (cat === 'stand' || cat === 'crouch' || cat === 'prone')) {
+    const key = `${at.weapon}${r.shield ? ' +shield' : ''} ${cat}`;
+    let w = tpAimStats.byWeapon[key];
+    if (!w) {
+      w = [];
+      tpAimStats.byWeapon[key] = w;
+    }
+    w.push(sample);
+    if (w.length > PITCH_SAMPLES) w.splice(0, w.length - PITCH_SAMPLES);
+  }
 }
 
 /** The pitch category of a frame. */

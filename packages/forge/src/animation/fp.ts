@@ -196,13 +196,35 @@ export function tpItemRoles(
  * moves 48 mm in the Spine2 frame (+20, −44, −1 mm) and nothing else moves but the right index finger;
  * the machine's own variables are the hand-to-gun IK weights. Of 1011 sets, 180 substitute the master
  * sweep, 10 the lean sweep, 8 the prone sweep and none the ADS offset.
+ *
+ * Unit 68: the holster / draw machine 0x3465065304. Every Holster / Draw state's play node binds
+ * `PawnWeapon_Anim_Total_Time` (the clip runs over the game's switch time); `PawnWeapon_EquipState == 1`
+ * enters "Holster", transitions blend 0.1 s. "Holster" plays 0xBDBCB102, "Holster_Pistol" 0xBDBCB0FA,
+ * "Holster_Mac11" 0xBDBCB102 (each with a twin that differs only in helper bones and curves); "Draw",
+ * "Draw_Pistol" and "Draw_Mac11" 0xBDBCB106, "Draw_Shield_Equipped" 0x3DEE7F0680; the "_M" states are the
+ * mirrored side. Sets: 21 replace the draw (11 with the thigh draw 0xBDBCB0FE), 6 the rifle holster (the
+ * launcher set 0xBD168A3FD with the back holster 0x8D174628B), 2 the pistol holster. The aim tree's
+ * one-handed sweep 0x23541B7C6B ("Master_PitchSweep", next to the master sweep): 16 sets.
  */
 export const TP_WEAPON_CLIPS: Readonly<Record<TpWeaponRole, bigint>> = {
   ready: 0x224c47d2ffn,
   leanRight: 0x235418a05bn,
   readyProne: 0x279fb8cde8n,
   adsOffset: 0x60946d67bcn,
+  holster: 0xbdbcb102n,
+  holsterPistol: 0xbdbcb0fan,
+  draw: 0xbdbcb106n,
+  drawShield: 0x3dee7f0680n,
+  oneHand: 0x23541b7c6bn,
 };
+
+/**
+ * Unit 68: 3P roles kept only where the weapon's set substitutes the placeholder. The one-handed sweep
+ * 0x23541B7C6B turns the socket −90…+90° with both hands still (the game sets the hands by IK); the sets
+ * that replace it hold the gun in the right hand (Blitz's P12 set 0xBD168A2D5 → 0x243CA791BE, the hand
+ * 74 mm from the socket over the whole sweep). 16 sets substitute it.
+ */
+export const TP_SET_ONLY: ReadonlySet<TpWeaponRole> = new Set<TpWeaponRole>(['oneHand']);
 
 /** Unit 64: role → 3P weapon clip: the set's substitute of the role's placeholder, else the placeholder. */
 export function tpWeaponRoles(pairs: readonly [bigint, bigint][]): Record<TpWeaponRole, bigint> {

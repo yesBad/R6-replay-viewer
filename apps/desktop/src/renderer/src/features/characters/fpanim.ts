@@ -41,7 +41,7 @@ import {
 import { adsPolish } from './adsPolish';
 import type { AnimLibraryStore, FetchBytes } from './anim';
 import { clipCanonDeltas, clipSkeleton, qmulInto, qrotInto, sampleClipWorld } from './anim';
-import { clamp, type Delta, deltaApply, deltaBlend, smoothstep } from './math3';
+import { clamp, type Delta, deltaApply, deltaBlend, qslerp, smoothstep, vlerp } from './math3';
 import type { RigPose } from './rig';
 import { B, type RigSkeleton } from './skeleton';
 import type { ReloadSpan } from './timeline';
@@ -1054,6 +1054,10 @@ export const ARMS: readonly number[] = [
  * the same clips on its third-person reload machine, 0x19F396F5B3): its arms, re-rooted from the clip's
  * Spine2 onto the posed Spine2, replace the procedural arms; torso, head and legs stay procedural. The
  * weapon follows the right hand, which the clip keeps on the weapon socket. Unchanged without clip FK.
+ *
+ * Unit 68: `mirror` (the 3P aim layer's damped left-side weight and its canonical mirror pairs): the clip
+ * is mirrored by that weight (pairs swap, every delta reflects across the body's x = 0 plane, as the aim
+ * layer's left lean), and the weapon follows the left hand by the same share.
  */
 export function reloadLayer(
   sk: RigSkeleton,
@@ -1061,10 +1065,24 @@ export function reloadLayer(
   clip: AnimClipData,
   u: number,
   weight: number,
+  mirror?: { m: number; pair: Int16Array },
 ): RigPose {
   const cs = clipSkeleton(sk);
   if (!cs || weight <= 0) return pose;
-  const C = clipCanonDeltas(sk, cs, sampleClipWorld(cs, clip, u));
+  let C = clipCanonDeltas(sk, cs, sampleClipWorld(cs, clip, u));
+  const mw = mirror ? clamp(mirror.m, 0, 1) : 0;
+  if (mirror && mw > 0.001) {
+    const src = C;
+    C = src.map((d, c) => {
+      const o = src[mirror.pair[c]];
+      const r: Delta = {
+        q: [o.q[0], -o.q[1], -o.q[2], o.q[3]],
+        p: [-o.p[0], o.p[1], o.p[2]],
+        b: [-o.b[0], o.b[1], o.b[2]],
+      };
+      return deltaBlend(d, r, mw);
+    });
+  }
   const base = pose.deltas;
   const from = C[B.Spine2];
   const to = base[B.Spine2];
@@ -1087,14 +1105,23 @@ export function reloadLayer(
   }
   let weapon = pose.weapon;
   if (weapon) {
-    const h0 = base[B.RightHand];
-    const h1 = D[B.RightHand];
-    const rel = new Float64Array(4);
-    qmulInto(rel, 0, h1.q, 0, [-h0.q[0], -h0.q[1], -h0.q[2], h0.q[3]], 0);
-    const wq = new Float64Array(4);
-    qmulInto(wq, 0, rel, 0, weapon.q, 0);
-    qrotInto(v, 0, rel, 0, weapon.p[0] - h0.p[0], weapon.p[1] - h0.p[1], weapon.p[2] - h0.p[2]);
-    weapon = { q: [wq[0], wq[1], wq[2], wq[3]], p: [v[0] + h1.p[0], v[1] + h1.p[1], v[2] + h1.p[2]] };
+    const w0 = weapon;
+    // the weapon rides on a hand: its motion from the base pose to the reload pose
+    const follow = (hand: number): { q: Quat; p: Vec3 } => {
+      const h0 = base[hand];
+      const h1 = D[hand];
+      const rel = new Float64Array(4);
+      qmulInto(rel, 0, h1.q, 0, [-h0.q[0], -h0.q[1], -h0.q[2], h0.q[3]], 0);
+      const wq = new Float64Array(4);
+      qmulInto(wq, 0, rel, 0, w0.q, 0);
+      qrotInto(v, 0, rel, 0, w0.p[0] - h0.p[0], w0.p[1] - h0.p[1], w0.p[2] - h0.p[2]);
+      return { q: [wq[0], wq[1], wq[2], wq[3]], p: [v[0] + h1.p[0], v[1] + h1.p[1], v[2] + h1.p[2]] };
+    };
+    weapon = follow(B.RightHand);
+    if (mw > 0.001) {
+      const l = follow(B.LeftHand);
+      weapon = { q: qslerp(weapon.q, l.q, mw), p: vlerp(weapon.p, l.p, mw) };
+    }
   }
   return { ...pose, deltas: D, weapon, chest: deltaApply(D[B.Spine2], sk.canon[B.Spine2]) };
 }

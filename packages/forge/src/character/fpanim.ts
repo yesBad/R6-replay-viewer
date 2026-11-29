@@ -7,7 +7,8 @@
  * Unit 58: the `items` section (version 3): the operator's gadgets, drone and drone phone with their FP clips
  * and the gadget model to draw (character/fpitems.ts). Unit 61 (version 4): their third-person clips.
  * Unit 64 (version 5): each weapon's third-person aim clips (`weapons[].clips3p`) and the bone mirror
- * table of the 3P left lean (`mirror`).
+ * table of the 3P left lean (`mirror`). Unit 68 (version 6): the 3P holster, draw and one-handed (shield)
+ * clips (`clips3p`: holster, holsterPistol, draw, drawShield, oneHand).
  *
  * The file has its own version (`FP_ANIM_VERSION`): a character build that is otherwise cached only
  * rebuilds this file (~0.5 s), so adding it does not rebuild every character.
@@ -26,7 +27,13 @@ import type {
 } from '@r6/shared';
 import { FP_ANIM_FILE } from '@r6/shared';
 import { CLIP_TICK_RATE, clipEvents, clipPhases, KIND_ANIM_CLIP, parseClip } from '../animation/clip';
-import { MIRROR_SKELETON, parseMirrorTable, TP_WEAPON_CLIPS, weaponAnimSet } from '../animation/fp';
+import {
+  MIRROR_SKELETON,
+  parseMirrorTable,
+  TP_SET_ONLY,
+  TP_WEAPON_CLIPS,
+  weaponAnimSet,
+} from '../animation/fp';
 import { packClip } from '../animation/library';
 import type { Forge } from '../core/forge';
 import { kindOf, readSub } from './forgeRead';
@@ -39,7 +46,7 @@ import { type FpItemSource, fpItemSources } from './fpitems';
  * 4 (unit 61): the held items' third-person clips (`items[].clips3p`).
  * 5 (unit 64): the weapons' third-person aim clips (`weapons[].clips3p`) and the mirror table (`mirror`).
  */
-export const FP_ANIM_VERSION = 5;
+export const FP_ANIM_VERSION = 6;
 export const FP_ANIM_BIN = 'fpanim.bin';
 
 export interface FpAnimBuild {
@@ -98,6 +105,8 @@ export function buildFpAnims(
     // unit 64: the 3P aim clips (the set's substitutes, else the 3P machines' own)
     const clips3p: NonNullable<FpWeaponAnims['clips3p']> = {};
     for (const [role, uid] of Object.entries(set?.roles3p ?? TP_WEAPON_CLIPS) as [TpWeaponRole, bigint][]) {
+      // unit 68: the one-handed sweep only where the set replaces it
+      if (TP_SET_ONLY.has(role) && uid === TP_WEAPON_CLIPS[role]) continue;
       const ci = add(uid, `3p.${role}`);
       if (ci !== undefined) clips3p[role] = ci;
     }
