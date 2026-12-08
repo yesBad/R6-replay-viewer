@@ -325,7 +325,8 @@ describe('LibraryService archive', () => {
     const d = testDeps({
       replayDir: c.replayDir,
       archiveDir: c.archiveDir,
-      extra: { manualArchiveMinAgeMs: 400, archiveRetryMs: 50 },
+      // R02 must still count as "being written" when archiveMatch runs, even on a loaded test machine
+      extra: { manualArchiveMinAgeMs: 2500, archiveRetryMs: 50 },
     });
     const lib = new LibraryService(d);
     await lib.archiveMatch(id);
