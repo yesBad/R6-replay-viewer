@@ -90,8 +90,14 @@ describe('LibraryService scan', () => {
       return summarize(f, s);
     };
     const lib = new LibraryService(d);
-    expect(await lib.list()).toEqual([]);
+    const list = await lib.list();
+    expect(list.map((m) => [m.matchId, m.format, m.formatReason, m.rounds.length])).toEqual([
+      ['Match-2026-03-01_10-00-00-1', 'unsupported', 'bad header', 1],
+    ]);
     expect(d.logs.join('\n')).toContain('bad header');
+    await expect(lib.getRound({ matchId: 'Match-2026-03-01_10-00-00-1', roundIndex: 0 })).rejects.toThrow(
+      /not supported: bad header/,
+    );
     const none = new LibraryService(testDeps({ archiveDir: path.join(c.base, 'nope') }));
     expect(await none.list()).toEqual([]);
     await Promise.all([lib.dispose(), none.dispose()]);

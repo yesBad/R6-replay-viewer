@@ -32,6 +32,10 @@ export interface InstallCandidate {
   /** Where the candidate came from (registry key, vdf…), for diagnostics. */
   via: string;
   buildId?: string;
+  /** appmanifest `InstalledDepots`: depot id → manifest id. */
+  manifests?: Record<string, string>;
+  /** appmanifest `LastUpdated` (epoch seconds). */
+  lastUpdated?: number;
 }
 
 export interface DiscoveryEnv {
@@ -149,7 +153,14 @@ export function steamCandidatesFromRoots(roots: string[], env: DiscoveryEnv): In
     const manifest = env.readText(path.join(steamapps, `appmanifest_${STEAM_APP_ID}.acf`));
     const m = manifest ? parseAppManifest(manifest) : {};
     const dir = path.join(steamapps, 'common', m.installDir || SIEGE_FOLDER);
-    out.push({ dir, source: 'steam', via: lib.via, buildId: m.buildId });
+    out.push({
+      dir,
+      source: 'steam',
+      via: lib.via,
+      buildId: m.buildId,
+      manifests: m.installedDepots,
+      lastUpdated: m.lastUpdated,
+    });
   }
   return out;
 }
@@ -191,6 +202,10 @@ export interface DiscoveryResult {
   info: InstallInfo;
   /** Steam build id when the install came from (or matches) a Steam library. */
   buildId?: string;
+  /** Depot id → manifest id of the install (appmanifest `InstalledDepots`), when it is a Steam install. */
+  manifests?: Record<string, string>;
+  /** appmanifest `LastUpdated` (epoch seconds). */
+  lastUpdated?: number;
   tried: InstallCandidate[];
 }
 
@@ -215,12 +230,14 @@ export async function discoverInstall(o: DiscoverOptions): Promise<DiscoveryResu
       if (!isGameDir(c.dir, env)) continue;
       const dir = path.resolve(c.dir);
       const replayDir = path.join(dir, 'MatchReplay');
-      // A settings/env dir that is also a Steam install still gets its build id.
-      let buildId = c.buildId;
-      if (!buildId && c.source !== 'ubisoft') {
+      // A settings/env dir that is also a Steam install still gets its build id and depot manifests:
+      // from the Steam libraries, else from `<library>/steamapps/appmanifest_359550.acf` next to the dir.
+      let steam: Pick<InstallCandidate, 'buildId' | 'manifests' | 'lastUpdated'> = c;
+      if (!steam.buildId && !steam.manifests && c.source !== 'ubisoft') {
         steamCache ??= await steamFor();
-        buildId = steamCache.find((s) => normDir(s.dir) === normDir(dir))?.buildId;
+        steam = steamCache.find((s) => normDir(s.dir) === normDir(dir)) ?? appManifestNear(dir, env) ?? {};
       }
+      const { buildId, manifests, lastUpdated } = steam;
       return {
         info: {
           gameDir: dir,
@@ -229,11 +246,31 @@ export async function discoverInstall(o: DiscoverOptions): Promise<DiscoveryResu
           exists: true,
         },
         buildId,
+        ...(manifests ? { manifests } : {}),
+        ...(lastUpdated !== undefined ? { lastUpdated } : {}),
         tried,
       };
     }
   }
   return { info: { exists: false }, tried };
+}
+
+/**
+ * The app manifest of a dir laid out like a Steam library (`<lib>/steamapps/common/<dir>` with
+ * `<lib>/steamapps/appmanifest_359550.acf`), when its `installdir` names that dir.
+ */
+export function appManifestNear(
+  dir: string,
+  env: Pick<DiscoveryEnv, 'readText'> = realDiscoveryEnv,
+): Pick<InstallCandidate, 'buildId' | 'manifests' | 'lastUpdated'> | undefined {
+  const common = path.dirname(path.resolve(dir));
+  if (path.basename(common).toLowerCase() !== 'common') return undefined;
+  const text = env.readText(path.join(path.dirname(common), `appmanifest_${STEAM_APP_ID}.acf`));
+  if (!text) return undefined;
+  const m = parseAppManifest(text);
+  if (m.appId !== STEAM_APP_ID) return undefined;
+  if (m.installDir && m.installDir.toLowerCase() !== path.basename(dir).toLowerCase()) return undefined;
+  return { buildId: m.buildId, manifests: m.installedDepots, lastUpdated: m.lastUpdated };
 }
 
 // ── GameSettings.ini (FOV) ──

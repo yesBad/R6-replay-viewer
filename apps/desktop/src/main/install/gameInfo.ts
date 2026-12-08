@@ -10,19 +10,36 @@ import { listMatchFolders } from '../library/folders';
 import type { SettingsStore } from '../settings/store';
 import type { GameSettingsHit } from './discovery';
 
+export interface ReplayDirInfo {
+  count: number;
+  /** Header `version` of the newest match (`Y11S3_Alpha04`). */
+  version?: string;
+  /** Header build `code` of the newest match. */
+  code?: number;
+  /** Header `starttime` (epoch ms) of the newest match. */
+  startTime?: number;
+}
+
 /**
  * Number of match folders (same rules as the library scan: `Match-*` with at least one .rec,
- * DissectTmp ignored) + game version from the newest match's first round header.
+ * DissectTmp ignored) + game version, build code and start time from the newest match's first round header.
  */
-export async function replayDirInfo(replayDir: string): Promise<{ count: number; version?: string }> {
+export async function replayDirInfo(replayDir: string): Promise<ReplayDirInfo> {
   // Folder names embed the start date (Match-YYYY-MM-DD_HH-mm-ss-…), so sorting puts the newest last.
   const folders = (await listMatchFolders(replayDir)).sort((a, b) => (a.matchId < b.matchId ? -1 : 1));
   for (let i = folders.length - 1; i >= 0; i--) {
     const mf = folders[i];
     try {
       const h = await openRecHeader(path.join(mf.folder, mf.files[0].name));
-      const version = h.kv.find(([k]) => k === 'version')?.[1];
-      if (version) return { count: folders.length, version };
+      const kv = (k: string) => h.kv.find(([key]) => key === k)?.[1];
+      const version = kv('version');
+      if (!version) continue;
+      const out: ReplayDirInfo = { count: folders.length, version };
+      const code = Number(kv('code'));
+      if (Number.isInteger(code) && code > 0) out.code = code;
+      const start = Number(kv('starttime'));
+      if (Number.isFinite(start) && start > 0) out.startTime = start;
+      return out;
     } catch {
       /* unreadable round — try an older match */
     }

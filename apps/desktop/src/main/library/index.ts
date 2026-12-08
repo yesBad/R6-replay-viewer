@@ -6,7 +6,8 @@
  * the player's `library:getRound({ file })` joins the in-flight parse; a folder path opens its first
  * round, and a round outside the library still gets `library:getMatch` (its folder is summarised).
  *
- * Every `library:getRound` reports `library:roundProgress` (unit 32; see service.ts). R6_MOCK_PARSE_MS
+ * Every `library:getRound` reports `library:roundProgress` (unit 32; see service.ts) and sets `RoundData.build`
+ * from `ctx.use('builds')` (unit 76). R6_MOCK_PARSE_MS
  * (mock mode only) makes mock round loads take that long, with progress, for loading-screen e2e.
  */
 import fs from 'node:fs';
@@ -75,6 +76,10 @@ export function registerLibrary(ctx: MainContext): void {
     log: (m) => ctx.log('library', m),
     // e2e of the loading screen (unit 32): a mock round load that takes this long, with progress
     mockParseMs: ctx.mock ? Number(process.env.R6_MOCK_PARSE_MS) || 0 : 0,
+    // Phase 5 (unit 76): which build serves a round; downloads only as a fallback (settings.depot.autoDownload).
+    resolveBuild: async (q) => (await ctx.use('builds').resolve(q)).need,
+    downloadBuild: (req) => ctx.use('depot').download(req),
+    waitDownload: (jobId) => ctx.use('depot').waitFor(jobId),
   });
 
   ctx.provide('library', { getRound: (ref) => service.getRound(ref) });

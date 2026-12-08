@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { parseAppManifest, parseVdf, steamLibrariesFromVdf, vdfGet, vdfString } from './vdf';
+import {
+  installedDepotsOf,
+  parseAppManifest,
+  parseVdf,
+  steamLibrariesFromVdf,
+  vdfGet,
+  vdfString,
+} from './vdf';
 
 const LIBRARY_FOLDERS = `"libraryfolders"
 {
@@ -94,7 +101,34 @@ describe('vdf', () => {
       buildId: '26619377',
       name: "Tom Clancy's Rainbow Six Siege",
       stateFlags: 4,
+      installedDepots: { '359551': '531256703915714247' },
     });
     expect(parseAppManifest('"Other" {}')).toEqual({});
+  });
+
+  it('reads InstalledDepots (depot → manifest) and LastUpdated', () => {
+    const acf = `"AppState"
+{
+	"appid"		"359550"
+	"LastUpdated"		"1764111153"
+	"InstalledDepots"
+	{
+		"359551"
+		{
+			"manifest"		"4626296325385318099"
+			"size"		"52963963405"
+		}
+		"377237" { "manifest" "3411406870158493012" "size" "5700000" }
+		"228989" { "manifest" "" }
+		"bogus" { "manifest" "1" }
+	}
+}`;
+    const m = parseAppManifest(acf);
+    expect(m.installedDepots).toEqual({
+      '359551': '4626296325385318099',
+      '377237': '3411406870158493012',
+    });
+    expect(m.lastUpdated).toBe(1764111153);
+    expect(installedDepotsOf(undefined)).toBeUndefined();
   });
 });

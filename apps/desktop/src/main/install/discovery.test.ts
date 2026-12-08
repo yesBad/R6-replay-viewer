@@ -4,6 +4,7 @@ import { DEFAULT_GAME_DIR, scratchDir, testEnv } from '@r6/shared/node';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SettingsStore } from '../settings/store';
 import {
+  appManifestNear,
   type DiscoveryEnv,
   discoverInstall,
   findGameSettings,
@@ -134,6 +135,29 @@ describe('install discovery (temp dirs)', () => {
     });
     expect(r.info.source).toBe('settings');
     expect(r.buildId).toBe('123');
+  });
+
+  it('an env dir laid out like a Steam library gets the depot manifests of its appmanifest', async () => {
+    const lib = mk('fakeLib');
+    const game = mk('fakeLib', 'steamapps', 'common', "Tom Clancy's Rainbow Six Siege");
+    touch(path.join(game, 'datapc64.forge'));
+    touch(
+      path.join(lib, 'steamapps', `appmanifest_${STEAM_APP_ID}.acf`),
+      `"AppState" { "appid" "359550" "installdir" "Tom Clancy's Rainbow Six Siege" "buildid" "777"
+        "LastUpdated" "1764111153"
+        "InstalledDepots" { "359551" { "manifest" "4626296325385318099" "size" "1" } } }`,
+    );
+    const r = await discoverInstall({
+      env: fakeEnv(),
+      steamRoots: [],
+      defaultDir: path.join(root, 'nope'),
+      envDir: game,
+    });
+    expect(r.info).toMatchObject({ exists: true, gameDir: game, source: 'env' });
+    expect(r.buildId).toBe('777');
+    expect(r.manifests).toEqual({ '359551': '4626296325385318099' });
+    expect(r.lastUpdated).toBe(1764111153);
+    expect(appManifestNear(path.join(root, 'envGame'))).toBeUndefined();
   });
 
   it('builds Ubisoft candidates from the registry and the launcher dir', async () => {
