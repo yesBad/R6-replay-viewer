@@ -5,6 +5,7 @@
  * Time `t` is always SECONDS FROM RECORDING START (frame-table seconds). World space is metres, Z up.
  */
 import type { MatchId, RoundRef, TeamIndex, U64, Vec3 } from './common';
+import type { ReplayFormatSupport } from './depot';
 
 // ─────────────────────────────── header ───────────────────────────────
 
@@ -310,6 +311,41 @@ export interface DecoderReport {
   note?: string;
 }
 
+/**
+ * A `.rec` that ends early or was never finalised (phase 5, unit 78). The parser keeps what the file holds:
+ * the header and frame table always (a header-only round), plus the frame records before the cut.
+ */
+export interface RoundTruncation {
+  /** File size in bytes. */
+  size: number;
+  /** Byte offset where the readable container data ends. */
+  at: number;
+  /** Container part that is cut or invalid: `frame table`, `stream table`, `locator table`, `frame stream`. */
+  section: string;
+  /** Frame data salvaged: `none` (header-only round) or `partial` (the records before the cut). */
+  frameData: 'none' | 'partial';
+  reason: string;
+  /**
+   * `cut`: the file ends inside a part (a short file). `unfinished`: a table holds values no finished file has
+   * (uninitialised memory, placeholders: the game did not finalise the file), or is corrupt.
+   */
+  kind?: 'cut' | 'unfinished';
+}
+
+/** Parse diagnostics of a round. */
+export interface RoundDiagnostics {
+  warnings: string[];
+  decoders: Record<string, DecoderReport>;
+  /** Version profile the round was decoded with (`Y11S3`, `legacy:Y8S4`), phase 5 (unit 78). */
+  profile?: string;
+  /** Parser support of the round's format (undefined = full, for rounds parsed before phase 5). */
+  format?: ReplayFormatSupport;
+  /** Why the format is legacy, or full but not verified on real replays of this build. */
+  formatReason?: string;
+  /** Set when the file is truncated. */
+  truncated?: RoundTruncation;
+}
+
 export interface RoundData {
   schema: 1;
   ref: RoundRef;
@@ -333,5 +369,5 @@ export interface RoundData {
   loadouts: Loadout[];
   misc: MiscObject[];
   scoreboard?: ScoreboardRow[];
-  diagnostics: { warnings: string[]; decoders: Record<string, DecoderReport> };
+  diagnostics: RoundDiagnostics;
 }

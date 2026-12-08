@@ -5,13 +5,32 @@
  *   parseMatchFolder(folder)      every round of a match + header summary, outcome and match stats
  * Pure join / inference logic lives in assemble.ts; the decoder runner in decoders.ts.
  */
-import type { DecoderReport, MatchStats, MatchSummary, RoundData, RoundHeader, TeamIndex } from '@r6/shared';
+import type {
+  DecoderReport,
+  MatchStats,
+  MatchSummary,
+  ReplayFormatSupport,
+  RoundData,
+  RoundHeader,
+  RoundTruncation,
+  TeamIndex,
+} from '@r6/shared';
 import { computeMatchStats } from '@r6/shared';
 import type { DecodeContext, DecoderName, ParseOptions } from '../contracts';
-import { readContainer, readHeader } from '../core/container';
+import { describeDamage, inspectHeader, readContainer } from '../core/container';
 import { PacketStream } from '../core/PacketStream';
+import {
+  type FormatSupport,
+  formatSupport,
+  identityFromKV,
+  type ProfileResolution,
+  profileFor,
+  unsupportedError,
+} from '../core/profiles';
 import { headerFromKV, listRoundFiles, summarizeMatch } from '../core/summary';
+import { UnsupportedReplayError } from '../core/version';
 import { zstdBackend } from '../core/zstd';
+import { parseLegacyRound } from '../legacy';
 import { createRoundCache, type RoundCache } from '../serialize';
 import { assembleRound } from './assemble';
 import { DECODER_ORDER, type DecoderTable, round1, runDecoders } from './decoders';
@@ -44,7 +63,7 @@ async function loadBytes(input: string | Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
 }
 
-function makeContext(kv: [string, string][]): DecodeContext {
+function makeContext(kv: [string, string][], profile?: ProfileResolution): DecodeContext {
   const { header, players } = headerFromKV(kv);
   return {
     header,
@@ -53,27 +72,82 @@ function makeContext(kv: [string, string][]): DecodeContext {
     pawnToPlayer: {},
     playerEntityToPlayer: {},
     warnings: [],
+    profile,
   };
 }
 
 const allDisabled = (opts: ParseOptions) =>
   DECODER_ORDER.every((n: DecoderName) => opts.decoders?.[n] === false);
 
-/** Assemble a round from an opened PacketStream (decoders injectable for tests / tools). */
+const baseName = (file: string) => file.replace(/\\/g, '/').split('/').pop() || file;
+
+/** Record the version profile (and the truncation, if any) in a round's diagnostics. */
+function withProfile(round: RoundData, profile: FormatSupport, truncated?: RoundTruncation): RoundData {
+  const d = round.diagnostics;
+  d.profile ??= profile.id;
+  d.format ??= profile.support;
+  if (profile.reason) d.formatReason ??= profile.reason;
+  if (truncated) d.truncated = truncated;
+  return round;
+}
+
+/** The damage of a stream's container or frame stream (a truncated file), if any. */
+function streamDamage(ps: PacketStream): RoundTruncation | undefined {
+  // `container` / `frames` may be absent on stream-like test doubles ({ header, duration })
+  const c = ps.container as PacketStream['container'] | undefined;
+  if (!c) return undefined;
+  if (c.truncated)
+    return c.truncated.frameData === 'partial' && !ps.frames?.sections.length
+      ? { ...c.truncated, frameData: 'none' }
+      : c.truncated;
+  if (ps.frames?.truncated)
+    return {
+      size: c.bytes.length,
+      at: c.bytes.length,
+      section: 'frame stream',
+      frameData: 'partial',
+      reason: 'the frame stream ends inside a record',
+    };
+  return undefined;
+}
+
+/**
+ * Assemble a round from an opened PacketStream (decoders injectable for tests / tools). The round's version
+ * profile goes on the decode context and in `diagnostics.profile`; a truncated container is reported in the
+ * container report (`ok: false`), `diagnostics.truncated` and a warning, and one without frame data becomes a
+ * header-only round.
+ */
 export function parseRoundFromStream(
   ps: PacketStream,
   opts: ParseOptions & { file?: string; containerReport?: DecoderReport } = {},
   decoders?: Partial<DecoderTable>,
 ): RoundData {
-  const ctx = makeContext(ps.header);
+  const profile = profileFor(identityFromKV(ps.header, ps.container?.containerVersion));
+  const damage = streamDamage(ps);
+  let containerReport = opts.containerReport;
+  if (damage) {
+    containerReport = { ok: false, ms: containerReport?.ms ?? 0, note: describeDamage(damage) };
+    if (damage.frameData === 'none')
+      return headerOnlyRound(
+        opts.file ?? '<memory>',
+        ps.header,
+        opts,
+        containerReport,
+        ps.duration || undefined,
+        profile,
+        damage,
+      );
+  }
+  const ctx = makeContext(ps.header, profile);
+  if (damage) ctx.warnings.push(`container: ${containerReport?.note}`);
   const { results, reports } = runDecoders(ps, ctx, opts, decoders);
-  return assembleRound({
+  const round = assembleRound({
     file: opts.file ?? '<memory>',
     header: ctx.header,
     players: ctx.players,
     duration: ps.duration,
     results,
-    reports: opts.containerReport ? { container: opts.containerReport, ...reports } : reports,
+    reports: containerReport ? { container: containerReport, ...reports } : reports,
     pawnToPlayer: ctx.pawnToPlayer,
     playerEntityToPlayer: ctx.playerEntityToPlayer,
     playerIndexById: ctx.playerIndexById,
@@ -81,6 +155,7 @@ export function parseRoundFromStream(
     matchId: opts.matchId,
     roundIndex: opts.roundIndex,
   });
+  return withProfile(round, profile, damage);
 }
 
 /** A RoundData with header, players and summary fields only (no frame data). */
@@ -90,12 +165,14 @@ function headerOnlyRound(
   opts: ParseOptions,
   container: DecoderReport,
   duration?: number,
+  profile?: ProfileResolution,
+  truncated?: RoundTruncation,
 ): RoundData {
-  const ctx = makeContext(kv);
+  const ctx = makeContext(kv, profile);
   const reports: Record<string, DecoderReport> = { container };
   for (const n of DECODER_ORDER) reports[n] = { ok: true, ms: 0, note: 'skipped (no frame data)' };
   if (!container.ok) ctx.warnings.push(`container: ${container.note}`);
-  return assembleRound({
+  const round = assembleRound({
     file,
     header: ctx.header,
     players: ctx.players,
@@ -105,32 +182,60 @@ function headerOnlyRound(
     matchId: opts.matchId,
     roundIndex: opts.roundIndex,
   });
+  return profile ? withProfile(round, profile, truncated) : round;
 }
 
 /**
- * Parse one `.rec` round. Each decoder is isolated (failures are reported in `diagnostics.decoders`).
- * When the frame stream cannot be read, a header-only round is returned (`diagnostics.decoders.container.ok`
- * = false); only an unreadable KV header throws. With every decoder disabled the frame stream is skipped.
+ * Parse one `.rec` round, dispatched on its version profile (`profileFor`, core/profiles.ts):
+ *  - `full`: the Siege X decoders. Each decoder is isolated (failures are reported in `diagnostics.decoders`).
+ *    When the frame stream cannot be read, a header-only round is returned (`diagnostics.decoders.container.ok`
+ *    = false); a truncated file keeps what it holds (`diagnostics.truncated`). With every decoder disabled the
+ *    frame stream is skipped.
+ *  - `legacy`: `parseLegacyRound` (unit 79).
+ *  - `unsupported`: throws `UnsupportedReplayError` (with the version and season), as does a file that is not
+ *    a replay (bad magic). A known layout whose KV header is unreadable throws a plain Error.
  */
 export async function parseRound(input: string | Uint8Array, opts: ParseOptions = {}): Promise<RoundData> {
   const file = typeof input === 'string' ? input : '<memory>';
+  const what = typeof input === 'string' ? baseName(input) : 'replay';
   const t0 = performance.now();
   const bytes = await loadBytes(input);
-  if (allDisabled(opts)) {
-    const h = readHeader(bytes);
-    return headerOnlyRound(file, h.kv, opts, {
-      ok: true,
-      ms: round1(performance.now() - t0),
-      note: 'header only',
+  const probe = inspectHeader(bytes);
+  if (!probe.magic) throw new UnsupportedReplayError(`${what}: ${probe.error}`);
+  const profile = profileFor(probe);
+  if (profile.support === 'legacy') {
+    const round = await parseLegacyRound(bytes, {
+      file: typeof input === 'string' ? input : undefined,
+      matchId: opts.matchId,
+      roundIndex: opts.roundIndex,
     });
+    return withProfile(round, profile);
   }
+  if (profile.support === 'unsupported') throw unsupportedError(profile, what);
+  const h = probe.header;
+  if (!h) throw new Error(`${what}: replay ${probe.error ?? 'header is unreadable'}`);
+  if (allDisabled(opts))
+    return headerOnlyRound(
+      file,
+      h.kv,
+      opts,
+      { ok: true, ms: round1(performance.now() - t0), note: 'header only' },
+      undefined,
+      profile,
+    );
   let ps: PacketStream;
   try {
     ps = new PacketStream(readContainer(bytes));
   } catch (e) {
-    const h = readHeader(bytes); // throws when even the header is unreadable
     const note = `frame stream unreadable: ${e instanceof Error ? e.message : String(e)}`;
-    return headerOnlyRound(file, h.kv, opts, { ok: false, ms: round1(performance.now() - t0), note });
+    return headerOnlyRound(
+      file,
+      h.kv,
+      opts,
+      { ok: false, ms: round1(performance.now() - t0), note },
+      undefined,
+      profile,
+    );
   }
   const containerReport: DecoderReport = {
     ok: true,
@@ -138,6 +243,22 @@ export async function parseRound(input: string | Uint8Array, opts: ParseOptions 
     note: `${(bytes.length / 1048576).toFixed(1)} MB, ${(ps.frames.data.length / 1048576).toFixed(1)} MB frames (${zstdBackend()})`,
   };
   return parseRoundFromStream(ps, { ...opts, file, containerReport });
+}
+
+/** A header-only round for an unsupported round inside a readable match (header, or identity only). */
+async function unsupportedRound(
+  file: string,
+  opts: ParseOptions,
+  e: UnsupportedReplayError,
+): Promise<RoundData> {
+  const probe = inspectHeader(await loadBytes(file));
+  const kv: [string, string][] = probe.header?.kv ?? [['version', probe.version]];
+  if (!probe.header && probe.code !== undefined) kv.push(['code', String(probe.code)]);
+  const s = formatSupport(probe);
+  const support: FormatSupport =
+    s.support === 'unsupported' ? s : { ...s, id: 'unsupported', support: 'unsupported', reason: e.message };
+  const report = { ok: false, ms: 0, note: `unsupported: ${e.message}` };
+  return headerOnlyRound(file, kv, opts, report, undefined, support);
 }
 
 export interface CachedParseOptions extends ParseOptions {
@@ -199,22 +320,45 @@ export interface ParsedMatch {
   outcome?: MatchOutcome;
   /** Parse time per round in file order (ms) and whether it came from the cache. */
   timings?: { totalMs: number; rounds: { file: string; ms: number; cached: boolean }[] };
+  /** Season from the header `version` (`Y11S3`), as in the summary. */
+  season?: string;
+  /** Header build `code` of the first round. */
+  code?: number;
+  /** Parser support of the match's format (`full` or `legacy`; unsupported matches throw). Set by parseMatchFolder. */
+  format?: ReplayFormatSupport;
+  /** Why the format is legacy, or full but unverified. */
+  formatReason?: string;
+  /** Rounds (0-based, file order) whose file is truncated (`diagnostics.truncated`). Set by parseMatchFolder. */
+  truncatedRounds?: number[];
 }
 
 /**
  * Parse every round of a match folder, in file order (sequentially: each round decompresses 30–90 MB).
  * The summary is the header summary (summarizeMatch) with the match result corrected from `matchresult`
- * and missing per-round attacker teams filled from the parsed rounds.
+ * and missing per-round attacker teams filled from the parsed rounds. A match whose rounds are all
+ * unsupported throws `UnsupportedReplayError` (the summary's `formatReason`); legacy rounds go to the legacy
+ * parser; an unsupported round in an otherwise readable match becomes a header-only round marked
+ * `diagnostics.format = 'unsupported'` (so round indices stay aligned with the summary).
  */
 export async function parseMatchFolder(folder: string, opts: MatchParseOptions = {}): Promise<ParsedMatch> {
   const t0 = performance.now();
   const summary = await summarizeMatch(folder, opts.source);
+  if (summary.format === 'unsupported')
+    throw new UnsupportedReplayError(
+      `${summary.matchId}: ${summary.formatReason ?? 'unsupported replay format'}`,
+      summary.version || undefined,
+      summary.season,
+    );
   const files = await listRoundFiles(folder);
   const cache = cacheOf(opts.cache);
   const rounds: RoundData[] = [];
   const timings: { file: string; ms: number; cached: boolean }[] = [];
   for (let i = 0; i < files.length; i++) {
-    const r = await parseWithCache(files[i], { ...opts, roundIndex: i, matchId: summary.matchId }, cache);
+    const ropts = { ...opts, roundIndex: i, matchId: summary.matchId };
+    const r = await parseWithCache(files[i], ropts, cache).catch(async (e) => {
+      if (!(e instanceof UnsupportedReplayError)) throw e;
+      return { round: await unsupportedRound(files[i], ropts, e), cached: false, ms: 0 };
+    });
     rounds.push(r.round);
     timings.push({ file: files[i], ms: r.ms, cached: r.cached });
     opts.onRound?.({ index: i, total: files.length, file: files[i], ms: r.ms, cached: r.cached });
@@ -238,5 +382,10 @@ export async function parseMatchFolder(folder: string, opts: MatchParseOptions =
     stats: computeMatchStats(rounds),
     outcome,
     timings: { totalMs: round1(performance.now() - t0), rounds: timings },
+    season: summary.season,
+    code: summary.code,
+    format: summary.format ?? 'full',
+    formatReason: summary.formatReason,
+    truncatedRounds: rounds.flatMap((r, i) => (r.diagnostics.truncated ? [i] : [])),
   };
 }
