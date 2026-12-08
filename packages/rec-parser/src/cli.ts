@@ -5,18 +5,22 @@
  *   match <folder>                (unit 05)
  *   export <file.rec> [out.json]  (unit 05)
  *   calibrate-eye <folder…>       (unit 03)
+ *   versions <dir> [--parse] [--json]  (unit 78: version / season / build / profile / support / failures per match)
  * Never prints player names unless --names is given.
  */
 import fs from 'node:fs';
 import { PNG } from 'pngjs';
 import { calibrateEyeCli } from './channels/entities/cli';
 import { exportCli, matchCli } from './cli/index';
+import { versionsCli } from './cli/versions';
 import type { DecodeContext, DecoderName } from './contracts';
 import { channelName } from './core/container';
 import { PacketStream } from './core/PacketStream';
+import { identityFromKV, profileFor } from './core/profiles';
 import { describeToken, tokenizeRecord } from './core/propertyTree';
 import { likelyPawns, readRawTransforms } from './core/rawTransforms';
 import { headerFromKV } from './core/summary';
+import { UnsupportedReplayError } from './core/version';
 import { zstdBackend } from './core/zstd';
 import {
   decodeDestruction,
@@ -69,6 +73,7 @@ function makeCtx(ps: PacketStream, names: boolean): DecodeContext {
     pawnToPlayer: {},
     playerEntityToPlayer: {},
     warnings: [],
+    profile: profileFor(identityFromKV(ps.header, ps.container.containerVersion)),
   };
 }
 
@@ -246,8 +251,10 @@ async function main(argv: string[]): Promise<number> {
       return exportCli(args);
     case 'calibrate-eye':
       return calibrateEyeCli(args);
+    case 'versions':
+      return versionsCli(args);
     default:
-      console.error('commands: dump | plot-tracks | match | export | calibrate-eye');
+      console.error('commands: dump | plot-tracks | match | export | calibrate-eye | versions');
       return 2;
   }
 }
@@ -256,7 +263,12 @@ if (import.meta.main ?? true) {
   main(process.argv.slice(2)).then(
     (code) => process.exit(code),
     (e) => {
-      console.error(e);
+      // a replay this parser cannot read is a clear message, not a crash
+      if (e instanceof UnsupportedReplayError)
+        console.error(
+          `unsupported replay: ${e.message}${e.season ? ` [season ${e.season}${e.version ? `, ${e.version}` : ''}]` : ''}`,
+        );
+      else console.error(e);
       process.exit(1);
     },
   );

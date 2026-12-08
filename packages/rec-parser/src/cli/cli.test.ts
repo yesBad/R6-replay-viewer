@@ -106,6 +106,28 @@ describe('match report', () => {
     expect(text).toMatch(/KOST/);
     expect(text).not.toMatch(/MockAlpha/);
     expect(text).toMatch(/Parsed \d+ rounds in 1\.23 s/);
+    // a summary without phase-5 fields prints no version line
+    expect(text).not.toMatch(/ · format /);
+  });
+  it('shows the version, profile and format, and truncated rounds (unit 78)', () => {
+    const m = anonymizeMatch(mockMatch());
+    Object.assign(m, { season: 'Y11S3', code: 10048442, format: 'full', truncatedRounds: [1] });
+    for (const r of m.rounds) r.diagnostics.profile = 'Y11S3';
+    m.rounds[1].diagnostics.truncated = {
+      size: 744376,
+      at: 739206,
+      section: 'locator table',
+      frameData: 'none',
+      reason: 'locator table is not finalised',
+    };
+    const rep = buildMatchReport(m);
+    expect(rep).toMatchObject({ season: 'Y11S3', code: 10048442, format: 'full', profile: 'Y11S3' });
+    expect(rep.truncatedRounds).toEqual([2]);
+    expect(rep.rounds[1].truncated).toMatchObject({ section: 'locator table', frameData: 'none' });
+    const text = formatMatchReport(rep);
+    expect(text).toMatch(/season Y11S3 · build 10048442 · profile Y11S3 · format full/);
+    expect(text).toMatch(/Truncated files: round 2/);
+    expect(text).toMatch(/truncated \(locator table; header only\)/);
   });
   it('table + duration helpers', () => {
     expect(

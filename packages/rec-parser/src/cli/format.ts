@@ -180,6 +180,10 @@ export interface RoundRow {
   cached?: boolean;
   failedDecoders: string[];
   warnings: number;
+  /** Version profile the round was decoded with (unit 78). */
+  profile?: string;
+  /** Truncated file: which part is cut (`locator table`, `frame stream` …) and what was kept. */
+  truncated?: { section: string; frameData: 'none' | 'partial'; reason: string };
 }
 
 export interface MatchReport {
@@ -205,6 +209,15 @@ export interface MatchReport {
   players: (PlayerStats & { index: number })[];
   decoders: Record<string, { ok: number; failed: number; avgMs: number; notes: string[] }>;
   timings: { totalMs: number; avgRoundMs: number; cachedRounds: number };
+  /** Season, build code and format of the replay (unit 78). */
+  season?: string;
+  code?: number;
+  format?: string;
+  formatReason?: string;
+  /** Profile of the first round (`Y11S3`, `legacy:…`). */
+  profile?: string;
+  /** 1-based rounds whose file is truncated. */
+  truncatedRounds?: number[];
 }
 
 export function buildMatchReport(m: ParsedMatch): MatchReport {
@@ -233,6 +246,14 @@ export function buildMatchReport(m: ParsedMatch): MatchReport {
       cached: m.timings?.rounds[i]?.cached,
       failedDecoders: failed,
       warnings: r.diagnostics.warnings.length,
+      profile: r.diagnostics.profile,
+      truncated: r.diagnostics.truncated
+        ? {
+            section: r.diagnostics.truncated.section,
+            frameData: r.diagnostics.truncated.frameData,
+            reason: r.diagnostics.truncated.reason,
+          }
+        : undefined,
     };
   });
   const decoders: MatchReport['decoders'] = {};
@@ -281,7 +302,26 @@ export function buildMatchReport(m: ParsedMatch): MatchReport {
         : 0,
       cachedRounds: rows.filter((r) => r.cached).length,
     },
+    season: m.season ?? s.season,
+    code: m.code ?? s.code,
+    format: m.format ?? s.format,
+    formatReason: m.formatReason ?? s.formatReason,
+    profile: m.rounds[0]?.diagnostics.profile,
+    truncatedRounds: rows.filter((r) => r.truncated).map((r) => r.round),
   };
+}
+
+/** `Version … · season … · build … · profile … · format …` (+ the reason), or undefined before phase 5. */
+function versionLine(rep: MatchReport): string | undefined {
+  if (!rep.format && !rep.season && !rep.profile) return undefined;
+  const parts = [
+    `version ${rep.version || '?'}`,
+    rep.season ? `season ${rep.season}` : '',
+    rep.code ? `build ${rep.code}` : '',
+    rep.profile ? `profile ${rep.profile}` : '',
+    rep.format ? `format ${rep.format}` : '',
+  ].filter(Boolean);
+  return `  ${parts.join(' · ')}${rep.formatReason ? ` (${rep.formatReason})` : ''}`;
 }
 
 export function formatMatchReport(rep: MatchReport): string {
@@ -305,8 +345,14 @@ export function formatMatchReport(rep: MatchReport): string {
   out.push(
     `  Final ${rep.teamNames[0]} ${rep.finalScore[0]} : ${rep.finalScore[1]} ${rep.teamNames[1]} · ${status} · ` +
       `result ${rep.result.toUpperCase()}${rep.matchResultCode !== undefined ? ` (matchresult ${rep.matchResultCode})` : ''}`,
-    '',
   );
+  const ver = versionLine(rep);
+  if (ver) out.push(ver);
+  if (rep.truncatedRounds?.length)
+    out.push(
+      `  Truncated files: round ${rep.truncatedRounds.join(', ')} (kept what the file holds; see Notes)`,
+    );
+  out.push('');
   out.push(
     table(
       [
@@ -340,6 +386,9 @@ export function formatMatchReport(rep: MatchReport): string {
         r.events,
         r.ms !== undefined ? fmtMs(r.ms) + (r.cached ? '*' : '') : '-',
         [
+          r.truncated
+            ? `truncated (${r.truncated.section}; ${r.truncated.frameData === 'none' ? 'header only' : 'partial frames'})`
+            : '',
           r.failedDecoders.length ? `failed: ${r.failedDecoders.join(',')}` : '',
           r.warnings ? `${r.warnings} warn` : '',
         ]

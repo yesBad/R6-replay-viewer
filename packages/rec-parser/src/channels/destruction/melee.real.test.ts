@@ -1,7 +1,8 @@
 /**
  * Real-corpus checks for melee events (unit 43, R6_REAL=1) over the first and last round of every match
  * folder in the replay directory (not only the 5 test-corpus matches): one event per swing, every event derived from recorded data (`source`), kill-feed melee kills
- * present exactly once. Writes per-round counts to %TEMP%/r6-e2e/43/melee-corpus.json.
+ * present exactly once. Writes per-round counts to %TEMP%/r6-e2e/43/melee-corpus.json. Truncated files
+ * (unit 78) have no frame data: they are checked to assemble header-only, then skipped and listed.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,6 +10,7 @@ import { MELEE_WEAPON_HASH } from '@r6/game-data';
 import type { DestructionEvent, KillEvent, MeleeEvent } from '@r6/shared';
 import { corpusRounds, scratchDir, testEnv } from '@r6/shared/node';
 import { describe, expect, it } from 'vitest';
+import { describeDamage } from '../../core/container';
 import { PacketStream } from '../../core/PacketStream';
 import { parseRoundFromStream } from '../../match';
 import { MELEE_MERGE_S } from './index';
@@ -18,6 +20,7 @@ const env = testEnv();
 describe.skipIf(!env.realReplays)('melee events (real corpus)', () => {
   it('emits one sourced event per swing and every melee kill once', async () => {
     const rows: Record<string, unknown>[] = [];
+    const truncated: { round: string; damage: string }[] = [];
     let swings = 0;
     let kills = 0;
     const folders = env.hasReplays
@@ -31,6 +34,21 @@ describe.skipIf(!env.realReplays)('melee events (real corpus)', () => {
       for (const f of [...new Set([files[0], files.at(-1)])].filter(Boolean) as string[]) {
         const ps = await PacketStream.open(f);
         const rd = parseRoundFromStream(ps, { file: f });
+        const cut = rd.diagnostics.truncated;
+        if (cut || ps.container.truncated) {
+          // a truncated / unfinished file (unit 78: e.g. Match-2026-11-30_21-40-24-4668-R05, no frame data):
+          // the round must still assemble with the damage reported; its (partial) melee data is not checked
+          expect(cut, f).toBeDefined();
+          expect(cut?.section, f).toBe(ps.container.truncated?.section ?? 'frame stream');
+          expect(rd.diagnostics.decoders.container?.ok, f).toBe(false);
+          if (cut?.frameData === 'none')
+            expect(
+              rd.events.filter((e) => e.kind === 'melee'),
+              f,
+            ).toHaveLength(0);
+          if (cut) truncated.push({ round: path.basename(f), damage: describeDamage(cut) });
+          continue;
+        }
         const melee = rd.events.filter((e): e is MeleeEvent => e.kind === 'melee');
         const meleeHits = rd.events.filter(
           (e): e is DestructionEvent =>
@@ -83,8 +101,14 @@ describe.skipIf(!env.realReplays)('melee events (real corpus)', () => {
     }
     fs.writeFileSync(
       path.join(scratchDir('43'), 'melee-corpus.json'),
-      JSON.stringify({ swings, kills, rows }, null, 1),
+      JSON.stringify({ swings, kills, rows, truncated }, null, 1),
     );
+    if (truncated.length)
+      console.log(
+        `melee: skipped ${truncated.length} truncated round(s):\n  ${truncated.map((t) => `${t.round}: ${t.damage}`).join('\n  ')}`,
+      );
+    // truncated rounds are the exception, not the corpus
+    expect(truncated.length).toBeLessThan(rows.length / 10);
     expect(rows.length).toBeGreaterThan(40);
     expect(swings).toBeGreaterThan(200);
     expect(kills).toBeGreaterThan(0);

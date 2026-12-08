@@ -3,8 +3,25 @@
  * `summarizeMatch(folder)` reads only the KV headers of each round (~1 ms per file).
  */
 import { gameModeName, mapByWorldId, mapName, matchTypeName, resolveOperator } from '@r6/game-data';
-import type { MatchResult, MatchSummary, PlayerInfo, RoundHeader, RoundSummary, TeamIndex } from '@r6/shared';
-import { openRecHeader, type RecHeader } from './container';
+import type {
+  MatchResult,
+  MatchSummary,
+  PlayerInfo,
+  ReplayFormatSupport,
+  RoundHeader,
+  RoundSummary,
+  TeamIndex,
+} from '@r6/shared';
+import { parseLegacyRound } from '../legacy';
+import { openRecProbe, type RecHeader } from './container';
+import {
+  type FormatSupport,
+  formatSupport,
+  identityFromKV,
+  KNOWN_CONTAINER_VERSIONS,
+  type ReplayIdentity,
+} from './formatSupport';
+import { UnsupportedReplayError } from './version';
 
 const PLAYER_KEYS = new Set([
   'playerid',
@@ -109,12 +126,52 @@ export function winnerOf(h: RoundHeader): TeamIndex | undefined {
 
 export interface RoundHeaderSummary extends ParsedHeader {
   summary: RoundSummary;
+  /** Version profile of the round (support level and reason; unit 78). */
+  profile: FormatSupport;
 }
 
+const baseName = (file: string) => file.replace(/\\/g, '/').split('/').pop() || file;
+
+/**
+ * Header summary of one round, routed on its version profile (unit 78):
+ *  - a header the full layout reads (`full`, and `legacy` / `unsupported` seasons on the same container):
+ *    summarized from its KV header (~1 ms);
+ *  - `legacy` in another layout: summarized from `parseLegacyRound` (unit 79);
+ *  - otherwise (unknown container version, or a legacy parse that failed): an identity-only summary
+ *    (version / code, no players) marked `unsupported`.
+ * Throws `UnsupportedReplayError` for a file that is not a replay (bad magic) and an Error for a known layout
+ * whose header is cut short.
+ */
 export async function summarizeRound(file: string, roundIndex: number): Promise<RoundHeaderSummary> {
-  const fs = await import('node:fs/promises');
-  const [h, st] = await Promise.all([openRecHeader(file), fs.stat(file)]);
-  return summarizeFromHeader(h, file, st.size, roundIndex);
+  const probe = await openRecProbe(file);
+  if (!probe.magic) throw new UnsupportedReplayError(`${baseName(file)}: ${probe.error}`);
+  const profile = formatSupport(probe);
+  if (probe.header) return summarizeFromHeader(probe.header, file, probe.size, roundIndex);
+  if (KNOWN_CONTAINER_VERSIONS.includes(probe.containerVersion ?? -1))
+    throw new Error(`${baseName(file)}: replay ${probe.error ?? 'header is unreadable'}`);
+  if (profile.support === 'legacy') {
+    try {
+      const fs = await import('node:fs/promises');
+      const b = await fs.readFile(file);
+      const round = await parseLegacyRound(new Uint8Array(b.buffer, b.byteOffset, b.byteLength), {
+        file,
+        roundIndex,
+      });
+      return summarizeParsed(round, file, probe.size, roundIndex, profile);
+    } catch (e) {
+      const reason = `${profile.reason}; the legacy parser failed: ${e instanceof Error ? e.message : String(e)}`;
+      const failed: FormatSupport = { ...profile, id: 'unsupported', support: 'unsupported', reason };
+      return summarizeParsed(identityHeader(probe), file, probe.size, roundIndex, failed);
+    }
+  }
+  return summarizeParsed(identityHeader(probe), file, probe.size, roundIndex, profile);
+}
+
+/** A header with only the identity (version / code) a probe found. */
+function identityHeader(id: ReplayIdentity): ParsedHeader {
+  const kv: [string, string][] = [['version', id.version]];
+  if (id.code !== undefined) kv.push(['code', String(id.code)]);
+  return headerFromKV(kv);
 }
 
 export function summarizeFromHeader(
@@ -123,7 +180,24 @@ export function summarizeFromHeader(
   size: number,
   roundIndex: number,
 ): RoundHeaderSummary {
-  const { header, players } = headerFromKV(h.kv);
+  return summarizeParsed(
+    headerFromKV(h.kv),
+    file,
+    size,
+    roundIndex,
+    formatSupport(identityFromKV(h.kv, h.containerVersion)),
+  );
+}
+
+/** Round summary from a parsed header (KV header, or a legacy RoundData's header and players). */
+export function summarizeParsed(
+  parsed: ParsedHeader,
+  file: string,
+  size: number,
+  roundIndex: number,
+  profile: FormatSupport,
+): RoundHeaderSummary {
+  const { header, players } = parsed;
   const summary: RoundSummary = {
     roundIndex,
     roundNumber: header.roundNumber,
@@ -137,7 +211,31 @@ export function summarizeFromHeader(
     attackerTeam: attackerTeamOf(players),
     operators: players.map((p) => p.operator),
   };
-  return { header, players, summary };
+  return { header, players, summary, profile };
+}
+
+const SUPPORT_RANK: Record<ReplayFormatSupport, number> = { full: 0, legacy: 1, unsupported: 2 };
+
+/**
+ * The profile of a match from its rounds' profiles. Normally every round has the same one (one build per
+ * match). When they differ, the match takes the best supported round's profile, so the readable rounds can
+ * still be opened, and the reason names the rounds that are less supported (1-based).
+ */
+export function matchProfile(profiles: readonly FormatSupport[]): FormatSupport {
+  const best = profiles.reduce((a, b) => (SUPPORT_RANK[b.support] < SUPPORT_RANK[a.support] ? b : a));
+  const odd = profiles.flatMap((p, i) => (SUPPORT_RANK[p.support] > SUPPORT_RANK[best.support] ? [i] : []));
+  if (!odd.length) return best;
+  const worst = profiles[odd[0]];
+  const note = `round${odd.length > 1 ? 's' : ''} ${odd.map((i) => i + 1).join(', ')} ${worst.support}: ${worst.reason}`;
+  return { ...best, reason: best.reason ? `${best.reason}; ${note}` : note };
+}
+
+/** Start time from a `Match-YYYY-MM-DD_HH-MM-SS-…` folder name (local time), for headers without one. */
+export function startTimeFromMatchFolder(name: string): number | undefined {
+  const m = /^Match-(\d{4})-(\d\d)-(\d\d)_(\d\d)-(\d\d)-(\d\d)/.exec(name);
+  if (!m) return undefined;
+  const [y, mo, d, h, mi, s] = m.slice(1).map(Number);
+  return new Date(y, mo - 1, d, h, mi, s).getTime();
 }
 
 /** List `.rec` files of a match folder in round order. */
@@ -148,6 +246,11 @@ export async function listRoundFiles(folder: string): Promise<string[]> {
   return names.map((n) => path.join(folder, n));
 }
 
+/**
+ * Header summary of a match folder. `season` / `code` come from the first round; `format` / `formatReason`
+ * from the least supported round (`matchProfile`). A match whose headers carry no start time (an
+ * identity-only summary of an unknown layout) is dated from its folder name.
+ */
 export async function summarizeMatch(
   folder: string,
   source: MatchSummary['source'] = 'game',
@@ -157,6 +260,8 @@ export async function summarizeMatch(
   if (!files.length) throw new Error(`no .rec files in ${folder}`);
   const rounds = await Promise.all(files.map((f, i) => summarizeRound(f, i)));
   const first = rounds[0];
+  const profile = matchProfile(rounds.map((r) => r.profile));
+  const startTime = first.header.startTime || startTimeFromMatchFolder(path.basename(folder)) || 0;
   const last = rounds[rounds.length - 1];
   const rec = last.players.find((p) => p.isRecordingPlayer) ?? first.players.find((p) => p.isRecordingPlayer);
   const finalScore = last.header.finalScores;
@@ -170,8 +275,8 @@ export async function summarizeMatch(
   return {
     matchId: path.basename(folder),
     folder,
-    date: new Date(first.header.startTime).toISOString(),
-    startTime: first.header.startTime,
+    date: new Date(startTime).toISOString(),
+    startTime,
     worldId,
     mapKey: mapByWorldId(worldId)?.key,
     mapName: mapName(worldId),
@@ -190,5 +295,9 @@ export async function summarizeMatch(
     archived: source === 'archive',
     totalBytes: rounds.reduce((s, r) => s + r.summary.size, 0),
     source,
+    season: first.profile.season,
+    code: first.header.code || first.profile.code,
+    format: profile.support,
+    formatReason: profile.reason,
   };
 }

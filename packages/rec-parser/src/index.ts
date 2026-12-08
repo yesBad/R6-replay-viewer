@@ -13,6 +13,7 @@ export * from './contracts';
 export * from './core/ByteReader';
 export * from './core/container';
 export * from './core/PacketStream';
+export * from './core/profiles';
 export * from './core/propertyTree';
 export * from './core/rawTransforms';
 export * from './core/summary';
