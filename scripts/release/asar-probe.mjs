@@ -189,8 +189,11 @@ function listScripts(dir) {
   return out;
 }
 
-const SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*)(['"])([^'"\n]+)\1/g;
+// `from` right after a quote is prose inside a string ("Use 'x()' from '@pkg'"), not an import clause.
+const SPECIFIER = /(?:(?<!['"`]\s*)\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*)(['"])([^'"\n]+)\1/g;
 const BUILTINS = new Set(['electron', ...builtinModules]);
+/** A line that is part of a comment in bundled output (`// …`, `/* …`, ` * …`). */
+const COMMENT_LINE = /^\s*(?:\/\/|\/\*|\*)/;
 
 /** Package name of a bare specifier (`@scope/name/x` → `@scope/name`), or null for relative/builtin. */
 function packageOf(spec) {
@@ -206,7 +209,15 @@ function probeExternals() {
     const root = path.join(asar, 'out', dir);
     if (!fs.existsSync(root)) continue;
     for (const file of listScripts(root)) {
-      const text = fs.readFileSync(file, 'utf8');
+      // Skip comment lines: bundled libraries keep JSDoc examples such as
+      // ` * import { dedup } from '@gltf-transform/functions';`, which are not imports.
+      const text = fs
+        .readFileSync(file, 'utf8')
+        .split('
+')
+        .filter((line) => !COMMENT_LINE.test(line))
+        .join('
+');
       for (const m of text.matchAll(SPECIFIER)) {
         const pkg = packageOf(m[2]);
         if (pkg) wanted.set(pkg, path.relative(asar, file));
