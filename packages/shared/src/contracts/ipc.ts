@@ -96,7 +96,14 @@ export interface IpcInvokeMap {
   /** Resolves when character assets for the given heroName uids are available. */
   'assets:ensureCharacters': { args: [U64[], AssetBuildOptions?]; result: Record<U64, CharacterRef | null> };
   'assets:getSoundMap': { args: []; result: SoundMap | null };
-  'assets:clearCache': { args: ['ui' | 'mapscene' | 'characters' | 'sound' | 'all']; result: void };
+  /**
+   * `opts.buildKey` (phase 5, unit 77): clear that build's cache (`<cacheDir>/builds/<key>/…`); default = the live
+   * install. `all` on a build that no longer exists removes its whole cache folder, forge index included.
+   */
+  'assets:clearCache': {
+    args: ['ui' | 'mapscene' | 'characters' | 'sound' | 'all', AssetBuildOptions?];
+    result: void;
+  };
   'sound:catalog': { args: [SoundCatalogQuery]; result: SoundCatalogPage };
   'sound:saveTags': { args: [SoundTagPatch]; result: void };
 }

@@ -21,6 +21,8 @@ import { JobCancelledError, type JobRecord } from './jobRunner';
 export interface AttachHost {
   mock: boolean;
   cacheDir(): string;
+  /** Manifest URL of a uid (unit 77: a non-live build's lives under `builds/<key>/`); default `attachmentUrl`. */
+  url?(uid: string): string;
   freshness(): Promise<Freshness>;
   active(): JobRecord[];
   /** Join an active job (raises its priority); resolves when it ends. */
@@ -69,7 +71,10 @@ export async function ensureAttachmentsWith(
   const uids = attachmentKeys(list);
   for (const u of list) if (typeof u === 'string' && (!isU64(u) || !/[1-9]/.test(u))) out[u] = null;
   const cacheDir = host.cacheDir();
-  const ref = (u: string): AttachmentRef => ({ uid: u, manifestUrl: attachmentUrl(u) });
+  const ref = (u: string): AttachmentRef => ({
+    uid: u,
+    manifestUrl: host.url ? host.url(u) : attachmentUrl(u),
+  });
   if (host.mock) {
     for (const u of uids) {
       writeMockAttachmentManifest(cacheDir, u);

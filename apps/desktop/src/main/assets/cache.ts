@@ -89,6 +89,11 @@ export interface AssetStamp {
   textureTier?: number;
   /** Builder code version (`assetCodeVersion` in @r6/forge) at build time. */
   code?: string;
+  /**
+   * Downloaded game builds (unit 77): the forges present at build time (`forgeEntries`). Such a build only
+   * grows (another map's forges are added), so an asset stays fresh while every forge it saw is unchanged.
+   */
+  forges?: string[];
 }
 
 export function readStamp(dir: string): AssetStamp | undefined {
@@ -115,6 +120,23 @@ export interface Freshness {
   textureTier?: number;
   /** Required builder code version; a stamp from an older builder (or without one) is stale. */
   code?: string;
+  /**
+   * Additive mode (downloaded builds, unit 77): instead of the whole-install `fingerprint`, the stamp's `forges`
+   * must all still be present and unchanged; forges added since (a later map download) keep the asset fresh.
+   */
+  forges?: ForgeStat[];
+}
+
+/** Compact identity of each forge (`name:size:mtime`, lower-case name) as stamped in additive mode. */
+export function forgeEntries(forges: readonly ForgeStat[]): string[] {
+  return forges.map((f) => `${f.name.toLowerCase()}:${f.size}:${Math.round(f.mtimeMs)}`);
+}
+
+/** Every forge a stamp saw is still present and unchanged. */
+function forgesUnchanged(stamped: readonly string[] | undefined, current: readonly ForgeStat[]): boolean {
+  if (!stamped) return false;
+  const now = new Set(forgeEntries(current));
+  return stamped.every((e) => now.has(e));
 }
 
 /** 'fresh' = built for this install; 'stale' = built for another build/tier; 'missing' otherwise. */
@@ -129,7 +151,9 @@ export function assetState(
   if (!st) return 'stale';
   if (st.jobId === MOCK_JOB_ID) return 'fresh'; // procedural mock assets don't depend on the install
   // a stamp lacking a value we can now compare against counts as stale
-  if (want.fingerprint !== undefined && st.fingerprint !== want.fingerprint) return 'stale';
+  if (want.forges !== undefined) {
+    if (!forgesUnchanged(st.forges, want.forges)) return 'stale';
+  } else if (want.fingerprint !== undefined && st.fingerprint !== want.fingerprint) return 'stale';
   if (want.textureTier !== undefined && st.textureTier !== want.textureTier) return 'stale';
   if (want.code !== undefined && st.code !== want.code) return 'stale';
   return 'fresh';
