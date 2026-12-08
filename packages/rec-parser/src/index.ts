@@ -19,6 +19,16 @@ export * from './core/rawTransforms';
 export * from './core/summary';
 export * from './core/version';
 export * from './core/zstd';
-export { isLegacyFormat, type LegacyParseOptions, parseLegacyRound } from './legacy';
+export {
+  isLegacyFormat,
+  LEGACY_CODES,
+  type LegacyEra,
+  type LegacyEraId,
+  type LegacyHeader,
+  type LegacyParseOptions,
+  legacyEraOf,
+  parseLegacyRound,
+  readLegacyHeader,
+} from './legacy';
 export * from './match';
 export * from './serialize';

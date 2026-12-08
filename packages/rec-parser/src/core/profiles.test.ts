@@ -46,15 +46,16 @@ describe('formatSupport / profileFor', () => {
   });
 
   it('older seasons and unknown containers are unsupported (with a reason) unless the legacy parser claims them', () => {
+    // unit 79 (merged): the legacy parser claims Y7S1–Y11S2
     const old = profileFor({ version: 'Y9S4_Update', code: 8000000, containerVersion: 8 });
-    expect(old).toMatchObject({ id: 'unsupported', support: 'unsupported', season: 'Y9S4' });
-    expect(old.reason).toMatch(/Y9S4_Update \(build 8000000\) predates Siege X \(Y10S1\)/);
+    expect(old).toMatchObject({ id: 'legacy:Y9S4', support: 'legacy', season: 'Y9S4' });
+    expect(old.reason).toMatch(
+      /Y9S4_Update \(build 8000000\) predates the Y11S3 layout; read by the legacy parser/,
+    );
     expect(old.constants).toBeUndefined();
-    // an earlier Siege X season on the same container is tried (unit 79 may claim it as legacy instead)
     const y11s2 = profileFor({ version: 'Y11S2_Release', code: 9900000, containerVersion: 8 });
-    expect(y11s2).toMatchObject({ id: 'Y11S3', support: 'full', verified: false, season: 'Y11S2' });
-    expect(y11s2.reason).toMatch(/Y11S2 is a Siege X season older than the verified Y11S3 layout/);
-    expect(y11s2.constants).toBe(Y11S3.constants);
+    expect(y11s2).toMatchObject({ id: 'legacy:Y11S2', support: 'legacy', season: 'Y11S2' });
+    expect(y11s2.constants).toBeUndefined();
     const cv = formatSupport({ version: 'Y12S2', containerVersion: 9 });
     expect(cv).toMatchObject({ support: 'unsupported', season: 'Y12S2' });
     expect(cv.reason).toMatch(/container version 9 is not a known layout \(known: 8\)/);

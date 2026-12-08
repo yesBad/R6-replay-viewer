@@ -32,12 +32,11 @@ beforeAll(() => {
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 
 describe('replay format and identity', () => {
-  it('format from the version: Siege X and later full, older unsupported until unit 79', () => {
+  it('format from the version: Y11S3 and later full, Y7–Y11S2 legacy (unit 79)', () => {
     expect(formatOfVersion('Y11S3_Alpha04')).toEqual({ format: 'full' });
-    expect(formatOfVersion('Y10S1')).toEqual({ format: 'full' });
     expect(formatOfVersion('')).toEqual({ format: 'full' });
     const old = formatOfVersion('Y8S4');
-    expect(old.format).toBe('unsupported');
+    expect(old.format).toBe('legacy');
     expect(old.formatReason).toContain('Y8S4');
   });
 

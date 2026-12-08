@@ -497,7 +497,7 @@ function openChunked(bytes: Uint8Array, notes: string[]): LegacyContainer {
     notes,
   };
   try {
-    const c = readContainer(bytes);
+    const c = readContainer(bytes, { anyVersion: true });
     const statics = c.locators.map((l) => decompressBlob(bytes, l.offset, l.size));
     const frames = decompressBlob(bytes, c.frameLocator.offset, c.frameLocator.size);
     const staticLen = statics.reduce((a, s) => a + s.length, 0);

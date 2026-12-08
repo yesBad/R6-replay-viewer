@@ -16,6 +16,8 @@ Rainbow Six, Rainbow Six Siege, Siege X and related names, logos and game conten
 
 Parts of the replay property-tree decoding in `packages/rec-parser` (`.rec` header keys, the property markers listed in `docs/research/rec-format.md` §4.1) are ported from [redraskal/r6-dissect](https://github.com/redraskal/r6-dissect) and its MIT-licensed forks (ImAAhmad, iatinandrei, prestonwillis10, lumina-r6/siege-dissect, nicktstewart, defiancer6s-hub, aa-sasha). Ported files carry an attribution header.
 
+The pre-Y11S3 replay reader in `packages/rec-parser/src/legacy` (headers, players, kill feed, round outcome for Y7S1–Y11S2) is ported from [redraskal/r6-dissect](https://github.com/redraskal/r6-dissect) at commit `e6c2ca80f7f895e320ca0f8ded0f30136888ffac` (© 2022 Benjamin Ryan) and from the [nicktstewart/r6-dissect](https://github.com/nicktstewart/r6-dissect) fork at `c65ca82` (© 2022 Benjamin Ryan, © 2026 Nick Stewart), both MIT. That fork credits SorrowXXX/r6-rec-reverse (MIT). No GPL code was used.
+
 ```text
 MIT License
 
