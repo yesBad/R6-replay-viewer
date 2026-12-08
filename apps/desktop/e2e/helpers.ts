@@ -9,7 +9,7 @@
  * Real data: launchApp({ env: { R6_OPEN_REPLAY: '<.rec>' } }) (coordinator, post-merge).
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +30,11 @@ export interface LaunchOptions {
   swgl?: boolean;
   env?: Record<string, string>;
   timeoutMs?: number;
+  /**
+   * File that receives the main process's stdout + stderr (asset service, job and worker logs), appended.
+   * Default: `R6_E2E_MAIN_LOG` when set.
+   */
+  mainLog?: string;
 }
 
 export interface LaunchedApp {
@@ -93,6 +98,18 @@ export async function launchApp(opts: LaunchOptions = {}): Promise<LaunchedApp> 
     env,
     timeout: opts.timeoutMs ?? 90_000,
   });
+  const mainLog = opts.mainLog ?? process.env.R6_E2E_MAIN_LOG;
+  if (mainLog) {
+    mkdirSync(path.dirname(mainLog), { recursive: true });
+    const out = createWriteStream(mainLog, { flags: 'a' });
+    out.on('error', () => {}); // a log file problem must not fail the test
+    out.write(`--- ${new Date().toISOString()} launch ${opts.round ?? env.R6_OPEN_REPLAY ?? ''}
+`);
+    const proc = app.process();
+    proc.stdout?.on('data', (d: Buffer) => out.write(d));
+    proc.stderr?.on('data', (d: Buffer) => out.write(d));
+    proc.once('exit', () => out.end());
+  }
   const page = await app.firstWindow({ timeout: opts.timeoutMs ?? 90_000 });
   const consoleErrors: string[] = [];
   page.on('console', (m) => {

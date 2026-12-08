@@ -275,6 +275,7 @@ test('real round: per-pass frame cost', async () => {
     paused: true,
     env: { R6_OPEN_REPLAY: ROUND, R6_USER_DATA_DIR: ud },
     timeoutMs: 180_000,
+    mainLog: path.join(OUT, `${TAG}-real-main.log`),
   });
   const { page } = app;
   const results: Record<string, unknown> = {};
