@@ -22,6 +22,9 @@ import type {
 import * as THREE from 'three';
 import type { LoadedMap } from './context';
 import { MAX_GI_VOLUMES } from './lightingShader';
+import { releaseAfterUpload } from './map/textures';
+import { memoryFlags } from './memoryFlags';
+import { tagTexture } from './memoryStats';
 
 export const LIGHTING_FORMAT = 'r6-lighting';
 export const SUPPORTED_LIGHTING_VERSION = 4;
@@ -368,21 +371,39 @@ export function buildGiGpu(vols: MapGiVolume[], bin: Uint8Array, o: BuildGiOptio
     ? mk(dist, distW, distH, THREE.RGFormat, THREE.HalfFloatType, THREE.LinearFilter)
     : null;
   const volTex = mk(volTable, 6, MAX_GI_VOLUMES, THREE.RGBAFormat, THREE.FloatType, THREE.NearestFilter);
-  return {
-    irr: irrTex,
-    dist: distTex,
-    probe: probeTex,
-    vol: volTex,
+  tagGiTextures(irrTex, distTex, probeTex, volTex);
+  return giGpu(irrTex, distTex, probeTex, volTex, {
     count: use.length,
     irrSize: [irrW, irrH],
     distSize: [distW, distH],
     distTexels: DT,
     bytes: irr.length + probe.byteLength + (dist?.byteLength ?? 0) + volTable.byteLength,
+  });
+}
+
+/**
+ * Memory unit: the GiGpu object is built outside `buildGiGpu` so its `dispose` closure does not share that
+ * function's scope: the scope holds the whole GI binary (`bin`, ~140 MB on Chalet) and the irradiance
+ * blocks, which a closure created there would keep alive for the life of the map.
+ */
+function giGpu(
+  irr: THREE.CompressedTexture,
+  dist: THREE.DataTexture | null,
+  probe: THREE.DataTexture,
+  vol: THREE.DataTexture,
+  o: Pick<GiGpu, 'count' | 'irrSize' | 'distSize' | 'distTexels' | 'bytes'>,
+): GiGpu {
+  return {
+    irr,
+    dist,
+    probe,
+    vol,
+    ...o,
     dispose() {
-      irrTex.dispose();
-      distTex?.dispose();
-      probeTex.dispose();
-      volTex.dispose();
+      irr.dispose();
+      dist?.dispose();
+      probe.dispose();
+      vol.dispose();
     },
   };
 }
@@ -607,6 +628,23 @@ export function skyPanoramaTexture(pano: MapSkyPanorama, bytes: Uint8Array): THR
   tex.generateMipmaps = false;
   tex.colorSpace = THREE.NoColorSpace;
   tex.name = 'sky-panorama';
+  tagTexture(tex, 'sky');
+  if (memoryFlags.releaseGiCpu) releaseAfterUpload(tex);
   tex.needsUpdate = true;
   return tex;
+}
+
+/** Memory unit: GI textures under their own memory categories (`engine.memory`). */
+function tagGiTextures(
+  irr: THREE.Texture,
+  dist: THREE.Texture | null,
+  probe: THREE.Texture,
+  vol: THREE.Texture,
+): void {
+  tagTexture(irr, 'gi:irradiance');
+  // nothing reads the BC6H blocks back (fx occlusion reads the probe and distance data on the CPU)
+  if (memoryFlags.releaseGiCpu) releaseAfterUpload(irr);
+  if (dist) tagTexture(dist, 'gi:distance');
+  tagTexture(probe, 'gi:probe');
+  tagTexture(vol, 'gi:volumes');
 }
