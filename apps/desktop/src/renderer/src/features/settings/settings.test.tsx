@@ -53,6 +53,7 @@ describe('settings model', () => {
     expect(sectionDefaults('storage')).toEqual({ assets: { cacheDir: null } });
     expect(sectionDefaults('hud').hud).toEqual(d.hud);
     expect(Object.keys(sectionDefaults('graphics'))).toEqual(['render', 'assets']);
+    expect(sectionDefaults('builds')).toEqual({ depot: { autoDownload: false, maxDownloads: null } });
   });
   it('treats empty and null paths as unset', () => {
     expect(pathOrUnset('')).toBeUndefined();
@@ -83,6 +84,7 @@ describe('<SettingsScreen/>', () => {
     expect(window.__r6test === undefined || window.__r6test.isReady('settings')).toBe(true);
     for (const id of [
       'game',
+      'builds',
       'assets',
       'teams',
       'camera',

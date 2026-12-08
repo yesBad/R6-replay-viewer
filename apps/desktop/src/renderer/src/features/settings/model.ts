@@ -11,6 +11,8 @@ import type { SettingsSectionId } from './store';
 
 export const SECTION_INTRO: Record<SettingsSectionId, string> = {
   game: 'Where the game and its Match Replay folders live. The game keeps only its last 30 matches; the archive keeps a copy of every new one.',
+  builds:
+    'Replays are rendered with the files of the game build they were recorded on. A local install serves its own build; for any other build the viewer can download the core files and the needed maps from Steam with DepotDownloader, as a fallback only.',
   assets:
     'Maps, characters, icons, fonts and sounds are extracted from your own installation into a local cache. Reading the forge archives needs an Oodle oo2core DLL found on this PC.',
   teams:
@@ -132,6 +134,9 @@ export function sectionDefaults(section: SettingsSectionId): DeepPartial<Setting
         core: { gameDir: CLEARED, replayDirs: [] },
         library: { ...d.library, archiveDir: CLEARED },
       };
+    case 'builds':
+      // Only the download options: the tool path, the Steam login and downloaded builds are not "defaults".
+      return { depot: { autoDownload: false, maxDownloads: CLEARED } };
     case 'assets':
       return { assets: { autoExtract: d.assets.autoExtract } };
     case 'teams':
