@@ -7,7 +7,12 @@
  * container version; round assembly puts it on the decode context (`ctx.profile`) and records its id in
  * `RoundData.diagnostics.profile`.
  *
- * Only one layout is known: Y11S3 (Siege X), verified on builds 10030685 and 10048442. Its constants are the
+ * Y10S4 (build 9429324, docs/research/rec-y10s4.md) is the Y11S3 layout with two differences: the possession
+ * entry has no view-type byte (`POSS_Y10S4`) and the pawn camera block has two more fields
+ * (`CAM_Y10S4`). Its profile is the Y11S3 constants with those two replaced; the possession and pawn
+ * decoders read them from `ctx.profile.constants`.
+ *
+ * The main layout is Y11S3 (Siege X), verified on builds 10030685 and 10048442. Its constants are the
  * channel decoders' own exported constants, by reference (the decoder sources belong to their units): the
  * profile and the decoders read the very same objects, so decoding is byte-identical. Moving the decoders to
  * read `ctx.profile.constants` instead of their module constants is listed for the coordinator in
@@ -26,11 +31,19 @@ import {
 } from '../channels/destruction/parse';
 import { TAG } from '../channels/devices/classify';
 import { ENT_DESPAWN, ENT_SPAWN, ENT_SPAWN_MAP, ENT_UPDATE } from '../channels/devices/entityScan';
-import { BONE, CAM, CAM_MAGIC, PRE_CAM_COMPONENT, SPEED_MARKER } from '../channels/entities/pawnPayload';
+import {
+  BONE,
+  CAM,
+  CAM_MAGIC,
+  CAM_Y10S4,
+  type CamLayout,
+  PRE_CAM_COMPONENT,
+  SPEED_MARKER,
+} from '../channels/entities/pawnPayload';
 import { PAWN_WEAPON_COMPS } from '../channels/loadout';
 import { PT, SLOT_FIELDS } from '../channels/loadout/playerTree';
 import { DECAL_BLOOD, DECAL_KIND_IMPACT, DECAL_SIZE, PING_SIZE } from '../channels/misc';
-import { POSS } from '../channels/possession/parse';
+import { POSS, POSS_Y10S4, type PossessionBits } from '../channels/possession/parse';
 import { CLASS, LINK, PROP } from '../channels/properties/hashes';
 import { SLOT_BY_HASH, WH } from '../channels/weapons/hashes';
 import {
@@ -40,6 +53,8 @@ import {
   KNOWN_CONTAINER_VERSIONS,
   type ReplayIdentity,
   VERIFIED_CODES,
+  Y10S4_SEASON,
+  Y10S4_VERIFIED_CODES,
 } from './formatSupport';
 import { CHANNEL } from './PacketStream';
 import { TOK } from './propertyTree';
@@ -55,6 +70,8 @@ export {
   SIEGE_X_SINCE,
   unsupportedError,
   VERIFIED_CODES,
+  Y10S4_SEASON,
+  Y10S4_VERIFIED_CODES,
 } from './formatSupport';
 
 /** The Y11S3 parse constants (references to the decoders' exported constants; rec-format.md §1.5–§4). */
@@ -81,12 +98,12 @@ function y11s3Constants() {
     pawn: {
       bones: BONE,
       camMagic: CAM_MAGIC,
-      camFlags: CAM,
+      camFlags: CAM as CamLayout,
       speedMarker: SPEED_MARKER,
       preCamComponent: PRE_CAM_COMPONENT,
     },
     /** Possession `35C4A4AC` entry bits (§3). */
-    possession: POSS,
+    possession: POSS as PossessionBits,
     /** Spawn tags that classify devices (§2.3). */
     devices: { tags: TAG },
     /** Destructible component layout (§2.4). */
@@ -132,8 +149,25 @@ export const Y11S3: VersionProfile = Object.freeze({
   constants: Object.freeze(y11s3Constants()),
 });
 
+/**
+ * The Y10S4 parse constants: the Y11S3 ones with the Y10S4 possession entry layout (no view-type byte) and
+ * camera-block layout (second view quaternion, device-view struct, upper fields one bit higher).
+ */
+function y10s4Constants(): ProfileConstants {
+  const k = y11s3Constants();
+  return { ...k, possession: POSS_Y10S4, pawn: { ...k.pawn, camFlags: CAM_Y10S4 } };
+}
+
+export const Y10S4: VersionProfile = Object.freeze({
+  id: Y10S4_SEASON.id,
+  containerVersions: KNOWN_CONTAINER_VERSIONS,
+  since: Y10S4_SEASON.id,
+  verifiedCodes: Y10S4_VERIFIED_CODES,
+  constants: Object.freeze(y10s4Constants()),
+});
+
 /** Every full profile, oldest first. */
-export const PROFILES: readonly VersionProfile[] = [Y11S3];
+export const PROFILES: readonly VersionProfile[] = [Y10S4, Y11S3];
 
 /** The profile chosen for a replay: support level, reason, and (for `full`) the constants to decode with. */
 export interface ProfileResolution extends FormatSupport {

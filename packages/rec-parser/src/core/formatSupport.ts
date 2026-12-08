@@ -11,6 +11,10 @@
  *      season is decoded with the Y11S3 profile too (`verified: false`, a reason says so) and decoder
  *      failures are reported per round in `diagnostics.decoders`. A newer version is never refused outright.
  *      A container-8 header whose `version` is not a season string (`Y<yy>S<s>…`) is treated the same way.
+ *   1b. **full, Y10S4 profile**: container version 8 and season Y10S4 (docs/research/rec-y10s4.md): the
+ *      Y11S3 decoders with the Y10S4 possession and camera-block layouts. Build 9429324 is verified on 63
+ *      rounds; another Y10S4 build is decoded the same way (`verified: false`, with a reason). Checked
+ *      before the legacy claim, which still covers Y10S4 replays the full parser cannot open.
  *   2. **legacy**: whatever unit 79's `isLegacyFormat` claims (pre-Y11S3 formats, r6-dissect).
  *   3. **full, unverified**: an earlier Siege X season (Y10S1–Y11S2) on container 8 that the legacy parser
  *      does not claim (version.ts: Siege X replays share this layout; the Y11S2 overhaul is unit 79's call).
@@ -34,6 +38,12 @@ export const SIEGE_X_SINCE: GameVersion = { raw: 'Y10S1', year: 10, season: 1, i
 /** Build codes the Y11S3 profile was verified on (the 35-match corpus, 2026-11). */
 export const VERIFIED_CODES: readonly number[] = [10030685, 10048442];
 
+/** Y10S4: an earlier layout with its own full profile (profiles.ts `Y10S4`, docs/research/rec-y10s4.md). */
+export const Y10S4_SEASON: GameVersion = { raw: 'Y10S4', year: 10, season: 4, id: 'Y10S4' };
+
+/** Build codes the Y10S4 profile was verified on (12 matches, 63 rounds, 2026-01). */
+export const Y10S4_VERIFIED_CODES: readonly number[] = [9429324];
+
 /** Header identity a profile is chosen from. */
 export interface ReplayIdentity {
   /** Header `version` (`Y11S3_Alpha04`); empty when unknown. */
@@ -45,7 +55,7 @@ export interface ReplayIdentity {
 }
 
 export interface FormatSupport {
-  /** Profile id: `Y11S3` (full), `legacy:<season>` / `legacy`, or `unsupported`. */
+  /** Profile id: `Y11S3` / `Y10S4` (full), `legacy:<season>` / `legacy`, or `unsupported`. */
   id: string;
   support: ReplayFormatSupport;
   /** Why the format is legacy, unsupported, or full but not verified on real replays. */
@@ -55,7 +65,7 @@ export interface FormatSupport {
   version: string;
   code?: number;
   containerVersion?: number;
-  /** True when this exact build was verified on real replays (Y11S3, codes in VERIFIED_CODES). */
+  /** True when this exact build was verified on real replays (Y11S3: VERIFIED_CODES; Y10S4: Y10S4_VERIFIED_CODES). */
   verified: boolean;
 }
 
@@ -92,6 +102,16 @@ export function formatSupport(input: ReplayIdentity): FormatSupport {
         reason = `build ${code} was not verified (verified: ${VERIFIED_CODES.join(', ')}); decoded with the ${FULL_SINCE.id} profile`;
       return { ...base, id: FULL_SINCE.id, support: 'full', verified, reason };
     }
+  }
+
+  if (known(containerVersion) && v?.id === Y10S4_SEASON.id) {
+    const verified = code !== undefined && Y10S4_VERIFIED_CODES.includes(code);
+    let reason: string | undefined;
+    if (code === undefined)
+      reason = `the header has no build code (verified: ${Y10S4_VERIFIED_CODES.join(', ')}); decoded with the ${Y10S4_SEASON.id} profile`;
+    else if (!verified)
+      reason = `build ${code} was not verified (verified: ${Y10S4_VERIFIED_CODES.join(', ')}); decoded with the ${Y10S4_SEASON.id} profile`;
+    return { ...base, id: Y10S4_SEASON.id, support: 'full', verified, reason };
   }
 
   if (isLegacyFormat({ version, code, containerVersion }))

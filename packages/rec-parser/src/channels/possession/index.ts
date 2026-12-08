@@ -8,6 +8,8 @@
  *  - 0x100 viewed drone/camera (+ 0x80 view type) → `viewing` segments,
  *  - 0x1000 look angles → `lookAngles`,
  *  - 0x800 spectated player → `spectating` segments (additive, optional).
+ * The bits are the Y11S3 layout; the round's version profile picks the layout (`possessionBits`: Y10S4
+ * has no view-type byte and body 0x200, viewed 0x80, spectating 0x400, look 0x800; see ./parse.ts).
  * Fallbacks when a header player never gets a body: the player-link trailer of the pawn's own initial
  * update (ends with the owner's header player id), then the byte-search heuristic (a likely pawn's id
  * bytes inside a possession record, assigned to the nearest preceding header player id).
@@ -18,9 +20,16 @@ import { indexOfBytes } from '../../core/ByteReader';
 import { CHANNEL, type PacketStream } from '../../core/PacketStream';
 import { entityUpdates, likelyPawns } from '../../core/rawTransforms';
 import { dataView, trailingPlayerId } from '../entities/pawnPayload';
-import { type PossessionEntry, parsePossessionRecord } from './parse';
+import { POSS, type PossessionBits, type PossessionEntry, parsePossessionRecord } from './parse';
 
-export { POSS, type PossessionEntry, type PossessionRecord, parsePossessionRecord } from './parse';
+export {
+  POSS,
+  POSS_Y10S4,
+  type PossessionBits,
+  type PossessionEntry,
+  type PossessionRecord,
+  parsePossessionRecord,
+} from './parse';
 
 export type ViewingSegment = NonNullable<PlayerTrack['viewing']>[number];
 export interface SpectatingSegment {
@@ -49,8 +58,16 @@ export interface PossessionTimeline {
   exact: number;
 }
 
-/** Memo per stream, keyed by the header id → index mapping the timeline was built with. */
-const timelineCache = new WeakMap<PacketStream, { key: string; tl: PossessionTimeline }>();
+/** Memo per stream, keyed by the header id → index mapping (and the layout) the timeline was built with. */
+const timelineCache = new WeakMap<
+  PacketStream,
+  { key: string; bits: PossessionBits; tl: PossessionTimeline }
+>();
+
+/** The possession layout of a round: its version profile's (`ctx.profile`), else Y11S3. */
+export function possessionBits(ctx: Pick<DecodeContext, 'profile'>): PossessionBits {
+  return ctx.profile?.constants?.possession ?? POSS;
+}
 
 function idMapKey(m: Record<string, number>): string {
   return Object.entries(m)
@@ -66,11 +83,12 @@ function emptyPlayer(): PlayerPossession {
 /** Parse the whole possession channel into per-player change lists (memoised per PacketStream). */
 export function possessionTimeline(
   ps: PacketStream,
-  ctx: Pick<DecodeContext, 'playerIndexById'>,
+  ctx: Pick<DecodeContext, 'playerIndexById' | 'profile'>,
 ): PossessionTimeline {
   const key = idMapKey(ctx.playerIndexById);
+  const bits = possessionBits(ctx);
   const hit = timelineCache.get(ps);
-  if (hit && hit.key === key) return hit.tl;
+  if (hit && hit.key === key && hit.bits === bits) return hit.tl;
   const players = new Map<number, PlayerPossession>();
   const unknown = new Set<string>();
   const viewType = new Map<number, number>();
@@ -82,7 +100,7 @@ export function possessionTimeline(
   for (const p of ps.byType(CHANNEL.possession)) recs.push(p);
   for (const r of recs) {
     records++;
-    const { entries, exact: ok } = parsePossessionRecord(r.data);
+    const { entries, exact: ok } = parsePossessionRecord(r.data, bits);
     if (ok) exact++;
     for (const e of entries) applyEntry(e, r.t);
   }
@@ -120,7 +138,7 @@ export function possessionTimeline(
     }
   }
   const out: PossessionTimeline = { players, unknownPlayerIds: [...unknown], records, exact };
-  timelineCache.set(ps, { key, tl: out });
+  timelineCache.set(ps, { key, bits, tl: out });
   return out;
 }
 
