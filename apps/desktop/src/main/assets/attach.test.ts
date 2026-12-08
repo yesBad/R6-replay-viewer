@@ -36,6 +36,36 @@ describe('attachments asset kind', () => {
     expect(attachmentKeys(['0042', '42', '0', 'x', 7, '238373621454'])).toEqual(['42', '238373621454']);
   });
 
+  it('unit 85: accepts `<uid>-<skin>` keys (canonical, zero skin → plain uid)', () => {
+    expect(attachmentKeys(['42-0099', '42-0', '0-5', '42-', '-5', '42-5-6', '42-5'])).toEqual([
+      '42-99',
+      '42',
+      '42-5',
+    ]);
+  });
+
+  it('unit 85: builds and reports skinned keys', async () => {
+    const dir = tmp();
+    const submit = vi.fn(async (key: string) => {
+      for (const k of key.split(',')) {
+        const d = path.join(dir, 'attachments', k);
+        fs.mkdirSync(d, { recursive: true });
+        fs.writeFileSync(path.join(d, 'manifest.json'), '{}');
+      }
+    });
+    const out = await ensureAttachmentsWith(host(dir, { submit }), ['10-7', '10']);
+    expect(submit).toHaveBeenCalledWith('10,10-7');
+    expect(out['10-7']?.manifestUrl).toContain('attachments/10-7/manifest.json');
+    expect(out['10']).not.toBeNull();
+    const states = attachmentStates(
+      dir,
+      [],
+      {},
+      (disk) => ({ status: disk === 'missing' ? 'idle' : 'done' }) as never,
+    );
+    expect(Object.keys(states).sort()).toEqual(['10', '10-7']);
+  });
+
   it('mock mode writes manifests without a model', async () => {
     const dir = tmp();
     const out = await ensureAttachmentsWith(host(dir, { mock: true }), ['5', 'bad']);

@@ -11,7 +11,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AssetKind, JobKind } from '@r6/shared';
+import { type AssetKind, isAttachmentKey, type JobKind } from '@r6/shared';
 
 export const STAMP_FILE = '.r6-stamp.json';
 /** jobId of stamps written for the R6_MOCK assets. */
@@ -323,7 +323,7 @@ export function listKeys(
   try {
     return fs
       .readdirSync(path.join(cacheDir, dir), { withFileTypes: true })
-      .filter((e) => e.isDirectory() && isU64(e.name))
+      .filter((e) => e.isDirectory() && (dir === 'attachments' ? isAttachmentKey(e.name) : isU64(e.name)))
       .map((e) => e.name);
   } catch {
     return [];

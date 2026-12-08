@@ -20,8 +20,8 @@ is the inventory slot (2 = primary, 3 = secondary). `part` is a hash that names 
 | `94C8A274` | `grip`        | `4582DD6F`           | vertical / angled / stub grip, or `HORIZONTAL GRIP`       |
 | `6490DD28` | `underBarrel` | `74AC0BDB`           | laser, or `REMOVE`                                        |
 | `CEFA4DB2` | `magazine`    | `116951D7`           | the weapon's magazine model                               |
-| `40FCADEE` | `charm`       | `5F5123B0`           | not drawn (see gaps)                                      |
-| `33E7DDEF` | `skin`        | `00FF18A8`           | the player's equipped weapon skin (not applied, see gaps) |
+| `40FCADEE` | `charm`       | `5F5123B0`           | not drawn: its model is not in the install (§8)           |
+| `33E7DDEF` | `skin`        | `00FF18A8`           | the player's equipped weapon skin (unit 85, §8)           |
 
 `8AA20BD3` is the kind unit 39 named `KIND_SKIN_SET` (weapon item → "skin sets"). Here it is the barrel
 item kind. A barrel record holds one skin per weapon skin, which is why it looked like a skin set.
@@ -126,7 +126,13 @@ All values below come from the sight models' materials and geometry.
 Attachments and weapons draw in their item's default skin: the item's direct `0D94BADC` refs, the one with
 the default flag and an appearance with materials. ID materials (untextured, max − min of the colour > 0.5)
 take the skin's materials. Some weapons have no default skin we can find (Outback: 238373619834,
-238373619867, 238373619912). They keep their own materials. The equipped skin (`33E7DDEF`) is not applied.
+238373619867, 238373619912). They keep their own materials. The equipped skin (`33E7DDEF`) is applied by
+unit 85 (§8).
+
+Unit 85 found that the weapon body's "default skin" (`defaultWeaponSkin`, unit 39) is the default skin of the
+weapon's first barrel item: its textures are laid out for the barrel mesh (the K1A's is the flash hider's
+UV sheet), not for the body. The body's own default finish is not in the install (§8), so this stand-in is
+kept: it gives the body a dark gunmetal look, with details that do not line up with the body.
 
 ## 6. Replay zoom and magnification
 
@@ -154,3 +160,55 @@ That is the 2015 build, so the models differ from the current ones.
   value is derived from footage, not read from game data.
 - Hip fire (`tutorial01` 26.2 s): the scope housing sits on the right of the frame over the receiver,
   which matches our hip framing.
+
+## 8. Equipped skins (unit 85)
+
+Code: `packages/forge/src/attachment/skin.ts`; builds keyed `<uid>-<skin record>` (`attachmentSkinKey`).
+Evidence: the Y11S3.3 install and the 35 Y11S3 matches in `MatchReplay/` (684 loadout weapons).
+
+```text
+loadout part 33E7DDEF → equipped skin 00FF18A8  {…, 5 × u64 weapon skin @113}
+                          slots: barrel, grip, sight, under-barrel, magazine
+weapon skin 0D94BADC v0  {u32 tag, u32 0, u64 @8 (not an installed uid), …, rarity}
+attachment item          → its child skins 0D94BADC v1 {…, u64 appearance @8, u64 parent weapon skin @41}
+                            → appearance 7FE5F877 → skin material (textures in the item's UV layout)
+loadout part 02302D3D → weapon part 7FF0E4DF
+                          v1: u64 appearance @8 → the body's skin material, directly or through model
+                              containers 590E73FB that may add extra meshes ("dressing", own ID material)
+                          v0: u64 @8 is not an installed uid
+```
+
+- **Slot order.** Of the 191 equipped-skin records in the install, 70 repeat one weapon skin five times. In
+  the other 121, the weapon skin of slot 0 has child skins only on barrel items (34 records where it is
+  exclusive), slot 1 only on grips (45), slot 2 only on sights (32), slot 3 only on lasers (34) and slot 4
+  only on magazines (28). So the slots are barrel, grip, sight, under-barrel, magazine.
+- **Attachment skins.** An attachment item lists one child skin per weapon skin (a barrel about 194). The
+  child whose parent (@41) is the role slot's weapon skin is applied like the default skin: its materials
+  replace the item's ID material. There are 42,494 child skins in `datapc64.forge`.
+- **Weapon body.** The weapon skin record has no installed appearance, and no child skin is owned by a body
+  record. The body's skin is the replay's weapon part: a version-1 part carries an appearance with the body
+  material (the K1A's dragon skin: one 512² atlas that covers the body's 0–1 UVs). When the part's model
+  containers add a mesh (the K1A's sculpted receiver piece, UVs 1–2), its ID material takes the part
+  material with the same shader and the body takes the other one. Version-0 parts (the default finish and
+  most skins) have no installed appearance, so the body keeps its default.
+- **Tint.** Textured class-19 skin materials carry a header colour: white on default finishes, and tans,
+  greens, blues, black or orange on other skins (a sample of 608 child skins: 34 white, 153 other colours,
+  421 class 16). The colour is applied as the albedo factor. That the game multiplies the albedo by it is an
+  assumption: no shader code is in the data for class 19.
+- **Coverage (Y11S3, 684 weapons, 2,614 parts):**
+
+  | role         | skin applied           | default kept (no child skin) | none (`REMOVE` / no model) |
+  | ------------ | ---------------------- | ---------------------------- | -------------------------- |
+  | weapon body  | 158 (20 with dressing) | 377 (version-0 part)         | —                          |
+  | barrel       | 346                    | 0                            | 87                         |
+  | grip         | 188                    | 207                          | —                          |
+  | sight        | 283                    | 130                          | —                          |
+  | under-barrel | 196                    | 13                           | 242                        |
+  | magazine     | 336                    | 51                           | —                          |
+
+  The grip and sight "default kept" rows are mostly the horizontal-grip and iron-sight placeholders, which
+  have no model, so nothing is drawn wrongly. Counts include default-skin children (a player on the default
+  finish: barrel 39, magazine 39, sight 31, grip 15, laser 15).
+- **Not in the install.** Version-0 weapon-part appearances, weapon-skin appearances, and charm models (a
+  charm item's u64 @8 is not an installed uid; the "no charm" item names `!NONE`). The game probably
+  streams these cosmetics; we found no forge that holds them.

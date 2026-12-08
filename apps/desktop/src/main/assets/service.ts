@@ -44,7 +44,13 @@ import {
   type Settings,
   type SoundMap,
 } from '@r6/shared';
-import { type AttachHost, attachmentStates, ensureAttachmentsWith } from './attach';
+import {
+  type AttachHost,
+  attachmentKeyOf,
+  attachmentKeys,
+  attachmentStates,
+  ensureAttachmentsWith,
+} from './attach';
 import {
   buildCacheDir,
   describeAsset,
@@ -596,8 +602,9 @@ export class AssetService {
         .split(',')
         .map((u) => u.trim())
         .filter(Boolean);
-      const uids = gadgetKeys(raw);
-      if (!uids.length || !raw.every((u) => isU64(u) && /[1-9]/.test(u)))
+      // unit 85: `<uid>-<skin>` keys build with the replay's equipped skin
+      const uids = attachmentKeys(raw);
+      if (!uids.length || !raw.every((u) => attachmentKeyOf(u) !== undefined))
         throw new Error('attachments job needs key = comma-separated loadout attachment uids');
       return { kind: 'attachments', key: uids.sort().join(','), force };
     }

@@ -37,4 +37,18 @@ export {
   resolveAttachment,
   weaponSkeletons,
 } from './resolve';
+export {
+  assignPartMaterials,
+  EQUIPPED_SKIN_ROLES,
+  type EquippedSkin,
+  type ItemSkin,
+  itemSkinFor,
+  parseAttachmentKey,
+  parseChildSkin,
+  parseEquippedSkin,
+  readEquippedSkin,
+  type WeaponPartSkin,
+  weaponPartSkin,
+  weaponPartVersion,
+} from './skin';
 export { type Xform, xapply, xcompose, xinverse } from './xform';

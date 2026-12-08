@@ -129,8 +129,41 @@ export interface AttachmentAsset {
     /** Default skin applied to the ID material slots (skin record uid). */
     skin?: U64;
   };
+  /**
+   * Unit 85: the replay's equipped weapon skin, on builds keyed `<uid>-<skin>` (`attachmentSkinKey`). The
+   * default-skin build (`<uid>` key) has none.
+   */
+  equippedSkin?: {
+    /** Loadout skin record (`33E7DDEF` part, kind `00FF18A8`). */
+    record: U64;
+    /** Attachments: the weapon skin (`0D94BADC`) of this role's slot in the record. */
+    weaponSkin?: U64;
+    /** What was applied: the item's child skin record, or the weapon part's appearance (role `weapon`). */
+    applied?: U64;
+    /** Extra skin meshes of the weapon part drawn on the weapon (role `weapon`). */
+    dressing?: number;
+    /**
+     * Why the default look stays: `record` (unreadable), `slot` (no weapon skin for the role), `child` (the
+     * item has no child skin for it in the install), `part` (version-0 weapon part: its appearance is not in
+     * the install).
+     */
+    missing?: 'record' | 'slot' | 'child' | 'part';
+  };
   error?: string;
   builtAt: string;
+}
+
+/**
+ * Unit 85: cache key of an attachment built with the replay's equipped skin (`Loadout.attachments` part
+ * `33E7DDEF`): `<uid>-<skin record uid>`. A plain `<uid>` key is the item's default skin (unit 55).
+ */
+export function attachmentSkinKey(uid: U64, skin?: U64): string {
+  return skin && /^\d{1,20}$/.test(skin) && /[1-9]/.test(skin) ? `${uid}-${skin}` : uid;
+}
+
+/** True for an attachment cache key: `<uid>` or `<uid>-<skin>` (decimal, no zero uid). */
+export function isAttachmentKey(s: unknown): s is string {
+  return typeof s === 'string' && /^\d{1,20}(-\d{1,20})?$/.test(s) && /[1-9]/.test(s.split('-')[0]);
 }
 
 export interface AttachmentRef {
