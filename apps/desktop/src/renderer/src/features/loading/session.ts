@@ -70,6 +70,13 @@ export interface LoadingEnv {
   featureReady(feature: string): boolean;
   /** Frame pacing: when the last frame was drawn and when the last long frame ended (performance.now()). */
   frames(): { lastFrameAt: number; lastLongAt: number } | undefined;
+  /**
+   * Programs the engine still links before it draws what they are for (its program gate); the scene is not
+   * settled while any are pending (at most COMPILE_CAP_MS).
+   */
+  compiling?(): number;
+  /** The overlay covers the scene while the map loads: the engine may draw at a low rate. */
+  holdRender?(on: boolean): void;
   /** Smooth time needed after the other gates finished (0 in unit tests). */
   settleMs: number;
 }
@@ -81,6 +88,8 @@ export const LONG_FRAME_MS = 250;
 export const SETTLE_MS = 500;
 /** Never wait longer than this for smooth frames (slow GPU, hidden window). */
 export const SETTLE_CAP_MS = 8_000;
+/** Never wait longer than this for pending programs (they draw once linked; nothing stalls meanwhile). */
+export const COMPILE_CAP_MS = 30_000;
 const TICK_MS = 100;
 const MAX_LOG = 600;
 /** Samples closer than this with the same kind of phase text replace the previous one. */
@@ -132,6 +141,8 @@ const defaultEnv: LoadingEnv = {
   engineRound: () => getEngine()?.ctx.round,
   featureReady: (f) => (typeof window !== 'undefined' ? !!window.__r6test?.isReady(f) : false),
   frames: () => (raf ? { lastFrameAt, lastLongAt } : undefined),
+  compiling: () => getEngine()?.pendingPrograms() ?? 0,
+  holdRender: (on) => getEngine()?.setLoadingHold(on),
   settleMs: SETTLE_MS,
 };
 let env: LoadingEnv = defaultEnv;
@@ -175,6 +186,11 @@ function settleState(t: number, since: number): NonNullable<StageInput['settle']
     ? Math.max(fr.lastLongAt, t - fr.lastFrameAt > LONG_FRAME_MS ? t : Number.NEGATIVE_INFINITY)
     : Number.NEGATIVE_INFINITY;
   const ms = Math.round(t - since);
+  // programs still linking: what they draw is not on screen yet (frames stay smooth meanwhile)
+  if ((env.compiling?.() ?? 0) > 0) {
+    if (t - since >= COMPILE_CAP_MS) settled = { state: 'timeout', ms };
+    return settled ?? { state: 'waiting' };
+  }
   if (!fr || t - Math.max(since, lastLong) >= env.settleMs) settled = { state: 'settled', ms };
   else if (t - since >= SETTLE_CAP_MS) settled = { state: 'timeout', ms };
   return settled ?? { state: 'waiting' };
@@ -316,6 +332,10 @@ export function update(): void {
   const holdForDegraded =
     !completed && !!degraded && !dismissed && (continueAt === undefined || t < continueAt);
   const active = !completed && (!!fatal || !ready || holdForDegraded);
+  // the overlay hides the scene until the map is in: the engine draws a few frames a second meanwhile, and
+  // the map load gets the main thread and the GPU
+  const mapStage = stages.find((st) => st.id === 'map');
+  env.holdRender?.(active && !fatal && !!mapStage && !TERMINAL.has(mapStage.state));
   const log = appendSample(cur.log, { t: Math.round(t - cur.startedAt), overall, phase: phaseText });
   const changed =
     active !== cur.active ||

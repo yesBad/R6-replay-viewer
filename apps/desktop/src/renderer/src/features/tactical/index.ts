@@ -21,6 +21,7 @@ import { markReady, registerTestHook } from '../../test/r6test';
 import { sampleView } from '../camera';
 import { destructionEpoch } from '../destruction';
 import type { CameraModeController, EngineContext } from '../engine/context';
+import { programGateEpoch } from '../engine/EngineProgramGate';
 import { getLightingRig } from '../engine/lighting';
 import { registerSystem } from '../engine/registry';
 import { playback, usePlayback } from '../playback/store';
@@ -312,7 +313,8 @@ export function register(): void {
     const content = (ctx.map?.root.children.length ?? 0) * 100_003 + (caps?.twinCount ?? 0);
     return {
       key: `${ctx.map?.root.uuid ?? 'none'}|${rid}|${floor ?? '-'}|${clipZ}|${px}|${mirrorSign(ctx)}`,
-      epoch: destructionEpoch.value * 1_000_003 + content,
+      // programGateEpoch: content the program gate held back while its programs linked is drawable now
+      epoch: destructionEpoch.value * 1_000_003 + content + programGateEpoch.value * 7_919,
       px,
       eyeZ,
       quadZ,

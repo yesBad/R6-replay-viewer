@@ -85,15 +85,23 @@ export class ClipUse {
 
   /**
    * After another view's scene render: with the clipping plane (`clipped`), mark what it drew; without,
-   * true when something it drew, or `hidden`, was never drawn clipped.
+   * true when something it drew, or `hidden`, was never drawn clipped. `linked` (the program gate): only
+   * programs already linked count, so the clipped draw finishes programs and never compiles any itself
+   * (those compile in the background and count once linked).
    */
-  track(list: THREE.WebGLRenderList, clipped: boolean, hidden: readonly THREE.Object3D[]): boolean {
+  track(
+    list: THREE.WebGLRenderList,
+    clipped: boolean,
+    hidden: readonly THREE.Object3D[],
+    linked?: (o: THREE.Object3D, m: THREE.Material) => boolean,
+  ): boolean {
     const drawn = this.drawn;
     const seen = (o: THREE.Object3D, m: THREE.Material): boolean => {
       const k = originalOf(m);
       const bit = (o as THREE.InstancedMesh).isInstancedMesh === true ? 2 : 1;
       const v = drawn.get(k) ?? 0;
       if (v & bit) return true;
+      if (!clipped && linked && !linked(o, m)) return true;
       if (clipped) drawn.set(k, v | bit);
       else this.reason = `${k.name || k.type}#${k.id} ${o.type}${bit === 2 ? ' (instanced)' : ''} ${o.name}`;
       return clipped;
@@ -117,6 +125,11 @@ export class ClipWarm {
   constructor(
     private readonly renderer: THREE.WebGLRenderer,
     private readonly scene: THREE.Scene,
+    /**
+     * Hand the fresh objects to a low-priority compile queue instead (the program gate's, which compiles
+     * them while nothing on screen waits for a program); false: compile them now.
+     */
+    private readonly defer?: (objs: THREE.Object3D[]) => boolean,
   ) {}
 
   /** A new map (or none): forget what was seen. */
@@ -152,9 +165,8 @@ export class ClipWarm {
     };
     for (const c of world.children) visit(c);
     this.stats.keys = keys.size;
-    for (const o of fresh) {
-      this.stats.compiled++;
-      this.renderer.compileAsync(o, camera, this.scene).catch(() => undefined);
-    }
+    this.stats.compiled += fresh.length;
+    if (!fresh.length || this.defer?.(fresh)) return;
+    for (const o of fresh) this.renderer.compileAsync(o, camera, this.scene).catch(() => undefined);
   }
 }
