@@ -1,0 +1,179 @@
+/**
+ * Unit 76 (build resolution), real mode on the real replays (MatchReplay/, 35 matches; no game files needed):
+ *   - with a fake "live" Steam install (temp dir: appmanifest_359550.acf with content manifest 4626296325385318099,
+ *     an empty datapc64.forge) passed as R6_GAME_DIR: the install is build 10048442, `library:list` has every match
+ *     with season and code, a 10048442 round is served by `live` and a 10030685 round needs its manifests;
+ *   - with no install: both codes need a download (10030685: manifest, 10048442: Steam login).
+ *
+ *   bun run --cwd apps/desktop e2e 76-build-resolution.spec.ts
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { expect, type Page, test } from '@playwright/test';
+import type { InstallInfo, MatchSummary, RoundData } from '@r6/shared';
+import { scratchDir, testEnv } from '@r6/shared/node';
+import { expectNoConsoleErrors, type LaunchedApp, launchApp, shot, waitForFeature } from './helpers';
+
+const SLUG = '76-build-resolution';
+const OLD = 10030685;
+const LIVE = 10048442;
+const TRUNCATED = 'Match-2026-11-30_21-40-24-4668';
+const replayDir = testEnv().replayDir;
+const hasReplays = fs.existsSync(replayDir);
+
+function invoke<T>(page: Page, channel: string, ...args: unknown[]): Promise<T> {
+  return page.evaluate(
+    ([c, a]) =>
+      (window.r6 as unknown as { invoke(c: string, ...a: unknown[]): Promise<unknown> }).invoke(
+        c as string,
+        ...(a as unknown[]),
+      ),
+    [channel, args] as const,
+  ) as Promise<T>;
+}
+
+/** Round metadata only (the round's typed arrays stay in the page). */
+function roundBuild(page: Page, matchId: string, roundIndex: number) {
+  return page.evaluate(
+    async ([m, i]) => {
+      const r = (await (
+        window.r6 as unknown as { invoke(c: string, ...a: unknown[]): Promise<unknown> }
+      ).invoke('library:getRound', { matchId: m, roundIndex: i })) as RoundData;
+      return {
+        matchId: r.matchId,
+        roundIndex: r.roundIndex,
+        players: r.players.length,
+        code: r.header.code,
+        build: r.build,
+        warnings: r.diagnostics.warnings.filter((w) => /frame stream/.test(w)),
+      };
+    },
+    [matchId, roundIndex] as const,
+  );
+}
+
+/** URLs answered 404. */
+function track404(page: Page): string[] {
+  const urls: string[] = [];
+  page.on('response', (r) => {
+    if (r.status() === 404) urls.push(r.url());
+  });
+  return urls;
+}
+
+/**
+ * The fake install has no game files, so art the UI extracts from the game (`r6asset://`) answers 404 and the
+ * renderer logs "Failed to load resource" for it; anything else is a real console error.
+ */
+function expectOnlyGameArt404s(app: LaunchedApp, notFound: string[]): void {
+  console.log(`[76] 404s: ${[...new Set(notFound)].join(', ')}`);
+  const other404 = notFound.filter((u) => !u.startsWith('r6asset://'));
+  expect(other404, 'non-asset 404s').toEqual([]);
+  app.consoleErrors.splice(
+    0,
+    app.consoleErrors.length,
+    ...app.consoleErrors.filter((e) => !/Failed to load resource: .*404/.test(e)),
+  );
+  expectNoConsoleErrors(app);
+}
+
+function fakeLiveInstall(base: string): string {
+  const game = path.join(base, 'steamapps', 'common', "Tom Clancy's Rainbow Six Siege");
+  fs.rmSync(base, { recursive: true, force: true });
+  fs.mkdirSync(game, { recursive: true });
+  fs.writeFileSync(path.join(game, 'datapc64.forge'), '');
+  fs.writeFileSync(
+    path.join(base, 'steamapps', 'appmanifest_359550.acf'),
+    `"AppState"\n{\n\t"appid"\t\t"359550"\n\t"installdir"\t\t"Tom Clancy's Rainbow Six Siege"\n\t"LastUpdated"\t\t"1764111153"\n\t"InstalledDepots"\n\t{\n\t\t"359551" { "manifest" "4626296325385318099" "size" "52963963405" }\n\t}\n}\n`,
+  );
+  return game;
+}
+
+test.describe('76 build resolution (real replays)', () => {
+  test.skip(!hasReplays, `no replays at ${replayDir}`);
+  test.setTimeout(300_000);
+  const evidence: Record<string, unknown> = {};
+
+  test.afterAll(() => {
+    const out = path.join(scratchDir('76'), 'e2e-evidence.json');
+    fs.writeFileSync(out, JSON.stringify(evidence, null, 2));
+    console.log(`[76] e2e evidence: ${out}`);
+  });
+
+  test('fake live install: 35 matches with season and code; 10048442 served by live, 10030685 needs a download', async () => {
+    const game = fakeLiveInstall(path.join(scratchDir('76'), 'fake-live'));
+    const app = await launchApp({ mock: false, env: { R6_REPLAY_DIR: replayDir, R6_GAME_DIR: game } });
+    try {
+      const { page } = app;
+      const notFound = track404(page);
+      const info = await invoke<InstallInfo>(page, 'install:detect');
+      expect(info).toMatchObject({ exists: true, source: 'env', code: LIVE, season: 'Y11S3' });
+      expect(info.manifests?.['359551']).toBe('4626296325385318099');
+
+      const list = await invoke<MatchSummary[]>(page, 'library:list');
+      const folders = fs.readdirSync(replayDir).filter((f) => f.startsWith('Match-'));
+      expect(list).toHaveLength(folders.length);
+      const byCode: Record<string, number> = {};
+      for (const m of list) {
+        expect(m.season, m.matchId).toBe('Y11S3');
+        expect(m.code, m.matchId).toBeGreaterThan(0);
+        byCode[String(m.code)] = (byCode[String(m.code)] ?? 0) + 1;
+      }
+      if (folders.length === 35) expect(byCode).toEqual({ [OLD]: 23, [LIVE]: 12 });
+      expect(list.find((m) => m.matchId === TRUNCATED)?.rounds).toHaveLength(5);
+      evidence.install = info;
+      evidence.byCode = byCode;
+
+      await waitForFeature(page, 'library').catch(() => undefined);
+      await page.waitForTimeout(1500);
+      await shot(page, SLUG, '01-library-fake-live');
+
+      const old = list.find((m) => m.code === OLD) as MatchSummary;
+      const live = list.find((m) => m.code === LIVE) as MatchSummary;
+      const rOld = await roundBuild(page, old.matchId, 0);
+      const rLive = await roundBuild(page, live.matchId, 0);
+      expect(rOld.build).toMatchObject({ code: OLD, available: false, missing: 'manifest' });
+      expect(rLive.build).toMatchObject({ code: LIVE, available: true, buildKey: 'live' });
+      const rTrunc = await roundBuild(page, TRUNCATED, 4);
+      expect(rTrunc.players).toBe(10);
+      evidence.fakeLive = { old: rOld, live: rLive, truncatedR05: rTrunc };
+
+      const row = page.locator(`[data-match-id="${TRUNCATED}"]`).first();
+      if (await row.count()) {
+        await row.click();
+        await page.waitForTimeout(1000);
+        await shot(page, SLUG, '02-truncated-match-detail');
+      }
+      expectOnlyGameArt404s(app, notFound);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('no install: 10030685 needs its manifests, 10048442 a Steam login', async () => {
+    const app = await launchApp({
+      mock: false,
+      env: { R6_REPLAY_DIR: replayDir, R6_GAME_DIR: path.join(scratchDir('76'), 'no-such-install') },
+    });
+    try {
+      const { page } = app;
+      const notFound = track404(page);
+      const info = await invoke<InstallInfo>(page, 'install:detect');
+      test.skip(info.exists, 'a game install was found on this machine');
+      const list = await invoke<MatchSummary[]>(page, 'library:list');
+      expect(list.length).toBeGreaterThanOrEqual(35);
+      const old = list.find((m) => m.code === OLD) as MatchSummary;
+      const live = list.find((m) => m.code === LIVE) as MatchSummary;
+      const rOld = await roundBuild(page, old.matchId, 0);
+      const rLive = await roundBuild(page, live.matchId, 0);
+      expect(rOld.build).toMatchObject({ available: false, missing: 'manifest' });
+      expect(rLive.build).toMatchObject({ available: false, missing: 'login' });
+      evidence.noInstall = { old: rOld, live: rLive };
+      await page.waitForTimeout(1000);
+      await shot(page, SLUG, '03-library-no-install');
+      expectOnlyGameArt404s(app, notFound);
+    } finally {
+      await app.close();
+    }
+  });
+});

@@ -150,6 +150,8 @@ export interface ReplayBuildNeed {
   /** What is missing when not available. */
   missing?: 'tool' | 'login' | 'build' | 'map' | 'manifest';
   reason?: string;
+  /** Download job started for this replay's files (`settings.depot.autoDownload`; follow it with `depot:progress`). */
+  jobId?: string;
 }
 
 /** How well the parser supports a replay's format. */

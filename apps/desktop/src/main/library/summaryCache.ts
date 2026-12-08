@@ -10,7 +10,8 @@ import type { MatchSummary, RoundStats } from '@r6/shared';
 import { CoalescingWriter } from '../settings/atomicWrite';
 import { normPath } from './folders';
 
-export const SUMMARY_CACHE_VERSION = 1;
+/** 2: summaries carry `season`, `code` and `format` (phase 5, unit 76). */
+export const SUMMARY_CACHE_VERSION = 2;
 
 interface Entry {
   sig: string;

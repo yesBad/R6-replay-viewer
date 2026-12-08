@@ -143,17 +143,41 @@ export interface SteamAppManifest {
   buildId?: string;
   name?: string;
   stateFlags?: number;
+  /** `LastUpdated`: epoch seconds of the last update Steam applied to the install. */
+  lastUpdated?: number;
+  /** `InstalledDepots`: depot id → manifest id (decimal strings) of the files on disk. */
+  installedDepots?: Record<string, string>;
 }
+
+/** Depot id → manifest id from an `InstalledDepots` block (`"359551" { "manifest" "…" "size" "…" }`). */
+export function installedDepotsOf(st: VdfObject | undefined): Record<string, string> | undefined {
+  const block = vdfObject(st, 'InstalledDepots');
+  if (!block) return undefined;
+  const out: Record<string, string> = {};
+  for (const [depot, v] of Object.entries(block)) {
+    if (!/^\d+$/.test(depot) || typeof v === 'string') continue;
+    const manifest = vdfString(v, 'manifest');
+    if (manifest && /^\d+$/.test(manifest)) out[depot] = manifest;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+const num = (v: string | undefined): number | undefined =>
+  v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : undefined;
 
 export function parseAppManifest(text: string): SteamAppManifest {
   const st = vdfObject(parseVdf(text), 'AppState');
   if (!st) return {};
-  const flags = vdfString(st, 'StateFlags');
-  return {
+  const out: SteamAppManifest = {
     appId: vdfString(st, 'appid'),
     installDir: vdfString(st, 'installdir'),
     buildId: vdfString(st, 'buildid'),
     name: vdfString(st, 'name'),
-    stateFlags: flags !== undefined && Number.isFinite(Number(flags)) ? Number(flags) : undefined,
+    stateFlags: num(vdfString(st, 'StateFlags')),
   };
+  const lastUpdated = num(vdfString(st, 'LastUpdated'));
+  if (lastUpdated !== undefined) out.lastUpdated = lastUpdated;
+  const depots = installedDepotsOf(st);
+  if (depots) out.installedDepots = depots;
+  return out;
 }

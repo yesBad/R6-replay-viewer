@@ -4,17 +4,24 @@
  * (see ./discovery.ts). `install:detect` adds the replay dir + match count, the game version (newest
  * replay header), the Steam build id and the GameSettings.ini DefaultFOV.
  *
+ * Phase 5 (unit 76): the install's identity — depot manifests (appmanifest `InstalledDepots`), and from them
+ * the replay build `code` and season (./identity.ts) — and `R6_REPLAY_DIR`, which overrides the replay folder
+ * (also without a game install). Which build serves a replay: ./builds.ts (`ctx.use('builds')`).
+ *
  * FOV import: on startup (real mode) DefaultFOV from `Documents\My Games\Rainbow Six - Siege\<id>\
  * GameSettings.ini` is copied once into settings.camera.fovDeg, unless the user already changed the FOV.
  * Read-only: nothing under the game install or the Documents folder is ever written.
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import type { InstallInfo } from '@r6/shared';
 import { DEFAULT_GAME_DIR } from '@r6/shared/node';
 import { app } from 'electron';
 import type { MainContext } from '../context';
 import { registerBuilds } from './builds';
 import { discoverInstall, documentsCandidates, findGameSettings, type GameSettingsHit } from './discovery';
-import { hubVideos, importFovOnce, replayDirInfo } from './gameInfo';
+import { hubVideos, importFovOnce, type ReplayDirInfo, replayDirInfo } from './gameInfo';
+import { type InstallIdentity, installIdentity } from './identity';
 
 export {
   discoverInstall,
@@ -25,6 +32,7 @@ export {
   steamCandidatesFromRoots,
 } from './discovery';
 export { hubVideos, importFovOnce, replayDirInfo } from './gameInfo';
+export { installIdentity } from './identity';
 export { iniGet, parseIni, readDefaultFov } from './ini';
 export { parseAppManifest, parseVdf, steamLibrariesFromVdf, vdfGet } from './vdf';
 
@@ -37,7 +45,8 @@ function documentsDir(): string | undefined {
 }
 
 export function registerInstall(ctx: MainContext): void {
-  let cached: { key: string; info: Promise<InstallInfo> } | undefined;
+  type Detected = { info: InstallInfo; identity?: InstallIdentity };
+  let cached: { key: string; result: Promise<Detected> } | undefined;
   let gameSettings: GameSettingsHit | undefined;
   let gameSettingsRead = false;
 
@@ -53,7 +62,7 @@ export function registerInstall(ctx: MainContext): void {
     return gameSettings;
   };
 
-  const run = async (settingsDir: string | undefined): Promise<InstallInfo> => {
+  const run = async (settingsDir: string | undefined): Promise<Detected> => {
     const t0 = Date.now();
     const r = await discoverInstall({
       settingsDir,
@@ -62,10 +71,28 @@ export function registerInstall(ctx: MainContext): void {
     });
     const info: InstallInfo = { ...r.info };
     if (r.buildId) info.buildId = r.buildId;
+    if (r.manifests) info.manifests = r.manifests;
+    // The install's own MatchReplay folder tells which build recorded its newest replay.
+    const ownReplays = info.replayDir;
+    const envReplays = process.env.R6_REPLAY_DIR;
+    if (envReplays && fs.existsSync(envReplays)) info.replayDir = path.resolve(envReplays);
+    let rd: ReplayDirInfo | undefined;
     if (info.replayDir) {
-      const rd = await replayDirInfo(info.replayDir);
+      rd = await replayDirInfo(info.replayDir);
       info.replayCount = rd.count;
       if (rd.version) info.version = rd.version;
+    }
+    let identity: InstallIdentity | undefined;
+    if (info.exists) {
+      const own =
+        ownReplays && info.replayDir === ownReplays
+          ? rd
+          : ownReplays
+            ? await replayDirInfo(ownReplays)
+            : undefined;
+      identity = installIdentity({ manifests: r.manifests, lastUpdated: r.lastUpdated, newestReplay: own });
+      if (identity.season) info.season = identity.season;
+      if (identity.code) info.code = identity.code;
     }
     if (info.exists && info.gameDir) {
       const vids = await hubVideos(info.gameDir);
@@ -79,24 +106,25 @@ export function registerInstall(ctx: MainContext): void {
     ctx.log(
       'install',
       info.exists
-        ? `game: ${info.gameDir} (${info.source}, ${info.version ?? '?'}, ${info.replayCount ?? 0} matches, ${Date.now() - t0} ms)`
+        ? `game: ${info.gameDir} (${info.source}, ${info.version ?? '?'}, build ${info.code ?? '?'}${identity?.codeFrom ? ` from ${identity.codeFrom}` : ''}, ${info.replayCount ?? 0} matches, ${Date.now() - t0} ms)`
         : `game not found (tried ${r.tried.length} candidates)`,
     );
-    return info;
+    return { info, identity };
   };
 
-  const detect = async (): Promise<InstallInfo> => {
-    if (ctx.mock) return { exists: false, source: 'default' };
+  const detected = (): Promise<Detected> => {
+    if (ctx.mock) return Promise.resolve({ info: { exists: false, source: 'default' } });
     const key = ctx.use('settings').get().core.gameDir ?? '';
     if (!cached || cached.key !== key) {
-      const info = run(key || undefined).catch((e): InstallInfo => {
+      const result = run(key || undefined).catch((e): Detected => {
         ctx.log('install', `detection failed: ${String(e)}`);
-        return { exists: false };
+        return { info: { exists: false } };
       });
-      cached = { key, info };
+      cached = { key, result };
     }
-    return cached.info;
+    return cached.result;
   };
+  const detect = async (): Promise<InstallInfo> => (await detected()).info;
 
   if (!ctx.mock) {
     try {
@@ -113,7 +141,9 @@ export function registerInstall(ctx: MainContext): void {
   }
 
   ctx.provide('install', { detect });
-  registerBuilds(ctx);
+  registerBuilds(ctx, {
+    identity: async () => (await detected()).identity,
+  });
   ctx.handle('install', {
     // Explicit requests re-run detection (the user may just have installed / moved the game).
     'install:detect': () => {

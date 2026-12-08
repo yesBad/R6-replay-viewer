@@ -15,6 +15,13 @@
  * steps (0..0.9) and `transfer` (0.9) before the round is handed to IPC, or `error`. Mock rounds report
  * the same phases, as a simulated parse when `mockParseMs` is set (e2e of the loading screen); in mock
  * mode a file ref `mock://error/…` fails like an unreadable replay.
+ *
+ * Phase 5 (unit 76, ./format.ts): every summary carries `season`, `code` (first readable round header) and
+ * `format`. A match whose summary fails stays listed (`format: 'unsupported'` or the failure in `formatReason`,
+ * built from the round headers that still read; not disk-cached so a later scan retries). A round that fails to
+ * parse (e.g. a truncated `.rec`) fails alone with a clear message; the match's other rounds still open.
+ * `getRound` sets `RoundData.build` from the build resolver (`ctx.use('builds')`); when nothing local serves the
+ * round and `settings.depot.autoDownload` is on, it queues the download (core + map) without waiting for it.
  */
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -25,11 +32,14 @@ import {
   createMockMatchDetail,
   createMockRound,
   type DeepPartial,
+  type DepotDownloadRequest,
   type InstallInfo,
   type IpcEvent,
   type IpcEventMap,
   type MatchDetail,
   type MatchSummary,
+  type ReplayBuildNeed,
+  type ReplayBuildQuery,
   type RoundData,
   type RoundLoadProgress,
   type RoundRef,
@@ -46,6 +56,7 @@ import {
   normPath,
   readMatchFolder,
 } from './folders';
+import { errorText, fallbackSummary, identifySummary, type ReplayIdent, roundErrorMessage } from './format';
 import { type ParseProgressStep, RoundCache, type RoundCacheProgress } from './roundCache';
 import { SummaryCache } from './summaryCache';
 import { LibraryWatcher } from './watcher';
@@ -86,6 +97,16 @@ export interface LibraryDeps {
   manualArchiveMinAgeMs?: number;
   /** Mock mode: simulate a parse of this many ms with progress for every getRound (default 0 = instant). */
   mockParseMs?: number;
+  /** Header `version` + `code` of a round (default: header-only read of the real file). */
+  readIdent?(file: string): Promise<ReplayIdent>;
+  /** Summary of a match whose `summarize` failed (default: ./format.ts `fallbackSummary`). */
+  fallbackSummary?(mf: MatchFolder, source: MatchSource, error: unknown): Promise<MatchSummary>;
+  /** Which game build serves a round (unit 76 `ctx.use('builds').resolve`); unset → rounds get no `build`. */
+  resolveBuild?(q: ReplayBuildQuery): Promise<ReplayBuildNeed>;
+  /** Queue a download of game files (unit 75 `ctx.use('depot').download`), used when `settings.depot.autoDownload`. */
+  downloadBuild?(req: DepotDownloadRequest): Promise<{ jobId: string }>;
+  /** Resolves when a download job ends (unit 75 `waitFor`); until then the same download is not queued again. */
+  waitDownload?(jobId: string): Promise<unknown>;
 }
 
 /** Steps of the simulated mock parse (mirrors the parse worker's phases). */
@@ -144,6 +165,8 @@ export class LibraryService {
   private warmFailed = new Set<string>();
   private unsubscribe: (() => void) | undefined;
   private disposed = false;
+  /** `<code>:<scope>:<worldId>` → job id of downloads this service queued that have not ended yet. */
+  private downloads = new Map<string, Promise<string>>();
 
   constructor(private readonly d: LibraryDeps) {
     const cacheDir = d.mock ? undefined : d.dataCache;
@@ -246,13 +269,8 @@ export class LibraryService {
     const scanned = await mapLimit(found, 4, async ({ mf, source }): Promise<Scanned | undefined> => {
       let summary = this.cache.getSummary(mf.folder, mf.sig);
       if (!summary) {
-        try {
-          summary = await this.d.summarize(mf.folder, source);
-          this.cache.setSummary(mf.folder, mf.sig, summary);
-          summarized++;
-        } catch (e) {
-          this.d.log(`skip ${mf.matchId}: ${String(e).split('\n')[0]}`);
-        }
+        summary = await this.summarizeFolder(mf, source);
+        if (summary) summarized++;
       }
       this.d.emit('library:scanProgress', { done: ++done, total });
       return summary ? { mf, source, summary } : undefined;
@@ -269,6 +287,29 @@ export class LibraryService {
       this.d.emit('library:changed', list);
     void this.afterScan(sources.map((s) => s.dir));
     return list;
+  }
+
+  /**
+   * Summary + identity of one match folder. A failing summary is replaced by the fallback (kept in the list, not
+   * cached); undefined only when even that fails.
+   */
+  private async summarizeFolder(mf: MatchFolder, source: MatchSource): Promise<MatchSummary | undefined> {
+    let raw: MatchSummary;
+    try {
+      raw = await this.d.summarize(mf.folder, source);
+    } catch (e) {
+      try {
+        const fb = await (this.d.fallbackSummary ?? fallbackSummary)(mf, source, e);
+        this.d.log(`summary failed ${mf.matchId}: ${errorText(e)} (listed as ${fb.format ?? 'full'})`);
+        return fb;
+      } catch (e2) {
+        this.d.log(`skip ${mf.matchId}: ${errorText(e)}; ${errorText(e2)}`);
+        return undefined;
+      }
+    }
+    const summary = await identifySummary(raw, this.d.readIdent);
+    this.cache.setSummary(mf.folder, mf.sig, summary);
+    return summary;
   }
 
   private applyScan(items: Scanned[]): void {
@@ -367,7 +408,14 @@ export class LibraryService {
     if (hit) return hit;
     const folder = this.opened.get(matchId);
     if (!folder) return undefined;
-    const s = await this.d.summarize(folder, 'extra');
+    let s: MatchSummary;
+    try {
+      s = await identifySummary(await this.d.summarize(folder, 'extra'), this.d.readIdent);
+    } catch (e) {
+      const mf = await readMatchFolder(folder);
+      if (!mf) throw e;
+      s = await (this.d.fallbackSummary ?? fallbackSummary)(mf, 'extra', e);
+    }
     this.openedSummaries.set(matchId, s);
     return s;
   }
@@ -396,7 +444,7 @@ export class LibraryService {
     const m = await this.summaryFor(matchId);
     if (!m) return null;
     const detail = this.detailOf(m);
-    if (!detail.stats) this.scheduleWarm(matchId);
+    if (!detail.stats && m.format !== 'unsupported') this.scheduleWarm(matchId);
     return detail;
   }
 
@@ -413,14 +461,99 @@ export class LibraryService {
     };
     report({ phase: 'queued', progress: 0 });
     try {
-      const round = await this.fetchRound(ref, report);
+      let round = await this.fetchRound(ref, report);
+      if (!this.d.mock && !('mock' in ref) && !('file' in ref && ref.file.startsWith('mock://')))
+        round = await this.withBuild(round, report);
       report({ phase: 'transfer', progress: ROUND_LOAD_SHARE });
       return round;
     } catch (e) {
-      const message = e instanceof Error ? e.message.split('\n')[0] : String(e);
+      const message = errorText(e);
       report({ phase: 'error', progress: last, message });
       throw e;
     }
+  }
+
+  /**
+   * `round.build`: which game build serves the round. When nothing local does and `settings.depot.autoDownload` is
+   * on, the missing files are queued for download (core when the build is absent, then the map) — the round does
+   * not wait for them; `build.jobId` is the map job (`depot:progress`).
+   */
+  private async withBuild(round: RoundData, report: ReportRound): Promise<RoundData> {
+    if (!this.d.resolveBuild) return round;
+    const h = round.header;
+    const q: ReplayBuildQuery = { version: h?.version ?? '' };
+    if (h?.code) q.code = h.code;
+    const worldId = h?.worldId;
+    if (worldId && worldId !== '0') q.worldId = worldId;
+    let need: ReplayBuildNeed;
+    try {
+      need = await this.d.resolveBuild(q);
+    } catch (e) {
+      this.d.log(`build resolution failed: ${errorText(e)}`);
+      return round;
+    }
+    const auto = this.d.getSettings().depot?.autoDownload === true;
+    if (
+      !need.available &&
+      auto &&
+      this.d.downloadBuild &&
+      q.code &&
+      (need.missing === 'build' || need.missing === 'map')
+    ) {
+      const what = need.missing === 'build' ? 'core files + map' : 'map files';
+      report({
+        phase: 'assemble',
+        step: 'gameFiles',
+        progress: ROUND_LOAD_SHARE * 0.99,
+        message: `Game files: downloading build ${q.code} (${what}) in the background`,
+      });
+      try {
+        const common = { code: q.code, ...(need.season ? { season: need.season } : {}) };
+        if (need.missing === 'build') await this.queueDownload({ ...common, scope: 'core' });
+        const jobId = await this.queueDownload({
+          ...common,
+          scope: 'map',
+          ...(q.worldId ? { worldId: q.worldId } : {}),
+        });
+        need = { ...need, jobId, reason: `${need.reason ?? 'not available locally'}; downloading` };
+        this.d.log(`auto-download build ${q.code} (${what}) for ${round.matchId}: job ${jobId}`);
+      } catch (e) {
+        need = {
+          ...need,
+          reason: `${need.reason ?? 'not available locally'}; download not started: ${errorText(e)}`,
+        };
+        report({
+          phase: 'assemble',
+          step: 'gameFiles',
+          progress: ROUND_LOAD_SHARE * 0.99,
+          message: `Game files: download not started (${errorText(e)})`,
+        });
+      }
+    } else if (!need.available) {
+      report({
+        phase: 'assemble',
+        step: 'gameFiles',
+        progress: ROUND_LOAD_SHARE * 0.99,
+        message: `Game files: ${need.reason ?? `missing ${need.missing ?? 'build'}`}`,
+      });
+    }
+    return { ...round, build: need };
+  }
+
+  /** Queue a download once: a request for the same code / scope / map joins the job still in flight. */
+  private queueDownload(req: DepotDownloadRequest): Promise<string> {
+    const download = this.d.downloadBuild;
+    if (!download) return Promise.reject(new Error('downloads unavailable'));
+    const key = `${req.code}:${req.scope}:${req.worldId ?? ''}`;
+    const known = this.downloads.get(key);
+    if (known) return known;
+    const job = download(req).then((r) => r.jobId);
+    this.downloads.set(key, job);
+    const forget = () => {
+      if (this.downloads.get(key) === job) this.downloads.delete(key);
+    };
+    void job.then((jobId) => this.d.waitDownload?.(jobId).then(forget, forget), forget);
+    return job;
   }
 
   private async fetchRound(ref: RoundRef | { mock: number }, report: ReportRound): Promise<RoundData> {
@@ -446,7 +579,9 @@ export class LibraryService {
       const file = await resolveRecFile(ref.file);
       const known = this.fileIndex.get(normPath(file));
       const ids = { matchId: known?.matchId, roundIndex: known?.roundIndex };
-      const round = await this.loadRound(file, ids, false, onCache);
+      const round = await this.loadRound(file, ids, false, onCache).catch((e: unknown) => {
+        throw new Error(roundErrorMessage(e, file), { cause: e });
+      });
       if (!known && !this.findSummary(round.matchId)) this.opened.set(round.matchId, path.dirname(file));
       return { ...round, ref: { file } };
     }
@@ -459,12 +594,15 @@ export class LibraryService {
     if (!m) throw new Error(`Match not found: ${ref.matchId}`);
     const r = m.rounds[ref.roundIndex];
     if (!r) throw new Error(`Round not found: ${ref.matchId} #${ref.roundIndex + 1}`);
+    if (m.format === 'unsupported') throw new Error(roundErrorMessage(undefined, r.file, m));
     const round = await this.loadRound(
       r.file,
       { matchId: m.matchId, roundIndex: r.roundIndex },
       false,
       onCache,
-    );
+    ).catch((e: unknown) => {
+      throw new Error(roundErrorMessage(e, r.file, m), { cause: e });
+    });
     return { ...round, ref: { matchId: m.matchId, roundIndex: r.roundIndex } };
   }
 
