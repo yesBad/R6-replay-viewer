@@ -8,6 +8,9 @@
  *  - 0x100 viewed drone/camera (+ 0x80 view type) → `viewing` segments,
  *  - 0x1000 look angles → `lookAngles`,
  *  - 0x800 spectated player → `spectating` segments (additive, optional).
+ * The bits are the Y11S3 layout; the round's version profile picks the layout (`possessionBits`: Y10S4
+ * has no view-type byte, Y11S4 neither index nor view-type field, so the higher bits sit lower; see
+ * ./parse.ts).
  * Fallbacks when a header player never gets a body: the player-link trailer of the pawn's own initial
  * update (ends with the owner's header player id), then the byte-search heuristic (a likely pawn's id
  * bytes inside a possession record, assigned to the nearest preceding header player id).
@@ -22,6 +25,7 @@ import { POSS, type PossessionBits, type PossessionEntry, parsePossessionRecord 
 
 export {
   POSS,
+  POSS_Y10S4,
   POSS_Y11S4,
   type PossessionBits,
   type PossessionEntry,

@@ -80,7 +80,7 @@ describe('formatSupport / profileFor', () => {
     expect(profileFor({ version: 'Y11S3_Alpha04', code: 10048442, containerVersion: 8 }).constants).toBe(
       Y11S3.constants,
     );
-    expect(PROFILES.map((x) => x.id)).toEqual(['Y11S3', 'Y11S4']);
+    expect(PROFILES.map((x) => x.id)).toEqual(['Y10S4', 'Y11S3', 'Y11S4']);
   });
 
   it('the Y11S4 constants replace only the groups whose layout changed', () => {
