@@ -5,6 +5,8 @@
  *   index [--rebuild]             build/refresh the persistent index (R6_FORGE_INDEX)
  *   read <uid> [--refs]           resource kind/size/forge + hexdump (+ referenced uids)
  *   texture <uid> [out.png]       decode a texture resource to PNG
+ *   classids --old <dir> --old-index <f> [--new-index <f>] [--forges <regex>] [--candidates <file>]
+ *                                 derive a class-id dialect (new build = --game) for core/classIds.ts
  *   ui | catalog | world | mesh | material | mapscene | character | gadget | attachment | sound-index | wem | wwise |
  *   soundmap | fx                 per-unit subcommands (units 07–17, 36, 42, 55)
  */
@@ -15,6 +17,7 @@ import { run as attachmentCli } from './attachment/cli';
 import { run as catalogCli } from './catalog/cli';
 import { run as characterCli } from './character/cli';
 import { hex, hexdump, toUid } from './core/bytes';
+import { run as classIdsCli } from './core/classIdsCli';
 import { type CliContext, makeCliContext, takeFlag, takeOpt } from './core/cliUtil';
 import { buildIndex, loadIndex, saveIndex } from './core/forgeIndex';
 import { findOodleCandidates, loadOodle } from './core/oodle';
@@ -49,6 +52,7 @@ const UNIT_CMDS: Record<string, Cmd> = {
   wwise: wwiseCli,
   soundmap: soundmapCli,
   fx: fxCli,
+  classids: classIdsCli,
 };
 
 async function main(argv: string[]): Promise<number> {

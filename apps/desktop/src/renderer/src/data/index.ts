@@ -248,6 +248,17 @@ export interface LoadedMapScene {
   manifest: MapSceneManifest;
 }
 
+/** Why a build's MapScene job failed (its last job error), from the asset status; undefined when unknown. */
+async function mapSceneFailure(worldId: string, buildKey?: string): Promise<string | undefined> {
+  try {
+    const s = await invoke('assets:getStatus');
+    const st = buildKey ? s.builds?.[buildKey]?.mapScenes[worldId] : s.mapScenes[worldId];
+    return st?.state === 'error' ? st.error : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Ensure (build if needed) and fetch a map scene manifest; null when no scene is available. `buildKey` = the game
  * build to take it from (default: the current round's, see assetBuild.ts).
@@ -262,10 +273,15 @@ export async function loadMapScene(
     // the round's own build could not provide the map (files missing, build failed): the live install's map
     // of the same world is closer to the game than the ghost map
     if (!ref && buildKey) {
-      console.warn(`[map] ${worldId} unavailable from build ${buildKey}; using the live install's map`);
+      const why = await mapSceneFailure(worldId, buildKey);
+      console.warn(
+        `[map] ${worldId} unavailable from build ${buildKey}${why ? ` (${why})` : ''}; using the live install's map`,
+      );
       ref = await invoke('assets:ensureMapScene', worldId);
     }
     if (!ref) {
+      const why = await mapSceneFailure(worldId);
+      if (why) console.warn(`[map] ${worldId} unavailable: ${why}`);
       trackMapScene(worldId, 'unavailable');
       return null;
     }

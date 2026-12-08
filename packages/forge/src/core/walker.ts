@@ -3,11 +3,11 @@
  * asset data, decompressing only TOCs. ~95 s for the whole install, ~1.3 s for a 3.8 GB texture forge.
  */
 import fs from 'node:fs';
-import { indexOfBytes } from './bytes';
 import {
   decompressContainer,
+  findPackageDescriptor,
   isContainerMagic,
-  PACKAGE_DESCRIPTOR,
+  PACKAGE_DESCRIPTOR_HEAD,
   PAGE,
   parseContainerHeader,
   parseToc,
@@ -124,12 +124,12 @@ export function readForgeInfo(file: string): ForgeFileInfo {
     const tail = readAt(fd, st.size - tailLen, tailLen);
     let packageName: string | undefined;
     let packageWorldId: string | undefined;
-    const at = indexOfBytes(tail, PACKAGE_DESCRIPTOR);
+    const at = findPackageDescriptor(tail);
     if (at >= 0) {
       const dv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
       if (at + 0x5c + 8 <= tail.length) packageWorldId = dv.getBigUint64(at + 0x5c, true).toString();
       // plaintext package name: longest printable run after the descriptor
-      let s = at + PACKAGE_DESCRIPTOR.length;
+      let s = at + PACKAGE_DESCRIPTOR_HEAD;
       let best = '';
       for (let i = s; i < Math.min(tail.length, s + 256); i++) {
         const c = tail[i];

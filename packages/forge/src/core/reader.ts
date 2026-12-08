@@ -1,9 +1,11 @@
 /**
  * Resource reader on top of the index: uid → decompressed sub-file (kind + payload). Keeps file
- * descriptors open and an LRU of decompressed assets. Synchronous (use in a worker).
+ * descriptors open and an LRU of decompressed assets. Synchronous (use in a worker). Sub-files written
+ * in a re-hashed class-id dialect come out with canonical ids (core/classIds.ts).
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { canonicalizeSubFiles } from './classIds';
 import { parseToc, readContainerAt, type SubFile, splitSubFiles } from './container';
 import type { ForgeIndex, ForgeLocation } from './forgeIndex';
 import type { Oodle } from './oodle';
@@ -67,6 +69,8 @@ export class ForgeReader {
     const entries = parseToc(toc.data);
     const data = readContainerAt(fd, offset + toc.header.totalSize, this.oodle).data;
     const subs = splitSubFiles(data, entries);
+    // re-hashed class ids (Y11S4 data forges) → the canonical ids every decoder compares against
+    canonicalizeSubFiles(data, subs);
     const item = { data, subs };
     this.lru.set(asset, item);
     this.lruBytes += data.length;

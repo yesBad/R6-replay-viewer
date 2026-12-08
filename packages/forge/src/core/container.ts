@@ -7,6 +7,7 @@
  * by the data container (concatenated sub-files); each asset starts on a 4 KiB boundary.
  */
 import fs from 'node:fs';
+import { indexOfBytes } from './bytes';
 import type { Oodle } from './oodle';
 
 export const CONTAINER_MAGIC = 0x1015fa9957fbaa37n;
@@ -170,8 +171,46 @@ export function splitSubFiles(data: Uint8Array, toc: TocEntry[]): SubFile[] {
   return out;
 }
 
-/** Package descriptor in a forge trailer (map forges): plaintext package name + worldid at +0x5C. */
+/**
+ * Package descriptor in a forge trailer (map forges): `u32 6, u64 type, u32 1, u64 type, u32 1`, then the
+ * plaintext package name (64 bytes, NUL padded) and the worldid at +0x5C. These are the Y11S3 (and
+ * earlier) type hashes; Y11S4 re-hashed them (`PACKAGE_DESCRIPTOR_Y11S4`, see core/classIds.ts).
+ */
 export const PACKAGE_DESCRIPTOR = Uint8Array.from([
   0x06, 0x00, 0x00, 0x00, 0x2e, 0xeb, 0x8b, 0xab, 0x33, 0x2a, 0x04, 0x72, 0x01, 0x00, 0x00, 0x00, 0x0d, 0x82,
   0x02, 0xef, 0xbf, 0x32, 0x73, 0x54, 0x01, 0x00, 0x00, 0x00,
 ]);
+export const PACKAGE_DESCRIPTOR_Y11S4 = Uint8Array.from([
+  0x06, 0x00, 0x00, 0x00, 0x21, 0xff, 0x05, 0xe1, 0x67, 0x69, 0x08, 0x45, 0x01, 0x00, 0x00, 0x00, 0x8f, 0x68,
+  0x7b, 0xf1, 0x92, 0x5c, 0x81, 0x20, 0x01, 0x00, 0x00, 0x00,
+]);
+/** Byte length of the descriptor head before the package name. */
+export const PACKAGE_DESCRIPTOR_HEAD = PACKAGE_DESCRIPTOR.length;
+
+function u32At(b: Uint8Array, i: number): number {
+  return (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) >>> 0;
+}
+
+const isNameByte = (c: number) =>
+  (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f;
+
+/**
+ * Offset of the package descriptor in a forge trailer, or -1: a known descriptor head first, else the
+ * layout (`u32 6, u64, u32 1, u64, u32 1` followed by a NUL-terminated `[A-Za-z0-9_]{3,63}` name) for
+ * builds that re-hashed the two type ids again.
+ */
+export function findPackageDescriptor(tail: Uint8Array): number {
+  for (const d of [PACKAGE_DESCRIPTOR, PACKAGE_DESCRIPTOR_Y11S4]) {
+    const at = indexOfBytes(tail, d);
+    if (at >= 0) return at;
+  }
+  const H = PACKAGE_DESCRIPTOR_HEAD;
+  for (let i = 0; i + H + 4 <= tail.length; i++) {
+    if (tail[i] !== 6 || u32At(tail, i) !== 6 || u32At(tail, i + 12) !== 1 || u32At(tail, i + 24) !== 1)
+      continue;
+    let n = 0;
+    while (n < 64 && i + H + n < tail.length && isNameByte(tail[i + H + n])) n++;
+    if (n >= 3 && n < 64 && tail[i + H + n] === 0) return i;
+  }
+  return -1;
+}
