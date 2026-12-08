@@ -274,6 +274,8 @@ export function register(): void {
           maxDrawDistance: ctx.settings.render?.maxDrawDistance ?? 600,
           lodBias: q.lodBias,
           showBreakables,
+          // the tactical overhead (top-down ortho): no backdrop lid over the floor plan
+          hideBackdrop: ctx.cameraMode === 'overhead',
           all,
         });
         if (rig?.shadowPending) {

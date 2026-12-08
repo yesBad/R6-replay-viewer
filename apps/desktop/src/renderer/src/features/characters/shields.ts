@@ -55,6 +55,40 @@ export const SHIELD_GRIP: { q: Quat; p: Vec3 } = {
  */
 export const SHIELD_MOUNT: Quat = [0.5, -0.5, 0.5, 0.5];
 
+/** Montagne's held prefab (Le Roc, item 238373641701). */
+export const MONTAGNE_HELD = '199595513874';
+
+/**
+ * The plate's own axes in the held skeleton's root frame (data: principal axes of the plate geometry at
+ * the bind pose; Blitz's and Montagne's agree within 2°): the long axis (`up`, the plate's height) and the
+ * face normal towards the handle side. The long axis is not root y: it leans 30° towards root z.
+ */
+export const SHIELD_PLATE_UP: Vec3 = [0.1604, 0.8619, 0.4811];
+export const SHIELD_PLATE_NORMAL: Vec3 = [0.9832, -0.1824, -0.001];
+
+/**
+ * Per-shield mounts, for heroes whose own clips hold the grip differently from Blitz's (derived, see
+ * docs/units/83-shields.md § Montagne's mount). Montagne's FP hip (0x28741125) and 3P ready pose hold the
+ * left forearm level under the pistol: on Blitz's `SHIELD_MOUNT` his plate normal points up and the plate
+ * lies flat at the waist, FP and 3P alike. His mount stands the plate up from his own clips, as the game
+ * carries it: the plate's long axis (`SHIELD_PLATE_UP`) vertical and its handle side (`SHIELD_PLATE_NORMAL`)
+ * towards the body. Solved exactly in his FP hip socket (view frame) and in his 3P ready socket (body
+ * frame), the two mounts are 22° apart; this is their midpoint (slerp ½), which leaves the plate rolled −7°
+ * at the FP hip and +7° in the 3P ready pose, facing forward within 8° in both.
+ */
+export const SHIELD_MOUNTS: Readonly<Record<string, Quat>> = {
+  [MONTAGNE_HELD]: [0.2988, -0.3038, -0.5218, 0.739],
+};
+
+/** Test-hook overrides of the per-shield mounts (A/B: `SHIELD_MOUNT` for Montagne = before the fix). */
+export const shieldMountOverride: Record<string, Quat | undefined> = {};
+
+/** The mount of a held shield model (its prefab entity uid): its own when listed, else Blitz's. */
+export function shieldMount(uid: string | undefined): Quat {
+  if (uid === undefined) return SHIELD_MOUNT;
+  return shieldMountOverride[uid] ?? SHIELD_MOUNTS[uid] ?? SHIELD_MOUNT;
+}
+
 /**
  * The point of Blitz's plate bone b_80643B9A in the held skeleton's root frame (data: its bind position;
  * the joint carrying the plate). Every shield model is drawn about this point, so the shields that share
@@ -65,7 +99,10 @@ export const SHIELD_PLATE: Vec3 = [0.021369, 0.056473, 0.075376];
 const ROOT_HASH = 0xb6c65665;
 
 /** Unit 83 switches (e2e A/B): false = no shield drawn. */
-export const shieldFlags = { on: true, fold: true };
+export const shieldFlags: { on: boolean; fold: boolean; force?: ShieldPose['state'] } = {
+  on: true,
+  fold: true,
+};
 
 export interface ShieldStats {
   /** Frames with the shield drawn (FP viewmodel / 3P characters). */
@@ -122,21 +159,30 @@ const tq2 = new Float64Array(4);
 const tv = new Float64Array(3);
 
 /** hand ⊗ grip ⊗ mount (parent frame of the hand). */
-export function shieldFrameFrom(handQ: ArrayLike<number>, handP: ArrayLike<number>): { q: Quat; p: Vec3 } {
+export function shieldFrameFrom(
+  handQ: ArrayLike<number>,
+  handP: ArrayLike<number>,
+  mount: Quat = SHIELD_MOUNT,
+): { q: Quat; p: Vec3 } {
   qmulInto(tq, 0, handQ, 0, SHIELD_GRIP.q, 0);
   qrotInto(tv, 0, handQ, 0, SHIELD_GRIP.p[0], SHIELD_GRIP.p[1], SHIELD_GRIP.p[2]);
-  qmulInto(tq2, 0, tq, 0, SHIELD_MOUNT, 0);
+  qmulInto(tq2, 0, tq, 0, mount, 0);
   return { q: [tq2[0], tq2[1], tq2[2], tq2[3]], p: [handP[0] + tv[0], handP[1] + tv[1], handP[2] + tv[2]] };
 }
 
 /** The shield frame in the viewmodel's view frame from an FP pose (null: no left hand in the rig). */
-export function shieldFrameFp(rig: FpRig, pose: FpPose): { q: Quat; p: Vec3 } | null {
+export function shieldFrameFp(
+  rig: FpRig,
+  pose: FpPose,
+  mount: Quat = SHIELD_MOUNT,
+): { q: Quat; p: Vec3 } | null {
   const k = rig.index.get(LEFT_HAND);
   if (k === undefined) return null;
   const { q, p } = pose.world;
   return shieldFrameFrom(
     [q[4 * k], q[4 * k + 1], q[4 * k + 2], q[4 * k + 3]],
     [p[3 * k], p[3 * k + 1], p[3 * k + 2]],
+    mount,
   );
 }
 
@@ -144,7 +190,11 @@ export function shieldFrameFp(rig: FpRig, pose: FpPose): { q: Quat; p: Vec3 } | 
  * The shield frame (body frame) of a 3P pose: the posed left hand is its delta applied to the clip
  * skeleton's bind hand (the frame the clips key). Null without a clip skeleton.
  */
-export function shieldFrame3p(sk: RigSkeleton, pose: RigPose): { q: Quat; p: Vec3 } | null {
+export function shieldFrame3p(
+  sk: RigSkeleton,
+  pose: RigPose,
+  mount: Quat = SHIELD_MOUNT,
+): { q: Quat; p: Vec3 } | null {
   const cs = clipSkeleton(sk);
   const h = cs?.canonBone[B.LeftHand] ?? -1;
   const d = pose.deltas[B.LeftHand];
@@ -160,7 +210,7 @@ export function shieldFrame3p(sk: RigSkeleton, pose: RigPose): { q: Quat; p: Vec
     cs.bindP[3 * h + 1] - d.b[1],
     cs.bindP[3 * h + 2] - d.b[2],
   );
-  return shieldFrameFrom(hq, [tv[0] + d.p[0], tv[1] + d.p[1], tv[2] + d.p[2]]);
+  return shieldFrameFrom(hq, [tv[0] + d.p[0], tv[1] + d.p[1], tv[2] + d.p[2]], mount);
 }
 
 // ── replay state ──
@@ -186,6 +236,12 @@ function switchesOf(round: RoundData): { t: number; slot?: number }[][] {
   for (const l of s) l.sort((a, b) => a.t - b.t);
   SWITCHES.set(round, s);
   return s;
+}
+
+/** Times of a player's switches to the shield slot (none without a slot). */
+export function shieldSwitchTimes(round: RoundData, i: number, slot: number | undefined): number[] {
+  if (slot === undefined) return [];
+  return (switchesOf(round)[i] ?? []).filter((s) => s.slot === slot).map((s) => s.t);
 }
 
 /** Replay loadout slot of the shield item (its UI ids), undefined when the player's loadout lacks it. */

@@ -26,6 +26,9 @@ const ROUND = process.env.R6_SHOTS_ROUND ?? '';
 const DEFAULT_TIMES = '20,30,40,48,60,75,90,110,130';
 /** The Deployable Shield's device uid (forge gadget names). */
 const DEPLOYABLE = '248730238908';
+/** Held shields with their own mount (shields.ts `SHIELD_MOUNTS`: Montagne) and Blitz's mount, for the A/B. */
+const OWN_MOUNT = new Set(['199595513874']);
+const BLITZ_MOUNT = [0.5, -0.5, 0.5, 0.5];
 
 interface ShieldFrame {
   t: number;
@@ -50,10 +53,28 @@ interface ShieldHook {
   ms: number;
   cached: number;
   last: Record<string, ShieldFrame>;
-  carriers: { player: number; hero: string; item?: string; held?: string; slot?: number; primary: boolean }[];
+  carriers: {
+    player: number;
+    hero: string;
+    item?: string;
+    held?: string;
+    slot?: number;
+    primary: boolean;
+    toSlot?: number[];
+  }[];
 }
 
-const shieldHook = (page: Page, f: { on?: boolean; fold?: boolean; reset?: boolean; clear?: boolean } = {}) =>
+const shieldHook = (
+  page: Page,
+  f: {
+    on?: boolean;
+    fold?: boolean;
+    reset?: boolean;
+    clear?: boolean;
+    mount?: Record<string, number[] | null>;
+    force?: 'carried' | 'extended' | null;
+  } = {},
+) =>
   page.evaluate(
     (x) => (window.__r6test?.hooks['characters.shields'] as (o: unknown) => unknown)?.(x),
     f,
@@ -271,6 +292,7 @@ test('shields: carriers in 3P / FP and deployable shields (real data)', async ()
       for (const t of times) await seek(t, c.player, 'follow3p', 2);
       await page.waitForTimeout(8000);
       let n = 0;
+      let firstT: number | undefined;
       for (const t of times) {
         if (n >= 2) break;
         const before = (await shieldHook(page))?.missing ?? 0;
@@ -303,6 +325,7 @@ test('shields: carriers in 3P / FP and deployable shields (real data)', async ()
 
         // A/B at the first drawn time: shield on / off, 3P front and FP
         if (n === 1) {
+          firstT = t;
           for (const mode of ['follow3p', 'fpv']) {
             const ab: Record<string, string> = {};
             const rows: string[] = [];
@@ -325,6 +348,55 @@ test('shields: carriers in 3P / FP and deployable shields (real data)', async ()
             rows.push(`pixels on vs off: ${pixelDiff(ab.on, ab.off).text}`);
             log(`ab ${tag} ${mode} t ${t}:\n  ${rows.join('\n  ')}`);
           }
+          // a shield with its own mount: the same views on Blitz's mount (the mount before the fix)
+          if (c.held && OWN_MOUNT.has(c.held)) {
+            await shieldHook(page, { mount: { [c.held]: BLITZ_MOUNT } });
+            const r2 = await seek(t, c.player, 'follow3p');
+            const fr = frameAt(r2, String(c.player), t);
+            const fb = path.join(out, `${tag}-t${t}-front-blitzmount.png`);
+            if (f.pos && f.yaw !== undefined) await front(f.pos, f.yaw, fb, f.p);
+            await seek(t, c.player, 'fpv');
+            const fv2 = path.join(out, `${tag}-t${t}-fpv-blitzmount.png`);
+            await page.screenshot({ path: fv2 });
+            await shieldHook(page, { mount: { [c.held]: null } });
+            log(
+              `mount A/B ${tag} t ${t}: Blitz's mount ${fmt(fr)} → ${path.basename(fb)}, ${path.basename(fv2)}`,
+            );
+          }
+        }
+      }
+      // extended: shortly after each switch to the shield slot (the unfold clip lasts 1 s); a folding
+      // shield whose round never switches to its slot (every Montagne round seen): forced at the first time
+      const ext: { t: number; forced: boolean }[] = (c.toSlot ?? [])
+        .slice(0, 2)
+        .flatMap((ts) => [0.5, 2].map((dt) => ({ t: Math.round((ts + dt) * 100) / 100, forced: false })));
+      if (!ext.length && firstT !== undefined && c.held && OWN_MOUNT.has(c.held))
+        ext.push({ t: firstT, forced: true });
+      for (const { t, forced } of ext) {
+        if (forced) await shieldHook(page, { force: 'extended' });
+        try {
+          const r = await seek(t, c.player, 'follow3p');
+          const f = frameAt(r, String(c.player), t);
+          if (!f) {
+            log(`${tag} extended t ${t}: ${fmt(f)}`);
+            continue;
+          }
+          const f3 = path.join(out, `${tag}-t${t}-ext-follow3p.png`);
+          await page.screenshot({ path: f3 });
+          shots.push(f3);
+          if (f.pos && f.yaw !== undefined) {
+            const ff = path.join(out, `${tag}-t${t}-ext-front.png`);
+            await front(f.pos, f.yaw, ff, f.p);
+            shots.push(ff);
+          }
+          const rf = await seek(t, c.player, 'fpv');
+          const fv = path.join(out, `${tag}-t${t}-ext-fpv.png`);
+          await page.screenshot({ path: fv });
+          shots.push(fv);
+          const how = forced ? ' (forced)' : '';
+          log(`${tag} extended${how} t ${t}: 3P ${fmt(f)} | FP ${fmt(frameAt(rf, 'fp', t))}`);
+        } finally {
+          if (forced) await shieldHook(page, { force: null });
         }
       }
     }

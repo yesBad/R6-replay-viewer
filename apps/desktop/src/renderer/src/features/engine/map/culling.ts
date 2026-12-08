@@ -70,6 +70,13 @@ export interface CullView {
   /** Multiplies LOD switch distances (quality). */
   lodBias: number;
   showBreakables: boolean;
+  /**
+   * Hide the `backdrop` category (distant scenery placed far out or huge: hills, mountain rings). The
+   * tactical overhead looks straight down from above the map, where a backdrop is a lid over the whole
+   * view (the overhead's basement and roof were a blurred backdrop texture with a black wedge where its
+   * back faces were culled), and nothing of it belongs on a floor plan.
+   */
+  hideBackdrop?: boolean;
   /** Ignore camera culling: everything visible at LOD0 (static shadow-map refresh). */
   all?: boolean;
 }
@@ -127,7 +134,7 @@ export class MapCuller {
     updates: 0,
     uploads: 0,
   };
-  private last = new Float64Array(16 + 16 + 6);
+  private last = new Float64Array(16 + 16 + 7);
   private dirty = true;
 
   constructor(
@@ -158,6 +165,7 @@ export class MapCuller {
     put(35, view.showBreakables ? 1 : 0);
     put(36, view.all ? 1 : 0);
     put(37, (view.camera as THREE.PerspectiveCamera).zoom ?? 1);
+    put(38, view.hideBackdrop ? 1 : 0);
     this.dirty = false;
     return diff;
   }
@@ -181,6 +189,10 @@ export class MapCuller {
     const clip = view.clipZ;
     const maxD = view.maxDrawDistance > 0 ? view.maxDrawDistance : Number.POSITIVE_INFINITY;
     const ortho = orthoDistance(camera);
+    // an ortho camera (the top-down overhead / minimap) sees everything under it at one scale whatever its
+    // height: the draw distance is horizontal (its eye sits above the map's top bound, which a tall
+    // backdrop can put hundreds of metres up: the unclipped roof view culled the whole map)
+    const kz = ortho === null ? 1 : 0;
     const lodK = cameraLodScale(camera) / Math.max(0.05, view.lodBias);
     const st = this.stats;
     st.updates++;
@@ -195,6 +207,7 @@ export class MapCuller {
       else {
         _box.min.set(c.min[0], c.min[1], c.min[2]);
         _box.max.set(c.max[0], c.max[1], c.max[2]);
+        if (!kz) cam.z = Math.min(Math.max(cz, c.min[2]), c.max[2]);
         const d = _box.distanceToPoint(cam);
         c.visible = c.min[2] <= clip && d <= maxD && _frustum.intersectsBox(_box);
       }
@@ -202,10 +215,12 @@ export class MapCuller {
     }
 
     for (const g of this.groups) {
-      const hidden = g.category === 'breakable' && !view.showBreakables;
+      const hidden =
+        (g.category === 'breakable' && !view.showBreakables) ||
+        (g.category === 'backdrop' && !!view.hideBackdrop && !all);
       const cellOk = g.cell < 0 || this.cells[g.cell]?.visible !== false;
       const [sx, sy, sz, sr] = g.sphere;
-      const gd = Math.hypot(sx - cx, sy - cy, sz - cz) - sr;
+      const gd = Math.hypot(sx - cx, sy - cy, (sz - cz) * kz) - sr;
       const groupOk =
         !hidden && (all || (cellOk && g.groupMinZ <= clip && gd <= maxD && sphereIn(planes, sx, sy, sz, sr)));
       for (const l of g.lods) l.count = 0;
@@ -227,7 +242,7 @@ export class MapCuller {
           let li = 0;
           if (!all) {
             if (g.minZ[i] > clip) continue;
-            const d = Math.max(0, Math.hypot(x - cx, y - cy, z - cz) - r);
+            const d = Math.max(0, Math.hypot(x - cx, y - cy, (z - cz) * kz) - r);
             if (d > maxD || !sphereIn(planes, x, y, z, r)) continue;
             const de = ortho ?? d * lodK;
             while (li < nl - 1 && de > g.lods[li].maxDistance) li++;
@@ -265,12 +280,15 @@ export class MapCuller {
     }
 
     for (const c of this.chunks) {
-      const hidden = (c.category === 'breakable' && !view.showBreakables) || !!c.stateHidden;
+      const hidden =
+        (c.category === 'breakable' && !view.showBreakables) ||
+        (c.category === 'backdrop' && !!view.hideBackdrop && !all) ||
+        !!c.stateHidden;
       let vis = !hidden;
       if (vis && !all) {
         const cellOk = c.cell < 0 || this.cells[c.cell]?.visible !== false;
         const [sx, sy, sz, sr] = c.sphere;
-        const d = Math.hypot(sx - cx, sy - cy, sz - cz) - sr;
+        const d = Math.hypot(sx - cx, sy - cy, (sz - cz) * kz) - sr;
         vis = cellOk && c.minZ <= clip && d <= maxD;
       }
       c.mesh.visible = vis;

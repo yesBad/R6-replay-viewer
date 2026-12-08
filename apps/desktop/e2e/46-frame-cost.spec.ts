@@ -315,6 +315,15 @@ test('real round: per-pass frame cost', async () => {
           [t, v] as const,
         );
         await page.waitForTimeout(2500);
+        if (v === 'overhead') {
+          // the floor and cut the overhead shows (its draw count depends on them)
+          const tac = await hook<{ floor?: string; clipZ: number | null; capsShown?: number }>(
+            page,
+            'tactical',
+          ).catch(() => null);
+          results[`t${t}-overhead-floor`] = tac;
+          console.log(`[46] t${t}-overhead floor`, JSON.stringify(tac && { ...tac, markers: undefined }));
+        }
         await measureAll(page, `t${t}-${v}`, results);
         if (process.env.R6_46_MATRIX === '1') {
           results[`t${t}-${v}-matrix`] = await hook(page, 'engine.matrixCalls', { frames: 10 });
