@@ -1,0 +1,193 @@
+name: Release
+
+# Builds the Windows release on a GitHub runner and attaches it to a GitHub Release:
+#   R6ReplayViewer-<v>-setup-x64.exe     per-user NSIS installer (shortcuts, uninstaller, .rec association)
+#   R6ReplayViewer-<v>-portable-x64.exe  single-file portable exe (unpacks to %TEMP% on each start)
+#   R6ReplayViewer-<v>-win-x64.zip       the unpacked app folder (no installer, starts fastest)
+#   SHA256SUMS.txt                       checksums of the three above
+#
+# Triggers:
+#   - push a tag `v<version>` (must equal apps/desktop/package.json "version") → published release
+#     (`v1.2.3-beta.1` style tags → pre-release)
+#   - Actions → Release → Run workflow → builds and uploads the files as a workflow artifact; with
+#     "draft" checked it also creates or updates a draft release `v<version>` (visible to collaborators only)
+#
+# Nothing from the game is packaged (electron-builder.yml `files`); the build needs no game install.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Also create/update a draft GitHub Release v<version>
+        type: boolean
+        default: true
+      selftest:
+        description: Run the packaged self-test (software GL)
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Build Windows installer, portable and zip
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      R6_WORKER: "1"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # scripts/release/version.mjs stamps the build with the commit count
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Cache Bun packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/bun-cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      # Unlike CI, the Electron binary is needed: electron-builder packages node_modules/electron/dist.
+      - name: Install
+        run: bun install --frozen-lockfile --cache-dir "${{ runner.temp }}/bun-cache"
+
+      - name: Version
+        id: version
+        run: |
+          $version = (Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json).version
+          $tag = "v$version"
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -ne $tag) {
+              Write-Error "Tag $env:GITHUB_REF_NAME does not match apps/desktop/package.json version $version (expected $tag)."
+              exit 1
+            }
+          }
+          $pre = if ($version -match '-') { 'true' } else { 'false' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "prerelease=$pre" >> $env:GITHUB_OUTPUT
+          Write-Host "Building $tag (prerelease: $pre)"
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Lint
+        run: bun run lint
+
+      - name: Unit tests
+        run: bun run test
+
+      # electron-vite build + electron-builder (nsis + portable, win-unpacked kept) with the version stamp;
+      # writes apps/desktop/release/build-info.json
+      - name: Build release
+        run: node scripts/release/dist.mjs
+
+      - name: Packaged self-test
+        if: github.event_name == 'push' || inputs.selftest
+        env:
+          # hosted runners have no GPU; SwiftShader renders the mock round
+          R6_SWGL: "1"
+        run: node scripts/release/selftest.mjs --out "${{ runner.temp }}/selftest.png" --timeout 240
+
+      - name: Collect files
+        id: files
+        run: |
+          $v = '${{ steps.version.outputs.version }}'
+          $rel = 'apps/desktop/release'
+          $out = Join-Path $env:RUNNER_TEMP 'dist'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $setup = "R6ReplayViewer-$v-setup-x64.exe"
+          $portable = "R6ReplayViewer-$v-portable-x64.exe"
+          $zip = "R6ReplayViewer-$v-win-x64.zip"
+          foreach ($f in @($setup, $portable)) {
+            if (-not (Test-Path (Join-Path $rel $f))) { Write-Error "missing $f"; exit 1 }
+            Copy-Item (Join-Path $rel $f) $out
+          }
+          Compress-Archive -Path (Join-Path $rel 'win-unpacked/*') -DestinationPath (Join-Path $out $zip) -CompressionLevel Optimal
+          $sums = foreach ($f in @($setup, $portable, $zip)) {
+            $h = (Get-FileHash -Algorithm SHA256 (Join-Path $out $f)).Hash.ToLower()
+            "$h  $f"
+          }
+          $sums | Set-Content -Encoding ascii (Join-Path $out 'SHA256SUMS.txt')
+          Copy-Item (Join-Path $rel 'build-info.json') $out
+          Get-ChildItem $out | Format-Table Name, Length
+          "dir=$out" >> $env:GITHUB_OUTPUT
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: R6ReplayViewer-${{ steps.version.outputs.version }}-windows
+          path: ${{ steps.files.outputs.dir }}
+          if-no-files-found: error
+
+      - name: Release notes
+        if: github.event_name == 'push' || inputs.draft
+        run: |
+          $v = '${{ steps.version.outputs.version }}'
+          @"
+          ## Downloads (Windows 10/11, 64-bit)
+
+          | File | What it is |
+          | --- | --- |
+          | ``R6ReplayViewer-$v-setup-x64.exe`` | **Installer** (per user, no admin). Start-menu and desktop shortcuts, uninstaller, opens ``.rec`` files on double-click. |
+          | ``R6ReplayViewer-$v-portable-x64.exe`` | **Portable**: one exe, no install. Unpacks itself on each start, so it starts a little slower. |
+          | ``R6ReplayViewer-$v-win-x64.zip`` | **Zip** of the app folder: unzip anywhere and run ``R6ReplayViewer.exe``. |
+          | ``SHA256SUMS.txt`` | SHA-256 checksums of the files above. |
+
+          The builds are not code-signed: Windows SmartScreen may show "Windows protected your PC" on first start (**More info → Run anyway**).
+          Nothing from the game ships with the app; see the README for requirements (game install or downloaded game files, an Oodle DLL).
+
+          Not affiliated with, endorsed or sponsored by Ubisoft.
+          "@ | Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP 'notes.md')
+
+      - name: Publish release (tag)
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.version.outputs.tag }}'
+          $dir = '${{ steps.files.outputs.dir }}'
+          $files = Get-ChildItem $dir -File | Where-Object Name -ne 'build-info.json' | ForEach-Object FullName
+          $pre = @()
+          if ('${{ steps.version.outputs.prerelease }}' -eq 'true') { $pre = @('--prerelease') }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --title "R6 Replay Viewer $tag" --notes-file "$env:RUNNER_TEMP/notes.md" --generate-notes @pre --verify-tag
+          }
+
+      - name: Draft release (manual run)
+        if: github.event_name == 'workflow_dispatch' && inputs.draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.version.outputs.tag }}'
+          $dir = '${{ steps.files.outputs.dir }}'
+          $files = Get-ChildItem $dir -File | Where-Object Name -ne 'build-info.json' | ForEach-Object FullName
+          $state = gh release view $tag --json isDraft --jq .isDraft 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            if ($state -ne 'true') { Write-Error "Release $tag is already published; bump the version for a new draft."; exit 1 }
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --draft --target $env:GITHUB_SHA --title "R6 Replay Viewer $tag" --notes-file "$env:RUNNER_TEMP/notes.md" --generate-notes
+          }

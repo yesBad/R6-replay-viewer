@@ -170,6 +170,20 @@ Measured on this repo at 0.1.0: `win-unpacked` is 313 MiB (mostly the Electron r
 
 In PowerShell, quote electron-builder overrides, because PowerShell splits a bare `-c.x=y` at the dot: `node scripts/release/dist.mjs -- '-c.compression=maximum'`.
 
+### GitHub releases (`.github/workflows/release.yml`)
+
+The Release workflow builds on `windows-latest` and attaches four files to a GitHub Release: the
+installer (`-setup-x64.exe`), the portable exe (`-portable-x64.exe`), a zip of the unpacked app
+(`-win-x64.zip`) and `SHA256SUMS.txt`. Before packaging it runs the typecheck, lint and unit tests, and after
+packaging the self-test (`R6_SWGL=1`, since runners have no GPU).
+
+- **Publish a version:** bump `apps/desktop/package.json` `"version"`, commit, then `git tag v<version>` and
+  push the tag. The tag must equal the version, or the run fails. A tag with a `-` suffix
+  (`v0.2.0-beta.1`) is published as a pre-release.
+- **Trial build:** Actions → Release → Run workflow. The files are uploaded as a workflow artifact; with
+  "draft" checked, the run also creates or updates the draft release `v<version>`, which only
+  collaborators can see. Publishing that draft creates the tag.
+
 ### Code signing
 
 Builds are unsigned (`no code signing certificate configured, signing is skipped`). To sign:

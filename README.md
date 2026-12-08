@@ -21,12 +21,13 @@ Nothing from the game ships with this app. Everything is read from **your** inst
 
 ## Install
 
-Download one of the two builds:
+Download one of the builds from the [Releases](https://github.com/yesBad/R6-replay-viewer/releases) page:
 
 | Build                                       | What it does                                                                                                                             |
 | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | `R6ReplayViewer-<version>-setup-x64.exe`    | Per-user installer (no admin rights needed). You choose the install folder; it adds Start-menu and desktop shortcuts and an uninstaller. |
 | `R6ReplayViewer-<version>-portable-x64.exe` | A single executable that runs without installing. It unpacks itself to a temp folder on each start, so it starts a little slower.        |
+| `R6ReplayViewer-<version>-win-x64.zip`      | The app folder as a zip: unzip anywhere and run `R6ReplayViewer.exe`. Starts fastest; nothing is installed.                              |
 
 The builds are **not code-signed**. On first launch Windows SmartScreen may say "Windows protected your PC". Click **More info → Run anyway**.
 
