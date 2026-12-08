@@ -93,5 +93,13 @@ export function readLaunchOptions(
   if (env.R6_SEEK && Number.isFinite(Number(env.R6_SEEK))) o.seek = Number(env.R6_SEEK);
   if (env.R6_PAUSED === '1') o.paused = true;
   if (selftest && o.seek === undefined) o.seek = 60;
+  if (e2e && env.R6_EXPERIMENT) {
+    try {
+      const x = JSON.parse(env.R6_EXPERIMENT) as unknown;
+      if (x && typeof x === 'object' && !Array.isArray(x)) o.experiment = x as Record<string, unknown>;
+    } catch {
+      // ignored: not JSON
+    }
+  }
   return o;
 }

@@ -33,6 +33,8 @@ export interface LaunchOptions {
   paused?: boolean;
   e2e: boolean;
   mock: boolean;
+  /** e2e: engine switches applied before the first load (R6_EXPERIMENT=<json>, e.g. {"memory":{…}}). */
+  experiment?: Record<string, unknown>;
 }
 
 export interface AppInfo {

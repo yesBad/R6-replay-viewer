@@ -76,6 +76,15 @@ export async function loadGadgets(assetUids: readonly U64[]): Promise<Record<U64
   return out;
 }
 
+/**
+ * Memory unit: set by the characters feature (textureShare.ts): shares embedded images with the character
+ * GLBs and releases decoded images after upload. Kept as hooks so this data module imports no feature.
+ */
+export const gadgetLoaderHooks: {
+  setup?: (loader: GLTFLoader) => void;
+  loaded?: (gltf: GLTF) => void;
+} = {};
+
 /** Load (once) the model of a uid whose manifest is loaded or loading; null when it has none. */
 export function gadgetModel(assetUid: U64): Promise<GadgetModel | null> {
   if (!isUid(assetUid)) return Promise.resolve(null);
@@ -86,8 +95,12 @@ export function gadgetModel(assetUid: U64): Promise<GadgetModel | null> {
     const asset = await (manifests.get(k) ?? loadGadgets([k]).then((r) => r[k]));
     if (!asset?.model) return null;
     try {
-      loader ??= new GLTFLoader();
+      if (!loader) {
+        loader = new GLTFLoader();
+        gadgetLoaderHooks.setup?.(loader);
+      }
       const gltf: GLTF = await loader.loadAsync(asset.model.url);
+      gadgetLoaderHooks.loaded?.(gltf);
       const template = gltf.scene;
       template.name = `gadget-${k}`;
       template.traverse((o) => {

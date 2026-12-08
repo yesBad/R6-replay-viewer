@@ -10,6 +10,7 @@
  */
 import type { MapTexture, MapTextureMip } from '@r6/shared';
 import * as THREE from 'three';
+import { tagTexture } from '../memoryStats';
 import { type BcFormat, bcLevelBytes, decodeBcLevel, isBcFormat } from './bcDecode';
 
 export interface TextureCaps {
@@ -125,6 +126,7 @@ function finish(tex: THREE.Texture, t: MapTexture, opts: TextureBuildOptions, mi
   tex.name = `tex${t.id}`;
   tex.userData.mapTextureId = t.id;
   tex.userData.role = t.role;
+  tagTexture(tex, 'map');
   tex.needsUpdate = true;
 }
 

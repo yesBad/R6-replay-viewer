@@ -38,7 +38,13 @@ import { adsPolish, adsPolishHook } from './adsPolish';
 import { animLibrary, clipSkeleton, type MeleePlay, meleeLayer, meleePosture } from './anim';
 import { animActionsHook, deathInfo, downStateAt, reviveTail } from './animActions';
 import { animatePose, animLocoHook, footMarks, footPhase, LocoLibraryPoll } from './animLoco';
-import { clearGltfCache, type LoadedCharacter, type LoadedWeapon, loadRoundCharacters } from './assets';
+import {
+  clearGltfCache,
+  evictStaleCharacters,
+  type LoadedCharacter,
+  type LoadedWeapon,
+  loadRoundCharacters,
+} from './assets';
 import { CharacterView, disposeCapsuleGeometry, disposeSharedWeaponResources, showFlash } from './character';
 import { DeviceProxies } from './devices';
 import { type DriveResult, type DriveState, drivePlayer, newDriveState, weaponIndex } from './drive';
@@ -393,6 +399,8 @@ class CharacterSystem {
     const heroes = round
       ? [...new Set(round.players.map((p) => p.operator.heroName).filter((h): h is string => !!h))]
       : [];
+    // memory unit: free the GLBs of operators neither this round nor the previous one uses
+    evictStaleCharacters(this.loaded, heroes);
     // only heroes not loaded (or known missing) yet; the views above already use the cached ones
     const missing = heroes.filter((h) => !this.loaded.has(h) && !this.unavailable.has(h));
     if (!missing.length) {

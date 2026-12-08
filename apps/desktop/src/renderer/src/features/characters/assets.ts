@@ -9,8 +9,16 @@ import * as THREE from 'three';
 import { type GLTF, GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { invoke } from '../../bridge';
 import { getSettings } from '../../data';
+import { memoryFlags } from '../engine/memoryFlags';
 import { qualityOf } from '../engine/quality';
 import { type RigSkeleton, resolveSkeleton } from './skeleton';
+import {
+  clearSharedTextures,
+  prepareGltfTextures,
+  releaseSharedTextures,
+  SHARE_PLUGIN,
+  sharedTexturesPlugin,
+} from './textureShare';
 
 export interface SkinnedSource {
   geometry: THREE.BufferGeometry;
@@ -137,15 +145,24 @@ export async function capTextures(root: THREE.Object3D, cap: number): Promise<nu
   return n;
 }
 
+function gltfKey(url: string): string {
+  return `${url}|${characterTextureCap()}`;
+}
+
 function loadGltf(url: string): Promise<GLTF> {
   const cap = characterTextureCap();
-  const key = `${url}|${cap}`;
+  const key = gltfKey(url);
   let p = gltfCache.get(key);
   if (!p) {
-    loader ??= new GLTFLoader();
+    if (!loader) {
+      loader = new GLTFLoader();
+      // memory unit: one texture per distinct embedded image across every GLB (textureShare.ts)
+      loader.register((p) => sharedTexturesPlugin(p, 'characters', characterTextureCap));
+    }
     p = loader.loadAsync(url).then(async (g) => {
       await capTextures(g.scene, cap);
-      return g;
+      prepareGltfTextures(g.scene, 'characters');
+      return releaseParser(g);
     });
     gltfCache.set(key, p);
     p.catch(() => gltfCache.delete(key));
@@ -153,17 +170,96 @@ function loadGltf(url: string): Promise<GLTF> {
   return p;
 }
 
+/** The shared-texture keys a GLB holds (kept on the GLTF once its parser is dropped). */
+function shareKeys(g: GLTF): string[] {
+  return (
+    (g.userData?.r6ShareKeys as string[] | undefined) ??
+    (g.parser?.plugins?.[SHARE_PLUGIN] as { keys?: string[] } | undefined)?.keys ??
+    []
+  );
+}
+
+/**
+ * Memory unit: the cached GLTF keeps its parser, and the parser the whole GLB binary plus a copy of every
+ * buffer view it read (embedded PNGs included): ~2× the file per cached GLB. Nothing uses the parser after
+ * load (the scene owns its geometry arrays), so it is dropped.
+ */
+function releaseParser(g: GLTF): GLTF {
+  if (!memoryFlags.releaseGltfBuffers) return g;
+  g.userData = { ...(g.userData ?? {}), r6ShareKeys: shareKeys(g) };
+  (g as { parser?: unknown }).parser = undefined;
+  return g;
+}
+
+function disposeGltf(g: GLTF): void {
+  g.scene.traverse((o) => {
+    if ((o as THREE.Mesh).isMesh) (o as THREE.Mesh).geometry.dispose();
+  });
+  const keys = shareKeys(g);
+  releaseSharedTextures(keys);
+  // textures the plugin did not share (flag off) belong to this GLB alone
+  for (const t of sceneTextures(g.scene)) if (!t.userData.r6Shared) t.dispose();
+}
+
 export function clearGltfCache(): void {
-  for (const p of gltfCache.values()) {
-    p.then(
-      (g) =>
-        g.scene.traverse((o) => {
-          if ((o as THREE.Mesh).isMesh) (o as THREE.Mesh).geometry.dispose();
-        }),
-      () => undefined,
-    );
-  }
+  for (const p of gltfCache.values()) p.then(disposeGltf, () => undefined);
   gltfCache.clear();
+  glbRefs.clear();
+  clearSharedTextures();
+}
+
+// ── memory unit: per-round eviction ──
+
+/** GLB cache keys a loaded character holds (each counted in `glbRefs`). */
+const characterGlbs = new WeakMap<LoadedCharacter, string[]>();
+const glbRefs = new Map<string, number>();
+const heroLastRound = new Map<string, number>();
+let roundSeq = 0;
+
+function holdGlbs(c: LoadedCharacter, urls: string[]): void {
+  const keys = urls.map(gltfKey);
+  for (const k of keys) glbRefs.set(k, (glbRefs.get(k) ?? 0) + 1);
+  characterGlbs.set(c, keys);
+}
+
+/** Drop a character's GLBs: geometries and (last-user) textures are freed. */
+export function releaseCharacter(c: LoadedCharacter): void {
+  const keys = characterGlbs.get(c);
+  if (!keys) return;
+  characterGlbs.delete(c);
+  for (const k of keys) {
+    const n = (glbRefs.get(k) ?? 1) - 1;
+    if (n > 0) {
+      glbRefs.set(k, n);
+      continue;
+    }
+    glbRefs.delete(k);
+    const p = gltfCache.get(k);
+    gltfCache.delete(k);
+    p?.then(disposeGltf, () => undefined);
+  }
+}
+
+/**
+ * Called once per round change with the round's heroes: characters no round of the last `keepRounds`
+ * (current one included) used are removed from `loaded` and released. Returns the evicted heroes.
+ */
+export function evictStaleCharacters(
+  loaded: Map<string, LoadedCharacter>,
+  heroes: readonly string[],
+  keepRounds = 2,
+): string[] {
+  roundSeq++;
+  for (const h of heroes) heroLastRound.set(h, roundSeq);
+  if (!memoryFlags.evictRoundCharacters) return [];
+  const out: string[] = [];
+  for (const [h, c] of loaded) {
+    if ((heroLastRound.get(h) ?? 0) > roundSeq - keepRounds) continue;
+    loaded.delete(h);
+    releaseCharacter(c);
+    out.push(h);
+  }
+  return out;
 }
 
 /** Nearest ancestor of each bone within the same bone list (-1 when none of its ancestors is listed). */
@@ -345,7 +441,7 @@ export async function loadCharacter(asset: CharacterAsset, manifestUrl: string):
     for (let k = 0; k < points.length; k++) points[k] += f.offset[k % 3];
     loadedWeapons.push({ slot: w.slot, itemUid: w.itemUid, part, ...f, ...weaponSight(points) });
   });
-  return {
+  const character: LoadedCharacter = {
     heroName: asset.heroName,
     asset,
     // the manifest skeleton also skins fparms.glb / head.glb, so it is used even without a body GLB
@@ -356,6 +452,13 @@ export async function loadCharacter(asset: CharacterAsset, manifestUrl: string):
     fpArms,
     weapons: loadedWeapons,
   };
+  holdGlbs(
+    character,
+    [asset.body?.url, asset.head?.url, asset.fpArms?.url, ...asset.weapons.map((w) => w.url)]
+      .filter((u): u is string => !!u)
+      .map((u) => resolveUrl(u, manifestUrl)),
+  );
+  return character;
 }
 
 /**
