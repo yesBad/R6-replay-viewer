@@ -12,6 +12,8 @@
  */
 import * as THREE from 'three';
 import { registerTestHook } from '../../../test/r6test';
+import { EV_MAX, EV_MIN, EV_SCALE, GAME_EXPO_SCALE_LOG2 } from '../lightingExposure';
+import { lookFlags } from '../lightingLook';
 import type { PostPreset } from '../quality';
 import { getPostLook, type HableParams, hable } from './look';
 import {
@@ -85,6 +87,16 @@ const chains = new WeakMap<THREE.WebGLRenderer, PostPipeline>();
  */
 export function keepWorldDepth(renderer: THREE.WebGLRenderer, vmProj: THREE.Matrix4): void {
   chains.get(renderer)?.keepWorldDepth(vmProj);
+}
+
+/**
+ * Look switch `meter` (lightingLook.ts): the log2 range of the HDR target the game's histogram covers, EV100
+ * −10 … 21 in game units (bin = saturate((log2(5464 · Y) + 10) / 31), compute s00477), with the HDR target
+ * at `tag` × GI units and game units = 2^GAME_EXPO_SCALE_LOG2 × GI units.
+ */
+export function meterRange(tag: number, scaleLog2 = GAME_EXPO_SCALE_LOG2): [number, number] {
+  const o = Math.log2(Math.max(1e-30, tag)) - Math.log2(EV_SCALE) - scaleLog2;
+  return [EV_MIN + o, EV_MAX + o];
 }
 
 function pass(frag: string, uniforms: Record<string, THREE.IUniform>): THREE.ShaderMaterial {
@@ -222,6 +234,8 @@ export class PostPipeline {
     this.lumMat = pass(LUM_FRAG, {
       tColor: { value: null },
       texel: { value: new THREE.Vector2(1 / METER_W, 1 / METER_H) },
+      gameMeter: { value: 0 },
+      lgRange: { value: new THREE.Vector2(-20, 16) },
     });
     this.meterMat = pass(METER_FRAG, { tLum: { value: null }, level: { value: 6 } });
     this.compMat = pass(COMPOSITE_FRAG, {
@@ -419,12 +433,16 @@ export class PostPipeline {
 
   private measure(color: THREE.Texture, tag: number) {
     if (!this.lumRT || !this.meterRT || this.meterPending) return;
-    this.lumMat.uniforms.tColor.value = color;
+    const lu = this.lumMat.uniforms;
+    lu.tColor.value = color;
+    lu.gameMeter.value = lookFlags.meter ? 1 : 0;
+    const r = meterRange(tag);
+    lu.lgRange.value.set(r[0], r[1]);
     this.draw(this.lumMat, this.lumRT);
     this.meterMat.uniforms.tLum.value = this.lumRT.texture;
     this.meterMat.uniforms.level.value = Math.ceil(Math.log2(Math.max(METER_W, METER_H)));
     this.draw(this.meterMat, this.meterRT);
-    const r = this.renderer as THREE.WebGLRenderer & {
+    const rr = this.renderer as THREE.WebGLRenderer & {
       readRenderTargetPixelsAsync?: (
         rt: THREE.WebGLRenderTarget,
         x: number,
@@ -434,11 +452,11 @@ export class PostPipeline {
         buf: Float32Array,
       ) => Promise<Float32Array>;
     };
-    if (!r.readRenderTargetPixelsAsync) return;
+    if (!rr.readRenderTargetPixelsAsync) return;
     this.meterPending = true;
     const rt = this.meterRT;
     const frame = this.chainFrames;
-    r.readRenderTargetPixelsAsync(rt, 0, 0, 1, 1, this.meterBuf)
+    rr.readRenderTargetPixelsAsync(rt, 0, 0, 1, 1, this.meterBuf)
       .then((b) => {
         if (rt === this.meterRT && Number.isFinite(b[0]) && b[1] > 0)
           this.reading = { luminance: 2 ** b[0], tag, at: performance.now(), frame };
@@ -551,6 +569,7 @@ export class PostPipeline {
     c.tColor.value = color;
     c.tAo.value = aoTex;
     c.useAo.value = aoTex === this.white ? 0 : 1;
+
     c.aoStrength.value = this.aoStrength;
     c.tBloom.value = bloomTex;
     c.useBloom.value = bloomTex === this.black ? 0 : 1;

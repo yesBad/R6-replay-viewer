@@ -133,12 +133,16 @@ void main() {
 }`;
 
 /**
- * Exposure meter, step 1: log2 luminance (centre-weighted) into a small mipmapped target. r = w·log2 L,
- * g = w. The top mip then holds the weighted log-average.
+ * Exposure meter, step 1: log2 luminance into a small mipmapped target. r = w·log2 L, g = w. The top mip
+ * then holds the weighted log-average. `gameMeter` 1 (look switch `meter`): every pixel weighs 1 and log2 L
+ * is clamped to `lgRange` (the game's histogram: EV100 −10 … 21 in game units, as HDR log2 here); 0: unit
+ * 38's centre weighting, the top of the frame at half weight, log2 L in −20 … 16.
  */
 export const LUM_FRAG = /* glsl */ `
 uniform sampler2D tColor;
 uniform vec2 texel; // meter texel in uv
+uniform float gameMeter;
+uniform vec2 lgRange;
 varying vec2 vUv;
 void main() {
 	vec2 t = texel * 0.25;
@@ -148,6 +152,10 @@ void main() {
 		texture2D( tColor, vUv + vec2( -t.x, t.y ) ).rgb +
 		texture2D( tColor, vUv + vec2( t.x, t.y ) ).rgb );
 	float l = dot( c, vec3( 0.2126, 0.7152, 0.0722 ) );
+	if ( gameMeter > 0.5 ) {
+		gl_FragColor = vec4( clamp( log2( max( l, 1e-30 ) ), lgRange.x, lgRange.y ), 1.0, 0.0, 1.0 );
+		return;
+	}
 	float lg = clamp( log2( max( l, 1e-6 ) ), -20.0, 16.0 );
 	vec2 q = ( vUv - 0.5 ) * vec2( 1.6, 1.0 );
 	float w = 1.0 - 0.75 * smoothstep( 0.1, 0.75, length( q ) );

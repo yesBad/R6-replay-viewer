@@ -111,7 +111,7 @@ What the suite and the real e2e specs expect, by season:
 | Y10S4 (`Y10S4_01`)        | 9429324            | Full decoding with its own `Y10S4` profile; see `docs/research/rec-y10s4.md`.                         | Steam build 8940650768731128085 (inferred from dates) |
 | Y9S3 (`Y9S3`)             | 8583286, 8605680   | The legacy reader (header, players, kill feed, outcome).                                              | Unknown (SteamDB has no manifests for late 2024)      |
 
-Reference rounds used in the docs and specs: Chalet `Match-2026-11-25_20-06-26-22976` R04 (the 628-shot round; frame cost, minimap), Villa R04 (views and sound), Oregon R03 / Clubhouse R03 / Outback R02 (lighting and effects). Keep at least one match per season above; more maps make the real-data checks broader.
+Reference rounds used in the docs and specs: Chalet `Match-2026-11-25_20-06-26-22976` R04 (the 628-shot round; frame cost, minimap), Villa R04 (views and sound), Oregon R03 / Clubhouse R03 / Outback R02 (lighting and effects). Look parity (spec 86, `R6_86_ROUNDS` / `R6_86_NAMES`): Chalet R04, Clubhouse `Match-2026-11-22_17-54-36-21624` R02, Outback `Match-2026-11-22_15-47-23-21624` R02. Keep at least one match per season above; more maps make the real-data checks broader.
 
 Game files for a season other than the installed one come from Steam through the app's DepotDownloader pipeline (**Settings › Game files**, or `R6_DEPOT_TOOL` / `R6_DEPOT_BUILDS_DIR` for tests). A full build is about 53 GB; a map subset a few GB. Point `R6_GAME_DIR` at `<builds>\m<content manifest>` to run the real tests against a downloaded build.
 

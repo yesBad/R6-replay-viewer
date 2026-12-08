@@ -50,8 +50,10 @@ import { type FpItemSource, fpItemSources } from './fpitems';
  * 6 (unit 68): the 3P holster, draw and one-handed (shield) clips.
  * 7 (unit 71): the melee knife among the held items (`items[].kind` 'knife', its model only); the drone
  *   phone is the operator's phone object (slot 16, else the pawn's), not the slot-10 rappel.
+ * 8 (unit 83): carried shields among the held items (`items[].kind` 'shield', `items[].shield`: the held
+ *   model, its rest frame and Montagne's fold clips).
  */
-export const FP_ANIM_VERSION = 7;
+export const FP_ANIM_VERSION = 8;
 export const FP_ANIM_BIN = 'fpanim.bin';
 
 export interface FpAnimBuild {
@@ -139,6 +141,17 @@ export function buildFpAnims(
       if (ci !== undefined) clips3p[role] = ci;
     }
     if (Object.keys(clips3p).length) it.clips3p = clips3p;
+    // unit 83: a carried shield's held model and fold clips
+    if (g.shield) {
+      const sh: NonNullable<FpItemAnims['shield']> = {};
+      if (g.shield.held !== undefined) sh.held = g.shield.held.toString();
+      if (g.shield.rest) sh.rest = g.shield.rest;
+      const fold = g.shield.fold !== undefined ? add(g.shield.fold, 'shield.fold') : undefined;
+      const unfold = g.shield.unfold !== undefined ? add(g.shield.unfold, 'shield.unfold') : undefined;
+      if (fold !== undefined) sh.fold = fold;
+      if (unfold !== undefined) sh.unfold = unfold;
+      it.shield = sh;
+    }
     held.push(it);
   }
   const bin = new Uint8Array(offset);

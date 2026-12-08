@@ -90,6 +90,20 @@ import { clamp, qrot } from './math3';
 import { isMockRound, mockMeleeEvents } from './mockMelee';
 import { isBodyVisible, isSelfHidden, selectPoseKind, selectTier, stanceIndex, type Tier } from './pose';
 import { type RigInput, type RigPose, solveRig, solveViewmodel, staticInput } from './rig';
+import {
+  clearShieldCache,
+  resetShieldStats,
+  type ShieldPose,
+  shieldCacheSize,
+  shieldFlags,
+  shieldFrame3p,
+  shieldFrameFp,
+  shieldItem,
+  shieldModel,
+  shieldPoseAt,
+  shieldSlot,
+  shieldStats,
+} from './shields';
 import { type RigSkeleton, resolveSkeleton } from './skeleton';
 import { disposeSharedTextures } from './textures';
 import {
@@ -333,6 +347,24 @@ class CharacterSystem {
             ...heldStats,
             ms: Math.round(heldStats.ms * 1000) / 1000,
             sizes: Object.fromEntries(heldSizes),
+          };
+        },
+      ),
+      // unit 83: carried shields on / off and the fold on / off (A/B), counters, last frame per player
+      registerTestHook(
+        'characters.shields',
+        (f?: { on?: boolean; fold?: boolean; reset?: boolean; clear?: boolean }) => {
+          if (typeof f?.on === 'boolean') shieldFlags.on = f.on;
+          if (typeof f?.fold === 'boolean') shieldFlags.fold = f.fold;
+          if (f?.reset) resetShieldStats();
+          if (f?.clear) clearShieldCache();
+          return {
+            ...shieldFlags,
+            ...shieldStats,
+            ms: Math.round(shieldStats.ms * 1000) / 1000,
+            bakeMs: Math.round(shieldStats.bakeMs * 10) / 10,
+            cached: shieldCacheSize(),
+            carriers: this.shieldCarriers(),
           };
         },
       ),
@@ -669,6 +701,8 @@ class CharacterSystem {
             this.tpPitch('gun', input.aimPitch, pose.weapon.q);
           // unit 71: the knife in the left hand while the melee clip plays
           this.knife3p(view, p, play, pose, t, d);
+          // unit 83: a carrier's shield on the left hand (hidden while another item is in the hands)
+          this.shield3p(view, p, pose, t, d, !!held3p);
           view.applyPose(pose, d.pos, d.yaw);
           const fl =
             !held3p && p.alive && pose.weapon && shots && !view.weapon.info.suppressed
@@ -825,6 +859,8 @@ class CharacterSystem {
     this.viewmodel.configure(hero ? this.loaded.get(hero) : undefined, this.team[p.teamIndex].color);
     // unit 56: the game's viewmodel FOV (50° × the replay zoom); off = unit 26's fixed 62° framing
     this.viewmodel.zoom = adsPolish.vmFov ? (fp.p.zoom ?? 1) : Number.NaN;
+    // unit 83: the shield is placed by the weapon clip path only (hidden on the item / procedural paths)
+    this.viewmodel.setShield(undefined, null);
     if (item && hero && this.fpItemFrame(item)) {
       this.vmLast = { path: 'item', weapon: fp.d.weapon, layers: this.itemLast?.layers };
       return;
@@ -911,6 +947,120 @@ class CharacterSystem {
       recordKnife('fp', this.ctx.time, melee?.t ?? 0, frame, model.itemUid, pose.layers.melee);
     } else if (frame) heldStats.knifeMissing++;
     heldStats.ms += performance.now() - t0;
+  }
+
+  /**
+   * Unit 83: the shield a player carries at t: its model at the fold pose, or undefined (not a carrier,
+   * not loaded, dead or down). A carrier is a player whose loadout holds the hero's shield item, else one
+   * with no primary weapon track (unit 68's judgement) whose hero has a shield item.
+   */
+  private shieldOf(
+    p: PlayerSnapshot,
+    t: number,
+  ): { model: ReturnType<typeof shieldModel>; pose: ShieldPose } | undefined {
+    const round = this.ctx.round;
+    const hero = p.operator.heroName;
+    if (!shieldFlags.on || !round || !hero || !p.alive || p.dbno || !this.loaded.has(hero)) return undefined;
+    if (!animLibrary.lib?.fp) return undefined;
+    const item = shieldItem(hero);
+    if (!item) return undefined;
+    const slot = shieldSlot(round, p.index, item.ui);
+    if (slot === undefined && this.primaryOwners.has(p.index)) return undefined;
+    const sh = item.shield;
+    const unfold = sh?.unfold !== undefined ? (fpAnims.clipAt(hero, sh.unfold)?.data.duration ?? 0) : 0;
+    const fold = sh?.fold !== undefined ? (fpAnims.clipAt(hero, sh.fold)?.data.duration ?? 0) : 0;
+    const pose = shieldPoseAt(round, p.index, t, slot, unfold, fold);
+    return { model: shieldModel(hero, pose), pose };
+  }
+
+  /** Unit 83: the 3P shield on the posed left hand. */
+  private shield3p(
+    view: CharacterView,
+    p: PlayerSnapshot,
+    pose: RigPose,
+    t: number,
+    root: Pick<DriveResult, 'pos' | 'yaw'>,
+    otherItem: boolean,
+  ) {
+    if (view.tier === 0) return;
+    const s = otherItem ? undefined : this.shieldOf(p, t);
+    if (!s) {
+      view.setShield(undefined, null);
+      return;
+    }
+    const t0 = performance.now();
+    const frame = s.model ? shieldFrame3p(view.skeleton, pose) : null;
+    view.setShield(frame ? s.model : undefined, frame);
+    if (frame && s.model) {
+      shieldStats.tp++;
+      shieldStats[
+        s.pose.state === 'carried' ? 'carried' : s.pose.state === 'extended' ? 'extended' : 'moving'
+      ]++;
+      const r3 = (v: readonly number[]) => v.map((x) => Math.round(x * 1000) / 1000);
+      shieldStats.last[String(p.index)] = {
+        t,
+        p: r3(frame.p),
+        q: r3(frame.q),
+        uid: s.model.itemUid,
+        state: s.pose.state,
+        pos: r3(root.pos),
+        yaw: Math.round(root.yaw * 1000) / 1000,
+      };
+    } else shieldStats.missing++;
+    shieldStats.ms += performance.now() - t0;
+  }
+
+  /** Unit 83: the FP shield on the FP pose's left hand (the weapon clips; hidden with a gadget in hand). */
+  private shieldFp(rig: FpRig, pose: FpPose, p: PlayerSnapshot, noWeapon: boolean) {
+    const s = noWeapon ? undefined : this.shieldOf(p, this.ctx.time);
+    if (!s) {
+      this.viewmodel.setShield(undefined, null);
+      return;
+    }
+    const t0 = performance.now();
+    const frame = s.model ? shieldFrameFp(rig, pose) : null;
+    this.viewmodel.setShield(frame ? s.model : undefined, frame);
+    if (frame && s.model) {
+      shieldStats.fp++;
+      const r3 = (v: readonly number[]) => v.map((x) => Math.round(x * 1000) / 1000);
+      shieldStats.last.fp = {
+        t: this.ctx.time,
+        p: r3(frame.p),
+        q: r3(frame.q),
+        uid: s.model.itemUid,
+        state: s.pose.state,
+      };
+    } else shieldStats.missing++;
+    shieldStats.ms += performance.now() - t0;
+  }
+
+  /** Unit 83: shield carriers of the round (test hook): player, hero, item, loadout slot, model loaded. */
+  private shieldCarriers() {
+    const round = this.ctx.round;
+    // no FP library (mock): no fpanim.json to ask for (a 404 per hero)
+    if (!round || !animLibrary.lib?.fp) return [];
+    const out: {
+      player: number;
+      hero: string;
+      item?: string;
+      held?: string;
+      slot?: number;
+      primary: boolean;
+    }[] = [];
+    for (const pl of round.players) {
+      const hero = pl.operator?.heroName;
+      const item = hero && this.loaded.has(hero) ? shieldItem(hero) : undefined;
+      if (!item || !hero) continue;
+      out.push({
+        player: pl.index,
+        hero,
+        item: item.itemUid,
+        held: item.shield?.held,
+        slot: shieldSlot(round, pl.index, item.ui),
+        primary: this.primaryOwners.has(pl.index),
+      });
+    }
+    return out;
   }
 
   /** Unit 61: the held item of a third-person player at t with its 3P clips and the model to draw. */
@@ -1166,6 +1316,7 @@ class CharacterSystem {
     const pose = solveFp(rig, lib, animLibrary, w, frame);
     fpStats.solveMs += performance.now() - t0;
     this.knifeFp(rig, pose, fp.p, frame.melee);
+    this.shieldFp(rig, pose, fp.p, noWeapon);
     fpStats.joints = this.viewmodel.updateJoints(
       this.ctx.activeCamera,
       { index: rig.index, q: pose.world.q, p: pose.world.p },
