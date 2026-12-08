@@ -122,3 +122,12 @@ release\win-unpacked\
 ```
 
 The NSIS (per-user) and portable targets wrap the same folder. See [DEVELOPMENT.md § Packaging](DEVELOPMENT.md#packaging) for the configuration, the self-test and code signing.
+
+## Future
+
+[research/native-port.md](research/native-port.md) assesses moving to Rust: Rust hot paths in Electron, Tauri, or a full native wgpu app. The recommendation is to keep Electron and the TypeScript renderer for now:
+
+- The frame rate is bound by three.js's per-draw JavaScript, not by WebGL or the language.
+- Map load is bound by shader compiles, and the memory figures are texture formats.
+
+The plan is staged and each stage is gated on a benchmark: baselines on a GPU machine, TypeScript fixes (the parser's shared entity walk, the shader cache, draw count), Rust N-API crates in the workers (a BC7 encoder first), then time-boxed WebGPU and wgpu spikes on the frozen MapScene format, with a numeric go/no-go for a native renderer.
