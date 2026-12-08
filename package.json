@@ -26,7 +26,9 @@
     "dist": "bun run --cwd apps/desktop dist",
     "dist:dir": "bun run --cwd apps/desktop dist:dir",
     "check-owned": "node scripts/check-owned.mjs",
-    "fixtures:build": "bun scripts/fixtures-build.ts"
+    "fixtures:build": "bun scripts/fixtures-build.ts",
+    "readme:shots": "bun run --cwd apps/desktop e2e 90-readme-shots.spec.ts --retries=0",
+    "readme:check": "node scripts/check-readme-shots.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",

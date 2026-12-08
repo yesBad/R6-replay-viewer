@@ -22,11 +22,13 @@ export interface TimelineMarker {
   detail?: string;
 }
 
-const cache = new WeakMap<RoundData, TimelineMarker[]>();
+/** Markers per round, keyed by the player names they were built with (names can be hidden / shown). */
+const cache = new WeakMap<RoundData, { names: string; markers: TimelineMarker[] }>();
 
 export function buildMarkers(round: RoundData): TimelineMarker[] {
+  const names = round.players.map((p) => p.name).join('\n');
   const hit = cache.get(round);
-  if (hit) return hit;
+  if (hit?.names === names) return hit.markers;
   const name = (i: number | undefined) => (i === undefined ? undefined : round.players[i]?.name);
   const team = (i: number | undefined) => (i === undefined ? undefined : round.players[i]?.teamIndex);
   const out: Omit<TimelineMarker, 'id'>[] = [];
@@ -75,7 +77,7 @@ export function buildMarkers(round: RoundData): TimelineMarker[] {
     }
   }
   const res = out.sort((a, b) => a.t - b.t).map((m, id) => ({ ...m, id }));
-  cache.set(round, res);
+  cache.set(round, { names, markers: res });
   return res;
 }
 

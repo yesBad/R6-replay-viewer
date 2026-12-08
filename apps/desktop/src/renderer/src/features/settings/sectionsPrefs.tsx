@@ -477,6 +477,16 @@ export function HudSection({ settings, update }: SectionProps) {
       </SettingGroup>
       <SettingGroup title="Interface">
         <SettingRow
+          label="Hide player names"
+          description="Streamer mode: show “Blue 1” … “Orange 5” instead of the players' names in the HUD, kill feed, scoreboard, name tags, timeline and library."
+        >
+          <Toggle
+            checked={settings.ui.hidePlayerNames === true}
+            onChange={(v) => void update({ ui: { hidePlayerNames: v } })}
+            testId="setting-ui-hide-names"
+          />
+        </SettingRow>
+        <SettingRow
           label="Game videos"
           description="Play the game's launch intro and use its animated hub video as the menu background (read from your installation)."
         >

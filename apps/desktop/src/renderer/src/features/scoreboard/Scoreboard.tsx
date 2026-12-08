@@ -7,7 +7,7 @@
 import type { IconKey, MatchDetail, OperatorRef, PlayerStats, RoundData, TeamIndex } from '@r6/shared';
 import { clsx } from 'clsx';
 import { memo, useEffect, useMemo } from 'react';
-import { useMatch } from '../../data';
+import { useMatch, useNamesVersion } from '../../data';
 import { markReady } from '../../test/r6test';
 import { OperatorIcon } from '../../ui';
 import { Glyph, type GlyphKey, HudIcon } from '../hud/glyphs';
@@ -225,7 +225,9 @@ export function Scoreboard({ round, className }: ScoreboardProps) {
   const time = usePlayback((s) => s.time);
   const followed = usePlayback((s) => s.followed);
   const { data: match } = useMatch(round.matchId);
-  const snap = useMemo(() => getSceneAt(round, time), [round, time]);
+  const names = useNamesVersion();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `names` (names shown / hidden) is a trigger
+  const snap = useMemo(() => getSceneAt(round, time), [round, time, names]);
   // K/D/A only change when another stat event passes (or the round is decided), not every tick.
   const linesKey = liveLinesKey(round, time);
   // biome-ignore lint/correctness/useExhaustiveDependencies: recomputed on linesKey, not on every tick

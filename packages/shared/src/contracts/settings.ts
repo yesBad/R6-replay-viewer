@@ -43,6 +43,11 @@ export interface Settings {
     showIntroVideo: boolean;
     /** Set by the first-run flow when the user finishes (or skips) setup. Undefined = never ran. */
     firstRunCompleted?: boolean;
+    /**
+     * Streamer mode: show neutral labels ("Blue 1" … "Orange 5") instead of the players' account names
+     * everywhere in the app. Undefined = off.
+     */
+    hidePlayerNames?: boolean;
   };
   hud: { elements: Record<HudElementKey, boolean> };
   playback: {
@@ -84,7 +89,13 @@ export function defaultSettings(): Settings {
     core: { replayDirs: [] },
     library: { archiveEnabled: false, watch: true },
     assets: { textureTier: 2, autoExtract: true },
-    ui: { teamColors: ['#2499FF', '#F58223'], scale: 1, reducedMotion: false, showIntroVideo: true },
+    ui: {
+      teamColors: ['#2499FF', '#F58223'],
+      scale: 1,
+      reducedMotion: false,
+      showIntroVideo: true,
+      hidePlayerNames: false,
+    },
     hud: {
       elements: {
         topBar: true,

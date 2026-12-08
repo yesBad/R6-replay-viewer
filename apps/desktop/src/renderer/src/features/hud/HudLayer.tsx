@@ -14,7 +14,7 @@
  */
 import { clsx } from 'clsx';
 import { useEffect, useMemo } from 'react';
-import { useSettings } from '../../data';
+import { useNamesVersion, useSettings } from '../../data';
 import { markReady } from '../../test/r6test';
 import { getSceneAt } from '../playback/scene';
 import { usePlayback } from '../playback/store';
@@ -46,7 +46,10 @@ export function HudLayer({ className }: HudLayerProps) {
   const el = settings.hud.elements;
   const reduced = settings.ui.reducedMotion;
 
-  const snap = useMemo(() => (round ? getSceneAt(round, time) : null), [round, time]);
+  // the snapshot carries player names: resample when they are shown / hidden (settings.ui.hidePlayerNames)
+  const names = useNamesVersion();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `names` is the trigger
+  const snap = useMemo(() => (round ? getSceneAt(round, time) : null), [round, time, names]);
   const ready = !!snap;
   const live = ready && visible;
   const top = useStable(live && el.topBar && round && snap ? topBarModel(round, snap, followed) : null);
