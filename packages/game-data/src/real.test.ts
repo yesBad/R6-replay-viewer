@@ -53,7 +53,7 @@ describe.skipIf(!env.real)('real replays (header KV)', () => {
       expect(teamSide[1].size, r.file).toBeLessThanOrEqual(1);
       if (teamSide[0].size && teamSide[1].size) expect([...teamSide[0]][0]).not.toBe([...teamSide[1]][0]);
     }
-    expect(matches.size).toBe(30);
+    expect(matches.size).toBeGreaterThanOrEqual(30); // the corpus grows (35 with MatchReplay/)
     console.log(
       `${files.length} rounds, ${matches.size} matches, ${ops.size} operators, ${maps.size} maps resolved`,
     );

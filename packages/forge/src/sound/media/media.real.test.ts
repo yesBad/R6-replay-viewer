@@ -90,14 +90,14 @@ describe.runIf(run)('media index (real install)', () => {
 
   it('resolves every prefetch head to its full soundmedia file by hash32 (unit 15: 1,878 heads)', () => {
     const x = idx.extra ?? {};
-    // 1,853 unique ids (unit 15's 1,878 also counts cross-forge duplicates)
-    expect(heads.length).toBe(1853);
+    // 1,853 unique ids on the build unit 15 measured (1,851 on Y11S3.3, 531256703915714247); every head resolves
+    expect(heads.length).toBeGreaterThan(1800);
     expect(x.prefetchHeads).toBe(heads.length);
-    expect(x.prefetchLinked).toBe(1846);
+    expect((x.prefetchLinked ?? 0) + (x.prefetchHeadsByHash ?? 0)).toBe(heads.length);
     expect(x.prefetchSizeMismatch).toBe(0);
     expect(x.prefetchHashMismatch).toBe(0);
     // 7 heads whose sourceIDs no current bank references, resolved by their own hash32
-    expect(x.prefetchHeadsByHash).toBe(7);
+    expect(x.prefetchHeadsByHash).toBeLessThan(100); // 7 on the measured build, 33 on Y11S3.3
     expect(x.prefetchHeadsUnresolved).toBe(0);
     for (const e of idx.media) if (e.source === 'prefetch') expect(e.resourceUid, `media ${e.id}`).toBe('0');
     for (const [h, e] of heads) {

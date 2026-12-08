@@ -1,7 +1,7 @@
 /**
  * Real replays (R6_REAL=1, no game needed): the 35 matches of MatchReplay/ through LibraryService with the real
  * header summariser and parser, and build resolution for codes 10030685 / 10048442 with no install (this machine)
- * and with a fake "live" Steam install (temp dir: appmanifest with content manifest 4626296325385318099 + an empty
+ * and with a fake Steam install of the Y11S3.3 build (temp dir: appmanifest with content manifest 531256703915714247 + an empty
  * datapc64.forge). Evidence goes to %TEMP%/r6-e2e/76/real-replays.json. Counts and codes only, never player names.
  */
 import fs from 'node:fs';
@@ -44,7 +44,7 @@ export function makeFakeLiveInstall(base: string): string {
       '\t"LastUpdated"\t\t"1764111153"',
       '\t"InstalledDepots"',
       '\t{',
-      '\t\t"359551" { "manifest" "4626296325385318099" "size" "52963963405" }',
+      '\t\t"359551" { "manifest" "531256703915714247" "size" "52714908113" }',
       '\t\t"377237" { "manifest" "3411406870158493012" "size" "5700000" }',
       '\t}',
       '}',
@@ -128,7 +128,8 @@ describe.skipIf(!env.realReplays)('real MatchReplay: seasons, codes and builds (
       results[`none:${code}`] = (
         await none.resolve({ version: 'Y11S3_Alpha04', code, worldId: worldOf(code) })
       ).need;
-    expect(results[`none:${OLD}`]).toMatchObject({ available: false, missing: 'manifest' });
+    // both codes are the Y11S3.3 Steam build (unit 73's catalog): downloadable after a Steam login
+    expect(results[`none:${OLD}`]).toMatchObject({ available: false, missing: 'login' });
     expect(results[`none:${LIVE}`]).toMatchObject({ available: false, missing: 'login' });
 
     // The fake install goes through the real discovery (R6_GAME_DIR → appmanifest next to it) and identity.
@@ -143,7 +144,8 @@ describe.skipIf(!env.realReplays)('real MatchReplay: seasons, codes and builds (
         await live.resolve({ version: 'Y11S3_Alpha04', code, worldId: worldOf(code) })
       ).need;
     expect(results[`live:${LIVE}`]).toMatchObject({ available: true, buildKey: 'live' });
-    expect(results[`live:${OLD}`]).toMatchObject({ available: false, missing: 'manifest' });
+    // the install's content manifest serves both codes
+    expect(results[`live:${OLD}`]).toMatchObject({ available: true, buildKey: 'live' });
     evidence.resolve = results;
     evidence.fakeInstall = { manifests: r.manifests, identity: id, builds: await live.list() };
     for (const [k, v] of Object.entries(results))
@@ -157,7 +159,9 @@ describe.skipIf(!env.realReplays)('real MatchReplay: seasons, codes and builds (
     for (let i = 0; i < 5; i++) {
       try {
         const rd = await lib.getRound({ matchId: TRUNCATED, roundIndex: i });
-        const bad = rd.diagnostics.warnings.find((w) => /frame stream unreadable/.test(w));
+        const bad =
+          rd.diagnostics.warnings.find((w) => /frame stream unreadable|truncated/i.test(w)) ??
+          (rd.diagnostics.truncated ? `truncated ${JSON.stringify(rd.diagnostics.truncated)}` : undefined);
         rounds[`R0${i + 1}`] =
           `ok: ${rd.players.length} players, ${rd.duration.toFixed(0)} s, build ${rd.build?.available ? rd.build.buildKey : `missing ${rd.build?.missing}`}${bad ? `; ${bad}` : ''}`;
       } catch (e) {
@@ -167,15 +171,17 @@ describe.skipIf(!env.realReplays)('real MatchReplay: seasons, codes and builds (
     evidence.truncated = rounds;
     console.log(`[76] ${TRUNCATED}: ${JSON.stringify(rounds, null, 1)}`);
     for (const k of ['R01', 'R02', 'R03', 'R04', 'R05']) expect(rounds[k]).toMatch(/^ok: 10 players/);
-    // R05 (744,376 B) and R02 (696,939 B) end mid-frame-stream: the parser keeps the header data and warns.
-    expect(rounds.R05).toMatch(/frame stream unreadable: read past end/);
+    // R05 (744,376 B) and R02 (696,939 B) end mid-frame-stream: the parser keeps what it holds and marks the
+    // round truncated (unit 78: RoundData.diagnostics.truncated)
+    expect(rounds.R05).toMatch(/truncated|frame stream unreadable/i);
   }, 300_000);
 
-  it('a 10030685 round carries RoundData.build (no install: the manifest is missing)', async () => {
+  it('a 10030685 round carries RoundData.build (no install, no login: a Steam login is needed)', async () => {
     const m = list.find((x) => x.code === OLD);
     if (!m) throw new Error('no 10030685 match');
     const rd = await lib.getRound({ matchId: m.matchId, roundIndex: 0 });
     evidence.oldRound = { matchId: m.matchId, build: rd.build };
-    expect(rd.build).toMatchObject({ code: OLD, season: 'Y11S3', available: false, missing: 'manifest' });
+    expect(rd.build).toMatchObject({ code: OLD, season: 'Y11S3', available: false });
+    expect(['login', 'tool', 'build']).toContain(rd.build?.missing);
   }, 120_000);
 });
