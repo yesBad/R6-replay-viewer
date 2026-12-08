@@ -298,7 +298,25 @@ export type TpItemRole =
  * Unit 58: what a held item is (from its clip roles and operator slot). Unit 71 (fpanim version 7):
  * `knife`, the melee knife (operator slot 12; no clips of its own, the melee clips are the library's).
  */
-export type FpItemKind = 'throwable' | 'deployable' | 'gadget' | 'drone' | 'phone' | 'knife';
+export type FpItemKind = 'throwable' | 'deployable' | 'gadget' | 'drone' | 'phone' | 'knife' | 'shield';
+
+/**
+ * Unit 83 (fpanim version 8): a carried shield (Blitz, Montagne, Fuze; operator slot 5 or 7). In every
+ * shield clip the shield socket `SOCKET_FP_Shield` is the left hand times one constant grip.
+ */
+export interface FpShieldInfo {
+  /**
+   * Held model: the shield's held prefab entity, a uid for `assets:ensureGadgets`. It is skinned, and its
+   * vertices are baked to the held skeleton's bind, which is `rest` × the model frame.
+   */
+  held?: U64;
+  /** The held bind relative to the model frame (bind × inverse bind of the root bone; 16 floats, column-major). */
+  rest?: number[];
+  /** Fold clip (Montagne: extended → carried; its last frame is the carried pose), index into `FpAnimAsset.clips`. */
+  fold?: number;
+  /** Unfold clip (carried → extended), index into `FpAnimAsset.clips`. */
+  unfold?: number;
+}
 
 /** Unit 58: one held item of a character (gadget, drone or drone phone). */
 export interface FpItemAnims {
@@ -323,6 +341,8 @@ export interface FpItemAnims {
   clips: Partial<Record<FpItemRole, number>>;
   /** Unit 61 (version 4): third-person clips, indices into `FpAnimAsset.clips`. */
   clips3p?: Partial<Record<TpItemRole, number>>;
+  /** Unit 83 (version 8): kind 'shield' only, the held model and its fold clips. */
+  shield?: FpShieldInfo;
 }
 
 export interface FpAnimAsset {

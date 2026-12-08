@@ -1,0 +1,225 @@
+/**
+ * Unit 83: carried shields — the frame on the left hand (hand × grip × mount, FP and 3P), the fold state
+ * from the replay's switches and the CPU skinning of the held model to a pose.
+ */
+import { mockBones, type Quat, type RoundData } from '@r6/shared';
+import * as THREE from 'three';
+import { describe, expect, it } from 'vitest';
+import { clipSkeleton, qmulInto, qrotInto } from './anim';
+import type { FpPose, FpRig } from './fpanim';
+import { defaultRigInput, solveRig } from './rig';
+import {
+  LEFT_HAND,
+  SHIELD_GRIP,
+  SHIELD_MOUNT,
+  SHIELD_PLATE,
+  shieldFrame3p,
+  shieldFrameFp,
+  shieldFrameFrom,
+  shieldGlass,
+  shieldPoseAt,
+  shieldSlot,
+  skinGeometry,
+} from './shields';
+import { B, resolveSkeleton } from './skeleton';
+
+const rot = (q: readonly number[], v: [number, number, number]) =>
+  new THREE.Vector3(...v).applyQuaternion(new THREE.Quaternion(q[0], q[1], q[2], q[3]));
+const qAbsDot = (a: readonly number[], b: readonly number[]) =>
+  Math.abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]);
+
+describe('shield mount and grip', () => {
+  it('the mount turns the plate bone frame: x → z, y → −x, z → −y', () => {
+    const x = rot(SHIELD_MOUNT, [1, 0, 0]);
+    const y = rot(SHIELD_MOUNT, [0, 1, 0]);
+    const z = rot(SHIELD_MOUNT, [0, 0, 1]);
+    expect(x.toArray().map((v) => Math.round(v * 1e6) / 1e6)).toEqual([0, 0, 1]);
+    expect(y.toArray().map((v) => Math.round(v * 1e6) / 1e6)).toEqual([-1, 0, 0]);
+    expect(z.toArray().map((v) => Math.round(v * 1e6) / 1e6)).toEqual([0, -1, 0]);
+  });
+
+  it('the plate point is Blitz b_80643B9A in the root frame (a few cm from the root)', () => {
+    expect(Math.hypot(...SHIELD_PLATE)).toBeGreaterThan(0.05);
+    expect(Math.hypot(...SHIELD_PLATE)).toBeLessThan(0.15);
+  });
+
+  it('the grip rotation is a unit quaternion (the SOCKET_ATT_LHand bind rotation)', () => {
+    expect(Math.hypot(...SHIELD_GRIP.q)).toBeCloseTo(1, 4);
+  });
+
+  it('is hand × grip × mount', () => {
+    const hq: Quat = [0.2, -0.3, 0.1, 0.927];
+    const n = Math.hypot(...hq);
+    const hand: Quat = [hq[0] / n, hq[1] / n, hq[2] / n, hq[3] / n];
+    const f = shieldFrameFrom(hand, [1, 2, 3]);
+    const m = new THREE.Matrix4()
+      .compose(new THREE.Vector3(1, 2, 3), new THREE.Quaternion(...hand), new THREE.Vector3(1, 1, 1))
+      .multiply(
+        new THREE.Matrix4().compose(
+          new THREE.Vector3(...SHIELD_GRIP.p),
+          new THREE.Quaternion(...SHIELD_GRIP.q),
+          new THREE.Vector3(1, 1, 1),
+        ),
+      )
+      .multiply(new THREE.Matrix4().makeRotationFromQuaternion(new THREE.Quaternion(...SHIELD_MOUNT)));
+    const p = new THREE.Vector3();
+    const q = new THREE.Quaternion();
+    m.decompose(p, q, new THREE.Vector3());
+    for (let i = 0; i < 3; i++) expect(f.p[i]).toBeCloseTo(p.toArray()[i], 6);
+    expect(qAbsDot(f.q, q.toArray())).toBeCloseTo(1, 6);
+  });
+});
+
+describe('shieldFrameFp', () => {
+  it('reads the FP pose left hand', () => {
+    const rig = { index: new Map([[LEFT_HAND, 1]]) } as unknown as FpRig;
+    const pose = {
+      world: {
+        q: Float64Array.from([0, 0, 0, 1, 0, 0, 0, 1]),
+        p: Float64Array.from([0, 0, 0, -0.1, 0.3, -0.2]),
+      },
+    } as unknown as FpPose;
+    const f = shieldFrameFp(rig, pose);
+    expect(f?.p[0]).toBeCloseTo(-0.1 + SHIELD_GRIP.p[0], 6);
+    expect(f?.p[1]).toBeCloseTo(0.3 + SHIELD_GRIP.p[1], 6);
+    expect(f?.p[2]).toBeCloseTo(-0.2 + SHIELD_GRIP.p[2], 6);
+    expect(shieldFrameFp({ index: new Map() } as unknown as FpRig, pose)).toBeNull();
+  });
+});
+
+describe('shieldFrame3p', () => {
+  const sk = resolveSkeleton(mockBones(), 1.728);
+  const cs = clipSkeleton(sk);
+  const h = cs?.canonBone[B.LeftHand] ?? -1;
+
+  it('is the posed left hand (its delta on the clip-skeleton bind) × grip × mount', () => {
+    const pose = solveRig(sk, { ...defaultRigInput(), aimPitch: 0.3, aimYaw: 0.2 });
+    const f = shieldFrame3p(sk, pose);
+    if (!cs || h < 0 || !f) throw new Error('no frame');
+    const d = pose.deltas[B.LeftHand];
+    const hq = new Float64Array(4);
+    qmulInto(hq, 0, d.q, 0, cs.bindQ, 4 * h);
+    const hp = new Float64Array(3);
+    qrotInto(
+      hp,
+      0,
+      d.q,
+      0,
+      cs.bindP[3 * h] - d.b[0],
+      cs.bindP[3 * h + 1] - d.b[1],
+      cs.bindP[3 * h + 2] - d.b[2],
+    );
+    const want = shieldFrameFrom(hq, [hp[0] + d.p[0], hp[1] + d.p[1], hp[2] + d.p[2]]);
+    expect(f).toEqual(want);
+    // rigid on the hand: the shield origin is the grip offset from the hand
+    const len = Math.hypot(f.p[0] - hp[0] - d.p[0], f.p[1] - hp[1] - d.p[1], f.p[2] - hp[2] - d.p[2]);
+    expect(len).toBeCloseTo(Math.hypot(...SHIELD_GRIP.p), 6);
+  });
+
+  it('follows the hand when the arm moves', () => {
+    const a = shieldFrame3p(sk, solveRig(sk, defaultRigInput()));
+    const b = shieldFrame3p(sk, solveRig(sk, { ...defaultRigInput(), aimPitch: 0.8 }));
+    if (!a || !b) throw new Error('no frame');
+    expect(Math.hypot(a.p[0] - b.p[0], a.p[1] - b.p[1], a.p[2] - b.p[2])).toBeGreaterThan(0.01);
+  });
+});
+
+function round(
+  switches: { t: number; slot: number }[],
+  loadout: { slot: number; itemUid: string }[],
+): RoundData {
+  return {
+    players: [{ index: 0 }],
+    events: switches.map((s) => ({ kind: 'weaponSwitch', t: s.t, player: 0, slot: s.slot })),
+    loadouts: [{ playerIndex: 0, items: loadout }],
+  } as unknown as RoundData;
+}
+
+describe('shieldSlot / shieldPoseAt', () => {
+  const r = round(
+    [
+      { t: 10, slot: 4 },
+      { t: 20, slot: 3 },
+      { t: 30, slot: 4 },
+    ],
+    [
+      { slot: 3, itemUid: '111' },
+      { slot: 4, itemUid: '222' },
+    ],
+  );
+
+  it('finds the loadout slot of the shield ids', () => {
+    expect(shieldSlot(r, 0, ['222'])).toBe(4);
+    expect(shieldSlot(r, 0, ['999'])).toBeUndefined();
+    expect(shieldSlot(r, 1, ['222'])).toBeUndefined();
+  });
+
+  it('carried before the switch, unfolds from it, extended, folds after the switch away', () => {
+    const at = (t: number) => shieldPoseAt(r, 0, t, 4, 1, 1);
+    expect(at(5)).toEqual({ state: 'carried', t: 0 });
+    expect(at(10.4).state).toBe('unfolding');
+    expect(at(10.4).t).toBeCloseTo(0.4, 6);
+    expect(at(15)).toEqual({ state: 'extended', t: 0 });
+    expect(at(20.25).state).toBe('folding');
+    expect(at(20.25).t).toBeCloseTo(0.25, 6);
+    expect(at(25)).toEqual({ state: 'carried', t: 0 });
+    expect(at(30.5).state).toBe('unfolding');
+  });
+
+  it('is always carried without fold clips or a shield slot', () => {
+    expect(shieldPoseAt(r, 0, 15, 4, 0, 0)).toEqual({ state: 'carried', t: 0 });
+    expect(shieldPoseAt(r, 0, 15, undefined, 1, 1)).toEqual({ state: 'carried', t: 0 });
+  });
+});
+
+describe('skinGeometry', () => {
+  it('skins positions and normals to the bones pose (bind: unchanged)', () => {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute([1, 0, 0, 0, 1, 0], 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute([1, 0, 0, 0, 1, 0], 3));
+    geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute([0, 0, 0, 0, 1, 0, 0, 0], 4));
+    geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute([1, 0, 0, 0, 1, 0, 0, 0], 4));
+    const root = new THREE.Bone();
+    const moved = new THREE.Bone();
+    root.add(moved);
+    const mesh = new THREE.SkinnedMesh(geo, new THREE.MeshBasicMaterial());
+    const group = new THREE.Group();
+    group.add(root, mesh);
+    group.updateMatrixWorld(true);
+    mesh.bind(new THREE.Skeleton([root, moved]));
+    const bind = skinGeometry(mesh);
+    expect(Array.from(bind.getAttribute('position').array)).toEqual([1, 0, 0, 0, 1, 0]);
+    expect(bind.getAttribute('skinIndex')).toBeUndefined();
+    // the second bone turns 90° about z: (0, 1, 0) → (−1, 0, 0); the first vertex stays
+    moved.quaternion.setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI / 2);
+    group.updateMatrixWorld(true);
+    const posed = skinGeometry(mesh);
+    const p = posed.getAttribute('position');
+    expect(p.getX(0)).toBeCloseTo(1, 6);
+    expect(p.getX(1)).toBeCloseTo(-1, 6);
+    expect(p.getY(1)).toBeCloseTo(0, 6);
+    const n = posed.getAttribute('normal');
+    expect(n.getX(1)).toBeCloseTo(-1, 6);
+    // the source geometry is untouched
+    expect(geo.getAttribute('position').getY(1)).toBe(1);
+  });
+});
+
+describe('shield window glass', () => {
+  it('a texture-less material becomes see-through glass (once per material), textured ones stay', () => {
+    const window = new THREE.MeshStandardMaterial({ color: 0x4d4f4d });
+    const g = shieldGlass(window) as THREE.MeshStandardMaterial;
+    expect(g).not.toBe(window);
+    expect(g.transparent).toBe(true);
+    expect(g.opacity).toBeLessThan(0.5);
+    expect(g.depthWrite).toBe(false);
+    expect(g.userData.shieldGlass).toBe(true);
+    expect(g.clone().userData.shieldGlass).toBe(true);
+    expect(shieldGlass(window)).toBe(g);
+    expect(window.transparent).toBe(false);
+    const plate = new THREE.MeshStandardMaterial({ map: new THREE.Texture() });
+    expect(shieldGlass(plate)).toBe(plate);
+    const basic = new THREE.MeshBasicMaterial();
+    expect(shieldGlass(basic)).toBe(basic);
+  });
+});
