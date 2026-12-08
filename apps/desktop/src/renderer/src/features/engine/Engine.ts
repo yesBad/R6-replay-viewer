@@ -899,6 +899,7 @@ export class Engine {
     if (post) this.post.configure({ ...q.post, ...post });
     if (typeof o.minimap === 'number') minimapTuning.interval = o.minimap;
     if (typeof o.nearCut === 'boolean') minimapTuning.nearCut = o.nearCut;
+    if (typeof o.minimapTiles === 'boolean') minimapTuning.tiles = o.minimapTiles;
     if (typeof o.clipUse === 'boolean') {
       this.clipUseOn = o.clipUse;
       if (!o.clipUse) minimapTuning.clipNext = false;

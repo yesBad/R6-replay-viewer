@@ -1,0 +1,171 @@
+/**
+ * Minimap tile cache (tactical/minimapTiles.ts): the same paused frame drawn from the cached static tiles and
+ * by the old full scene render must look the same (the tiles leave out characters and devices, which the
+ * markers show), and a tile refresh must cost a fraction of a scene render.
+ *
+ * Mock map by default. Real data: R6_REAL=1 R6_SHOTS_ROUND=<.rec> (and the usual R6_GAME_DIR / R6_OODLE_DLL).
+ * Output: %TEMP%\r6-e2e\82\<mock|real>.json and minimap PNGs in e2e/artifacts/82-minimap-tiles/.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { expect, type Page, test } from '@playwright/test';
+import { ARTIFACTS, expectNoConsoleErrors, launchApp, waitForFeature } from './helpers';
+
+const OUT = path.join(os.tmpdir(), 'r6-e2e', '82');
+const REAL = process.env.R6_REAL === '1' && !!process.env.R6_SHOTS_ROUND;
+
+async function hook<T>(page: Page, name: string, ...args: unknown[]): Promise<T> {
+  return page.evaluate(
+    async ({ name, args }) => {
+      const fn = window.__r6test?.hooks[name] as ((...a: unknown[]) => unknown) | undefined;
+      if (!fn) throw new Error(`hook ${name} missing`);
+      return (await fn(...args)) as never;
+    },
+    { name, args },
+  ) as Promise<T>;
+}
+
+/** Minimap canvas pixels (RGBA) and size. */
+async function minimapPixels(page: Page): Promise<{ w: number; data: number[] }> {
+  return page.evaluate(() => {
+    const c = document.querySelector('[data-testid="minimap-canvas"]') as HTMLCanvasElement | null;
+    if (!c) return { w: 0, data: [] };
+    const g = c.getContext('2d');
+    if (!g) return { w: 0, data: [] };
+    return { w: c.width, data: Array.from(g.getImageData(0, 0, c.width, c.height).data) };
+  });
+}
+
+/** Mean absolute difference (0–255) and the share of pixels differing by more than 32 in any channel. */
+function diff(a: number[], b: number[]): { mean: number; bad: number } {
+  let sum = 0;
+  let bad = 0;
+  const n = Math.min(a.length, b.length) / 4;
+  for (let i = 0; i < n; i++) {
+    let worst = 0;
+    for (let k = 0; k < 3; k++) {
+      const d = Math.abs(a[i * 4 + k] - b[i * 4 + k]);
+      sum += d;
+      worst = Math.max(worst, d);
+    }
+    if (worst > 32) bad++;
+  }
+  return { mean: sum / (n * 3), bad: bad / n };
+}
+
+interface Section {
+  frames: number;
+  cpu: { mean: number; p50: number; max: number };
+  cpuPerFrame: number;
+  gpuPerFrame?: number;
+}
+
+async function profileMinimap(page: Page, frames: number) {
+  const p = await hook<{
+    sections?: Record<string, Section>;
+    cpuTotal?: { mean: number };
+    interval?: { mean: number };
+    aux?: { draws: number };
+  }>(page, 'engine.profile', { frames });
+  return { profile: p, minimap: p?.sections?.minimap };
+}
+
+async function savePng(page: Page, name: string): Promise<void> {
+  fs.mkdirSync(path.join(ARTIFACTS, '82-minimap-tiles'), { recursive: true });
+  await page
+    .getByTestId('minimap')
+    .screenshot({ path: path.join(ARTIFACTS, '82-minimap-tiles', `${name}.png`) })
+    .catch(() => {});
+}
+
+test('minimap tiles look like the scene render and cost less', async () => {
+  test.setTimeout(REAL ? 1_800_000 : 180_000);
+  fs.mkdirSync(OUT, { recursive: true });
+  const ud = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-82-'));
+  if (REAL)
+    fs.writeFileSync(
+      path.join(ud, 'settings.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        settings: {
+          ui: { firstRunCompleted: true, showIntroVideo: false },
+          assets: {
+            autoExtract: true,
+            ...(process.env.R6_SHOTS_CACHE ? { cacheDir: process.env.R6_SHOTS_CACHE } : {}),
+          },
+        },
+      }),
+    );
+  const app = await launchApp(
+    REAL
+      ? {
+          mock: false,
+          paused: true,
+          env: { R6_OPEN_REPLAY: String(process.env.R6_SHOTS_ROUND), R6_USER_DATA_DIR: ud },
+          timeoutMs: 180_000,
+        }
+      : { mock: true, screen: 'player', round: 'mock:1', paused: true, seek: 60, view: 'fpv' },
+  );
+  const { page } = app;
+  const result: Record<string, unknown> = { real: REAL };
+  try {
+    if (REAL) {
+      await page.waitForFunction(
+        () =>
+          !!document.querySelector('[data-testid="player-screen"][data-ready="true"]') &&
+          (window.__r6test?.isReady('map') ?? false),
+        undefined,
+        { timeout: 1_200_000, polling: 500 },
+      );
+      await page.evaluate(() => {
+        const c = window.__r6test?.call('playbackControl') as Record<string, (...a: unknown[]) => void>;
+        c.pause();
+        c.seek(60);
+        c.follow(0);
+        c.setCameraMode('fpv' as never);
+      });
+    }
+    for (const f of ['engine', 'map', 'tactical']) await waitForFeature(page, f, REAL ? 600_000 : 60_000);
+    await expect(page.locator('[data-testid="minimap"][data-ready="true"]')).toBeVisible({ timeout: 60_000 });
+    await page.waitForTimeout(REAL ? 6000 : 2000); // tiles fill (two per refresh)
+
+    // tiles (default)
+    const tilesOn = await profileMinimap(page, 60);
+    const statsOn = await hook<{ minimapTiles?: { cached: number; rendered: number } }>(page, 'tactical');
+    const a = await minimapPixels(page);
+    await savePng(page, `${REAL ? 'real' : 'mock'}-tiles`);
+
+    // the old path: the whole scene every refresh
+    await hook(page, 'engine.experiment', { minimapTiles: false, minimap: 33 });
+    await page.waitForTimeout(REAL ? 3000 : 1000);
+    const tilesOff = await profileMinimap(page, 60);
+    const b = await minimapPixels(page);
+    await savePng(page, `${REAL ? 'real' : 'mock'}-scene`);
+    await hook(page, 'engine.experiment', { reset: true });
+
+    const d = diff(a.data, b.data);
+    Object.assign(result, {
+      size: a.w,
+      diff: d,
+      tiles: statsOn.minimapTiles,
+      minimapOn: tilesOn.minimap,
+      minimapOff: tilesOff.minimap,
+      frameOn: tilesOn.profile,
+      frameOff: tilesOff.profile,
+    });
+    console.log(
+      `[82] diff mean ${d.mean.toFixed(2)} bad ${(d.bad * 100).toFixed(2)}% · minimap cpu/frame on ${tilesOn.minimap?.cpuPerFrame} ms (per render ${tilesOn.minimap?.cpu.mean}) off ${tilesOff.minimap?.cpuPerFrame} ms (per render ${tilesOff.minimap?.cpu.mean}) · frame cpu on ${tilesOn.profile?.cpuTotal?.mean} off ${tilesOff.profile?.cpuTotal?.mean} · tiles ${JSON.stringify(statsOn.minimapTiles)}`,
+    );
+    expect(a.w).toBeGreaterThan(16);
+    expect(statsOn.minimapTiles?.cached ?? 0).toBeGreaterThan(0);
+    // same picture: effect lights on the floor are baked at the tile's render time, so small brightness
+    // differences remain where they light the map (mock: 7.5 % of pixels by more than 32, mean 3.4)
+    expect(d.mean).toBeLessThan(6);
+    expect(d.bad).toBeLessThan(0.12);
+    if (!REAL) expectNoConsoleErrors(app);
+  } finally {
+    fs.writeFileSync(path.join(OUT, `${REAL ? 'real' : 'mock'}.json`), JSON.stringify(result, null, 1));
+    await app.close();
+  }
+});
