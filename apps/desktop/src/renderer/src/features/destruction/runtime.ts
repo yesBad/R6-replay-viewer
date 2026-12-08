@@ -95,7 +95,19 @@ export class DestructionRuntime {
   private elemChunks: Int32Array[];
   private meleeTimes: Float64Array = new Float64Array(0);
   private meleeHits = 0;
-  stats = { events: 0, unresolved: 0, byPosition: 0, synthetic: 0, melee: 0, blastPieces: 0, blastHoles: 0 };
+  stats = {
+    events: 0,
+    unresolved: 0,
+    byPosition: 0,
+    synthetic: 0,
+    melee: 0,
+    blastPieces: 0,
+    blastHoles: 0,
+    /** Events of replay entities another layer draws (reinforcements). */
+    elsewhere: 0,
+    /** Procedural objects that get holes this round but have intact elements drawn instanced (no holes). */
+    instancedHoled: 0,
+  };
   /** Breakable chunks per material mode for the bound round. */
   chunkModes = { plain: 0, solid: 0, holes: 0 };
   /** Set when something visible changed since the last `takeVisibilityChange()`. */
@@ -138,7 +150,11 @@ export class DestructionRuntime {
    * (Re)build the timeline for a round. State restarts from scratch (next `update` folds to `now`).
    * `extra`: synthetic events for stress tests only (test hook `destruction.stress`), never replay data.
    */
-  bindRound(round: RoundData | null, extra: DestructionEvent[] = []): void {
+  bindRound(
+    round: RoundData | null,
+    extra: DestructionEvent[] = [],
+    elsewhere: ReadonlySet<string> = new Set(),
+  ): void {
     const objs = this.objects;
     const n = objs.length;
     const subjects: FoldSubject[] = objs.map((o) => ({
@@ -180,6 +196,8 @@ export class DestructionRuntime {
       melee: 0,
       blastPieces: 0,
       blastHoles: 0,
+      elsewhere: 0,
+      instancedHoled: 0,
     };
     this.meleeHits = 0;
     for (const ev of [...(round?.events ?? []), ...extra]) {
@@ -192,6 +210,10 @@ export class DestructionRuntime {
       if (ev.kind !== 'destruction') continue;
       const d = ev as DestructionEvent;
       this.stats.events++;
+      if (d.entityId !== undefined && elsewhere.has(String(d.entityId))) {
+        this.stats.elsewhere++;
+        continue;
+      }
       const s = this.resolve(d);
       if (s < 0) {
         this.stats.unresolved++;
@@ -251,6 +273,11 @@ export class DestructionRuntime {
       else active[e.subject] = Math.max(active[e.subject], 1);
     }
     this.assignChunkMaterials(active);
+    // holes are cut in the merged shader path only; procedural placements are always merged (batching.ts), so
+    // this stays 0 unless a plan change routes one through the culler
+    for (let o = 0; o < n; o++)
+      if (active[o] === 2 && this.objects[o].intact.some((e) => this.map.instanced[e]))
+        this.stats.instancedHoled++;
     // every hole-bearing surface of the round gets its atlas tile now (seek-path independent sizes)
     const holed: { obj: number; frame: SurfaceFrame }[] = [];
     for (let o = 0; o < n; o++) if (active[o] === 2) holed.push({ obj: o, frame: this.frameOf(o) });

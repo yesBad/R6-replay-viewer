@@ -153,23 +153,61 @@ const FRAGMENT_COLOR = /* glsl */ `
 	diffuseColor.rgb *= 1.0 - 0.4 * smoothstep( 0.65, 1.0, r6bh.g );
 `;
 
+/**
+ * Hole styles: `wood` (barricades: RG mask, splintered raw wood rim) and `metal` (reinforcements: RGBA mask,
+ * R = through-hole, G = scorched rim, B = rim of cuts made by a hot breach, glowing by `r6BHHeat`).
+ */
+export type HoleStyle = 'wood' | 'metal';
+
+const METAL_HEAD = /* glsl */ `
+uniform sampler2D r6BHMask;
+uniform float r6BHHeat;
+varying vec2 vR6BH;
+`;
+const METAL_TEST = /* glsl */ `
+	vec4 r6bh = texture2D( r6BHMask, vR6BH );
+	if ( r6bh.r > 0.5 ) discard;
+`;
+/** Scorched, blackened steel around a cut (estimated look; the game's breach rim shader is not decoded). */
+const METAL_COLOR = /* glsl */ `
+	diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.035, 0.03, 0.028 ), r6bh.g * 0.85 );
+	// molten edge: albedo too, so it shows on lighting paths that skip the emissive anchor
+	diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 1.0, 0.42, 0.08 ), r6BHHeat * smoothstep( 0.35, 1.0, r6bh.b ) );
+`;
+/** Molten edge of a fresh thermal cut, cooling with `r6BHHeat` (1 → 0). */
+const METAL_GLOW = /* glsl */ `
+	totalEmissiveRadiance += vec3( 1.0, 0.3, 0.05 ) * ( 8.0 * r6BHHeat * r6BHHeat ) * smoothstep( 0.35, 1.0, r6bh.b );
+`;
+
 const MAIN_RE = /void\s+main\s*\(\s*\)\s*\{/;
 
 /** Patch a standard three.js shader; false when an anchor is missing (the material then stays as is). */
-export function patchBarricadeShader(shader: { vertexShader: string; fragmentShader: string }): boolean {
+export function patchBarricadeShader(
+  shader: { vertexShader: string; fragmentShader: string },
+  style: HoleStyle = 'wood',
+): boolean {
   const v = shader.vertexShader;
   const f = shader.fragmentShader;
   if (!MAIN_RE.test(v) || !MAIN_RE.test(f)) return false;
   if (!v.includes('#include <project_vertex>') || !f.includes('#include <clipping_planes_fragment>'))
     return false;
+  const metal = style === 'metal';
   shader.vertexShader = v
     .replace(MAIN_RE, (m) => `${VERTEX_HEAD}\n${m}`)
     .replace('#include <project_vertex>', `${VERTEX_BODY}\n#include <project_vertex>`);
   let ff = f
-    .replace(MAIN_RE, (m) => `${FRAGMENT_HEAD}\n${m}`)
-    .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>\n${FRAGMENT_TEST}`);
+    .replace(MAIN_RE, (m) => `${metal ? METAL_HEAD : FRAGMENT_HEAD}\n${m}`)
+    .replace(
+      '#include <clipping_planes_fragment>',
+      `#include <clipping_planes_fragment>\n${metal ? METAL_TEST : FRAGMENT_TEST}`,
+    );
   if (ff.includes('#include <color_fragment>'))
-    ff = ff.replace('#include <color_fragment>', `#include <color_fragment>\n${FRAGMENT_COLOR}`);
+    ff = ff.replace(
+      '#include <color_fragment>',
+      `#include <color_fragment>\n${metal ? METAL_COLOR : FRAGMENT_COLOR}`,
+    );
+  if (metal && ff.includes('#include <emissivemap_fragment>'))
+    ff = ff.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>\n${METAL_GLOW}`);
   shader.fragmentShader = ff;
   return true;
 }
@@ -323,7 +361,7 @@ export class BarricadeHoles {
   }
 }
 
-function countUpTo(list: readonly { t: number }[], now: number): number {
+export function countUpTo(list: readonly { t: number }[], now: number): number {
   let lo = 0;
   let hi = list.length;
   while (lo < hi) {
@@ -334,32 +372,38 @@ function countUpTo(list: readonly { t: number }[], now: number): number {
   return lo;
 }
 
-/** Clone of a model material that cuts the barricade's holes (base `onBeforeCompile` runs first). */
-function holedClone(
+/**
+ * Clone of a model material that cuts a panel's holes (base `onBeforeCompile` runs first). `heat` (metal
+ * style) is the shared glow uniform of the panel.
+ */
+export function holedClone(
   base: THREE.Material,
   mask: THREE.Texture,
   toLocal: THREE.Matrix4,
   u: THREE.Vector4,
   v: THREE.Vector4,
+  style: HoleStyle = 'wood',
+  heat?: { value: number },
 ): THREE.Material {
   const mat = base.clone();
   mat.name = `${base.name}+holes`;
-  const uniforms = {
+  const uniforms: Record<string, { value: unknown }> = {
     r6BHMask: { value: mask },
     r6BHToLocal: { value: toLocal },
     r6BHU: { value: u },
     r6BHV: { value: v },
   };
+  if (style === 'metal') uniforms.r6BHHeat = heat ?? { value: 0 };
   const prev = Object.hasOwn(base, 'onBeforeCompile') ? base.onBeforeCompile : null;
   const prevKey = Object.hasOwn(base, 'customProgramCacheKey') ? base.customProgramCacheKey : null;
   mat.onBeforeCompile = function (shader, renderer) {
     prev?.call(this, shader, renderer);
     Object.assign(shader.uniforms, uniforms);
-    if (!patchBarricadeShader(shader))
-      console.warn(`[destruction] ${mat.name}: barricade hole anchors missing`);
+    if (!patchBarricadeShader(shader, style))
+      console.warn(`[destruction] ${mat.name}: panel hole anchors missing`);
   };
   mat.customProgramCacheKey = function () {
-    return `${prevKey ? prevKey.call(this) : ''}|${BARRICADE_HOLES_VERSION}`;
+    return `${prevKey ? prevKey.call(this) : ''}|${BARRICADE_HOLES_VERSION}${style === 'metal' ? '-metal' : ''}`;
   };
   return mat;
 }

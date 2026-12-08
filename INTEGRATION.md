@@ -355,3 +355,46 @@ Spec `82-minimap-tiles` (real Chalet R04, the 628-shot round, first person, soft
 | Picture difference       |                       | mean 1.5 levels, 0.5 % of pixels by more than 32 |
 
 On the mock map the picture differs a little more (7.5 % of pixels), where effect lights lit the floor when the tile was rendered.
+
+### Destruction parity: reinforcements, breach debris, holes (real data)
+
+Checked on the Y11S3 corpus (205 rounds). Reference round: Chalet `Match-2026-11-25_20-06-26-22976-R03` (Thermite on a reinforced wall). Spec: `84-destruction-parity` (real data only, `R6_SHOTS_ROUND` + `R6_SHOTS_CACHE`).
+
+**What the replay holds.** Reinforcements are gadget devices: the wall uids run 417911060317…065301 and the hatch is 406076330074. Hard breaches do reach them, as ordinary destructible hits (tag `0x351CA56E`) whose target is the reinforcement entity. The parser already decodes these hits, so no parser change was made. The damage category tells the tool:
+
+| Tool     | Category | Y11S3 hits | Layout                          |
+| -------- | -------- | ---------- | ------------------------------- |
+| Thermite | 5        | 120        | one charge-sized hit, r 2.293 m |
+| Hibana   | 15       | 27         | a point per pellet              |
+| Ace      | 26       | 129        | one charge-sized hit            |
+| Maverick | 29       | 199        | a point per torch tick          |
+
+A Thermite hit with r 2.005 m is a hatch breach. Kali (category 23/24) and other damage do not open reinforcements and are skipped. Before this change, those hits went to the soft-wall runtime, found no map element and were dropped.
+
+**What changed**
+
+| Change                      | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reinforcement breaches      | `destruction/reinforcements.ts`. Hard-breach hits on reinforcement entities become cuts in the panel plane. Thermite and Ace each give one charge-shaped cut (a superellipse with a torn edge); Hibana and Maverick give a disc per point. The cuts are painted into an RGBA mask (R through-hole, G scorched rim, B hot rim). The device model's materials are cloned with the metal style of the barricade-hole shader patch (`barricadeHoles.ts`, now `wood`\|`metal`), and the hot rim fades with the `r6BHHeat` uniform. A hatch break hides the model. The result is seek-exact. The devices layer now tags each model group with `userData.entityId`, so the layer can find it. |
+| Breach-charge debris        | `destruction/chargeDebris.ts`. Each breach or hard-breach charge that destroys something (its first destructible hit, within 1.5 s of despawn) throws slabs in the shape of the charge. They use the existing seek-exact ballistic law (`debris.ts pieceMotion`), with the blast centre 0.15 m behind the charge, land on a raycast floor, lie there for 6 s and fade out over 1.5 s.                                                                                                                                                                                                                                                                                                  |
+| Runtime stats               | `stats.elsewhere` counts hits handled by another layer (reinforcements), and `stats.instancedHoled` counts holed objects that are still drawn instanced. The reference round gives unresolved 0, elsewhere 23, instancedHoled 0, blastHoles 109 and blastPieces 291.                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Holes on instanced elements | No change needed. Procedural map breakables always go to merged chunks (`batching.ts`), so an instanced element never carries a hole. The spec asserts `instancedHoled === 0`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Barricades                  | Checked, no change. All 19 on Chalet are placed at 0.05 s and never redeployed. Their holes come from `barricadeHoles`; a break comes from the destroyed mark or the despawn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+
+**Still estimated** (constants in `reinforcements.ts` / `chargeDebris.ts`): the cut sizes `THERMITE_HALF` 0.72 × 0.95 m, `ACE_HALF` 0.48 × 0.40 m, `HIBANA_R` 0.24 m and `MAVERICK_R` 0.07 m; the heat curve and colour of the hot rim; the debris launch speeds, linger and fade times, and the breach-charge piece sizes. Thermite uses the hard-breach piece set.
+
+**Missing**
+
+- On the attacker side of the Chalet reference wall, the view shows plank cladding that the map scene does not link to the breakable soft wall (static placement 2478, mesh 3438, material 606, merged chunk 606). The cut is visible from the defender side (shots 04–06) but hidden behind those planks from the attacker side. Fixing it needs the forge map-scene builder.
+- The hot-rim glow is not visible in software GL: shot 05 shows the opening without the orange rim, even though `heat` is 0.92. The albedo tint and emissive term are in the shader but not yet confirmed on a GPU.
+- Debris uses dark box slabs, not the game's charge debris meshes, which have no launch data. Nitro cells and other charges throw no debris.
+- The reinforcement cut has no thickness or cavity; it is a discard mask on the panel faces.
+- The reinforcement deploy timing is unchanged and belongs to the devices layer.
+
+Shots in `R6_SHOTS_OUT` (default `%TEMP%/r6-e2e/84`):
+
+- 01–03: reinforced breach, attacker side;
+- 04–06: reinforced breach, defender side (before, hot, after);
+- 07–09: charge debris (before, flying, landed);
+- 10–11: soft-wall holes;
+- 12–14: floor hole (before, after, from below).
