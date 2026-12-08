@@ -52,6 +52,8 @@ import { LightingRig, type LightingStats, setLightingRig } from './lighting';
 import { setLookFlags } from './lightingLook';
 import { hookTree, lightingShaderConfig, programKeyCalls, setLightingShaderConfig } from './lightingShader';
 import { changeOnlyMatricesInstalled, installChangeOnlyMatrices } from './matrixUpdates';
+import { memoryFlags, setMemoryFlags } from './memoryFlags';
+import { installMemoryHooks } from './memoryStats';
 import { PostPipeline, type PostStats } from './post/PostPipeline';
 import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
@@ -200,6 +202,8 @@ export class Engine {
     renderer.shadowMap.autoUpdate = false;
     filterTextureUnitWarnings(renderer);
     const scene = new THREE.Scene();
+    // memory unit: GL allocation tally (e2e only) and the `engine.memory` hook
+    this.unsubs.push(installMemoryHooks(renderer, scene, registerTestHook));
     const world = new THREE.Group();
     world.name = 'world';
     world.rotation.x = WORLD_ROOT_ROTATION_X;
@@ -907,6 +911,8 @@ export class Engine {
       fpItemFlags.items = true;
       installChangeOnlyMatrices(true);
       setLookFlags(null);
+
+      setMemoryFlags({ reset: true });
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
       o = { env: true };
@@ -941,6 +947,8 @@ export class Engine {
     if (typeof o.vmNear === 'boolean') vmPass.ownNear = o.vmNear;
     if (typeof o.fpItems === 'boolean') fpItemFlags.items = o.fpItems;
     const look = setLookFlags((o.look as Record<string, unknown> | undefined) ?? {});
+
+    if (o.memory) setMemoryFlags(o.memory as Parameters<typeof setMemoryFlags>[0]);
     if (typeof o.changeOnlyMatrices === 'boolean') {
       installChangeOnlyMatrices(o.changeOnlyMatrices);
       this.ctx.scene.updateMatrixWorld(true);
@@ -957,6 +965,8 @@ export class Engine {
       fpItems: fpItemFlags.items,
       changeOnlyMatrices: changeOnlyMatricesInstalled(),
       look,
+
+      memory: { ...memoryFlags },
     };
   }
 

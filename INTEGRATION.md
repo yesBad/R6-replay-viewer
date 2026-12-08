@@ -506,3 +506,41 @@ Clubhouse int2 sits inside its map's EV range, where the exposure takes back the
 **Caveat on the shots.** A followed player's magnified sight leaves a screen-centred disc in some free-camera shots (Chalet, Clubhouse int2; about 2.6 % of pixels, the same in every variant). This is the characters/optics area. `optics.enabled: false` does not remove it.
 
 Shots: `%TEMP%\r6-e2e\86\spec\<map>-<view>-<variant>.png`, with `stats.json` and `refs.json` (not committed). Gates: typecheck, lint (the pre-existing `docs/DEVELOPMENT.md` table format fixed), `R6_WORKER=1 bun run test` (2,163 passed), e2e 86 mock + real (2 / 2).
+
+### Renderer memory (RAM and VRAM)
+
+Spec `83-memory` (real Chalet R04, Y11S3.3 assets, high preset, 1600×900; this VM has no GPU, so "GPU" is what software WebGL allocates, held in the GPU process's RAM). Two launches per run: **before** = every memory switch off, without the GI closure fix (run v5) through `R6_EXPERIMENT='{"memory":{…}}'` (the old behaviour), **after** = the defaults (run v6). The new `engine.memory` hook tallies every GL allocation (textures, buffers, renderbuffers; `glMemory.ts`, only with `R6_EXPERIMENT={"trackGl":true}`) and attributes it per category; the spec adds `app.getAppMetrics()`, exact V8 heap figures (CDP `Runtime.getHeapUsage`; `performance.memory` is bucketed) and, with `R6_83_SNAPSHOT=1`, a heap snapshot for attributing ArrayBuffers.
+
+| Measure (MB)                                | Before | After |  Change |
+| ------------------------------------------- | -----: | ----: | ------: |
+| GL textures, total                          |  2,136 | 1,420 |    −716 |
+| – characters (bodies, heads, arms, weapons) |    754 |   330 |    −424 |
+| – gadgets (devices, barricades, shields)    |    350 |    58 |    −292 |
+| – map (BC, unchanged)                       |    613 |   613 |       0 |
+| – GI atlases + sky                          |    197 |   197 |       0 |
+| Decoded images kept after upload (RAM)      |  1,283 |    54 |  −1,229 |
+| ArrayBuffer backing stores (renderer RAM)   |  1,244 |   622 |    −622 |
+| V8 heap (objects)                           |    122 |   117 |      −5 |
+| Renderer process working set                |  3,303 | 1,410 |  −1,893 |
+| GPU process working set                     |  4,030 | 2,483 |  −1,547 |
+| Main process RSS                            |    298 |   308 | (noise) |
+
+The screenshots of the two launches (first person and third person at 1:00) differ by 0.03 levels on average, by at most 4 levels, and no pixel differs by more than 8 levels. The base-against-base noise is 0–1 levels. Load times vary with the other jobs on the machine (96–232 s for the same variant). Running the variants in the other order showed that the gap comes from machine load.
+
+What changed (every switch is in `engine/memoryFlags.ts`; `engine.experiment({ memory: {…} })` sets them for the next load):
+
+- **Shared textures** (`characters/textureShare.ts`, a GLTFLoader plugin): an embedded image is keyed by the SHA-1 of its bytes and its sampler, and every GLB gets the one texture that was loaded first, reference-counted per GLB. Character GLBs repeat weapon and skin maps; on Chalet R04 the GLBs use 351 distinct textures instead of 513. Gadget GLBs (`data/gadgets.ts`, through two hooks) use the same plugin.
+- **BC1 albedo** (`bcEncode.ts`, `bcEncode.worker.ts`, `bcPool.ts`): opaque base-colour maps are encoded to BC1 with their full mip chain (sRGB mips filtered in linear light). The endpoints come from the principal axis, with one least-squares refit. The work runs in a small pool of workers that is shut down after 10 s idle. On real albedos the PSNR is 40–46 dB. This needs `WEBGL_compressed_texture_s3tc(_srgb)`; without it, or on any error, the texture stays RGBA8. Normal and ORM maps are also supported (`compressCharacterDataMaps`). That would take characters to 80 MB and gadgets to 21 MB, but it moves thin specular glints on a gadget's surface (0.04 % of pixels off by up to 75 levels), so it is **off**.
+- **Release after upload**: decoded ImageBitmaps are closed once three has uploaded them (width and height are kept; on dispose the version is set to 0, as the map textures already do). The cached character GLTF drops its parser, which held the whole GLB binary plus a copy of every buffer view it had read (−460 MB of ArrayBuffers). The BC6H irradiance and the sky panorama drop their CPU copies.
+- **GI closure leak** (fixed in both variants): the `dispose` closure of the GI atlases was created inside `buildGiGpu`, whose scope holds the whole GI binary (140 MB on Chalet) and the irradiance blocks. It is now built in a module-level helper.
+- **Per-round eviction**: on a round change, the GLBs of operators that neither this round nor the previous one uses are freed, both geometry and their last-user textures (`evictStaleCharacters`). Before, every operator seen in the match stayed loaded.
+
+Left as they are (each is a follow-up):
+
+- The map loader's lazy raycaster closure keeps `prepared` (and so the whole `geometry.bin`, 120 MB) for the life of the map.
+- `theme/index.ts` caches about 70 MB of font file bytes (`fontBytes`).
+- The distance atlas and probe data stay on the CPU because fx occlusion reads them (85 MB).
+- Map textures are already BC on the GPU (613 MB). Selecting mips by on-screen size would need texture streaming.
+- The relit GI atlas is R11G11B10F (83 MB). No renderable smaller format keeps the precision.
+
+Gates: typecheck; 2175 unit tests; biome on every changed file (`bun run lint` fails only on files this change does not touch: `docs/DEVELOPMENT.md`, `data/index.ts`, `Viewport3D.tsx`, `rec-parser` `match/index.ts`); mock e2e `26-characters` and `38-lighting` pass. The `24-engine` stress gate failed twice while 10–14 other workers' Electron instances ran (aerial orbit 28.6 fps, then 2.3 fps with the GL tally off). The stress scene loads no character or gadget GLBs, and GL tracking is opt-in, so this looks like machine load (as for units 47–55 above). It should be rerun on an idle machine before merging.

@@ -38,6 +38,7 @@ import type { MapLight, Vec3 } from '@r6/shared';
 import * as THREE from 'three';
 import type { GiGpu } from './lightingData';
 import { GI_COMMON, giFunctions, lightingUniforms, MAX_GI_VOLUMES } from './lightingShader';
+import { tagTexture } from './memoryStats';
 
 /** Irradiance encoding of the relit atlas (stored = (E / 2π)^(1/γ)); the materials read γ per volume. */
 export const BOUNCE_GAMMA = 2;
@@ -499,6 +500,7 @@ export class SunBounce {
         generateMipmaps: false,
       });
       this.out.texture.colorSpace = THREE.NoColorSpace;
+      tagTexture(this.out.texture, 'gi:relit');
     }
     this.volB?.dispose();
     const tb = tableWithGamma(table, gpu.count, BOUNCE_GAMMA);
