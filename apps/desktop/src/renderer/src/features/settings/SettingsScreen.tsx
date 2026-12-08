@@ -9,6 +9,7 @@ import { goBack } from '../../screens';
 import { useInstall } from '../../shell/install';
 import { markReady } from '../../test/r6test';
 import { Button, Heading, Kbd, Modal, playUiSound, Tabs, toast } from '../../ui';
+import { BuildsSection } from '../builds/BuildsSection';
 import { SECTION_INTRO, sectionDefaults } from './model';
 import { HintPanel, useHint } from './rows';
 import {
@@ -105,6 +106,7 @@ export function SettingsScreen() {
           {section === 'game' && (
             <GameSection {...props} install={install} detecting={detecting} redetect={redetect} />
           )}
+          {section === 'builds' && <BuildsSection {...props} />}
           {section === 'assets' && <AssetsSection {...props} />}
           {section === 'teams' && <TeamsSection {...props} />}
           {section === 'camera' && <CameraSection {...props} />}

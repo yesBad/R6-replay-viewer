@@ -4,6 +4,7 @@ import { navigate } from '../../screens';
 
 export type SettingsSectionId =
   | 'game'
+  | 'builds'
   | 'assets'
   | 'teams'
   | 'camera'
@@ -15,6 +16,7 @@ export type SettingsSectionId =
 
 export const SETTINGS_SECTIONS: readonly { id: SettingsSectionId; label: string }[] = [
   { id: 'game', label: 'Game & replays' },
+  { id: 'builds', label: 'Game files' },
   { id: 'assets', label: 'Assets' },
   { id: 'teams', label: 'Team colours' },
   { id: 'camera', label: 'Camera' },
