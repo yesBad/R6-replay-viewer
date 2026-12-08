@@ -24,15 +24,7 @@ export * from './core/reader';
 export * from './core/texture';
 export * from './core/walker';
 export * from './decal';
-export {
-  type DepotFile,
-  type DepotListing,
-  type DepotSelection,
-  type DepotSelectOptions,
-  parseManifestListing,
-  selectDepotFiles,
-  toFilelist,
-} from './depot';
+export * from './depot';
 export { runUiJob } from './extract';
 export { extractFonts } from './fonts';
 export {

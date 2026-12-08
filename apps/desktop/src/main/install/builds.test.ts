@@ -3,8 +3,13 @@ import { describe, expect, it } from 'vitest';
 import { buildCovers, createBuildResolver, LIVE_BUILD_KEY, liveBuild } from './builds';
 import { type InstallIdentity, installIdentity } from './identity';
 
-const OLD = 10030685; // older build: catalog has no manifests yet (unit 73)
-const LIVE = 10048442; // live Steam build, content manifest 4626296325385318099
+// Both corpus codes are the Y11S3.3 Steam build (content manifest 531256703915714247, unit 73); the live
+// Steam build 4626296325385318099 is Y11S4 with no replay code yet.
+const OLD = 10030685;
+const LIVE = 10048442; // the newer corpus code ("LIVE" = the install's code in these tests)
+const Y11S3_CONTENT = '531256703915714247';
+const Y11S4_CONTENT = '4626296325385318099';
+const UNKNOWN = 10000001; // a code the catalog does not know
 const V = 'Y11S3_Alpha04';
 const WORLD = '123456';
 
@@ -51,11 +56,13 @@ const dlBuild = (code: number, scopes: string[]): GameBuild => ({
 
 describe('install identity', () => {
   it('uses the catalog by the content depot manifest', () => {
-    expect(installIdentity({ manifests: { '359551': '4626296325385318099' } })).toEqual({
+    expect(installIdentity({ manifests: { '359551': Y11S3_CONTENT } })).toEqual({
       code: LIVE,
       season: 'Y11S3',
       codeFrom: 'catalog',
     });
+    // Known Steam build without a replay code yet: the season is exact, the code unknown.
+    expect(installIdentity({ manifests: { '359551': Y11S4_CONTENT } })).toEqual({ season: 'Y11S4' });
   });
 
   it('falls back to the newest replay, unless the install was updated after it', () => {
@@ -76,16 +83,16 @@ describe('install identity', () => {
 describe('build resolution', () => {
   it('the live install is a GameBuild with key live, its codes and manifests', () => {
     const b = liveBuild(
-      install({ code: LIVE, season: 'Y11S3', manifests: { '359551': '4626296325385318099' }, buildId: '9' }),
+      install({ code: LIVE, season: 'Y11S3', manifests: { '359551': Y11S3_CONTENT }, buildId: '9' }),
     );
     expect(b).toMatchObject({
       key: LIVE_BUILD_KEY,
       source: 'steam',
-      codes: [LIVE],
+      codes: [LIVE, OLD],
       season: 'Y11S3',
       buildId: '9',
       complete: true,
-      manifests: { '359551': '4626296325385318099' },
+      manifests: { '359551': Y11S3_CONTENT },
     });
     expect(b?.label).toBe(`Steam install · Y11S3 · ${LIVE}`);
     expect(liveBuild({ exists: false })).toBeUndefined();
@@ -98,12 +105,14 @@ describe('build resolution', () => {
     expect(await resolver({}).list()).toEqual([]);
   });
 
-  it('no install: the live code needs a login / download, the older one its manifests', async () => {
+  it('no install: a catalogued code needs a login / download, an unknown one its manifests', async () => {
     const none = resolver({ st: status({ login: { state: 'none' } }) });
     let { need } = await none.resolve({ version: V, code: LIVE, worldId: WORLD });
     expect(need).toMatchObject({ available: false, missing: 'login', code: LIVE, season: 'Y11S3' });
     ({ need } = await none.resolve({ version: V, code: OLD, worldId: WORLD }));
-    expect(need).toMatchObject({ available: false, missing: 'manifest', code: OLD });
+    expect(need).toMatchObject({ available: false, missing: 'login', code: OLD });
+    ({ need } = await none.resolve({ version: V, code: UNKNOWN, worldId: WORLD }));
+    expect(need).toMatchObject({ available: false, missing: 'manifest', code: UNKNOWN });
     expect(need.reason).toContain('no game install found');
 
     ({ need } = await resolver({ st: status() }).resolve({ version: V, code: LIVE, worldId: WORLD }));
@@ -118,15 +127,23 @@ describe('build resolution', () => {
     expect(need).toMatchObject({ missing: 'manifest' });
   });
 
-  it('a live install of 10048442 serves 10048442; 10030685 needs a download', async () => {
-    const r = resolver({ info: install({ code: LIVE, season: 'Y11S3' }), identity: { codeFrom: 'catalog' } });
+  it('an install of the Y11S3.3 build serves both corpus codes; a Y11S4 install serves neither', async () => {
+    const y11s3 = install({ code: LIVE, season: 'Y11S3', manifests: { '359551': Y11S3_CONTENT } });
+    const r = resolver({ info: y11s3, identity: { codeFrom: 'catalog' } });
     const live = await r.resolve({ version: V, code: LIVE, worldId: WORLD });
     expect(live.build?.key).toBe('live');
     expect(live.need).toMatchObject({ available: true, buildKey: 'live', code: LIVE });
     const old = await r.resolve({ version: V, code: OLD, worldId: WORLD });
-    expect(old.build).toBeUndefined();
-    expect(old.need).toMatchObject({ available: false, missing: 'manifest' });
-    expect(old.need.reason).toContain(`the game install is build ${LIVE}`);
+    expect(old.need).toMatchObject({ available: true, buildKey: 'live', code: OLD });
+    expect(old.need.reason).toContain(`same files as ${LIVE}`);
+    const unknown = await r.resolve({ version: V, code: UNKNOWN, worldId: WORLD });
+    expect(unknown.need).toMatchObject({ available: false, missing: 'manifest' });
+    expect(unknown.need.reason).toContain(`the game install is build ${LIVE}`);
+
+    const y11s4 = install({ season: 'Y11S4', manifests: { '359551': Y11S4_CONTENT } });
+    const r4 = resolver({ info: y11s4, st: status() });
+    const res = await r4.resolve({ version: V, code: OLD, worldId: WORLD });
+    expect(res.need).toMatchObject({ available: false, missing: 'build', code: OLD });
   });
 
   it('season match when a code is unknown on either side (weaker)', async () => {

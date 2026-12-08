@@ -6,12 +6,15 @@
  * Downloads are a fallback and never start by themselves: unit 76 (`ctx.use('builds')`) decides when a replay
  * needs one. Environment (tests, e2e): R6_DEPOT_TOOL, R6_DEPOT_BUILDS_DIR, R6_DEPOT_USERNAME, R6_DEPOT_LOGINID.
  */
+
+import fs from 'node:fs';
+import path from 'node:path';
 import { parseManifestListing, selectDepotFiles, toFilelist } from '@r6/forge';
-import { buildForCode, buildForManifest, manifestsForCode } from '@r6/game-data';
+import { buildForCode, buildForManifest, codesForManifest, manifestsForCode } from '@r6/game-data';
 import { app } from 'electron';
 import type { MainContext } from '../context';
 import { DepotService, findToolUnder } from './service';
-import { DEPOT_TOOL_RELEASE, depotTool } from './tool';
+import { DEPOT_TOOL_RELEASE, depotTool, toolInstallDir } from './tool';
 
 export type { BuildResolverApi, DepotServiceApi, DepotToolApi } from './contracts';
 export { DepotService } from './service';
@@ -36,12 +39,19 @@ export function registerDepot(ctx: MainContext): void {
     mock: ctx.mock,
     tool: depotTool,
     pinnedVersion: DEPOT_TOOL_RELEASE.version,
-    findInstalledTool: (userData) => findToolUnder(`${userData}/tools`, DEPOT_TOOL_RELEASE.exe),
+    // The pinned release's fixed folder (unit 72); the remembered login is keyed by this exe's location.
+    findInstalledTool: (userData) => {
+      const exe = path.join(toolInstallDir(userData, DEPOT_TOOL_RELEASE), DEPOT_TOOL_RELEASE.exe);
+      return fs.existsSync(exe)
+        ? exe
+        : findToolUnder(path.join(userData, 'tools', 'DepotDownloader'), DEPOT_TOOL_RELEASE.exe);
+    },
     listing: { parse: parseManifestListing, select: selectDepotFiles, toFilelist },
     catalog: {
       manifestsForCode,
       seasonForCode: (code) => buildForCode(code)?.season,
       codeForManifest: (depot, manifest) => buildForManifest(depot, manifest)?.code,
+      codesForManifest,
     },
     settings: {
       get: () => ctx.use('settings').get(),

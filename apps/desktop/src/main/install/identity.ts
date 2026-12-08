@@ -7,7 +7,7 @@
  *      the install's build unless Steam updated the install afterwards. With a known manifest that the
  *      catalog lacks, the replay (code and season) counts only when it was recorded after the acf's `LastUpdated`.
  */
-import { buildForManifest, SIEGE_DEPOTS, seasonOfVersion } from '@r6/game-data';
+import { buildForManifest, SIEGE_DEPOTS, seasonOfVersion, steamBuildForManifest } from '@r6/game-data';
 
 export interface InstallIdentityInput {
   /** Depot id → manifest id (appmanifest `InstalledDepots`). */
@@ -29,15 +29,18 @@ export function installIdentity(i: InstallIdentityInput): InstallIdentity {
   const content = i.manifests?.[SIEGE_DEPOTS.content];
   const cat = content ? buildForManifest(SIEGE_DEPOTS.content, content) : undefined;
   if (cat) return { code: cat.code, season: cat.season, codeFrom: 'catalog' };
+  // A Steam build the catalog knows but no replay code yet (e.g. a new season): the season is still exact.
+  const steam = content ? steamBuildForManifest(SIEGE_DEPOTS.content, content) : undefined;
   const r = i.newestReplay;
   const out: InstallIdentity = {};
+  if (steam?.season) out.season = steam.season;
   const recordedAfterUpdate =
     !content ||
     i.lastUpdated === undefined ||
     (r?.startTime !== undefined && r.startTime >= i.lastUpdated * 1000);
   if (!r || !recordedAfterUpdate) return out;
   const season = r.version ? seasonOfVersion(r.version) : undefined;
-  if (season) out.season = season;
+  if (season && !steam) out.season = season;
   if (r.code) {
     out.code = r.code;
     out.codeFrom = 'replay';

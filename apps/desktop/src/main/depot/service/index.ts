@@ -55,6 +55,8 @@ export interface DepotCatalog {
   seasonForCode?(code: number): string | undefined;
   /** Replay code of the build whose `depot` manifest is `manifest`. */
   codeForManifest?(depot: string, manifest: string): number | undefined;
+  /** Every replay code served by the build whose `depot` manifest is `manifest` (codes can share a Steam build). */
+  codesForManifest?(depot: string, manifest: string): number[];
 }
 
 export interface DepotListingApi {
@@ -494,7 +496,15 @@ export class DepotService implements DepotServiceApi {
       code = this.d.catalog.codeForManifest?.(CONTENT_DEPOT, req.manifests[CONTENT_DEPOT]);
     if (code === undefined && !req.manifests)
       throw new Error('download: give a build code, manifests or a build key');
-    return { key: buildKeyFor(code, req.manifests), code, season: req.season ?? this.seasonOf(code) };
+    // Codes that share one Steam build (10030685 and 10048442 are both Y11S3.3) share one download: key
+    // the build by its content manifest whenever the catalog knows the code's manifests.
+    const known = req.manifests ?? (code !== undefined ? this.d.catalog.manifestsForCode(code) : undefined);
+    const shared =
+      known?.[CONTENT_DEPOT] && this.d.catalog.codesForManifest
+        ? this.d.catalog.codesForManifest(CONTENT_DEPOT, known[CONTENT_DEPOT])
+        : [];
+    const key = shared.length > 1 ? buildKeyFor(undefined, known) : buildKeyFor(code, req.manifests);
+    return { key, code, season: req.season ?? this.seasonOf(code) };
   }
 
   private seasonOf(code: number | undefined): string | undefined {
@@ -533,7 +543,11 @@ export class DepotService implements DepotServiceApi {
         `the builds folder ${this.buildsDir()} is inside the game install; choose another folder`,
       );
     meta.manifests = { ...manifests };
-    if (plan.code !== undefined) meta.codes = [...new Set([...(meta.codes ?? []), plan.code])];
+    const sameBuild = manifests[CONTENT_DEPOT]
+      ? (this.d.catalog.codesForManifest?.(CONTENT_DEPOT, manifests[CONTENT_DEPOT]) ?? [])
+      : [];
+    const codes = [...(meta.codes ?? []), ...(plan.code !== undefined ? [plan.code] : []), ...sameBuild];
+    if (codes.length) meta.codes = [...new Set(codes)];
     meta.season ??= plan.season;
 
     // 2. tool

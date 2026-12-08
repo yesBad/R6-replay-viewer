@@ -80,9 +80,14 @@ app 1716750 (a 263 MB `UbisoftConnectInstaller.exe`). Always pass `-depot`. Real
 
 Replay headers carry `version` (`Y11S3_Alpha04` for all 35 matches) and a build `code`:
 
-- **Code 10030685:** 23 matches, 2026-11-21 … 11-25 22:12. These are **older than the live Steam build.**
-- **Code 10048442:** 12 matches, 2026-11-26 … 11-30. These match the live build, which is content manifest
-  4626296325385318099, dated 11-25 22:52, between the two groups.
+- **Code 10030685:** 23 matches, 2026-11-21 … 11-25 22:12.
+- **Code 10048442:** 12 matches, 2026-11-26 … 11-30.
+
+> **Correction (unit 73, merged):** both codes are the **same Steam build**, Y11S3.3: content manifest
+> 359551 `531256703915714247` and support manifest 377237 `5625441307329154784`, public 2026-11-12 … 12-01. The
+> code changed without a depot change. The live manifest 4626296325385318099 is **Y11S4**: it was created 11-25
+> 22:52 but became public only on 2026-12-01, and no replay has its code yet. An earlier draft of this brief said
+> 10048442 was the live build; that was wrong. See `docs/research/game-builds.md`.
 
 So one season spans several builds, and builds are keyed by the replay `code` and the 359551 manifest, not by
 season. The 10030685 build's manifest ids are not known yet; unit 73 finds them (SteamDB's depot manifest

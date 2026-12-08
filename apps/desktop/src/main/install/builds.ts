@@ -16,7 +16,7 @@
  * The fallback rule: a download is only ever recommended when no local install serves the replay.
  */
 
-import { manifestsForCode, seasonOfVersion } from '@r6/game-data';
+import { codesForManifest, manifestsForCode, SIEGE_DEPOTS, seasonOfVersion } from '@r6/game-data';
 import type { DepotStatus, GameBuild, InstallInfo, ReplayBuildNeed, ReplayBuildQuery } from '@r6/shared';
 import type { MainContext } from '../context';
 import type { BuildResolverApi } from '../depot/contracts';
@@ -56,7 +56,11 @@ export function liveBuild(info: InstallInfo): GameBuild | undefined {
     scopes: ['all'],
   };
   if (info.season) b.season = info.season;
-  if (info.code) b.codes = [info.code];
+  // Every replay code the install's content manifest serves (several codes can share one Steam build).
+  const content = info.manifests?.[SIEGE_DEPOTS.content];
+  const codes = new Set<number>(info.code ? [info.code] : []);
+  for (const c of content ? codesForManifest(SIEGE_DEPOTS.content, content) : []) codes.add(c);
+  if (codes.size) b.codes = [...codes];
   if (info.manifests) b.manifests = info.manifests;
   if (info.buildId) b.buildId = info.buildId;
   return b;
@@ -104,7 +108,9 @@ export function createBuildResolver(d: BuildResolverDeps): BuildResolverApi {
     for (const b of local.builds) {
       if (code && b.codes?.includes(code)) {
         const how = local.codeFrom === 'replay' ? ' (install build from its newest replay)' : '';
-        return found(b, `the game install is build ${code}${how}`);
+        const same =
+          b.codes.length > 1 ? ` (same files as ${b.codes.filter((c) => c !== code).join(', ')})` : '';
+        return found(b, `the game install is build ${code}${same}${how}`);
       }
     }
     for (const b of local.builds) {
