@@ -19,6 +19,7 @@ import { invoke, on } from '../../bridge';
 import { bindHotkey } from '../../input/keymap';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { sampleView } from '../camera';
+import { destructionEpoch } from '../destruction';
 import type { CameraModeController, EngineContext } from '../engine/context';
 import { getLightingRig } from '../engine/lighting';
 import { registerSystem } from '../engine/registry';
@@ -36,6 +37,7 @@ import {
 } from './floors';
 import { MarkerLayer, type MarkerView } from './markers';
 import { activeMinimapSink, MinimapRenderer, type MinimapSink, minimapHost } from './minimapRender';
+import { type TileFrame, tilePixels } from './minimapTiles';
 import { OverheadOverlay } from './overlay';
 import {
   clampHalfHeight,
@@ -104,6 +106,12 @@ export function register(): void {
   const miniCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 2000);
   miniCam.name = 'tactical-minimap';
   const miniClip = new THREE.Plane(new THREE.Vector3(0, -1, 0), 1e6);
+  const tileCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 2000);
+  tileCam.name = 'tactical-minimap-tile';
+  const tileClip = new THREE.Plane(new THREE.Vector3(0, -1, 0), 1e6);
+  /** Identity of the round for the tile cache key (rounds are objects). */
+  const roundIds = new WeakMap<object, number>();
+  let nextRoundId = 1;
 
   let markers: MarkerLayer | null = null;
   let caps: SectionCaps | null = null;
@@ -234,6 +242,91 @@ export function register(): void {
     },
   };
 
+  /**
+   * Hide what a static minimap tile must not hold (characters, devices, effects, decals, markers, the
+   * viewmodel); keep the map, the section caps, objects flagged `userData.minimapStatic` and every light (a
+   * hidden light would change the programs). Returns the undo.
+   */
+  const hideDynamic = (ctx: EngineContext): (() => void) => {
+    const hidden: THREE.Object3D[] = [];
+    const keepWorld = (o: THREE.Object3D) =>
+      o === ctx.map?.root || o === caps?.group || o.userData.minimapStatic === true || hasLight(o);
+    for (const o of ctx.world.children) if (o.visible && !keepWorld(o)) hidden.push(o);
+    for (const o of ctx.scene.children)
+      if (o.visible && o !== ctx.world && !hasLight(o) && o.userData.minimapStatic !== true) hidden.push(o);
+    for (const o of hidden) o.visible = false;
+    return () => {
+      for (const o of hidden) o.visible = true;
+    };
+  };
+
+  /** The opposite of hideDynamic: hide the map and the caps (drawn from the tiles) for the dynamic pass. */
+  const hideStatic = (ctx: EngineContext): (() => void) => {
+    const hidden: THREE.Object3D[] = [];
+    for (const o of ctx.world.children)
+      if (o.visible && (o === ctx.map?.root || o === caps?.group || o.userData.minimapStatic === true))
+        hidden.push(o);
+    // scene-level extras (the first-person viewmodel, screen overlays) are not part of a top-down view
+    for (const o of ctx.scene.children) {
+      if (!o.visible || o === ctx.world) continue;
+      if (!hasLight(o)) hidden.push(o);
+      // a light rig keeps its lights (programs) but not its meshes (the sky dome would cover the tiles)
+      else for (const c of o.children) if (c.visible && !hasLight(c)) hidden.push(c);
+    }
+    for (const o of hidden) o.visible = false;
+    // the background (sky) would paint over the tiles
+    const bg = ctx.scene.background;
+    ctx.scene.background = null;
+    return () => {
+      for (const o of hidden) o.visible = true;
+      ctx.scene.background = bg;
+    };
+  };
+
+  /** The tile cache's view of this frame (see ./minimapTiles.ts). */
+  const tileFrame = (
+    ctx: EngineContext,
+    floor: FloorKey | undefined,
+    clipZ: number,
+    px: number,
+  ): TileFrame => {
+    const b = boundsOf(ctx);
+    // tiles must not depend on the followed player's height: an unclipped view starts at the map top
+    const { eyeZ, far } = eyeHeight(ctx, clipZ, (b?.max[2] ?? 0) - 10);
+    const quadZ = Number.isFinite(clipZ) ? clipZ : eyeZ - 10;
+    const round = ctx.round as object | null;
+    let rid = 0;
+    if (round) {
+      rid = roundIds.get(round) ?? nextRoundId++;
+      roundIds.set(round, rid);
+    }
+    const content = (ctx.map?.root.children.length ?? 0) * 100_003 + (caps?.twinCount ?? 0);
+    return {
+      key: `${ctx.map?.root.uuid ?? 'none'}|${rid}|${floor ?? '-'}|${clipZ}|${px}|${mirrorSign(ctx)}`,
+      epoch: destructionEpoch.value * 1_000_003 + content,
+      px,
+      eyeZ,
+      quadZ,
+      placeCamera: (cam, cx, cy, half) => {
+        setOrthoFrustum(cam, half, 1, 0.1, far);
+        placeTopDown(cam, ctx.world, cx, cy, eyeZ, 0);
+      },
+      renderTile: (target, x0, y0, size) => {
+        setOrthoFrustum(tileCam, size / 2, 1, 0.1, far);
+        placeTopDown(tileCam, ctx.world, x0 + size / 2, y0 + size / 2, eyeZ, 0);
+        setClipPlane(tileClip, ctx.world, clipZ);
+        minimap.renderTile(
+          ctx.renderer,
+          ctx.scene,
+          tileCam,
+          Number.isFinite(clipZ) ? [tileClip] : [],
+          target,
+          () => hideDynamic(ctx),
+        );
+      },
+    };
+  };
+
   // ── minimap render target ──
   const renderMinimap = (ctx: EngineContext, sink: MinimapSink, now: number) => {
     const p = ctx.snapshot?.players[ctx.followed];
@@ -261,6 +354,16 @@ export function register(): void {
           sink,
           info: { yaw, floor: minimapAuto, centre: [p.pos[0], p.pos[1]], sx: mirrorSign(ctx) },
           look: getLightingRig(ctx.scene)?.minimapLook,
+          tiles: ctx.map
+            ? {
+                frame: tileFrame(ctx, minimapAuto, clipZ, tilePixels(1 / mpp)),
+                cx: p.pos[0],
+                cy: p.pos[1],
+                radius: half * Math.SQRT2,
+                hideStatic: () => hideStatic(ctx),
+                slab: slabOf(eyeZ, clipZ, dimZForFloor(src.floors, minimapAuto)),
+              }
+            : undefined,
         },
         now,
       );
@@ -429,6 +532,12 @@ export function register(): void {
           follow: overhead.follow,
           capTwins: caps?.twinCount ?? 0,
           minimapFrames: minimap.frames,
+          minimapTiles: {
+            cached: minimap.tiles.size,
+            rendered: minimap.tiles.rendered,
+            dynamicDraws: minimap.dynamicDraws,
+            dynamicNames: minimap.dynamicNames,
+          },
           markers: markers?.debug,
         })),
       ];
@@ -472,4 +581,25 @@ export function register(): void {
       if (sink && ctx.snapshot && minimap.due(now)) renderMinimap(ctx, sink, now);
     },
   });
+}
+
+/** True when the object is, or holds, a light (cached per object: light rigs do not change shape). */
+const lightCache = new WeakMap<THREE.Object3D, boolean>();
+function hasLight(o: THREE.Object3D): boolean {
+  const hit = lightCache.get(o);
+  if (hit !== undefined) return hit;
+  let found = false;
+  o.traverse((c) => {
+    if ((c as THREE.Light).isLight) found = true;
+  });
+  lightCache.set(o, found);
+  return found;
+}
+
+/** Camera depth range from an eye at `eyeZ` looking down: the clip height to 0.3 m below the floor base. */
+export function slabOf(eyeZ: number, clipZ: number, baseZ: number): { near: number; far: number } {
+  return {
+    near: Number.isFinite(clipZ) ? Math.max(0.1, eyeZ - clipZ) : 0.1,
+    far: Number.isFinite(baseZ) ? Math.max(0.2, eyeZ - (baseZ - 0.3)) : Number.POSITIVE_INFINITY,
+  };
 }

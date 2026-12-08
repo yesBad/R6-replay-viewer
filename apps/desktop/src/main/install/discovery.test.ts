@@ -219,7 +219,8 @@ describe('GameSettings.ini FOV import', () => {
   });
 });
 
-describe.skipIf(!testEnv().real)('real install (R6_REAL=1)', () => {
+// needs a real Steam install of the game (not a downloaded build pointed at by R6_GAME_DIR)
+describe.skipIf(!testEnv().real || !fs.existsSync(DEFAULT_GAME_DIR))('real install (R6_REAL=1)', () => {
   it('discovers the Steam install with replays, version and build id', async () => {
     const r = await discoverInstall({ defaultDir: DEFAULT_GAME_DIR });
     expect(r.info.exists).toBe(true);

@@ -31,9 +31,13 @@ describe.skipIf(!env.real || !env.hasOodle || !env.hasForgeIndex)('materials (re
   });
 
   it('assembles tiers into a contiguous mip chain (BC5 normal, sRGB BC1 albedo)', async () => {
+    // the highest tier stored differs per build (tier 4 / 1024 px on the build this was measured on, tier 2 /
+    // 512 px on Y11S3.3): check the chain, not the size
     const n4 = await readTextureMap(forge, 0x0bf0ad8504n, 4);
-    expect(n4).toMatchObject({ format: 'bc5', width: 1024, height: 1024, tier: 4, srgb: false });
-    expect(n4?.mips).toHaveLength(11);
+    expect(n4).toMatchObject({ format: 'bc5', srgb: false });
+    expect(n4?.width).toBe(n4?.height);
+    expect(n4?.width).toBeGreaterThanOrEqual(512);
+    expect(n4?.mips).toHaveLength(Math.log2(n4?.width ?? 1) + 1);
     const n0 = await readTextureMap(forge, 0x0bf0ad8504n, 0);
     expect(n0).toMatchObject({ width: 128, tier: 0 });
     expect(n0?.mips).toHaveLength(8);

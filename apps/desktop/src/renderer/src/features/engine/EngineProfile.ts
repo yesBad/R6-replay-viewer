@@ -58,8 +58,14 @@ function summary(v: number[]): { mean: number; p50: number; max: number } {
  * plane (`nearPlaneCut`) instead of a clipping plane, and whether the next render still uses the clipping
  * plane (set by the engine after each render: EngineClipWarm.ts ClipUse; true for the first one).
  */
-export const MINIMAP_TUNING = { interval: 66, nearCut: true, clipNext: true } as const;
-export const minimapTuning: { interval: number; nearCut: boolean; clipNext: boolean } = { ...MINIMAP_TUNING };
+/**
+ * Minimap knobs. `tiles`: draw the map from the static tile cache (tactical/minimapTiles.ts), which makes a
+ * refresh a few quads instead of a second scene render, so it refreshes at 30 Hz (33 ms) instead of 15.
+ */
+export const MINIMAP_TUNING = { interval: 33, nearCut: true, clipNext: true, tiles: true } as const;
+export const minimapTuning: { interval: number; nearCut: boolean; clipNext: boolean; tiles: boolean } = {
+  ...MINIMAP_TUNING,
+};
 
 let active: FrameProfiler | null = null;
 

@@ -15,6 +15,7 @@ import type { FloorKey } from '@r6/shared';
 import * as THREE from 'three';
 import { minimapTuning, profileMark, profileResume } from '../engine/EngineProfile';
 import { lightingUniforms } from '../engine/lightingShader';
+import { MinimapTileCache, type TileFrame } from './minimapTiles';
 import type { Vec2 } from './transforms';
 
 export interface MinimapFrameInfo {
@@ -170,6 +171,53 @@ export interface MinimapRenderRequest {
    * overhead view's, and the overhead ambient floor. Absent: the main view's exposure, no floor.
    */
   look?: { scale: number; floor: THREE.Color };
+  /**
+   * Draw the map from the tile cache (./minimapTiles.ts) instead of rendering the scene: the tactical system's
+   * tile frame plus the followed position and the radius the rotated view covers. Absent: the scene pass.
+   */
+  tiles?: {
+    frame: TileFrame;
+    cx: number;
+    cy: number;
+    radius: number;
+    /** Hide the static scene (what the tiles hold) for the dynamic pass on top; returns the undo. */
+    hideStatic: () => () => void;
+    /**
+     * Depth range (camera near/far, world units) of the dynamic pass: from the floor clip down to the viewed
+     * floor's base, so nothing above the cut or on a lower floor is drawn over the tiles (they have no depth).
+     */
+    slab: { near: number; far: number };
+  };
+}
+
+/** Scene render with the floor clip: as a near-plane cut when the plane faces the camera (cheaper), else a plane. */
+function renderClipped(
+  renderer: THREE.WebGLRenderer,
+  scene: THREE.Object3D,
+  camera: THREE.OrthographicCamera,
+  planes: THREE.Plane[],
+): void {
+  const cut = minimapTuning.nearCut && !minimapTuning.clipNext ? nearPlaneCut(camera, planes) : null;
+  const near0 = camera.near;
+  renderer.clippingPlanes = cut === null ? planes : [];
+  try {
+    if (cut !== null) {
+      camera.near = cut;
+      camera.updateProjectionMatrix();
+    }
+    renderer.render(scene, camera);
+  } finally {
+    if (cut !== null) {
+      camera.near = near0;
+      camera.updateProjectionMatrix();
+    }
+  }
+  // it showed something never drawn with the clipping plane (the engine sets clipNext after the render):
+  // draw it so now, in this frame, as every render did before (see nearPlaneCut)
+  if (cut !== null && minimapTuning.clipNext) {
+    renderer.clippingPlanes = planes;
+    renderer.render(scene, camera);
+  }
 }
 
 export class MinimapRenderer {
@@ -181,6 +229,15 @@ export class MinimapRenderer {
   private quadScene = new THREE.Scene();
   private quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private toneFn: string | null | undefined;
+  /** Objects drawn by the last dynamic pass over the tiles (e2e / profiling). */
+  dynamicDraws = 0;
+  dynamicNames: string[] = [];
+  /** Static map tiles (minimapTuning.tiles). */
+  readonly tiles = new MinimapTileCache();
+  /** MSAA scratch target a tile is rendered into before it is copied (resolved) into the tile texture. */
+  private scratch: THREE.WebGLRenderTarget | null = null;
+  private copy: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial> | null = null;
+  private copyScene = new THREE.Scene();
   private busy = false;
   private last = Number.NEGATIVE_INFINITY;
   private gen = 0;
@@ -235,6 +292,58 @@ export class MinimapRenderer {
     return { hdr: this.hdr, out: this.out };
   }
 
+  /**
+   * Render the static scene top-down into a tile texture: MSAA scratch target (with depth), then a copy into
+   * the tile (no depth, no MSAA: 0.5 MB at 256 px). `prepare` hides the dynamic objects and returns the undo.
+   */
+  renderTile(
+    renderer: THREE.WebGLRenderer,
+    scene: THREE.Object3D,
+    camera: THREE.OrthographicCamera,
+    planes: THREE.Plane[],
+    target: THREE.WebGLRenderTarget,
+    prepare: () => () => void,
+  ): void {
+    const px = target.width;
+    if (!this.scratch || this.scratch.width !== px) {
+      this.scratch?.dispose();
+      const float = renderer.extensions.has('EXT_color_buffer_float');
+      this.scratch = new THREE.WebGLRenderTarget(px, px, {
+        samples: 4,
+        type: float ? THREE.HalfFloatType : THREE.UnsignedByteType,
+        depthBuffer: true,
+      });
+    }
+    if (!this.copy) {
+      this.copy = new THREE.Mesh(
+        new THREE.PlaneGeometry(2, 2),
+        new THREE.ShaderMaterial({
+          uniforms: { tSrc: { value: null } },
+          vertexShader:
+            'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+          fragmentShader:
+            'uniform sampler2D tSrc; varying vec2 vUv; void main() { gl_FragColor = texture2D(tSrc, vUv); }',
+          depthTest: false,
+          depthWrite: false,
+          toneMapped: false,
+        }),
+      );
+      this.copy.frustumCulled = false;
+      this.copyScene.add(this.copy);
+    }
+    const undo = prepare();
+    try {
+      renderer.setRenderTarget(this.scratch);
+      renderClipped(renderer, scene, camera, planes);
+    } finally {
+      undo();
+    }
+    renderer.clippingPlanes = [];
+    this.copy.material.uniforms.tSrc.value = this.scratch.texture;
+    renderer.setRenderTarget(target);
+    renderer.render(this.copyScene, this.quadCam);
+  }
+
   /** Render one frame and schedule the read-back into the sink canvas. */
   render(req: MinimapRenderRequest, now: number): void {
     const { renderer, sink, overlay } = req;
@@ -252,31 +361,46 @@ export class MinimapRenderer {
     if (req.look) floor.copy(req.look.floor);
     profileMark('minimap');
     try {
-      // 1. map → HDR
+      // 1. map → HDR: cached static tiles (a few quads), or the whole scene
       if (overlay) overlay.visible = false;
       renderer.autoClear = true;
-      const cut =
-        minimapTuning.nearCut && !minimapTuning.clipNext ? nearPlaneCut(req.camera, req.clipPlanes) : null;
-      const near0 = req.camera.near;
-      renderer.clippingPlanes = cut === null ? req.clipPlanes : [];
-      renderer.setRenderTarget(hdr);
-      try {
-        if (cut !== null) {
-          req.camera.near = cut;
-          req.camera.updateProjectionMatrix();
+      if (req.tiles && minimapTuning.tiles) {
+        const { frame, cx, cy, radius } = req.tiles;
+        this.tiles.prepare(frame, cx, cy, radius, now);
+        renderer.clippingPlanes = [];
+        renderer.setRenderTarget(hdr);
+        renderer.render(this.tiles.scene, req.camera);
+        // the moving things (characters, devices, effects) on top: the scene with the map hidden is a few draws
+        const undo = req.tiles.hideStatic();
+        const cam = req.camera;
+        const near0 = cam.near;
+        const far0 = cam.far;
+        try {
+          renderer.autoClear = false;
+          renderer.clearDepth();
+          renderer.clippingPlanes = [];
+          cam.near = Math.max(near0, req.tiles.slab.near);
+          cam.far = Math.max(cam.near + 0.01, Math.min(far0, req.tiles.slab.far));
+          cam.updateProjectionMatrix();
+          renderer.render(req.scene, cam);
+          const list = renderer.renderLists.get(req.scene, 0) as unknown as {
+            opaque: { object: THREE.Object3D }[];
+            transmissive: { object: THREE.Object3D }[];
+            transparent: { object: THREE.Object3D }[];
+          };
+          const items = [...list.opaque, ...list.transmissive, ...list.transparent];
+          this.dynamicDraws = items.length;
+          this.dynamicNames = items.slice(0, 12).map((i) => pathName(i.object));
+        } finally {
+          cam.near = near0;
+          cam.far = far0;
+          cam.updateProjectionMatrix();
+          undo();
+          renderer.autoClear = true;
         }
-        renderer.render(req.scene, req.camera);
-      } finally {
-        if (cut !== null) {
-          req.camera.near = near0;
-          req.camera.updateProjectionMatrix();
-        }
-      }
-      // it showed something never drawn with the clipping plane (the engine sets clipNext after the
-      // render): draw it so now, in this frame, as every render did before (see nearPlaneCut)
-      if (cut !== null && minimapTuning.clipNext) {
-        renderer.clippingPlanes = req.clipPlanes;
-        renderer.render(req.scene, req.camera);
+      } else {
+        renderer.setRenderTarget(hdr);
+        renderClipped(renderer, req.scene, req.camera, req.clipPlanes);
       }
       // 2. tone map → sRGB
       renderer.clippingPlanes = [];
@@ -346,5 +470,21 @@ export class MinimapRenderer {
     }
     this.toneFn = undefined;
     this.busy = false;
+    this.tiles.clear();
+    this.scratch?.dispose();
+    this.scratch = null;
+    if (this.copy) {
+      this.copy.geometry.dispose();
+      this.copy.material.dispose();
+      this.copyScene.remove(this.copy);
+      this.copy = null;
+    }
   }
+}
+
+/** `parent/child` names of an object (e2e diagnostics). */
+function pathName(o: THREE.Object3D): string {
+  const parts: string[] = [];
+  for (let c: THREE.Object3D | null = o; c && parts.length < 4; c = c.parent) parts.unshift(c.name || c.type);
+  return parts.join('/');
 }

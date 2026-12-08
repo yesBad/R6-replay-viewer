@@ -34,6 +34,12 @@ export {
 /** Wall-clock seconds between shadow refreshes while playing. */
 const SHADOW_INTERVAL = 1;
 
+/**
+ * Bumped whenever the folded destruction state changes what the map shows (holes, removed or broken
+ * surfaces), including the refold after a seek. Views that cache the map (the minimap tiles) key on it.
+ */
+export const destructionEpoch = { value: 0 };
+
 export function register(): void {
   let runtime: DestructionRuntime | null = null;
   let boundRoot: unknown = null;
@@ -79,6 +85,7 @@ export function register(): void {
           if (!runtime) return null;
           stressExtra = m.stressEvents(runtime.objects, o?.t ?? ctx.time + 0.1, o);
           runtime.bindRound(ctx.round, stressExtra);
+          destructionEpoch.value++;
           layer?.bind(runtime.barricades);
           seeked = true;
           return { events: stressExtra.length };
@@ -123,7 +130,7 @@ export function register(): void {
         precompile(ctx, runtime);
         seeked = true;
       }
-      runtime.update(ctx.time, ctx.renderer);
+      if (runtime.update(ctx.time, ctx.renderer) > 0) destructionEpoch.value++;
       runtime.map.gpu.setTime(ctx.time);
       const rt = runtime;
       if (layer) {
