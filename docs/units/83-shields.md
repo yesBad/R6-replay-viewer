@@ -70,9 +70,34 @@ Montagne's held skeleton is bound extended (1.95 m). His clips:
 
 The fold clip keys only the segments, not the root. The renderer shows the shield folded while carried, unfolds it over the unfold clip after a switch to the shield slot, and folds it after a switch away. The pose is baked at 0.1 s steps.
 
-**Unverified: Montagne's carried orientation.** His FP hip clip holds the left hand under the pistol with the forearm level. The socket is the same hand × grip, but it is turned about 90° from Blitz's, so the rigidly mounted folded shield lies nearly flat in front of the waist, in first and third person.
+### Montagne's mount
 
-No fixed mount makes both Blitz (window at the eye) and Montagne upright. Blitz's is the case the data checks. A Montagne-specific carry is likely needed, and it should be checked against game footage.
+His FP hip clip (`0x28741125`) and his 3P ready pose hold the left hand under the pistol with the forearm level. The socket is the same hand × grip, but on Blitz's `SHIELD_MOUNT` the plate normal points up, so the folded shield lay flat in front of the waist, like a tray, in first and third person.
+
+**Plate axes (data).** The principal axes of the plate geometry at the bind pose, in the held skeleton's root frame, are the same for both shields within 2°:
+
+- the long axis (`SHIELD_PLATE_UP`, the plate's height): (0.160, 0.862, 0.481), 30° off root y;
+- the face normal on the handle side (`SHIELD_PLATE_NORMAL`): (0.983, −0.182, −0.001), within 11° of root x.
+
+So the two held models differ only in where their grips put the root, not in where the plate sits in it.
+
+**Derivation.** For each of Montagne's own clip frames, the exact mount that stands the plate up was solved: the long axis vertical and the handle side towards the body (the normal pointing back). Measured on Blitz's mount at Clubhouse R01, t 48 s, the frames are FP hip (view frame) q (0.348, −0.653, 0.478, 0.473) and 3P ready (body frame) q (0.472, −0.513, 0.518, 0.495).
+
+- Solved in the FP hip socket: (0.2745, −0.2450, −0.4787, 0.7972).
+- Solved in the 3P ready socket: (0.3203, −0.3599, −0.5600, 0.6740).
+- The two are 22° apart. `SHIELD_MOUNTS[199595513874]` is their midpoint (slerp ½): **(0.2988, −0.3038, −0.5218, 0.7390)**.
+
+| Pose                    | Plate up: roll / lean | Normal off backward |
+| ----------------------- | --------------------- | ------------------- |
+| FP hip                  | −7.4° / 1.9°          | 8°                  |
+| 3P ready (t 48)         | 7.1° / −2.9°          | 8°                  |
+| 3P aimed (t 60, sample) | −19.1° / −12.7°       | 15°                 |
+
+The aimed row moves with the clip's own hand motion. An axis-aligned turn (as Blitz's mount is) was tried first: x → z, y → x, z → y on top of `SHIELD_MOUNT`. It stood the root up but left the plate rolled 33° in 3P and 48° in FP, because the plate's long axis is not a root axis.
+
+Blitz keeps `SHIELD_MOUNT` unchanged. Fuze has no per-shield mount: his shield has never been seen carried, so no clip frame to solve it from.
+
+**Extended.** The replay never logs a switch to Montagne's shield slot. A scan of the 12 Montagne rounds in `Match-2026-11-2x` (header + parse) found his switches only go to slots 1, 3 and 5, while the shield's UI id sits in loadout slot 2. So `shieldPoseAt` never reaches `unfolding` / `extended` on real data. The extended pose was checked with the test hook's forced state (`force: 'extended'`): the bind-pose shield on the same mount and grip, on the pistol arm (no extended-arm clip exists).
 
 ## Implementation
 
@@ -104,7 +129,7 @@ No fixed mount makes both Blitz (window at the eye) and Montagne upright. Blitz'
 
 **Cost:** about 0.03 ms per shield frame; one bake per pose.
 
-**Test hook:** `characters.shields` takes `{ on, fold, reset, clear }` and returns the counters, the last frames, the cache size and the round's carriers.
+**Test hook:** `characters.shields` takes `{ on, fold, reset, clear, mount, force }` and returns the counters, the last frames, the cache size and the round's carriers (with `toSlot`, the times of their switches to the shield slot). `mount: { <held uid>: q | null }` overrides a per-shield mount (the A/B); `force: 'extended' | 'carried' | null` forces the fold state.
 
 ## Deployable shields
 
@@ -118,8 +143,8 @@ Osa's Talon appears in 7 rounds. The spec's deployable section photographs any d
 - The shield on the back while a gadget or the phone is out (hidden instead).
 - The dropped shield on death or DBNO.
 - Blitz's flash: the hinge and the flash effect.
-- Montagne's carried orientation (above).
-- Montagne extended in 3P has no clip-driven arm pose: the arm stays on the weapon pose.
+- Montagne's mount is derived from his clips (above), not checked against game footage; the FP roll (−7°) and the plate's distance from the eye come from his hip socket as it is.
+- Montagne extended: no replay signal found (no switch to the shield slot in any round); in 3P and FP the arm stays on the weapon pose (no extended-arm clip).
 - Fuze's shield has not been seen carried in a real round.
 - The window's crack decal (a MASK material over the top of the window) is drawn as authored. Whether the game shows it before the window is hit is not known.
 
@@ -128,6 +153,6 @@ Osa's Talon appears in 7 rounds. The spec's deployable section photographs any d
 `apps/desktop/e2e/83-shields.spec.ts`:
 
 - **Mock:** the hook and switches; no shield is drawn in mock mode, and no console errors.
-- **Real data:** for each carrier, follow3p, front and fpv shots at the first two times it is drawn; an on/off A/B (draw calls, triangles, pixels); then close-ups of any shield-named device or barricade.
+- **Real data:** for each carrier, follow3p, front and fpv shots at the first two times it is drawn; an on/off A/B (draw calls, triangles, pixels); for a shield with its own mount, the same front and fpv views on Blitz's mount (`*-blitzmount.png`); the extended state after switches to the shield slot, or forced at the first drawn time when the round has none (`*-ext-*.png`); then close-ups of any shield-named device or barricade.
 
 Shots are under `%TEMP%\r6-e2e\83\final\<round>\`.

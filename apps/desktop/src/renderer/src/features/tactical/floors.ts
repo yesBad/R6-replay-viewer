@@ -126,10 +126,32 @@ export function estimateSurfaces(
 }
 
 /**
+ * A tall band (over `OPEN_BAND_M`) is open-ended: open above when it is the top band (the roof, the sky),
+ * open below when it is the bottom one (learned bands start 50 m under the lowest level, see game-data
+ * `floorsFromLevels`). Only an open top means "nothing to cut"; an open bottom still has a ceiling.
+ */
+function openBand(floors: readonly FloorInfo[], f: FloorInfo): 'above' | 'below' | undefined {
+  if (f.zMax - f.zMin <= OPEN_BAND_M) return undefined;
+  const sorted = sortFloors(floors);
+  if (sorted[sorted.length - 1]?.key === f.key) return 'above';
+  return sorted[0]?.key === f.key ? 'below' : undefined;
+}
+
+/** Walking surface of a floor: the estimate from the round's players, else the band convention. */
+function surfaceOf(floors: readonly FloorInfo[], f: FloorInfo, surfaces?: ReadonlyMap<FloorKey, number>) {
+  const s = surfaces?.get(f.key);
+  if (s !== undefined) return s;
+  // an open-bottom band has no meaningful zMin: take the cut at the band top
+  return openBand(floors, f) === 'below' ? f.zMax - CUT_HEIGHT : f.zMin + BAND_BELOW_SURFACE;
+}
+
+/**
  * Clip height (replay z) for viewing floor `key`: a section cut `CUT_HEIGHT` above its walking surface
  * (estimated from player positions, else the generic band convention), never above the top of its band,
  * so the floor above (its slab and everything higher) is always cut away while doors and windows of the
- * viewed floor read as gaps. Roof / open-ended bands and unknown floors return Infinity (no clip).
+ * viewed floor read as gaps. The roof, a band open above and unknown floors return Infinity (no clip). A
+ * basement band open below (learned bands: 50 m under the lowest level) is cut like any other floor; it
+ * was taken for an open band, so the basement view was the whole map seen from the sky.
  */
 export function clipZForFloor(
   floors: readonly FloorInfo[],
@@ -137,15 +159,27 @@ export function clipZForFloor(
   surfaces?: ReadonlyMap<FloorKey, number>,
 ): number {
   const f = floors.find((x) => x.key === key);
-  if (!f || f.key === 'R' || f.zMax - f.zMin > OPEN_BAND_M) return Number.POSITIVE_INFINITY;
-  const surface = surfaces?.get(f.key) ?? f.zMin + BAND_BELOW_SURFACE;
-  return Math.min(f.zMax, Math.max(f.zMin, surface) + CUT_HEIGHT);
+  if (!f || f.key === 'R') return Number.POSITIVE_INFINITY;
+  const open = openBand(floors, f);
+  if (f.zMax - f.zMin > OPEN_BAND_M && open !== 'below') return Number.POSITIVE_INFINITY;
+  const surface = surfaceOf(floors, f, surfaces);
+  const lo = open === 'below' ? Number.NEGATIVE_INFINITY : f.zMin;
+  return Math.min(f.zMax, Math.max(lo, surface) + CUT_HEIGHT);
 }
 
-/** Height below which everything is "another floor" (dimmed): the bottom of the selected band. */
-export function dimZForFloor(floors: readonly FloorInfo[], key: FloorKey | undefined): number {
+/**
+ * Height below which everything is "another floor" (dimmed): the bottom of the selected band. The lowest
+ * floor has nothing under it, except when its band is open below: then the ground outside lower than the
+ * basement (Chalet's slope) is dimmed from the band convention under its walking surface.
+ */
+export function dimZForFloor(
+  floors: readonly FloorInfo[],
+  key: FloorKey | undefined,
+  surfaces?: ReadonlyMap<FloorKey, number>,
+): number {
   const f = floors.find((x) => x.key === key);
   if (!f) return Number.NEGATIVE_INFINITY;
+  if (openBand(floors, f) === 'below') return surfaceOf(floors, f, surfaces) - BAND_BELOW_SURFACE;
   const sorted = sortFloors(floors);
   return sorted[0]?.key === f.key ? Number.NEGATIVE_INFINITY : f.zMin;
 }

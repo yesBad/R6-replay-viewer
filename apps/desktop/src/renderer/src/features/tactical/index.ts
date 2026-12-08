@@ -238,7 +238,7 @@ export function register(): void {
       // markers, caps, overlay
       const mpp = metresPerPixel(overhead.halfHeight, ctx.size.height);
       markers?.update(ctx, markerView(ctx, src, overhead.floor, clipZ, mpp, OVERHEAD_STYLE));
-      caps?.show(dimZForFloor(src.floors, overhead.floor), boundsOf(ctx));
+      caps?.show(dimZForFloor(src.floors, overhead.floor, src.surfaces), boundsOf(ctx), clipZ);
       overlay?.update({ floors: src.floors, floor: overhead.floor, selection, follow: overhead.follow });
       snapNext = false;
       return v;
@@ -353,7 +353,7 @@ export function register(): void {
     setClipPlane(miniClip, ctx.world, clipZ);
     const mpp = (2 * half) / Math.max(1, sink.size);
     markers.update(ctx, markerView(ctx, src, minimapAuto, clipZ, mpp, MINIMAP_STYLE));
-    caps.show(dimZForFloor(src.floors, minimapAuto), boundsOf(ctx));
+    caps.show(dimZForFloor(src.floors, minimapAuto, src.surfaces), boundsOf(ctx), clipZ);
     try {
       minimap.render(
         {
@@ -372,7 +372,7 @@ export function register(): void {
                 cy: p.pos[1],
                 radius: half * Math.SQRT2,
                 hideStatic: () => hideStatic(ctx, mpp),
-                slab: slabOf(eyeZ, clipZ, dimZForFloor(src.floors, minimapAuto)),
+                slab: slabOf(eyeZ, clipZ, dimZForFloor(src.floors, minimapAuto, src.surfaces)),
               }
             : undefined,
         },
@@ -538,10 +538,17 @@ export function register(): void {
           floor: overhead.floor,
           selection: usePlayback.getState().floor,
           clipZ: Number.isFinite(overhead.clipZ) ? overhead.clipZ : null,
+          floors: floorSource(ctx).floors.map((f) => ({
+            key: f.key,
+            zMin: f.zMin,
+            zMax: f.zMax,
+            surface: floorSource(ctx).surfaces?.get(f.key),
+          })),
           halfHeight: overhead.halfHeight,
           centre: overhead.centre,
           follow: overhead.follow,
           capTwins: caps?.twinCount ?? 0,
+          capsShown: caps?.shown ?? 0,
           minimapFrames: minimap.frames,
           minimapTiles: {
             cached: minimap.tiles.size,

@@ -106,9 +106,12 @@ import {
   shieldFrameFp,
   shieldItem,
   shieldModel,
+  shieldMount,
+  shieldMountOverride,
   shieldPoseAt,
   shieldSlot,
   shieldStats,
+  shieldSwitchTimes,
 } from './shields';
 import { type RigSkeleton, resolveSkeleton } from './skeleton';
 import { disposeSharedTextures } from './textures';
@@ -359,9 +362,20 @@ class CharacterSystem {
       // unit 83: carried shields on / off and the fold on / off (A/B), counters, last frame per player
       registerTestHook(
         'characters.shields',
-        (f?: { on?: boolean; fold?: boolean; reset?: boolean; clear?: boolean }) => {
+        (f?: {
+          on?: boolean;
+          fold?: boolean;
+          /** Force the fold state (null: the replay's). */
+          force?: 'carried' | 'extended' | null;
+          reset?: boolean;
+          clear?: boolean;
+          /** Per held-model mount overrides (null: back to the shipped mount). */
+          mount?: Record<string, [number, number, number, number] | null>;
+        }) => {
           if (typeof f?.on === 'boolean') shieldFlags.on = f.on;
+          for (const [uid, q] of Object.entries(f?.mount ?? {})) shieldMountOverride[uid] = q ?? undefined;
           if (typeof f?.fold === 'boolean') shieldFlags.fold = f.fold;
+          if (f && 'force' in f) shieldFlags.force = f.force ?? undefined;
           if (f?.reset) resetShieldStats();
           if (f?.clear) clearShieldCache();
           return {
@@ -977,7 +991,10 @@ class CharacterSystem {
     const sh = item.shield;
     const unfold = sh?.unfold !== undefined ? (fpAnims.clipAt(hero, sh.unfold)?.data.duration ?? 0) : 0;
     const fold = sh?.fold !== undefined ? (fpAnims.clipAt(hero, sh.fold)?.data.duration ?? 0) : 0;
-    const pose = shieldPoseAt(round, p.index, t, slot, unfold, fold);
+    // test hook: a forced fold state (the replay never logs a switch to Montagne's shield slot)
+    const pose: ShieldPose = shieldFlags.force
+      ? { state: shieldFlags.force, t: 0 }
+      : shieldPoseAt(round, p.index, t, slot, unfold, fold);
     return { model: shieldModel(hero, pose), pose };
   }
 
@@ -997,7 +1014,7 @@ class CharacterSystem {
       return;
     }
     const t0 = performance.now();
-    const frame = s.model ? shieldFrame3p(view.skeleton, pose) : null;
+    const frame = s.model ? shieldFrame3p(view.skeleton, pose, shieldMount(s.model.itemUid)) : null;
     view.setShield(frame ? s.model : undefined, frame);
     if (frame && s.model) {
       shieldStats.tp++;
@@ -1026,7 +1043,7 @@ class CharacterSystem {
       return;
     }
     const t0 = performance.now();
-    const frame = s.model ? shieldFrameFp(rig, pose) : null;
+    const frame = s.model ? shieldFrameFp(rig, pose, shieldMount(s.model.itemUid)) : null;
     this.viewmodel.setShield(frame ? s.model : undefined, frame);
     if (frame && s.model) {
       shieldStats.fp++;
@@ -1054,6 +1071,8 @@ class CharacterSystem {
       held?: string;
       slot?: number;
       primary: boolean;
+      /** Times of the switches to the shield slot (extend / unfold). */
+      toSlot: number[];
     }[] = [];
     for (const pl of round.players) {
       const hero = pl.operator?.heroName;
@@ -1066,6 +1085,7 @@ class CharacterSystem {
         held: item.shield?.held,
         slot: shieldSlot(round, pl.index, item.ui),
         primary: this.primaryOwners.has(pl.index),
+        toSlot: shieldSwitchTimes(round, pl.index, shieldSlot(round, pl.index, item.ui)),
       });
     }
     return out;
