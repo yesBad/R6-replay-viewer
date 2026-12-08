@@ -49,6 +49,7 @@ import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { FrameProfiler, MINIMAP_TUNING, minimapTuning, type ProfileResult } from './EngineProfile';
 import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineVariants';
 import { LightingRig, type LightingStats, setLightingRig } from './lighting';
+import { setLookFlags } from './lightingLook';
 import { hookTree, lightingShaderConfig, programKeyCalls, setLightingShaderConfig } from './lightingShader';
 import { changeOnlyMatricesInstalled, installChangeOnlyMatrices } from './matrixUpdates';
 import { PostPipeline, type PostStats } from './post/PostPipeline';
@@ -887,7 +888,9 @@ export class Engine {
    * e2e / profiling switches (unit 46): post preset fields, minimap interval (ms; 0 = off), near-plane
    * floor cut, ClipUse, instancing variants, aux cull, sky env map, lighting shader config, shadows,
    * the viewmodel's own near plane (`vmNear`), first-person items (`fpItems`, unit 58) and change-only
-   * matrix updates (`changeOnlyMatrices`, ./matrixUpdates.ts); `reset`
+   * matrix updates (`changeOnlyMatrices`, ./matrixUpdates.ts), the look-parity switches (`look: { meter,
+   * diffuseEnergy }`, ./lightingLook.ts); `reset`
+
    * restores all. Returns the resulting state.
    */
   experiment(o: Record<string, unknown>): Record<string, unknown> {
@@ -903,6 +906,7 @@ export class Engine {
       vmPass.ownNear = true;
       fpItemFlags.items = true;
       installChangeOnlyMatrices(true);
+      setLookFlags(null);
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
       o = { env: true };
@@ -936,6 +940,7 @@ export class Engine {
     if (typeof o.shadows === 'boolean') this.lighting.setShadows(o.shadows ? q.shadowMapSize : 0);
     if (typeof o.vmNear === 'boolean') vmPass.ownNear = o.vmNear;
     if (typeof o.fpItems === 'boolean') fpItemFlags.items = o.fpItems;
+    const look = setLookFlags((o.look as Record<string, unknown> | undefined) ?? {});
     if (typeof o.changeOnlyMatrices === 'boolean') {
       installChangeOnlyMatrices(o.changeOnlyMatrices);
       this.ctx.scene.updateMatrixWorld(true);
@@ -951,6 +956,7 @@ export class Engine {
       vmNear: vmPass.ownNear,
       fpItems: fpItemFlags.items,
       changeOnlyMatrices: changeOnlyMatricesInstalled(),
+      look,
     };
   }
 

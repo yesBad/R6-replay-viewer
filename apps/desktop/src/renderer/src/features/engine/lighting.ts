@@ -53,6 +53,7 @@ import {
   type SpringState,
   springStep,
 } from './lightingExposure';
+import { lookFlags } from './lightingLook';
 import { LightPool, type PoolStats } from './lightingPool';
 import {
   applyLightingHook,
@@ -1007,6 +1008,9 @@ export class LightingRig {
     lightingUniforms.r6GiScale.value = a * tn.gi;
     lightingUniforms.r6GiBiasData.value = tn.giBias > 0.5 ? 1 : 0;
     lightingUniforms.r6SpecRough.value = tn.specRough;
+    // look switch diffuseEnergy (lightingLook.ts): the game's diffuse has no Fresnel energy loss
+    lightingUniforms.r6DiffuseLoss.value = lookFlags.diffuseEnergy ? 0 : 1;
+
     // units 65 / 66: the scene-referred emissive term × the exposure per game HDR unit (GI units × 2^scale)
     mapEmissiveUniforms.r6EmissiveGain.value.set(a * 2 ** -tn.expoScale * tn.emissiveScene, tn.emissive);
     // overhead / tactical: interiors seen through clipped floors get a floor of the open-air irradiance

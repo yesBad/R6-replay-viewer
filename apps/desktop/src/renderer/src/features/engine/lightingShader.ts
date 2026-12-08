@@ -118,7 +118,32 @@ export const lightingUniforms = {
   r6FxLights: { value: new Float32Array(FX_LIGHT_SLOTS * FX_LIGHT_STRIDE * 4) },
   /** Unit 63: offset (m) of the visibility test point towards the light and along the normal. */
   r6FxBias: { value: 0.1 },
+  /**
+   * Look switch `diffuseEnergy` (lightingLook.ts): 1 = three's diffuse energy loss (direct 1 − F, indirect
+   * 1 − single − multi scattering), 0 = none (the game's world resolve: diffuse colour albedo · (1 − metal)).
+   */
+  r6DiffuseLoss: { value: 1 },
 };
+
+/** The two lines of three's `lights_physical_pars_fragment` that carry the diffuse energy loss. */
+export const DIFFUSE_LOSS_DIRECT = 'reflectedLight.directDiffuse += irradiance * diffuseBRDF * ( 1.0 - F );';
+export const DIFFUSE_LOSS_INDIRECT =
+  'vec3 diffuse = material.diffuseContribution * ( 1.0 - totalScatteringDielectric );';
+
+/**
+ * Look switch `diffuseEnergy`: three's physical lighting functions with the diffuse energy loss behind
+ * `r6DiffuseLoss` (1 = three's terms, 0 = none). Built from three's own chunk; null when a three update
+ * changed either line (the materials then keep three's chunk, and the unit test fails).
+ */
+export function physicalParsChunk(): string | null {
+  const c = THREE.ShaderChunk.lights_physical_pars_fragment;
+  if (!c.includes(DIFFUSE_LOSS_DIRECT) || !c.includes(DIFFUSE_LOSS_INDIRECT)) return null;
+  const direct =
+    'reflectedLight.directDiffuse += irradiance * diffuseBRDF * mix( vec3( 1.0 ), 1.0 - F, r6DiffuseLoss );';
+  const indirect =
+    'vec3 diffuse = material.diffuseContribution * mix( vec3( 1.0 ), 1.0 - totalScatteringDielectric, r6DiffuseLoss );';
+  return `uniform float r6DiffuseLoss;\n${c.replace(DIFFUSE_LOSS_DIRECT, direct).replace(DIFFUSE_LOSS_INDIRECT, indirect)}`;
+}
 
 export function lightingShaderConfig(): LightingShaderConfig {
   return config;
@@ -136,7 +161,7 @@ export function setLightingShaderConfig(c: LightingShaderConfig): void {
   }
 }
 
-const cacheKey = () => `r6lit-4|${config.gi}|${config.lights}|${FX_LIGHT_SLOTS}`;
+const cacheKey = () => `r6lit-5|${config.gi}|${config.lights}|${FX_LIGHT_SLOTS}`;
 
 /** Program cache-key derivations of hooked materials (three's getProgram; `engine.profile`). */
 export const programKeyCalls = { n: 0, names: null as Map<string, number> | null };
@@ -558,10 +583,13 @@ export function patchLightingShader(shader: {
   if (!fs.includes('#include <lights_fragment_maps>') || !fs.includes('void main()')) return false;
   if (fs.includes('R6_LIGHTING_PARS')) return true;
   const defines = `#define R6_LIGHTING\n#define R6_GI ${config.gi}\n#define R6_LIGHTS ${config.lights}\n#define R6_FX ${FX_LIGHT_SLOTS}\n`;
-  shader.fragmentShader = fs
+  let out = fs
     .replace('void main() {', `${defines}${PARS}\nvoid main() {`)
     .replace('#include <lights_fragment_maps>', `#include <lights_fragment_maps>\n${BODY}`)
     .replace('#include <lights_fragment_begin>', `${RSM}\n#include <lights_fragment_begin>`);
+  const phys = physicalParsChunk();
+  if (phys) out = out.replace('#include <lights_physical_pars_fragment>', phys);
+  shader.fragmentShader = out;
   Object.assign(shader.uniforms, lightingUniforms);
   return true;
 }
