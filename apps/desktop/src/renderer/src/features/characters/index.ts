@@ -273,6 +273,11 @@ class CharacterSystem {
         if (typeof on === 'boolean') this.optics.enabled = on;
         return this.optics.enabled;
       }),
+      // unit 85: equipped weapon skins on / off (A/B); a change rebuilds the round's replay weapons
+      registerTestHook('optics.skins', (on?: boolean) => {
+        if (typeof on === 'boolean') this.optics.setSkins(on);
+        return this.optics.skinsEnabled;
+      }),
       registerTestHook('characters.mockMelee', () => this.injectMockMelee()),
       // unit 45: re-read the animation library from the cache now (e2e before / after a library appears)
       registerTestHook('characters.animReload', () => animLibrary.load()),

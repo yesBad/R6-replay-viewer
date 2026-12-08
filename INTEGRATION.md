@@ -355,3 +355,42 @@ Spec `82-minimap-tiles` (real Chalet R04, the 628-shot round, first person, soft
 | Picture difference       |                       | mean 1.5 levels, 0.5 % of pixels by more than 32 |
 
 On the mock map the picture differs a little more (7.5 % of pixels), where effect lights lit the floor when the tile was rendered.
+
+## Unit 85: weapon skins
+
+The replay's equipped weapon skin (loadout part `33E7DDEF`) is now drawn on the replay weapon and its attachments, in first and third person (both use the composed weapon from `features/optics`). Research: `docs/research/attachments.md` §8. Code: `packages/forge/src/attachment/skin.ts` (record chain, material assignment), `attachment/build.ts` (skinned builds), `features/optics/loadout.ts` and `index.ts` (keys, fallback, stats).
+
+| Change              | What                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Skinned builds      | The `attachments` job takes `<uid>-<skin record>` keys besides `<uid>` (`attachmentSkinKey`, `isAttachmentKey`); each gets its own cache dir, so the default-skin builds of unit 55 (and the shared cache) are untouched. `ATTACHMENT_SKIN_VERSION` (1) is checked by the build's own cache test; the service's code version stays `at1`. The renderer asks for the skinned key of every part and falls back to the plain uid when a skinned build fails. |
+| Attachment skins    | The equipped-skin record holds one weapon skin per role (barrel, grip, sight, under-barrel, magazine, measured on 121 mixed records). Each attachment item's child skin (`0D94BADC` version 1, parent weapon skin at +41) replaces its ID material, as the default skin did.                                                                                                                                                                              |
+| Weapon body         | A version-1 weapon part (`7FF0E4DF`, loadout part `02302D3D`) carries the body's skin material, and sometimes extra skin meshes ("dressing", such as the K1A's sculpted dragon piece). They are drawn on the weapon's bones; the dressing's ID material takes the part material with the same shader.                                                                                                                                                     |
+| Tint                | Textured class-19 skin materials apply their header colour as the albedo factor (white on default finishes). The class has no shader code in the data, so the multiply is an assumption.                                                                                                                                                                                                                                                                  |
+| Contract (additive) | `AttachmentAsset.equippedSkin?` (`record`, `weaponSkin`, `applied`, `dressing`, `missing`), `attachmentSkinKey`, `isAttachmentKey`. Optics stats gain `skin`, `skinned`, `skinMissing` and `dressing` per weapon. Test hook `optics.skins` (A/B: off = unit 55's default skins).                                                                                                                                                                          |
+
+**Drawn** (Y11S3, 35 matches, 684 loadout weapons):
+
+- The weapon body skin for 158 of 535 weapon parts, 20 of them with dressing meshes.
+- Barrel skins for 346 of 393 barrels with a model.
+- Magazine skins for 336 of 387.
+- Sight skins for 283 of 413.
+- Under-barrel skins for 196 of 209.
+- Grip skins for 188 of 395.
+
+Most of the grips and sights that keep their default are the horizontal-grip and iron-sight placeholders, which have no model. Attachments (sight, barrel, grip, laser, magazine) sit on their weapon sockets as before (unit 55). The muzzle flash follows the barrel (unit 59: none for a suppressor).
+
+**Missing:**
+
+- **Body skins of version-0 weapon parts.** That is 377 of 535, including most universal skins on most weapons. The part's appearance and the weapon skin's own appearance are not in the install, which suggests the game streams these cosmetics. The body keeps unit 39's stand-in: the first barrel's default skin, whose textures are laid out for the barrel, not the body.
+- **Charms.** The charm item's model uid is not in the install.
+- **Custom reticle colours.** The replay does not record them.
+- **The magazine during reloads.** It stays on the gun: the FP and 3P reload clips move the hands, but the magazine is part of the composed weapon geometry and does not follow the hand.
+- **Exact tint.** The skin tint multiply is unverified against the game.
+
+**e2e `85-weapon-skins`** (real Y11S3 Match-2026-11-22_15-47-23 R01, shared asset cache):
+
+- Every one of the 20 weapons is composed with its equipped skin. 9 have a body skin and 2 have dressing meshes.
+- The spec shoots four weapons in first person (hip) and in a third-person close-up, with skins on and off: Vigil's K1A (dragon skin with its sculpted piece), Zofia's primary, Lesion's T-5 SMG and Glaz's OTS-03.
+- Ready after 279 s; the run takes 8 min on the software-GL VM.
+- Pixels changed between skins on and off (of 1.44 M): third person 141–280 k; first person 90–108 k for the K1A and OTS-03. Zofia's and Lesion's first-person pairs (1.1–1.3 M) also include the scene's exposure re-adapting after the weapons reload.
+- Turning skins off rebuilds the round's weapons, and their programs compile for several seconds on software GL. The spec waits 15 s after the switch and gives each screenshot 180 s.

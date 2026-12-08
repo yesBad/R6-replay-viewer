@@ -416,7 +416,9 @@ export function composeWeapon(
     }
   }
 
-  const keyParts = [wa.uid, ...attachments.map((a) => a.asset.uid)].join('+');
+  // unit 85: skinned builds share the item uid; the equipped skin keeps their holders apart
+  const keyOf = (x: AttachmentAsset) => (x.equippedSkin ? `${x.uid}-${x.equippedSkin.record}` : x.uid);
+  const keyParts = [keyOf(wa), ...attachments.map((a) => keyOf(a.asset))].join('+');
   const decorate =
     glass.length || reticles.length
       ? (group: THREE.Group, viewmodel: boolean, renderOrder: number) => {

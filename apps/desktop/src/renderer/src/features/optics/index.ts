@@ -11,7 +11,7 @@ import { invoke } from '../../bridge';
 import { type LoadedWeapon, loadPart } from '../characters/assets';
 import type { WeaponKind } from '../characters/rig';
 import { type ComposedWeapon, composeWeapon, type LoadedAttachment } from './compose';
-import { loadoutUids, roundWeaponLoadouts, type WeaponLoadout, weaponKey } from './loadout';
+import { loadoutUids, partKey, roundWeaponLoadouts, type WeaponLoadout, weaponKey } from './loadout';
 import { clearReticleTextures, loadReticleTexture } from './reticle';
 
 export interface OpticsWeaponStats {
@@ -26,6 +26,13 @@ export interface OpticsWeaponStats {
   fallbackOptic: boolean;
   draws: number;
   triangles: number;
+  /** Unit 85: the equipped skin record of the weapon (loadout part `33E7DDEF`). */
+  skin?: string;
+  /** Parts drawn with the equipped skin (their build applied it), and why others kept the default. */
+  skinned?: string[];
+  skinMissing?: Record<string, string>;
+  /** Extra skin meshes on the weapon (weapon part dressing). */
+  dressing?: number;
 }
 
 export interface OpticsStats {
@@ -50,8 +57,23 @@ export class OpticsLibrary {
   private state: OpticsStats['state'] = 'idle';
   /** A/B switch (test hook `optics.enabled`): off = the operator export with the procedural optic. */
   enabled = true;
+  /** Unit 85 A/B switch (test hook `optics.skins`): off = every part in its default skin (unit 55). */
+  private skins = true;
+  private round: RoundData | null = null;
+
+  /** Unit 85: draw the replay's equipped weapon skins (default on); a change reloads the round's weapons. */
+  setSkins(on: boolean): void {
+    if (on === this.skins) return;
+    this.skins = on;
+    this.setRound(this.round);
+  }
+
+  get skinsEnabled(): boolean {
+    return this.skins;
+  }
 
   setRound(round: RoundData | null): void {
+    this.round = round;
     const gen = ++this.gen;
     this.weapons.clear();
     this.loadouts = roundWeaponLoadouts(round);
@@ -72,8 +94,26 @@ export class OpticsLibrary {
     return this.weapons.get(weaponKey(player, slot));
   }
 
+  /** A weapon part's loaded asset: its skinned build, else the default-skin build. */
+  private part(w: WeaponLoadout, uid: string): LoadedAttachment | null | undefined {
+    const a = this.assets.get(partKey(w, uid, this.skins));
+    return a ?? this.assets.get(uid);
+  }
+
   private async load(gen: number): Promise<void> {
-    const want = loadoutUids(this.loadouts.values()).filter((u) => !this.assets.has(u));
+    await this.fetchAssets(loadoutUids(this.loadouts.values(), this.skins));
+    // unit 85: a skinned build that failed falls back to the part's default-skin build
+    const fallback = new Set<string>();
+    for (const w of this.loadouts.values())
+      for (const u of Object.values(w.parts))
+        if (u && partKey(w, u, this.skins) !== u && this.assets.get(partKey(w, u, this.skins)) === null)
+          fallback.add(u);
+    if (fallback.size) await this.fetchAssets([...fallback].sort());
+    await this.compose(gen);
+  }
+
+  private async fetchAssets(keys: string[]): Promise<void> {
+    const want = keys.filter((u) => !this.assets.has(u));
     if (want.length) {
       let refs: Record<string, AttachmentRef | null> = {};
       try {
@@ -104,11 +144,14 @@ export class OpticsLibrary {
         }),
       );
     }
+  }
+
+  private async compose(gen: number): Promise<void> {
     if (gen !== this.gen) return;
     const textures = new Map<string, THREE.Texture>();
     const urls = new Set<string>();
     for (const w of this.loadouts.values()) {
-      const s = w.parts.sight ? this.assets.get(w.parts.sight)?.asset.sight : undefined;
+      const s = w.parts.sight ? this.part(w, w.parts.sight)?.asset.sight : undefined;
       for (const r of s?.reticles ?? []) if (r.textureUrl) urls.add(r.textureUrl);
     }
     await Promise.all(
@@ -119,12 +162,12 @@ export class OpticsLibrary {
     );
     if (gen !== this.gen) return;
     for (const [k, w] of this.loadouts) {
-      const weapon = w.parts.weapon ? this.assets.get(w.parts.weapon) : undefined;
+      const weapon = w.parts.weapon ? this.part(w, w.parts.weapon) : undefined;
       if (!weapon) continue;
       const atts: LoadedAttachment[] = [];
       for (const [role, uid] of Object.entries(w.parts)) {
         if (role === 'weapon' || !uid) continue;
-        const a = this.assets.get(uid);
+        const a = this.part(w, uid);
         if (a) atts.push(a);
       }
       const c = composeWeapon(w.slot, weapon, atts, textures);
@@ -138,10 +181,19 @@ export class OpticsLibrary {
     let failed = 0;
     for (const [k, w] of this.loadouts) {
       for (const [role, uid] of Object.entries(w.parts))
-        if (uid && role !== 'weapon' && this.assets.get(uid) === null) failed++;
+        if (uid && role !== 'weapon' && !this.part(w, uid)) failed++;
       const c = this.weapons.get(k);
       if (!c) continue;
-      const sight = w.parts.sight ? this.assets.get(w.parts.sight)?.asset : undefined;
+      const sight = w.parts.sight ? this.part(w, w.parts.sight)?.asset : undefined;
+      const skinned: string[] = [];
+      const skinMissing: Record<string, string> = {};
+      let dressing = 0;
+      for (const [role, uid] of Object.entries(w.parts)) {
+        const eq = uid ? this.part(w, uid)?.asset.equippedSkin : undefined;
+        if (eq?.applied) skinned.push(role);
+        else if (eq?.missing) skinMissing[role] = eq.missing;
+        dressing += eq?.dressing ?? 0;
+      }
       weapons.push({
         player: w.player,
         slot: w.slot,
@@ -150,6 +202,7 @@ export class OpticsLibrary {
         aim: c.aim?.map((x) => Math.round(x * 1e4) / 1e4) as Vec3 | undefined,
         sightHeight: Math.round(c.sightHeight * 1e4) / 1e4,
         ...c.stats,
+        ...(w.skin && this.skins ? { skin: w.skin, skinned, skinMissing, dressing } : {}),
       });
     }
     return {
