@@ -118,6 +118,8 @@ export interface DepotJob {
   filesTotal: number;
   message?: string;
   error?: string;
+  /** With `state: 'error'`: what was missing (`login`: no remembered Steam login; `manifest`: build not in the catalog; `tool`). (unit 75) */
+  missing?: ReplayBuildNeed['missing'];
   startedAt?: number;
   updatedAt: number;
 }

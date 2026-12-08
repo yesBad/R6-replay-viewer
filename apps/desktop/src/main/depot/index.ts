@@ -1,47 +1,106 @@
 /**
- * Depot domain (unit 75 — STUB, filled in by unit 75): downloaded game builds, the download queue and the
- * `depot:*` IPC. Until unit 75 lands every handler reports "nothing available" and downloads are refused.
+ * Depot domain (unit 75): downloaded game builds, the download queue, DepotDownloader's tool and login state,
+ * and the `depot:*` IPC. See ./service/index.ts for the job pipeline, ./store for the builds folder, ./queue for
+ * the queue and ./login for the QR login.
+ *
+ * Downloads are a fallback and never start by themselves: unit 76 (`ctx.use('builds')`) decides when a replay
+ * needs one. Environment (tests, e2e): R6_DEPOT_TOOL, R6_DEPOT_BUILDS_DIR, R6_DEPOT_USERNAME, R6_DEPOT_LOGINID.
  */
-
-import type { DepotStatus, GameBuild } from '@r6/shared';
+import { parseManifestListing, selectDepotFiles, toFilelist } from '@r6/forge';
+import { buildForCode, buildForManifest, manifestsForCode } from '@r6/game-data';
+import { app } from 'electron';
 import type { MainContext } from '../context';
-import type { DepotServiceApi } from './contracts';
+import { DepotService, findToolUnder } from './service';
+import { DEPOT_TOOL_RELEASE, depotTool } from './tool';
 
 export type { BuildResolverApi, DepotServiceApi, DepotToolApi } from './contracts';
+export { DepotService } from './service';
 
-function emptyStatus(): DepotStatus {
-  return { tool: { state: 'missing' }, login: { state: 'none' }, builds: [], jobs: [] };
+declare module '../context' {
+  interface MainServices {
+    /** Unit 75: the full depot service (tool, login, delete) for other main modules. */
+    depotService: DepotService;
+  }
+}
+
+function envLoginId(): number | undefined {
+  const raw = process.env.R6_DEPOT_LOGINID?.trim();
+  if (!raw) return undefined;
+  const v = Number(raw);
+  return Number.isInteger(v) && v >= 0 && v <= 0xffff_ffff ? v : undefined;
 }
 
 export function registerDepot(ctx: MainContext): void {
-  const notYet = (): never => {
-    throw new Error('game downloads are not available yet (unit 75)');
-  };
-  const service: DepotServiceApi = {
-    status: emptyStatus,
-    builds: (): GameBuild[] => [],
-    build: () => undefined,
-    download: async () => notYet(),
-    waitFor: async () => notYet(),
-    onBuildChanged: () => () => {},
-  };
-  ctx.provide('depot', service);
-  ctx.handle('depot', {
-    'depot:getStatus': () => emptyStatus(),
-    'depot:installTool': () => ({ state: 'missing' as const }),
-    'depot:setToolPath': () => ({ state: 'missing' as const }),
-    'depot:login': () => ({ state: 'none' as const }),
-    'depot:cancelLogin': () => {},
-    'depot:logout': () => ({ state: 'none' as const }),
-    'depot:download': () => notYet(),
-    'depot:cancel': () => {},
-    'depot:deleteBuild': () => {},
-    'depot:resolveReplay': (q) => ({
-      version: q.version,
-      code: q.code,
-      available: false,
-      missing: 'build' as const,
-      reason: 'not implemented (unit 75/76)',
-    }),
+  const service = new DepotService({
+    userData: ctx.paths.userData,
+    mock: ctx.mock,
+    tool: depotTool,
+    pinnedVersion: DEPOT_TOOL_RELEASE.version,
+    findInstalledTool: (userData) => findToolUnder(`${userData}/tools`, DEPOT_TOOL_RELEASE.exe),
+    listing: { parse: parseManifestListing, select: selectDepotFiles, toFilelist },
+    catalog: {
+      manifestsForCode,
+      seasonForCode: (code) => buildForCode(code)?.season,
+      codeForManifest: (depot, manifest) => buildForManifest(depot, manifest)?.code,
+    },
+    settings: {
+      get: () => ctx.use('settings').get(),
+      update: (patch) => ctx.use('settings').update(patch),
+    },
+    env: {
+      toolPath: process.env.R6_DEPOT_TOOL || undefined,
+      buildsDir: process.env.R6_DEPOT_BUILDS_DIR || undefined,
+      username: process.env.R6_DEPOT_USERNAME || undefined,
+      loginId: envLoginId(),
+    },
+    liveInstall: async () => {
+      const info = await ctx.use('install').detect();
+      return info.exists && info.gameDir ? { gameDir: info.gameDir, manifests: info.manifests } : undefined;
+    },
+    emitStatus: (s) => ctx.emit('depot:status', s),
+    emitProgress: (j) => ctx.emit('depot:progress', j),
+    emitQr: (p) => ctx.emit('depot:qr', p),
+    log: (msg) => ctx.log('depot', msg),
   });
+
+  ctx.provide('depot', service);
+  ctx.provide('depotService', service);
+  ctx.handle('depot', {
+    'depot:getStatus': () => service.status(),
+    'depot:installTool': () => service.installTool(),
+    'depot:setToolPath': (p) => service.setToolPath(p),
+    'depot:login': () => service.loginWithQr(),
+    'depot:cancelLogin': () => service.cancelLogin(),
+    'depot:logout': () => service.logout(),
+    'depot:download': (req) => service.download(req),
+    'depot:cancel': (jobId) => service.cancel(jobId),
+    'depot:deleteBuild': (key) => service.deleteBuild(key),
+    'depot:resolveReplay': async (q) => (await ctx.use('builds').resolve(q)).need,
+  });
+
+  const rescan = () =>
+    void service.refresh().catch((e) => ctx.log('depot', `builds scan failed: ${String(e)}`));
+  // settings that move the builds folder or change the tool / login re-emit the status; a moved builds folder
+  // cancels the downloads still writing into the old one
+  let last = JSON.stringify(ctx.use('settings').get().depot ?? {});
+  let lastDir = service.buildsDir();
+  try {
+    ctx.use('settingsStore').onChange((s) => {
+      const next = JSON.stringify(s.depot ?? {});
+      if (next === last) return;
+      last = next;
+      const dir = service.buildsDir();
+      if (dir !== lastDir) {
+        ctx.log('depot', `builds folder changed to ${dir}: cancelling downloads into ${lastDir}`);
+        lastDir = dir;
+        service.cancelAll();
+      }
+      rescan();
+    });
+  } catch {
+    /* settings store not registered (tests) */
+  }
+  // quitting stops a running DepotDownloader (download or QR login) instead of leaving it behind
+  app.on('before-quit', () => service.dispose());
+  rescan();
 }
