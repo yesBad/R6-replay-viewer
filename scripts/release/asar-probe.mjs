@@ -213,11 +213,9 @@ function probeExternals() {
       // ` * import { dedup } from '@gltf-transform/functions';`, which are not imports.
       const text = fs
         .readFileSync(file, 'utf8')
-        .split('
-')
+        .split('\n')
         .filter((line) => !COMMENT_LINE.test(line))
-        .join('
-');
+        .join('\n');
       for (const m of text.matchAll(SPECIFIER)) {
         const pkg = packageOf(m[2]);
         if (pkg) wanted.set(pkg, path.relative(asar, file));
