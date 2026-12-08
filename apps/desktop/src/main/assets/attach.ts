@@ -11,10 +11,11 @@ import {
   type AttachmentAsset,
   type AttachmentRef,
   attachmentUrl,
+  isAttachmentKey,
   type JobRequest,
   type JobState,
 } from '@r6/shared';
-import { assetMainFile, assetState, type Freshness, isU64, listKeys, MOCK_JOB_ID, writeStamp } from './cache';
+import { assetMainFile, assetState, type Freshness, listKeys, MOCK_JOB_ID, writeStamp } from './cache';
 import { JobCancelledError, type JobRecord } from './jobRunner';
 
 /** What ensureAttachmentsWith needs from the asset service. */
@@ -36,10 +37,21 @@ export interface AttachHost {
   dirty(): void;
 }
 
-/** Attachment uids as cache keys: canonical decimal (no leading zeros), never '0'. */
+/** Canonical form of one attachment key (decimal without leading zeros), or undefined. */
+export function attachmentKeyOf(u: unknown): string | undefined {
+  if (!isAttachmentKey(u)) return undefined;
+  // unit 85: `<uid>-<skin>` keys carry the replay's equipped skin
+  const [uid, skin] = u.split('-');
+  return skin !== undefined && /[1-9]/.test(skin) ? `${BigInt(uid)}-${BigInt(skin)}` : BigInt(uid).toString();
+}
+
+/** Attachment uids (or `<uid>-<skin>` keys) as cache keys: canonical decimal, never '0'. */
 export function attachmentKeys(list: readonly unknown[]): string[] {
   const out = new Set<string>();
-  for (const u of list) if (isU64(u) && /[1-9]/.test(u)) out.add(BigInt(u).toString());
+  for (const u of list) {
+    const k = attachmentKeyOf(u);
+    if (k) out.add(k);
+  }
   return [...out];
 }
 
@@ -69,7 +81,7 @@ export async function ensureAttachmentsWith(
   const out: Record<string, AttachmentRef | null> = {};
   const list: unknown[] = Array.isArray(uidList) ? uidList : [];
   const uids = attachmentKeys(list);
-  for (const u of list) if (typeof u === 'string' && (!isU64(u) || !/[1-9]/.test(u))) out[u] = null;
+  for (const u of list) if (typeof u === 'string' && !attachmentKeyOf(u)) out[u] = null;
   const cacheDir = host.cacheDir();
   const ref = (u: string): AttachmentRef => ({
     uid: u,
@@ -128,7 +140,7 @@ export function attachmentStates(
   }
   const out: Record<string, JobState> = {};
   for (const u of new Set([...listKeys(cacheDir, 'attachments'), ...byUid.keys()])) {
-    if (!isU64(u)) continue;
+    if (!isAttachmentKey(u)) continue;
     out[u] = combine(assetState(cacheDir, 'attachments', u, want), byUid.get(u));
   }
   return out;

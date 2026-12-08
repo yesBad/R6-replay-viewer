@@ -4,7 +4,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { describe, expect, it } from 'vitest';
 import type { LoadedPart, RigidSource } from '../characters/assets';
 import { composeWeapon, isTubeInterior, type LoadedAttachment, socketOf, splitFrontCap } from './compose';
-import { loadoutUids, roundWeaponLoadouts } from './loadout';
+import { loadoutUids, partKey, roundWeaponLoadouts } from './loadout';
 import { reticleAlpha, reticleAperture, reticleAxis, reticleUv } from './reticle';
 
 const round = {
@@ -16,7 +16,7 @@ const round = {
         { slot: 2, part: '486B73A0', uid: '403332439097' },
         { slot: 2, part: '9DCD3281', uid: '238373621657' },
         { slot: 2, part: '02302D3D', uid: '445716566863' },
-        { slot: 2, part: '33E7DDEF', uid: '372370133927' }, // skin: applied by the build, not drawn
+        { slot: 2, part: '33E7DDEF', uid: '372370133927' }, // skin: built into every part (unit 85)
         { slot: 2, part: '40FCADEE', uid: '234390650796' }, // charm: not drawn
         { slot: 3, part: '486B73A0', uid: '238373620029' }, // a slot without its weapon part
       ],
@@ -33,8 +33,22 @@ describe('optics loadouts', () => {
       barrel: '238373621657',
       weapon: '445716566863',
     });
-    expect(loadoutUids(l.values())).toEqual(['238373621657', '403332439097', '445716566863']);
+    expect(loadoutUids(l.values(), false)).toEqual(['238373621657', '403332439097', '445716566863']);
     expect(roundWeaponLoadouts(null).size).toBe(0);
+  });
+
+  it('unit 85: carries the equipped skin and asks for `<uid>-<skin>` builds', () => {
+    const w = roundWeaponLoadouts(round).get('5:2');
+    expect(w?.skin).toBe('372370133927');
+    expect(loadoutUids(roundWeaponLoadouts(round).values())).toEqual([
+      '238373621657-372370133927',
+      '403332439097-372370133927',
+      '445716566863-372370133927',
+    ]);
+    expect(partKey({ skin: '372370133927' }, '1', false)).toBe('1');
+    expect(partKey({}, '1')).toBe('1');
+    // a zero skin record (no skin) keeps the default-skin key
+    expect(partKey({ skin: '0' }, '1')).toBe('1');
   });
 });
 

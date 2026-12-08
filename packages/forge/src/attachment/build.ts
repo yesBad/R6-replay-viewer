@@ -21,6 +21,7 @@ import type {
   Vec3,
 } from '@r6/shared';
 import { attachmentUrl } from '@r6/shared';
+import { readSub } from '../character/forgeRead';
 import {
   bakeBindPose,
   buildRigidGlb,
@@ -53,10 +54,26 @@ import {
   type ResolvedAttachment,
   resolveAttachment,
 } from './resolve';
+import {
+  assignPartMaterials,
+  type EquippedSkin,
+  type ItemSkin,
+  itemSkinFor,
+  parseAttachmentKey,
+  readEquippedSkin,
+  type SlotMaterial,
+  type WeaponPartSkin,
+  weaponPartSkin,
+} from './skin';
 import { type Xform, xround } from './xform';
 
 /** Bumped when the output format / logic changes (invalidates cached attachment builds). */
 export const ATTACHMENT_BUILD_VERSION = 1;
+/**
+ * Unit 85: version of the equipped-skin builds (`<uid>-<skin>` keys) only, checked by the build's own cache
+ * test (the asset service stamps `at<ATTACHMENT_BUILD_VERSION>` on every key).
+ */
+export const ATTACHMENT_SKIN_VERSION = 1;
 
 /** Largest reticle mask edge written (the 2.5x reticle is 512×1024). */
 const RETICLE_MAX_EDGE = 1024;
@@ -116,6 +133,9 @@ export interface AttachmentBuildInfo {
   reticles: number;
   skinSlots: number;
   materials?: { materials: number; defined: number; textures: number };
+  /** Unit 85: equipped-skin builds only. */
+  skinVersion?: number;
+  equippedSkin?: AttachmentAsset['equippedSkin'];
 }
 
 function readJson<T>(file: string): T | undefined {
@@ -356,6 +376,8 @@ export async function buildAttachment(
   const buildFile = path.join(dir, 'build.json');
   const gk = gameKey(ctx.forge);
 
+  const parsedKey = parseAttachmentKey(key);
+  const skinKey = parsedKey?.skin;
   if (!ctx.force) {
     const prev = readJson<AttachmentBuildInfo>(buildFile);
     const cached = readJson<AttachmentAsset>(manifestFile);
@@ -364,7 +386,8 @@ export async function buildAttachment(
       cached?.format === 'r6-attachment' &&
       prev.version === ATTACHMENT_BUILD_VERSION &&
       prev.gameKey === gk &&
-      prev.textureTier === ctx.textureTier
+      prev.textureTier === ctx.textureTier &&
+      (!skinKey || prev.skinVersion === ATTACHMENT_SKIN_VERSION)
     ) {
       fs.writeFileSync(manifestFile, JSON.stringify(cached)); // the asset service checks the mtime
       return cached;
@@ -386,8 +409,8 @@ export async function buildAttachment(
 
   let resolved: ResolvedAttachment;
   try {
-    if (!/^\d{1,20}$/.test(key)) throw new Error(`invalid uid '${uid}'`);
-    resolved = resolveAttachment(ctx.forge, BigInt(key));
+    if (!parsedKey) throw new Error(`invalid uid '${uid}'`);
+    resolved = resolveAttachment(ctx.forge, BigInt(parsedKey.uid));
   } catch (e) {
     resolved = {
       uid: 0n,
@@ -422,18 +445,23 @@ export async function buildAttachment(
     reticles: 0,
     skinSlots: 0,
   };
+  if (skinKey) info.skinVersion = ATTACHMENT_SKIN_VERSION;
   const asset: AttachmentAsset = {
     format: 'r6-attachment',
     version: 1,
-    uid: key,
+    uid: parsedKey?.uid ?? key,
     role: resolved.role,
     kind: info.kind ?? '',
     builtAt,
   };
   if (resolved.name) asset.name = resolved.name;
   if (resolved.none) asset.none = true;
+  // unit 85: the replay's equipped skin (`<uid>-<skin>` keys)
+  const equipped = skinKey && !resolved.error ? equippedSkinOf(ctx, resolved, skinKey) : undefined;
+  if (equipped) asset.equippedSkin = equipped.info;
   const finish = (): AttachmentAsset => {
     info.ms = Math.round(performance.now() - t0);
+    if (asset.equippedSkin) info.equippedSkin = asset.equippedSkin;
     if (asset.error) info.error = asset.error;
     fs.writeFileSync(buildFile, JSON.stringify(info, null, 1));
     fs.writeFileSync(manifestFile, JSON.stringify(asset));
@@ -484,10 +512,18 @@ export async function buildAttachment(
     const rig = buildRig(bindings, [...new Map((model?.skeletons ?? []).map((s) => [s.uid, s])).values()]);
     const skin =
       resolved.weaponItem !== undefined ? defaultWeaponSkin(ctx.forge, resolved.weaponItem) : undefined;
+    const part = equipped?.part;
+    const ownRemap = model ? collectMaterialRemaps(ctx.forge, model.containers).map : undefined;
+    // unit 85: the replay weapon part's skin material(s) take the body's (and its dressing's) ID materials
+    const partRemap = part ? await partMaterialRemap(part, bindings, defOf) : undefined;
     const matCtx: MaterialContext = {
-      remap: model ? collectMaterialRemaps(ctx.forge, model.containers).map : undefined,
+      remap: partRemap?.size ? new Map([...(ownRemap ?? []), ...partRemap]) : ownRemap,
       skin: skin?.materials,
     };
+    const tint = async (uids: bigint[], mats: (MaterialInput | undefined)[]) =>
+      partRemap?.size
+        ? skinTint(uids, mats, (u) => (partRemap.has(u) ? defOf(partRemap.get(u) as bigint) : undefined))
+        : mats;
     for (const [i, b] of bindings.entries()) {
       ctx.signal?.throwIfAborted();
       const geo = await decode(b);
@@ -499,10 +535,36 @@ export async function buildAttachment(
       meshes.push({
         name: `weapon_${i}`,
         geo,
-        materials: await materials.slots(b.materialUids, `w${key}_${i}`, matCtx),
+        materials: await tint(b.materialUids, await materials.slots(b.materialUids, `w${key}_${i}`, matCtx)),
       });
     }
     const sockets = mergeSkeletons(resolved.weaponSkeletons ?? []);
+    // unit 85: extra skin meshes of the weapon part (authored on weapon bones, like attachments on mounts)
+    let dressing = 0;
+    for (const [i, b] of (part?.dressing?.bindings ?? []).entries()) {
+      ctx.signal?.throwIfAborted();
+      if (!b.meshUid) continue;
+      info.bindings++;
+      const bone = b.bones[0];
+      const at = bone
+        ? (sockets.get(bone.hash >>> 0) ?? (bone.hash >>> 0 === NODE.weaponRoot ? IDENTITY : undefined))
+        : IDENTITY;
+      if (!at) {
+        info.unplaced++;
+        continue;
+      }
+      const geo = await decode(b);
+      if (!geo) continue;
+      if (bone) bakeColumnMajor(geo, mul4(xformMatrix(at), bone.inverseBind));
+      info.decoded++;
+      dressing++;
+      meshes.push({
+        name: `dressing_${i}`,
+        geo,
+        materials: await tint(b.materialUids, await materials.slots(b.materialUids, `d${key}_${i}`, matCtx)),
+      });
+    }
+    if (asset.equippedSkin && dressing) asset.equippedSkin.dressing = dressing;
     const socketJson: Record<string, AttachmentNode> = {};
     for (const [h, x] of sockets) socketJson[hex8(h)] = nodeJson(x);
     asset.weapon = { itemUid: String(resolved.weaponItem), sockets: socketJson };
@@ -547,7 +609,10 @@ export async function buildAttachment(
     const reticles: AttachmentReticle[] = [];
     const lenses: AttachmentLens[] = [];
     const reticleFiles = new Map<bigint, string | undefined>();
-    const skinCtx: MaterialContext = { skin: resolved.skin?.materials };
+    // unit 85: the item's child skin for the replay's equipped skin, else its default skin
+    const itemSkin = equipped?.item ?? resolved.skin;
+    const skinCtx: MaterialContext = { skin: itemSkin?.materials };
+    const tintDef = equipped?.item ? await firstTextured(equipped.item.materials, defOf) : undefined;
     for (const p of prepared) {
       const mats: (MaterialInput | undefined)[] = [];
       const keep: LodGeometry['groups'] = [];
@@ -615,7 +680,8 @@ export async function buildAttachment(
         if (uidMat === undefined) continue;
         const id = isIdMaterial(def);
         if (id && skinCtx.skin?.length) info.skinSlots++;
-        mats[g.slot] = await materials.material(uidMat, `a${key}_${p.name}_m${g.slot}`, id ? skinCtx : {});
+        const m = await materials.material(uidMat, `a${key}_${p.name}_m${g.slot}`, id ? skinCtx : {});
+        mats[g.slot] = id && tintDef ? tintedMaterial(m, tintDef) : m;
       }
       p.geo.groups = keep;
       if (keep.length) meshes.push({ name: p.name, geo: p.geo, materials: mats });
@@ -632,7 +698,7 @@ export async function buildAttachment(
         lenses,
       };
     }
-    if (resolved.skin) skinUid = String(resolved.skin.skin);
+    if (itemSkin) skinUid = String(itemSkin.skin);
   }
 
   if (!meshes.length) {
@@ -678,6 +744,110 @@ export async function buildAttachment(
   };
   info.complete = info.failed === 0;
   return finish();
+}
+
+const IDENTITY: Xform = { p: [0, 0, 0], q: [0, 0, 0, 1] };
+
+type ShadedDef = MaterialDef & { shader?: bigint | string; shaderClass?: number };
+
+interface EquippedSkinResult {
+  info: NonNullable<AttachmentAsset['equippedSkin']>;
+  /** Role `weapon`: the replay weapon part's skin (version 1 parts). */
+  part?: WeaponPartSkin;
+  /** Other roles: the item's child skin of the role's weapon skin. */
+  item?: ItemSkin;
+}
+
+/** Unit 85: resolve the loadout's equipped-skin record for one attachment (never throws). */
+export function equippedSkinOf(
+  ctx: Pick<JobContext, 'forge' | 'log'>,
+  r: Pick<ResolvedAttachment, 'uid' | 'role' | 'none'>,
+  record: string,
+): EquippedSkinResult {
+  const info: EquippedSkinResult['info'] = { record };
+  let eq: EquippedSkin | undefined;
+  try {
+    eq = readEquippedSkin(ctx.forge, BigInt(record));
+  } catch (e) {
+    ctx.log(`equipped skin ${record}: ${(e as Error).message}`);
+  }
+  if (!eq) {
+    info.missing = 'record';
+    return { info };
+  }
+  if (r.role === 'weapon') {
+    const part = weaponPartSkin(ctx.forge, r.uid);
+    if (part) info.applied = String(part.appearance);
+    else info.missing = 'part';
+    return { info, part };
+  }
+  if (r.none) return { info };
+  const ws = eq.slots[r.role];
+  if (ws === undefined) {
+    info.missing = 'slot';
+    return { info };
+  }
+  info.weaponSkin = String(ws);
+  const it = readSub(ctx.forge, r.uid);
+  const item = it ? itemSkinFor(ctx.forge, r.uid, it.payload, ws) : undefined;
+  if (item) info.applied = String(item.skin);
+  else info.missing = 'child';
+  return { info, item };
+}
+
+/** ID material → the weapon part's skin material, matched by shader (see `assignPartMaterials`). */
+async function partMaterialRemap(
+  part: WeaponPartSkin,
+  bodyBindings: readonly BindingRecord[],
+  defOf: (u: bigint) => Promise<MaterialDef | undefined>,
+): Promise<Map<bigint, bigint>> {
+  const slot = async (uid: bigint): Promise<SlotMaterial> => {
+    const shader = ((await defOf(uid)) as ShadedDef | undefined)?.shader;
+    return shader !== undefined ? { uid, shader: String(shader) } : { uid };
+  };
+  const ids = (bs: readonly BindingRecord[]) => [...new Set(bs.flatMap((b) => b.materialUids))];
+  const body = await Promise.all(ids(bodyBindings).map(slot));
+  const dressing = await Promise.all(ids(part.dressing?.bindings ?? []).map(slot));
+  const skin = await Promise.all(part.materials.map(slot));
+  return assignPartMaterials(body, dressing, skin);
+}
+
+/** First material with an albedo (the one the material loader takes from a skin list). */
+async function firstTextured(
+  uids: readonly bigint[],
+  defOf: (u: bigint) => Promise<MaterialDef | undefined>,
+): Promise<MaterialDef | undefined> {
+  for (const u of uids) {
+    const d = await defOf(u);
+    if (d?.albedo) return d;
+  }
+  return undefined;
+}
+
+/**
+ * Skin tint: textured class-19 skin materials carry their colour scheme in the header colour (tans, greens,
+ * blues across the install's child skins; white on default finishes), applied as the albedo factor. Other
+ * materials, and white headers, are returned unchanged.
+ */
+export function tintedMaterial(m: MaterialInput | undefined, def: MaterialDef): MaterialInput | undefined {
+  const d = def as ShadedDef;
+  if (!m || !d.albedo || d.shaderClass !== 19) return m;
+  const [r, g, b] = d.color;
+  if (r > 0.99 && g > 0.99 && b > 0.99) return m;
+  return { ...m, name: `${m.name}_tint`, color: [r, g, b, m.color[3]] };
+}
+
+async function skinTint(
+  uids: readonly bigint[],
+  mats: (MaterialInput | undefined)[],
+  defFor: (u: bigint) => Promise<MaterialDef | undefined> | undefined,
+): Promise<(MaterialInput | undefined)[]> {
+  const out = [...mats];
+  for (const [i, u] of uids.entries()) {
+    const def = await defFor(u);
+    if (def) out[i] = tintedMaterial(out[i], def);
+  }
+  return out;
 }
 
 /** Decode a reticle mask texture and write it as PNG; returns the file name. */

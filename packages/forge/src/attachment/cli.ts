@@ -6,6 +6,7 @@
  * `--uids-file`: JSON array of uids (e.g. every `Loadout.attachments[].uid` of a round).
  */
 import fs from 'node:fs';
+import { isAttachmentKey } from '@r6/shared';
 import { type CliContext, takeFlag, takeOpt } from '../core/cliUtil';
 import { attachmentKey, buildAttachment, mountOf } from './build';
 import { hex8 } from './records';
@@ -22,7 +23,8 @@ export async function run(args: string[], ctx: CliContext): Promise<number> {
   const [sub, ...rest] = args;
   const listed = [...(sub && sub !== 'inspect' ? [sub] : []), ...rest];
   if (uidsFile) listed.push(...(JSON.parse(fs.readFileSync(uidsFile, 'utf8')) as string[]));
-  const uids = [...new Set(listed.map(attachmentKey))].filter((u) => /^\d+$/.test(u) && u !== '0');
+  // unit 85: `<uid>-<equipped skin record>` builds with the replay's skin
+  const uids = [...new Set(listed.map(attachmentKey))].filter((u) => isAttachmentKey(u));
   if (!uids.length) {
     console.error('usage: attachment <uid…> | inspect <uid…> [--uids-file f.json] [--out dir] [--preview]');
     return 2;
@@ -30,7 +32,7 @@ export async function run(args: string[], ctx: CliContext): Promise<number> {
   const forge = await ctx.forge();
   if (sub === 'inspect') {
     for (const u of uids) {
-      const r = resolveAttachment(forge, BigInt(u));
+      const r = resolveAttachment(forge, BigInt(u.split('-')[0]));
       const mount = mountOf(r.bindings, r.role);
       console.log(
         `${u}: ${r.role} kind ${r.kind !== undefined ? hex8(r.kind) : '-'} name ${JSON.stringify(r.name ?? '')} category ${r.category ?? '-'} mount ${mount !== undefined ? hex8(mount) : '-'} skin ${r.skin?.skin ?? '-'} bindings ${r.bindings.length} moved ${r.movedEntities}${r.error ? ` error: ${r.error}` : ''}`,
@@ -64,7 +66,7 @@ export async function run(args: string[], ctx: CliContext): Promise<number> {
     const a = await buildAttachment(jobCtx, u, { previews });
     const s = a.sight;
     console.log(
-      `${u}: ${a.role} ${JSON.stringify(a.name ?? '')}${a.none ? ' (none)' : ''} mount ${a.mount ?? '-'} ${a.model ? `${a.model.triangles}t/${a.model.primitives}p skin ${a.model.skin ?? '-'}` : 'no model'}${s ? ` sight ${s.category ?? '-'} x${s.magnification ?? '?'} aim ${s.aim?.map(r4).join(',') ?? '-'} reticles ${s.reticles.length} lenses ${s.lenses.length}` : ''}${a.weapon ? ` weapon ${a.weapon.itemUid} sockets ${Object.keys(a.weapon.sockets).length} iron ${a.weapon.ironAim?.map(r4).join(',') ?? '-'}` : ''}${a.error ? ` error: ${a.error}` : ''}`,
+      `${u}: ${a.role} ${JSON.stringify(a.name ?? '')}${a.none ? ' (none)' : ''} mount ${a.mount ?? '-'} ${a.model ? `${a.model.triangles}t/${a.model.primitives}p skin ${a.model.skin ?? '-'}` : 'no model'}${s ? ` sight ${s.category ?? '-'} x${s.magnification ?? '?'} aim ${s.aim?.map(r4).join(',') ?? '-'} reticles ${s.reticles.length} lenses ${s.lenses.length}` : ''}${a.weapon ? ` weapon ${a.weapon.itemUid} sockets ${Object.keys(a.weapon.sockets).length} iron ${a.weapon.ironAim?.map(r4).join(',') ?? '-'}` : ''}${a.equippedSkin ? ` equipped ${a.equippedSkin.applied ? `applied ${a.equippedSkin.applied}` : `missing ${a.equippedSkin.missing ?? '-'}`}${a.equippedSkin.dressing ? ` dressing ${a.equippedSkin.dressing}` : ''}` : ''}${a.error ? ` error: ${a.error}` : ''}`,
     );
   }
   console.log(`→ ${out}`);
