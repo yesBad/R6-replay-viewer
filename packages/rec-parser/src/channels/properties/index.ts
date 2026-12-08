@@ -17,7 +17,7 @@ import { resolveFacts } from './resolve';
 
 export type { PropFacts, PropRecord } from './collect';
 export { collectFacts } from './collect';
-export { CLASS, LINK, PROP } from './hashes';
+export { CLASS, FEED_ARG, FEED_TEMPLATE, feedTemplateText, LINK, PROP } from './hashes';
 export { headerNames, resolveFacts } from './resolve';
 export { recordSections, walkRecord } from './walk';
 

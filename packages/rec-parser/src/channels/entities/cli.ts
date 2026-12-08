@@ -9,6 +9,7 @@ import type { KillEvent } from '@r6/shared';
 import { corpus, corpusRounds, testEnv } from '@r6/shared/node';
 import type { DecodeContext } from '../../contracts';
 import { PacketStream } from '../../core/PacketStream';
+import { identityFromKV, profileFor } from '../../core/profiles';
 import { headerFromKV, listRoundFiles } from '../../core/summary';
 import { decodePossession } from '../possession';
 import { decodeMatchEvents } from '../properties';
@@ -34,7 +35,7 @@ export interface RoundPairs {
   pairs: KillPair[];
 }
 
-/** Fresh decode context from a round's header (shared by the CLI and the R6_REAL tests). */
+/** Fresh decode context from a round's header, with its version profile (shared by the CLI and the R6_REAL tests). */
 export function roundContext(ps: PacketStream): DecodeContext {
   const { header, players } = headerFromKV(ps.header);
   return {
@@ -44,6 +45,7 @@ export function roundContext(ps: PacketStream): DecodeContext {
     pawnToPlayer: {},
     playerEntityToPlayer: {},
     warnings: [],
+    profile: profileFor(identityFromKV(ps.header, ps.container.containerVersion)),
   };
 }
 

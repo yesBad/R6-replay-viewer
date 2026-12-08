@@ -22,7 +22,7 @@ import type {
 import type { DecodeContext, MatchEventsResult } from '../../contracts';
 import { winnerOf } from '../../core/summary';
 import type { EntValue, PropFacts, TimedValue } from './collect';
-import { CLASS, LINK, PROP } from './hashes';
+import { CLASS, feedTemplateText, LINK, PROP } from './hashes';
 
 export interface ResolveOptions {
   /** Seconds from recording start to the last frame. */
@@ -395,10 +395,12 @@ export function resolveFacts(f: PropFacts, ctx: DecodeContext, opts: ResolveOpti
   for (const s of f.feed) {
     if (s.initial) continue;
     if (s.type === 2) {
-      const key = `${s.ent}\u0000${s.text}`;
-      if (s.text && !seenMsg.has(key)) {
+      // literal text (Y11S3), else a localised template whose wording is known (Y11S4)
+      const text = s.text || feedTemplateText(s.textId, s.args);
+      const key = `${s.ent}\u0000${text}`;
+      if (text && !seenMsg.has(key)) {
         seenMsg.add(key);
-        messages.push({ kind: 'message', t: s.t, text: normaliseText(s.text, pr.realNames, shownNames) });
+        messages.push({ kind: 'message', t: s.t, text: normaliseText(text, pr.realNames, shownNames) });
       }
       continue;
     }

@@ -21,6 +21,7 @@
  *       +100 i32 x
  *       +104 u32 n                       entry count
  *       +108 n × { f32[3] point, f32 w, f32[3] normal, f32 0, i32 idx, f32 strength }
+ *     (Y11S4: a u8 at +104, the count at +105, the entries at +109; `HitLayout`.)
  *     state 2 is the recording client's predicted copy of a hit; it is always followed by a state-3 copy
  *     with the same bytes, so hits are identified by their bytes without the state byte.
  */
@@ -33,6 +34,20 @@ export const COMP_TRANSFORM = 0x80;
 export const DESTROYED = 0xfe;
 export const HIT_HEAD = 108;
 export const ENTRY_SIZE = 40;
+
+/**
+ * Hit header layout of one version profile: header size and the offset of the `u32 n` entry count.
+ * Y11S4 (build 10050079) adds a byte after `x` (+104, 0 in every hit seen), so its header is 109 bytes with
+ * the count at +105 (docs/research/rec-y11s4.md §2).
+ */
+export interface HitLayout {
+  hitHead: number;
+  hitCountAt: number;
+}
+/** Y11S3 hit layout (rec-format.md §2.4). */
+export const HIT_LAYOUT: HitLayout = Object.freeze({ hitHead: HIT_HEAD, hitCountAt: 104 });
+/** Y11S4 hit layout. */
+export const HIT_LAYOUT_Y11S4: HitLayout = Object.freeze({ hitHead: 109, hitCountAt: 105 });
 /** Sanity bounds (largest seen in the corpus: 64 elements, 380 entries). */
 export const MAX_ELEMENTS = 256;
 export const MAX_ENTRIES = 1024;
@@ -113,8 +128,10 @@ export function parseElements(
   o: number,
   end: number,
   count: number,
+  layout: HitLayout = HIT_LAYOUT,
 ): { elements: DestructionElement[]; end: number } | undefined {
   if (count > MAX_ELEMENTS) return undefined;
+  const { hitHead, hitCountAt } = layout;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const elements: DestructionElement[] = [];
   for (let i = 0; i < count; i++) {
@@ -124,13 +141,13 @@ export function parseElements(
       elements.push({ destroyed: true });
       continue;
     }
-    if (state > 3 || o + HIT_HEAD > end) return undefined;
-    const n = dv.getUint32(o + 104, true);
-    if (n > MAX_ENTRIES || o + HIT_HEAD + ENTRY_SIZE * n > end) return undefined;
+    if (state > 3 || o + hitHead > end) return undefined;
+    const n = dv.getUint32(o + hitCountAt, true);
+    if (n > MAX_ENTRIES || o + hitHead + ENTRY_SIZE * n > end) return undefined;
     const f = (k: number) => dv.getFloat32(o + k, true);
     const entries: HitEntry[] = [];
     for (let j = 0; j < n; j++) {
-      const b = o + HIT_HEAD + ENTRY_SIZE * j;
+      const b = o + hitHead + ENTRY_SIZE * j;
       const g = (k: number) => dv.getFloat32(b + k, true);
       entries.push({
         p: [g(0), g(4), g(8)],
@@ -139,7 +156,7 @@ export function parseElements(
         s: g(36),
       });
     }
-    const size = HIT_HEAD + ENTRY_SIZE * n;
+    const size = hitHead + ENTRY_SIZE * n;
     elements.push({
       destroyed: false,
       state,
@@ -193,6 +210,7 @@ export function readDestructible(
   payload: Uint8Array,
   dbit: number,
   tags: readonly number[],
+  layout: HitLayout = HIT_LAYOUT,
 ): ComponentRead | undefined {
   if (payload.length < 5) return undefined;
   const comps = payload[4];
@@ -225,7 +243,7 @@ export function readDestructible(
     }
     if (known && o + 4 <= payload.length) {
       const count = dv.getUint32(o, true);
-      const r = parseElements(payload, o + 4, payload.length, count);
+      const r = parseElements(payload, o + 4, payload.length, count, layout);
       if (r && (lowerBits || r.end === payload.length))
         return { ok: true, elements: r.elements, framing: 'exact' };
     }
@@ -236,7 +254,7 @@ export function readDestructible(
     for (let at = 6; at + 4 <= payload.length; at++) {
       const count = dv.getUint32(at, true);
       if (count < 1 || count > 64) continue;
-      const r = parseElements(payload, at + 4, payload.length, count);
+      const r = parseElements(payload, at + 4, payload.length, count, layout);
       if (r && r.end === payload.length) return { ok: true, elements: r.elements, framing: 'search' };
     }
   return { ok: false, reason: known ? 'bad element list' : 'unknown component before destructible' };
