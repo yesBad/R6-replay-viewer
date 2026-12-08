@@ -437,3 +437,23 @@ Shots in `R6_SHOTS_OUT` (default `%TEMP%/r6-e2e/84`):
 - 07–09: charge debris (before, flying, landed);
 - 10–11: soft-wall holes;
 - 12–14: floor hole (before, after, from below).
+
+## Shields (unit 83)
+
+Operator shields are now drawn in first and third person (`features/characters/shields.ts`, forge `character/shields.ts`, docs/units/83-shields.md). Unit 71's "not in the data" is closed: each shield's held prefab is a skinned plate, and the FP clips key `SOCKET_FP_Shield` at the left hand times one constant grip (every keying clip, within 1.5 mm and 0.3°).
+
+**Drawn now:**
+
+- Blitz's and Montagne's shields on the left hand, in 3P and FP, and Fuze's when his loadout carries it.
+- Montagne folded while carried; it unfolds and folds on the replay's switches to and from the shield slot.
+- In FP, Blitz's window sits at the eye and is drawn as glass, so you look through it as in the game.
+- fpanim v8: every character rebuilds once.
+- Test hook `characters.shields`; e2e `83-shields` (real data on Outback R02 Blitz and a Montagne round).
+
+**Still missing or judged:**
+
+- **Mount.** The turn from the shield's root to the socket is a judgement (the only axis turn that puts Blitz's window at the eye).
+- **Montagne carried.** His carried shield lies nearly flat at the waist: his pistol clips hold the forearm level, and no fixed mount fits both shields. This is unverified against game footage.
+- **Clash.** The CCE shield (pawn-rooted skeleton, its own clips) is not drawn.
+- **Other states.** Not drawn: the shield on the back while a gadget or the phone is out (hidden instead), the shield dropped at death or DBNO, and Blitz's flash hinge and effect.
+- **Deployable Shield.** None was placed in any round of the `Match-2026-11-2x` matches (uid 248730238908 in neither devices nor barricades), so its placed and destroyed states could not be checked. Pre-spawned map barricades and Osa's Talon go through unit 36's device path.

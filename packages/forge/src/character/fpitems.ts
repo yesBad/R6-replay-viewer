@@ -39,6 +39,7 @@ import { scanUids } from '../world/scan';
 import { forgeWorldSource, type WorldSource } from '../world/source';
 import { parseOperator } from './records';
 import { findOperatorRecords } from './resolve';
+import { forgeClipBones, SHIELD_SLOTS, type ShieldSource, shieldOf } from './shields';
 
 const KIND = {
   ui: 0x87ce3d94,
@@ -71,6 +72,8 @@ export interface FpItemSource {
   roles: Partial<Record<FpItemRole, bigint>>;
   /** Unit 61: third-person clips (the set's 3P substitutes; the phone: the 3P drone-use clips). */
   roles3p?: Partial<Record<TpItemRole, bigint>>;
+  /** Unit 83: kind 'shield', the held model and fold clips (character/shields.ts). */
+  shield?: ShieldSource;
 }
 
 const sources = new WeakMap<Forge, WorldSource>();
@@ -132,6 +135,7 @@ export function fpItemSources(forge: Forge, heroUid: bigint, log?: (m: string) =
           (FP_ITEM_SLOTS.gadgets as readonly number[]).includes(s.slot) ||
           s.slot === FP_ITEM_SLOTS.drone ||
           s.slot === FP_ITEM_SLOTS.knife ||
+          SHIELD_SLOTS.includes(s.slot) ||
           phone;
         if (wanted && !bySlot.has(s.itemUid)) bySlot.set(s.itemUid, s.slot);
       }
@@ -167,8 +171,16 @@ export function fpItemSources(forge: Forge, heroUid: bigint, log?: (m: string) =
         continue;
       }
       if (src.kindOf(itemUid) !== KIND.itemGadget) continue;
-      const ui = itemUiIds(src, itemUid);
       const g = resolveGadget(src, itemUid);
+      // unit 83: a carried shield (slot 5 or 7, the shield's handle bones in its skeletons)
+      const shield = SHIELD_SLOTS.includes(slot) ? shieldOf(src, g, forgeClipBones(forge)) : undefined;
+      if (
+        !shield &&
+        !(FP_ITEM_SLOTS.gadgets as readonly number[]).includes(slot) &&
+        slot !== FP_ITEM_SLOTS.drone
+      )
+        continue;
+      const ui = itemUiIds(src, itemUid);
       const model = g.prefabs.some((p) => p.parts.length) ? itemUid : undefined;
       if (slot === FP_ITEM_SLOTS.drone) {
         out.push({ itemUid, slot, kind: 'drone', ui, model, roles: { ...FP_DRONE_CLIPS } });
@@ -176,9 +188,25 @@ export function fpItemSources(forge: Forge, heroUid: bigint, log?: (m: string) =
       }
       const set = itemAnimSet(forge, itemUid);
       const roles = set ? itemRoles(set.pairs) : {};
-      const kind: FpItemKind = roles.deploy ? 'deployable' : roles.throw ? 'throwable' : 'gadget';
+      const kind: FpItemKind = shield
+        ? 'shield'
+        : roles.deploy
+          ? 'deployable'
+          : roles.throw
+            ? 'throwable'
+            : 'gadget';
       const roles3p = set ? tpItemRoles(set.pairs, kind === 'throwable') : {};
-      out.push({ itemUid, slot, kind, ui, model, set: set?.set, roles, roles3p });
+      out.push({
+        itemUid,
+        slot,
+        kind,
+        ui,
+        model,
+        set: set?.set,
+        roles,
+        roles3p,
+        ...(shield ? { shield } : {}),
+      });
     } catch (e) {
       log?.(`fp item ${itemUid}: ${(e as Error).message}`);
     }

@@ -1,0 +1,459 @@
+/**
+ * Unit 83: carried shields (Blitz's G52, Montagne's Le Roc, Fuze's ballistic shield) on the left hand, in
+ * first and third person. docs/units/83-shields.md has the measurements.
+ *
+ *  - Item (data): fpanim.json `items[]` kind 'shield' (forge character/shields.ts): the held prefab
+ *    (`shield.held`, a skinned gadget model) and Montagne's fold / unfold clips.
+ *  - Grip (data): the attach constraint "Shield_To_SOCKET_FP_Shield" names `SOCKET_FP_Shield`
+ *    (b_59B3A6EA). In every clip that keys it (Blitz's FP hip, aim, bash, reload; the 3P one-handed
+ *    sweep) it is the left hand times one constant transform, `SHIELD_GRIP` (within 1.5 mm and 0.3°). The
+ *    shield therefore follows the posed left hand: the FP pose's LeftHand, the 3P pose's LeftHand delta.
+ *  - Mount: the held skeletons share one root frame (their handle bones b_AC29D80B / b_6864078F sit at the
+ *    same place in Blitz's and Montagne's). The point of Blitz's plate bone in it (`SHIELD_PLATE`, data)
+ *    sits on the socket, the root's axes turned by `SHIELD_MOUNT` (judgement: of the 24 axis-aligned
+ *    turns, the only one that puts the viewport window in front of the eye in the FP hip and aim clips,
+ *    with the plate around it; level at the hip). The held bind on the socket as authored lays the plate
+ *    flat (unit 71).
+ *  - Fold (data): Montagne's held skeleton is bound extended; the carried shield is the fold clip's last
+ *    frame. The replay's switch to the shield's gadget slot unfolds it (the unfold clip from the switch),
+ *    the switch away folds it (the fold clip from that switch). Blitz's and Fuze's have no fold clips.
+ *  - State: drawn while a carrier is alive and not down and holds a weapon or the shield's slot; hidden
+ *    while another gadget, the drone or the phone is in the hands (the game hangs it on the back: the
+ *    holster frame is not decoded), after death and while down.
+ *  - Model: the held model's meshes, skinned on the CPU to the pose (once per pose; the carried and
+ *    extended poses stay cached, the fold steps are quantized to 0.1 s), in the plate bone's frame. The
+ *    window (the only texture-less material) is drawn as glass (`shieldGlass`).
+ */
+import type { AnimClipData, FpItemAnims, Quat, RoundData, Vec3, WeaponSwitchEvent } from '@r6/shared';
+import { crc32 } from '@r6/shared';
+import * as THREE from 'three';
+import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { gadgetModel, loadGadgets, readyGadgetModel } from '../../data/gadgets';
+import { clipSkeleton, qmulInto, qrotInto, samplePosInto, sampleRotInto } from './anim';
+import type { LoadedWeapon, RigidSource } from './assets';
+import { type FpPose, type FpRig, fpAnims } from './fpanim';
+import type { RigPose } from './rig';
+import { B, type RigSkeleton } from './skeleton';
+
+/** crc32("LeftHand"). */
+export const LEFT_HAND = crc32('LeftHand') >>> 0;
+
+/** LeftHand → SOCKET_FP_Shield, constant in every shield clip (data; Blitz FP hip 0x10A607F7D). */
+export const SHIELD_GRIP: { q: Quat; p: Vec3 } = {
+  q: [0.71404, 0.69945, -0.01924, -0.02336],
+  p: [0.03363, 0.00814, -0.00268],
+};
+
+/**
+ * Shield root axes → socket (judgement): x → z, y → −x, z → −y, about `SHIELD_PLATE`. Of the 24
+ * axis-aligned turns this is the only one that puts the viewport window in front of the eye in the FP
+ * clips (Blitz hip: the centre ray through the window at 0.19 m, the lower corners on the plate at
+ * 0.20–0.23 m; ADS: window at 0.15 m), as the game's first person shows it: the plate stands up (root y →
+ * up), faces forward, the handle towards the body. Its roll about the view: −0.7° at the hip, −14° aimed
+ * (the clips roll the socket 13° between the two; with the plate bone's own 19° bind turn it would be
+ * 17.6° / 4.9°).
+ */
+export const SHIELD_MOUNT: Quat = [0.5, -0.5, 0.5, 0.5];
+
+/**
+ * The point of Blitz's plate bone b_80643B9A in the held skeleton's root frame (data: its bind position;
+ * the joint carrying the plate). Every shield model is drawn about this point, so the shields that share
+ * the root frame (the handle bones in one place) hang the same way in the hand.
+ */
+export const SHIELD_PLATE: Vec3 = [0.021369, 0.056473, 0.075376];
+/** The held skeleton's root bone (crc32 "Root"). */
+const ROOT_HASH = 0xb6c65665;
+
+/** Unit 83 switches (e2e A/B): false = no shield drawn. */
+export const shieldFlags = { on: true, fold: true };
+
+export interface ShieldStats {
+  /** Frames with the shield drawn (FP viewmodel / 3P characters). */
+  fp: number;
+  tp: number;
+  /** Carrier frames without a drawn shield (no model yet, no left hand). */
+  missing: number;
+  /** Frames per fold state. */
+  carried: number;
+  extended: number;
+  moving: number;
+  /** CPU-skinned poses built and their time (ms). */
+  bakes: number;
+  bakeMs: number;
+  /** Frame-placement time (ms). */
+  ms: number;
+  /** Last frame per player (`fp`: the viewmodel). */
+  last: Record<
+    string,
+    { t: number; p: number[]; q: number[]; uid: string; state: string; pos?: number[]; yaw?: number }
+  >;
+}
+export const shieldStats: ShieldStats = {
+  fp: 0,
+  tp: 0,
+  missing: 0,
+  carried: 0,
+  extended: 0,
+  moving: 0,
+  bakes: 0,
+  bakeMs: 0,
+  ms: 0,
+  last: {},
+};
+export function resetShieldStats(): void {
+  Object.assign(shieldStats, {
+    fp: 0,
+    tp: 0,
+    missing: 0,
+    carried: 0,
+    extended: 0,
+    moving: 0,
+    bakes: 0,
+    bakeMs: 0,
+    ms: 0,
+    last: {},
+  });
+}
+
+// ── frames ──
+
+const tq = new Float64Array(4);
+const tq2 = new Float64Array(4);
+const tv = new Float64Array(3);
+
+/** hand ⊗ grip ⊗ mount (parent frame of the hand). */
+export function shieldFrameFrom(handQ: ArrayLike<number>, handP: ArrayLike<number>): { q: Quat; p: Vec3 } {
+  qmulInto(tq, 0, handQ, 0, SHIELD_GRIP.q, 0);
+  qrotInto(tv, 0, handQ, 0, SHIELD_GRIP.p[0], SHIELD_GRIP.p[1], SHIELD_GRIP.p[2]);
+  qmulInto(tq2, 0, tq, 0, SHIELD_MOUNT, 0);
+  return { q: [tq2[0], tq2[1], tq2[2], tq2[3]], p: [handP[0] + tv[0], handP[1] + tv[1], handP[2] + tv[2]] };
+}
+
+/** The shield frame in the viewmodel's view frame from an FP pose (null: no left hand in the rig). */
+export function shieldFrameFp(rig: FpRig, pose: FpPose): { q: Quat; p: Vec3 } | null {
+  const k = rig.index.get(LEFT_HAND);
+  if (k === undefined) return null;
+  const { q, p } = pose.world;
+  return shieldFrameFrom(
+    [q[4 * k], q[4 * k + 1], q[4 * k + 2], q[4 * k + 3]],
+    [p[3 * k], p[3 * k + 1], p[3 * k + 2]],
+  );
+}
+
+/**
+ * The shield frame (body frame) of a 3P pose: the posed left hand is its delta applied to the clip
+ * skeleton's bind hand (the frame the clips key). Null without a clip skeleton.
+ */
+export function shieldFrame3p(sk: RigSkeleton, pose: RigPose): { q: Quat; p: Vec3 } | null {
+  const cs = clipSkeleton(sk);
+  const h = cs?.canonBone[B.LeftHand] ?? -1;
+  const d = pose.deltas[B.LeftHand];
+  if (!cs || h < 0 || !d) return null;
+  const hq = new Float64Array(4);
+  qmulInto(hq, 0, d.q, 0, cs.bindQ, 4 * h);
+  qrotInto(
+    tv,
+    0,
+    d.q,
+    0,
+    cs.bindP[3 * h] - d.b[0],
+    cs.bindP[3 * h + 1] - d.b[1],
+    cs.bindP[3 * h + 2] - d.b[2],
+  );
+  return shieldFrameFrom(hq, [tv[0] + d.p[0], tv[1] + d.p[1], tv[2] + d.p[2]]);
+}
+
+// ── replay state ──
+
+/** Fold state at t: the clip to sample (none: the bind, extended) and its time. */
+export interface ShieldPose {
+  state: 'carried' | 'extended' | 'unfolding' | 'folding';
+  /** Clip time (unfolding / folding). */
+  t: number;
+}
+
+const SWITCHES = new WeakMap<RoundData, { t: number; slot?: number }[][]>();
+
+function switchesOf(round: RoundData): { t: number; slot?: number }[][] {
+  let s = SWITCHES.get(round);
+  if (s) return s;
+  s = round.players.map(() => []);
+  for (const e of round.events) {
+    if (e.kind !== 'weaponSwitch') continue;
+    const w = e as WeaponSwitchEvent & { slot?: number };
+    s[w.player]?.push({ t: w.t, slot: w.slot });
+  }
+  for (const l of s) l.sort((a, b) => a.t - b.t);
+  SWITCHES.set(round, s);
+  return s;
+}
+
+/** Replay loadout slot of the shield item (its UI ids), undefined when the player's loadout lacks it. */
+export function shieldSlot(round: RoundData, i: number, ui: readonly string[]): number | undefined {
+  if (!ui.length) return undefined;
+  for (const l of round.loadouts ?? []) {
+    if (l.playerIndex !== i) continue;
+    for (const it of l.items)
+      if ((it.itemUid && ui.includes(it.itemUid)) || (it.weaponHash && ui.includes(it.weaponHash)))
+        return it.slot;
+  }
+  return undefined;
+}
+
+/**
+ * Fold state of a carrier at t from the replay's switches to and from the shield's slot (`slot`).
+ * `unfold` / `fold` = the clips' durations (0: no fold clips, the shield is shown as carried).
+ */
+export function shieldPoseAt(
+  round: RoundData,
+  i: number,
+  t: number,
+  slot: number | undefined,
+  unfold: number,
+  fold: number,
+): ShieldPose {
+  if (slot === undefined || (!unfold && !fold)) return { state: 'carried', t: 0 };
+  const sw = switchesOf(round)[i] ?? [];
+  let k = -1;
+  for (let j = 0; j < sw.length && sw[j].t <= t; j++) k = j;
+  if (k < 0) return { state: 'carried', t: 0 };
+  if (sw[k].slot === slot) {
+    const since = t - sw[k].t;
+    return unfold && since < unfold ? { state: 'unfolding', t: since } : { state: 'extended', t: 0 };
+  }
+  // the switch away from the shield slot folds it
+  if (k > 0 && sw[k - 1].slot === slot) {
+    const since = t - sw[k].t;
+    if (fold && since < fold) return { state: 'folding', t: since };
+  }
+  return { state: 'carried', t: 0 };
+}
+
+// ── model ──
+
+/** The hero's shield item (undefined until its fpanim.json has loaded, or none). */
+export function shieldItem(hero: string | undefined): FpItemAnims | undefined {
+  if (!hero) return undefined;
+  fpAnims.poll(hero);
+  return fpAnims.item(hero, (x) => x.kind === 'shield')?.item;
+}
+
+interface Baked {
+  weapon: LoadedWeapon;
+  /** Geometries this module owns (CPU-skinned copies). */
+  owned: THREE.BufferGeometry[];
+}
+
+const baked = new Map<string, Baked | null>();
+const requested = new Set<string>();
+
+/** Fold steps (s). */
+const FOLD_STEP = 0.1;
+
+/** Bone pose of a clip at t on a cloned template (bones by their glTF `extras.hash`). */
+function poseBones(root: THREE.Object3D, clip: AnimClipData, t: number) {
+  const byHash = new Map<number, THREE.Object3D>();
+  root.traverse((o) => {
+    const h = (o.userData as { hash?: number }).hash;
+    if (typeof h === 'number') byHash.set(h >>> 0, o);
+  });
+  const q = new Float64Array(4);
+  const p = new Float64Array(3);
+  for (const tr of clip.tracks) {
+    const b = byHash.get(tr.bone >>> 0);
+    if (!b) continue;
+    if (tr.kind === 'rot') {
+      sampleRotInto(q, 0, tr, t);
+      b.quaternion.set(q[0], q[1], q[2], q[3]);
+    } else if (tr.kind === 'pos') {
+      samplePosInto(p, 0, tr, t);
+      b.position.set(p[0], p[1], p[2]);
+    }
+  }
+  root.updateMatrixWorld(true);
+}
+
+/** A skinned mesh's geometry skinned on the CPU to its skeleton's current pose (mesh-local frame). */
+export function skinGeometry(mesh: THREE.SkinnedMesh): THREE.BufferGeometry {
+  const src = mesh.geometry;
+  const geo = src.clone();
+  const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+  const nrm = geo.getAttribute('normal') as THREE.BufferAttribute | undefined;
+  const tan = geo.getAttribute('tangent') as THREE.BufferAttribute | undefined;
+  const si = src.getAttribute('skinIndex') as THREE.BufferAttribute;
+  const sw = src.getAttribute('skinWeight') as THREE.BufferAttribute;
+  const sk = mesh.skeleton;
+  const bones = sk.bones.map((b, k) =>
+    new THREE.Matrix4().multiplyMatrices(b.matrixWorld, sk.boneInverses[k]),
+  );
+  const m = new THREE.Matrix4();
+  const acc = new THREE.Matrix4();
+  const v = new THREE.Vector3();
+  const n3 = new THREE.Matrix3();
+  for (let i = 0; i < pos.count; i++) {
+    acc.set(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    for (let c = 0; c < 4; c++) {
+      const w = sw.getComponent(i, c);
+      if (!w) continue;
+      const e = bones[si.getComponent(i, c)]?.elements;
+      if (!e) continue;
+      for (let j = 0; j < 16; j++) acc.elements[j] += w * e[j];
+    }
+    // mesh-local → skinned (bind matrix) → mesh-local
+    m.multiplyMatrices(mesh.bindMatrixInverse, acc).multiply(mesh.bindMatrix);
+    v.fromBufferAttribute(pos, i).applyMatrix4(m);
+    pos.setXYZ(i, v.x, v.y, v.z);
+    if (nrm || tan) n3.getNormalMatrix(m);
+    if (nrm) {
+      v.fromBufferAttribute(nrm, i).applyMatrix3(n3).normalize();
+      nrm.setXYZ(i, v.x, v.y, v.z);
+    }
+    if (tan) {
+      v.set(tan.getX(i), tan.getY(i), tan.getZ(i)).applyMatrix3(n3).normalize();
+      tan.setXYZ(i, v.x, v.y, v.z);
+    }
+  }
+  geo.deleteAttribute('skinIndex');
+  geo.deleteAttribute('skinWeight');
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+/**
+ * The shield's viewport window as glass (judgement): the held models' only texture-less material (a flat
+ * grey, double-sided, over the window cut-out: Blitz's 0.33 × 0.43 m viewport) is a glass shader the
+ * material build does not translate, so it came out an opaque grey wall in front of the eye in first
+ * person (the FP clips hold the window at the eye). Drawn see-through, faintly tinted, no depth write.
+ */
+const glassOf = new WeakMap<THREE.Material, THREE.Material>();
+export function shieldGlass(m: THREE.Material): THREE.Material {
+  const std = m as THREE.MeshStandardMaterial;
+  if (!std.isMeshStandardMaterial || std.map || std.transparent) return m;
+  let g = glassOf.get(m);
+  if (!g) {
+    const c = std.clone();
+    c.transparent = true;
+    c.opacity = 0.12;
+    c.depthWrite = false;
+    c.roughness = 0.05;
+    c.metalness = 0;
+    c.side = THREE.DoubleSide;
+    c.name = `${std.name}:glass`;
+    c.userData.shieldGlass = true;
+    glassOf.set(m, c);
+    g = c;
+  }
+  return g;
+}
+
+/**
+ * The held model at a pose → a holder source in the skeleton root's frame about `SHIELD_PLATE` (a folding
+ * shield's segments move, the root stays in the hand). Always CPU-skinned, so the bind pose and the clip
+ * poses share one path.
+ */
+function bake(uid: string, clip: AnimClipData | undefined, t: number, key: string): Baked {
+  const t0 = performance.now();
+  const m = readyGadgetModel(uid);
+  if (!m) throw new Error('not loaded');
+  const root = clip ? cloneSkinned(m.template) : m.template;
+  if (clip) poseBones(root, clip, t);
+  else root.updateMatrixWorld(true);
+  let skelRoot: THREE.Object3D = root;
+  root.traverse((o) => {
+    if ((o.userData as { hash?: number }).hash === ROOT_HASH) skelRoot = o;
+  });
+  const plate = new THREE.Matrix4().makeTranslation(SHIELD_PLATE[0], SHIELD_PLATE[1], SHIELD_PLATE[2]);
+  const inv = skelRoot.matrixWorld.clone().multiply(plate).invert();
+  const rigid: RigidSource[] = [];
+  const owned: THREE.BufferGeometry[] = [];
+  root.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const sm = mesh as THREE.SkinnedMesh;
+    const geometry = sm.isSkinnedMesh ? skinGeometry(sm) : mesh.geometry;
+    if (geometry !== mesh.geometry) owned.push(geometry);
+    rigid.push({
+      geometry,
+      material: Array.isArray(mesh.material) ? mesh.material.map(shieldGlass) : shieldGlass(mesh.material),
+      matrix: inv.clone().multiply(mesh.matrixWorld),
+    });
+  });
+  shieldStats.bakes++;
+  shieldStats.bakeMs += performance.now() - t0;
+  return {
+    owned,
+    weapon: {
+      slot: 0,
+      itemUid: uid,
+      key,
+      part: { rigid, skinned: [] },
+      offset: [0, 0, 0],
+      muzzle: [0, 0, 0],
+      sightHeight: 0,
+    },
+  };
+}
+
+/**
+ * The shield model of a hero at a fold pose (undefined while its fpanim.json or model loads, or none).
+ * The first call requests the model (`assets:ensureGadgets` on the held prefab entity).
+ */
+export function shieldModel(
+  hero: string | undefined,
+  pose: ShieldPose = { state: 'carried', t: 0 },
+): LoadedWeapon | undefined {
+  if (!shieldFlags.on) return undefined;
+  const item = shieldItem(hero);
+  const uid = item?.shield?.held ?? item?.model;
+  if (!item || !uid || !hero) return undefined;
+  if (!requested.has(uid)) {
+    requested.add(uid);
+    void loadGadgets([uid]).then(() => gadgetModel(uid));
+  }
+  if (!readyGadgetModel(uid)) return undefined;
+  const sh = item.shield;
+  const foldIdx = shieldFlags.fold ? sh?.fold : undefined;
+  const unfoldIdx = shieldFlags.fold ? sh?.unfold : undefined;
+  let idx: number | undefined;
+  let t = 0;
+  if (foldIdx !== undefined || unfoldIdx !== undefined) {
+    if (pose.state === 'carried') {
+      idx = foldIdx;
+      t = Number.POSITIVE_INFINITY; // the fold clip's last frame
+    } else if (pose.state === 'unfolding') {
+      idx = unfoldIdx;
+      t = Math.floor(pose.t / FOLD_STEP) * FOLD_STEP;
+    } else if (pose.state === 'folding') {
+      idx = foldIdx;
+      t = Math.floor(pose.t / FOLD_STEP) * FOLD_STEP;
+    }
+  }
+  const clip = idx !== undefined ? fpAnims.clipAt(hero, idx) : undefined;
+  if (idx !== undefined && !clip) return undefined;
+  const ct = clip ? Math.min(t, clip.data.duration) : 0;
+  const key = `shield:${uid}:${clip ? `${idx}@${ct.toFixed(2)}` : 'bind'}`;
+  let b = baked.get(key);
+  if (b === undefined) {
+    try {
+      b = bake(uid, clip?.data, ct, key);
+    } catch (e) {
+      console.warn(`[shields] ${uid}`, e instanceof Error ? e.message : e);
+      b = null;
+    }
+    baked.set(key, b);
+  }
+  return b?.weapon;
+}
+
+/** Drop the baked poses (their CPU-skinned geometries). */
+export function clearShieldCache(): void {
+  for (const b of baked.values()) for (const g of b?.owned ?? []) g.dispose();
+  baked.clear();
+  requested.clear();
+}
+
+/** Baked pose count (stats). */
+export function shieldCacheSize(): number {
+  return baked.size;
+}

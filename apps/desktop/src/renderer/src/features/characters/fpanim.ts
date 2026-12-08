@@ -180,6 +180,12 @@ export class FpAnimStore {
     return c ?? undefined;
   }
 
+  /** Unit 83: a clip of the hero's file by index (undefined until loaded or out of range). */
+  clipAt(hero: string, index: number): FpClip | undefined {
+    const e = this.heroes.get(hero);
+    return e?.state === 'ready' ? this.clip(e, index) : undefined;
+  }
+
   /** Unit 58: the first held item that `match` accepts, with its clips (undefined until loaded). */
   item(hero: string, match: (it: FpItemAnims) => boolean): FpItemClips | undefined {
     const e = this.heroes.get(hero);

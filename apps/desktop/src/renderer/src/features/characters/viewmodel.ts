@@ -121,6 +121,8 @@ export class Viewmodel {
   readonly weapon: WeaponHolder;
   /** Unit 71: the left hand's item (the knife during a melee swing), view frame like the weapon. */
   readonly held: WeaponHolder;
+  /** Unit 83: a carrier's shield on the left hand, view frame like the weapon. */
+  readonly shield: WeaponHolder;
   readonly flash: THREE.Sprite;
   readonly light: THREE.PointLight;
   private rig: SkinnedRig | null = null;
@@ -165,6 +167,12 @@ export class Viewmodel {
     );
     this.weapon = new WeaponHolder(true, (m) => asViewmodelMaterial(m.clone()), RENDER_ORDER.viewmodel);
     this.held = new WeaponHolder(true, (m) => asViewmodelMaterial(m.clone()), RENDER_ORDER.viewmodel);
+    // the window glass (unit 83 `shieldGlass`) keeps its opacity: the viewmodel pass sees through it
+    this.shield = new WeaponHolder(
+      true,
+      (m) => (m.userData.shieldGlass ? m.clone() : asViewmodelMaterial(m.clone())),
+      RENDER_ORDER.viewmodel,
+    );
     this.flash = createFlashSprite(RENDER_ORDER.flash, true);
     this.light = new THREE.PointLight(0xffc27a, 0, 7, 2);
     this.light.castShadow = false;
@@ -191,7 +199,7 @@ export class Viewmodel {
     // the light lives directly in the scene and stays visible (intensity 0 when idle) so the scene's light
     // count never changes → no shader recompiles when switching camera modes
     this.light.name = 'viewmodel-flash-light';
-    this.scaled.add(this.clear, this.restore, this.weapon.group, this.held.group);
+    this.scaled.add(this.clear, this.restore, this.weapon.group, this.held.group, this.shield.group);
     this.root.add(this.flash);
   }
 
@@ -225,6 +233,12 @@ export class Viewmodel {
     // no model: hidden, the meshes kept (no rebuild when the next swing shows it again)
     if (model) this.held.set('rifle', model);
     this.held.place(model ? frame : null);
+  }
+
+  /** Unit 83: the shield model and its view-frame transform (null / no model: hidden). */
+  setShield(model: LoadedWeapon | undefined, frame: RigPose['weapon']): void {
+    if (model) this.shield.set('rifle', model);
+    this.shield.place(model ? frame : null);
   }
 
   get sightHeight(): number {
@@ -342,6 +356,7 @@ export class Viewmodel {
     this.rig?.dispose();
     this.weapon.dispose();
     this.held.dispose();
+    this.shield.dispose();
     this.armsMat.dispose();
     (this.flash.material as THREE.Material).dispose();
     this.unswap();
