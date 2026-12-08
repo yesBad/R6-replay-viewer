@@ -25,9 +25,11 @@ import {
 import { useEffect, useState } from 'react';
 import { create } from 'zustand';
 import { invoke } from '../bridge';
+import { assetBuildKey, assetBuildOptions, buildTag, roundBuildKey } from './assetBuild';
 import { subscribe } from './events';
 import { finishRound, initLoadSignals, trackMapScene } from './loading';
 
+export { assetBuildKey, assetBuildOptions, buildTag, roundBuildKey, setAssetBuild } from './assetBuild';
 export { subscribe, subscriptionStats } from './events';
 export {
   initLoadSignals,
@@ -246,11 +248,23 @@ export interface LoadedMapScene {
   manifest: MapSceneManifest;
 }
 
-/** Ensure (build if needed) and fetch a map scene manifest; null when no scene is available. */
-export async function loadMapScene(worldId: string): Promise<LoadedMapScene | null> {
+/**
+ * Ensure (build if needed) and fetch a map scene manifest; null when no scene is available. `buildKey` = the game
+ * build to take it from (default: the current round's, see assetBuild.ts).
+ */
+export async function loadMapScene(
+  worldId: string,
+  buildKey: string | undefined = assetBuildKey(),
+): Promise<LoadedMapScene | null> {
   trackMapScene(worldId, 'ensuring');
   try {
-    const ref = await invoke('assets:ensureMapScene', worldId);
+    let ref = await invoke('assets:ensureMapScene', worldId, assetBuildOptions(buildKey));
+    // the round's own build could not provide the map (files missing, build failed): the live install's map
+    // of the same world is closer to the game than the ghost map
+    if (!ref && buildKey) {
+      console.warn(`[map] ${worldId} unavailable from build ${buildKey}; using the live install's map`);
+      ref = await invoke('assets:ensureMapScene', worldId);
+    }
     if (!ref) {
       trackMapScene(worldId, 'unavailable');
       return null;
@@ -268,15 +282,19 @@ export async function loadMapScene(worldId: string): Promise<LoadedMapScene | nu
 }
 
 export function useMapScene(worldId: string | undefined): AsyncState<LoadedMapScene | null> {
-  return useAsync(worldId ? `mapscene:${worldId}` : null, () => loadMapScene(worldId as string));
+  const key = assetBuildKey();
+  return useAsync(worldId ? `mapscene:${buildTag(key)}:${worldId}` : null, () =>
+    loadMapScene(worldId as string, key),
+  );
 }
 
 export function useCharacters(round: RoundData | undefined): AsyncState<Record<string, CharacterAsset>> {
   const heroes = round
     ? [...new Set(round.players.map((p) => p.operator.heroName).filter((h): h is string => !!h))]
     : [];
-  return useAsync(round ? `characters:${heroes.join(',')}` : null, async () => {
-    const refs = await invoke('assets:ensureCharacters', heroes);
+  const build = roundBuildKey(round);
+  return useAsync(round ? `characters:${buildTag(build)}:${heroes.join(',')}` : null, async () => {
+    const refs = await invoke('assets:ensureCharacters', heroes, assetBuildOptions(build));
     const out: Record<string, CharacterAsset> = {};
     await Promise.all(
       Object.entries(refs).map(async ([h, r]) => {

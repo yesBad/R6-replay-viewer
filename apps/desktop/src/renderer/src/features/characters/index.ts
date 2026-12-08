@@ -28,6 +28,7 @@ import {
   yawPitchFromQuat,
 } from '@r6/shared';
 import * as THREE from 'three';
+import { assetBuildKey } from '../../data/assetBuild';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { eyeHeight, sampleView } from '../camera';
 import type { EngineContext } from '../engine/context';
@@ -163,6 +164,8 @@ class CharacterSystem {
   /** Loaded characters by hero, kept across rounds (operators repeat within a match). */
   private loaded = new Map<string, LoadedCharacter>();
   private unavailable = new Set<string>();
+  /** Game build `loaded` came from: a round on another build (older season) reloads its characters. */
+  private loadedBuild: string | undefined;
   private readonly team: [TeamMaterials, TeamMaterials];
   private colours: string;
   private quality: string;
@@ -360,6 +363,12 @@ class CharacterSystem {
 
   private setRound(round: RoundData | null) {
     const gen = ++this.gen;
+    const build = assetBuildKey();
+    if (build !== this.loadedBuild) {
+      this.loaded.clear();
+      this.unavailable.clear();
+      this.loadedBuild = build;
+    }
     this.timeline = round ? buildTimeline(round) : null;
     this.roundMelee = !!round?.events.some((e) => e.kind === 'melee');
     this.weapons = round ? weaponIndex(round) : new Map();

@@ -28,7 +28,7 @@ import {
   WORLD_ROOT_SCALE,
 } from '@r6/shared';
 import * as THREE from 'three';
-import { getSettings, updateSettings, useSettingsStore } from '../../data';
+import { getSettings, setAssetBuild, updateSettings, useSettingsStore } from '../../data';
 import type { EngineStats } from '../../test/r6test';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { fpItemFlags } from '../characters/fpItems';
@@ -474,6 +474,8 @@ export class Engine {
   private setRound(round: RoundData | null) {
     this.ctx.round = round;
     this.ctx.snapshot = null;
+    // asset requests of the systems reacting to the round go to the round's game build
+    setAssetBuild(round);
     this.emit('round', round);
   }
 
