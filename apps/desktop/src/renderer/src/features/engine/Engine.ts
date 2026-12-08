@@ -46,11 +46,24 @@ import {
 } from './context';
 import { AuxCull, type AuxCullStats } from './EngineAuxCull';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
+import { CompileLog } from './EngineCompileLog';
 import { FrameProfiler, MINIMAP_TUNING, minimapTuning, type ProfileResult } from './EngineProfile';
+import {
+  batchRoot,
+  GATE_CANVAS,
+  GATE_CLIP,
+  type LinkingProgram,
+  ProgramGate,
+  type ProgramGateStats,
+  representatives,
+  setFinishLinked,
+  whenLinked,
+} from './EngineProgramGate';
 import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineVariants';
 import { LightingRig, type LightingStats, setLightingRig } from './lighting';
 import { setLookFlags } from './lightingLook';
 import { hookTree, lightingShaderConfig, programKeyCalls, setLightingShaderConfig } from './lightingShader';
+import { MAP_LOAD_TUNING, mapLoadTuning } from './mapTuning';
 import { changeOnlyMatricesInstalled, installChangeOnlyMatrices } from './matrixUpdates';
 import { memoryFlags, setMemoryFlags } from './memoryFlags';
 import { installMemoryHooks } from './memoryStats';
@@ -98,6 +111,7 @@ export interface EngineStatsExt extends EngineStats {
   aux?: AuxCullStats;
   /** Clip-plane programs compiled ahead for objects outside the map (EngineClipWarm.ts). */
   clipWarm?: ClipWarmStats;
+  programGate?: ProgramGateStats;
 }
 
 export interface BenchResult {
@@ -155,6 +169,10 @@ export class Engine {
   private auxOn = true;
   /** Compiles the clip-plane programs of objects outside the map ahead of the overhead view (EngineClipWarm.ts). */
   private readonly clipWarm: ClipWarm;
+  private readonly compileLog: CompileLog;
+  private readonly gate: ProgramGate;
+  private loadingHold = false;
+  private lastTickAt = Number.NEGATIVE_INFINITY;
   /** Which materials the minimap has drawn clipped; when to draw it clipped again (EngineClipWarm.ts). */
   private readonly clipUse: ClipUse;
   private clipUseOn = true;
@@ -217,7 +235,13 @@ export class Engine {
     // other views of the scene (the minimap) skip the map instances outside their frustum; not while a
     // static shadow map refresh is pending (the shadow pass would run with them hidden)
     this.aux = new AuxCull(scene);
-    this.clipWarm = new ClipWarm(renderer, scene);
+    // clipped programs of new world objects: through the program gate's low-priority queue (idle time)
+    this.clipWarm = new ClipWarm(renderer, scene, (objs) => {
+      if (!this.gate.enabled) return false;
+      this.gate.enqueue(objs, GATE_CLIP);
+      return true;
+    });
+    this.compileLog = new CompileLog(renderer);
     this.clipUse = new ClipUse();
     const render = renderer.render.bind(renderer);
     renderer.render = (obj, cam) => {
@@ -242,11 +266,13 @@ export class Engine {
       if (this.variantsOn) this.variants.apply();
       try {
         render(obj, cam);
+        this.gate.flush();
         if (other && this.clipUseOn) {
           minimapTuning.clipNext = this.clipUse.track(
             renderer.renderLists.get(scene, 0),
             clipped,
             this.aux.hiddenNow,
+            this.gate.enabled ? (o, m) => this.gate.isReady(o, m, GATE_CLIP) : undefined,
           );
           if (minimapTuning.clipNext) this.clipWarm.stats.lastNew = this.clipUse.reason;
         }
@@ -266,27 +292,104 @@ export class Engine {
     // canvas-only compile was thrown away and every map program compiled again, one by one and blocking,
     // on the first frames (real Outback: stalls of 34–42 s). compileAsync builds the programs before it
     // first awaits, so the target and planes only have to be set around the calls.
-    const compileAsync = renderer.compileAsync.bind(renderer);
+    // compile → wait for the exact programs it built (three's compileAsync polls each material's *current*
+    // program, which the other key's compile or a render may have switched: it resolved early, and the gate
+    // let items draw whose program was still linking)
+    const compileNow = (
+      obj: THREE.Object3D,
+      cam: THREE.Camera,
+      target: THREE.Object3D | null | undefined,
+    ) => {
+      const programs = renderer.info.programs as unknown as LinkingProgram[] | null;
+      const before = programs?.length ?? 0;
+      const mats = renderer.compile(obj, cam, (target ?? null) as THREE.Scene | null) as unknown as
+        | Set<THREE.Material>
+        | undefined;
+      const wait = new Set<LinkingProgram>(programs?.slice(before) ?? []);
+      for (const m of mats ?? []) {
+        const p = (renderer.properties.get(m) as { currentProgram?: LinkingProgram }).currentProgram;
+        if (p) wait.add(p);
+      }
+      return whenLinked(wait);
+    };
     const clipKey = [new THREE.Plane(new THREE.Vector3(0, 0, -1), 0)];
-    renderer.compileAsync = (obj, cam, target) => {
+    /** Compile `obj` for the main view (`plain`) and / or the clipped views; marks the gate once linked. */
+    const compileKeys = (
+      obj: THREE.Object3D,
+      cam: THREE.Camera,
+      target: THREE.Object3D | null | undefined,
+      which: 'both' | 'plain' | 'clip',
+    ) => {
       hookTree(obj);
       const prev = renderer.getRenderTarget();
       const prevClip = renderer.clippingPlanes;
+      const out: Promise<unknown>[] = [];
       try {
         const main = this.post.sceneTarget();
-        renderer.setRenderTarget(main);
-        renderer.clippingPlanes = [];
-        const plain = compileAsync(obj, cam, target);
-        this.linearKey ??= new THREE.WebGLRenderTarget(1, 1);
-        renderer.setRenderTarget(main ?? this.linearKey);
-        renderer.clippingPlanes = clipKey;
-        const clipped = compileAsync(obj, cam, target);
-        return Promise.all([plain, clipped]).then(() => obj);
+        if (which !== 'clip') {
+          renderer.setRenderTarget(main);
+          renderer.clippingPlanes = [];
+          const bits = main ? 0 : GATE_CANVAS;
+          out.push(compileNow(obj, cam, target).then(() => this.gate.markReady(obj, bits)));
+        }
+        if (which !== 'plain') {
+          this.linearKey ??= new THREE.WebGLRenderTarget(1, 1);
+          renderer.setRenderTarget(main ?? this.linearKey);
+          renderer.clippingPlanes = clipKey;
+          out.push(compileNow(obj, cam, target).then(() => this.gate.markReady(obj, GATE_CLIP)));
+        }
       } finally {
         renderer.clippingPlanes = prevClip;
         renderer.setRenderTarget(prev);
       }
+      return out;
     };
+    renderer.compileAsync = (obj, cam, target) => {
+      setFinishLinked(mapLoadTuning.finishLinked);
+      if (!this.gate.enabled || !mapLoadTuning.clipLaterAll)
+        return Promise.all(compileKeys(obj, cam, target, 'both')).then(() => obj);
+      // the clipped programs (overhead view, minimap clip) in the background: half the programs now
+      return Promise.all(compileKeys(obj, cam, target, 'plain')).then(() => {
+        this.gate.enqueue(representatives(obj), GATE_CLIP);
+        return obj;
+      });
+    };
+    // program gate (EngineProgramGate.ts): main-scene render items whose program is not linked yet wait
+    // (compiled in parallel) instead of blocking the frame on their first draw
+    this.gate = new ProgramGate(
+      (o) => {
+        for (let p = o.parent; p; p = p.parent) if (p === this.ctx.world) return true;
+        return false;
+      },
+      (root, which) => Promise.all(compileKeys(root, this.ctx.activeCamera, scene, which)),
+      () => new THREE.Object3D(),
+      (o) => {
+        const root = this.ctx.map?.root;
+        for (let p: THREE.Object3D | null = o; p; p = p.parent) if (p === root) return true;
+        return false;
+      },
+    );
+    {
+      const lists = renderer.renderLists;
+      const get = lists.get.bind(lists);
+      const patched = new WeakSet<object>();
+      lists.get = (s: THREE.Scene, depth: number) => {
+        const l = get(s, depth);
+        if (s === scene && !patched.has(l)) {
+          patched.add(l);
+          const finish = l.finish.bind(l);
+          l.finish = () => {
+            finish();
+            this.gate.filter(
+              l,
+              (renderer.getRenderTarget() === null ? GATE_CANVAS : 0) |
+                (renderer.clippingPlanes.length > 0 ? GATE_CLIP : 0),
+            );
+          };
+        }
+        return l;
+      };
+    }
 
     const camera = new THREE.PerspectiveCamera(settings.camera.fovDeg, 16 / 9, 0.05, 2500);
     camera.position.set(0, 30, 30);
@@ -330,6 +433,19 @@ export class Engine {
       teamColors: settings.ui.teamColors,
       cameraModes: registry,
       clipZ: Number.POSITIVE_INFINITY,
+      compilePrograms: (root, cam, opts) => {
+        setFinishLinked(mapLoadTuning.finishLinked);
+        // one object per program input: three prepares ~200 objects instead of every map mesh
+        const reps = batchRoot(representatives(root), () => new THREE.Object3D());
+        hookTree(root);
+        if (opts?.clipped !== 'later' || !this.gate.enabled)
+          return Promise.all(compileKeys(reps, cam, scene, 'both')).then(() => root);
+        return Promise.all(compileKeys(reps, cam, scene, 'plain')).then(() => {
+          // after the first seconds of play: building programs also holds the GPU process (frame hitches)
+          this.gate.enqueue(representatives(root), GATE_CLIP, mapLoadTuning.clipDelayMs);
+          return root;
+        });
+      },
       raycast: (o, d, m) => this.raycast(o, d, m),
       addRaycastTarget: (obj) => void this.targets.add(obj),
       removeRaycastTarget: (obj) => void this.targets.delete(obj),
@@ -389,6 +505,11 @@ export class Engine {
         this.profile(o?.frames)) as unknown as () => unknown),
       registerTestHook('engine.experiment', ((o: Record<string, unknown>) =>
         this.experiment(o)) as unknown as () => unknown),
+      registerTestHook('engine.compileLog', ((o?: { since?: number }) => ({
+        created: this.compileLog.created,
+        entries: this.compileLog.since(o?.since),
+        firstUses: this.compileLog.firstUses.filter((e) => e.at >= (o?.since ?? Number.NEGATIVE_INFINITY)),
+      })) as unknown as () => unknown),
       registerTestHook('engine.variants', () => mixedMaterials(this.ctx.scene)),
       registerTestHook('engine.lighting', () => ({
         lighting: this.lighting.stats(),
@@ -749,13 +870,21 @@ export class Engine {
   private frame = (now: number) => {
     if (this.disposed) return;
     this.raf = requestAnimationFrame(this.frame);
+    if (this.loadingHold && now - this.lastTickAt < mapLoadTuning.holdMs) return;
+    this.lastTickAt = now;
     this.tick(now);
   };
+
+  /** The loading screen covers the scene while the map loads: tick at a low rate (mapLoadTuning.holdMs). */
+  setLoadingHold(on: boolean): void {
+    this.loadingHold = on;
+  }
 
   /** One full frame (systems → camera → frame event → render). */
   private tick(now: number, sync = false) {
     const ctx = this.ctx;
     const t0 = performance.now();
+    this.compileLog.frame(t0, -1);
     const prof = this.prof;
     prof?.beginFrame(now);
     prof?.mark('snapshot');
@@ -795,6 +924,7 @@ export class Engine {
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
     }
     this.frameMs = performance.now() - t0;
+    this.compileLog.frame(performance.now(), this.frameMs);
     const f = this.fpsAcc;
     f.frames++;
     f.total++;
@@ -851,6 +981,7 @@ export class Engine {
       keyNames: string[];
       aux: AuxCullStats;
       clipWarm: ClipWarmStats;
+      programGate: ProgramGateStats;
     }
   > {
     if (this.prof) throw new Error('profile already running');
@@ -881,6 +1012,7 @@ export class Engine {
       keyNames,
       aux: { ...this.aux.stats },
       clipWarm: { ...this.clipWarm.stats },
+      programGate: { ...this.gate.stats, enabled: this.gate.enabled, pending: this.gate.pending },
     };
   }
 
@@ -903,6 +1035,8 @@ export class Engine {
       this.post.configure(q.post);
       Object.assign(minimapTuning, MINIMAP_TUNING);
       this.variantsOn = true;
+      this.gate.enabled = true;
+      Object.assign(mapLoadTuning, MAP_LOAD_TUNING);
       this.clipUseOn = true;
       this.auxOn = true;
       if (this.savedShader) setLightingShaderConfig(this.savedShader);
@@ -927,6 +1061,8 @@ export class Engine {
       if (!o.clipUse) minimapTuning.clipNext = false;
     }
     if (typeof o.variants === 'boolean') this.variantsOn = o.variants;
+    if (typeof o.programGate === 'boolean') this.gate.enabled = o.programGate;
+    if (o.mapLoad && typeof o.mapLoad === 'object') Object.assign(mapLoadTuning, o.mapLoad);
     if (typeof o.aux === 'boolean') this.auxOn = o.aux;
     if (typeof o.env === 'boolean') {
       const sc = this.ctx.scene;
@@ -957,6 +1093,8 @@ export class Engine {
       post: this.post.stats(),
       minimap: { ...minimapTuning, clipUse: this.clipUseOn },
       variants: this.variantsOn,
+      programGate: this.gate.enabled,
+      mapLoad: { ...mapLoadTuning },
       aux: this.auxOn,
       env: !!this.ctx.scene.environment,
       lighting: lightingShaderConfig(),
@@ -1009,7 +1147,13 @@ export class Engine {
       variants: { ...this.variants.stats },
       aux: { ...this.aux.stats },
       clipWarm: { ...this.clipWarm.stats },
+      programGate: { ...this.gate.stats, enabled: this.gate.enabled, pending: this.gate.pending },
     };
+  }
+
+  /** Material × kind combinations whose programs the gate is waiting for (the loading screen waits for 0). */
+  pendingPrograms(): number {
+    return this.gate.pending;
   }
 
   /** Reset the fps window (e2e measures a clean interval). */

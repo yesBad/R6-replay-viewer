@@ -93,6 +93,14 @@ function parseRange(h: string | null, total: number): { start: number; end: numb
   return { start, end };
 }
 
+/** Files up to this size are read whole instead of streamed. */
+const SMALL_FILE = 2 * 1024 * 1024;
+
+/** Stream chunk size: 64 KB (Node's default) for small files, up to 4 MB for large ones. */
+export function chunkSize(total: number): number {
+  return Math.max(64 * 1024, Math.min(4 * 1024 * 1024, 2 ** Math.ceil(Math.log2(Math.max(1, total / 32)))));
+}
+
 export async function serveFile(
   request: Request,
   file: string,
@@ -115,11 +123,26 @@ export async function serveFile(
   if (range) {
     headers['Content-Length'] = String(range.end - range.start + 1);
     headers['Content-Range'] = `bytes ${range.start}-${range.end}/${total}`;
-    const stream = fs.createReadStream(file, { start: range.start, end: range.end });
+    const stream = fs.createReadStream(file, {
+      start: range.start,
+      end: range.end,
+      highWaterMark: chunkSize(range.end - range.start + 1),
+    });
     return new Response(Readable.toWeb(stream) as unknown as ReadableStream, { status: 206, headers });
   }
   headers['Content-Length'] = String(total);
   if (request.method === 'HEAD') return new Response(null, { status: 200, headers });
-  const stream = fs.createReadStream(file);
+  // small files (a map's ~1,500 textures): one read and one body, without a stream per request
+  if (total <= SMALL_FILE) {
+    try {
+      const bytes = await fs.promises.readFile(file);
+      return new Response(bytes as Uint8Array<ArrayBuffer>, { status: 200, headers });
+    } catch {
+      return notFound();
+    }
+  }
+  // large chunks: every chunk is a task on the renderer's main thread, which a map load keeps busy (64 KB
+  // chunks brought a 126 MB scene buffer in at 3 MB/s there)
+  const stream = fs.createReadStream(file, { highWaterMark: chunkSize(total) });
   return new Response(Readable.toWeb(stream) as unknown as ReadableStream, { status: 200, headers });
 }

@@ -544,3 +544,57 @@ Left as they are (each is a follow-up):
 - The relit GI atlas is R11G11B10F (83 MB). No renderable smaller format keeps the precision.
 
 Gates: typecheck; 2175 unit tests; biome on every changed file (`bun run lint` fails only on files this change does not touch: `docs/DEVELOPMENT.md`, `data/index.ts`, `Viewport3D.tsx`, `rec-parser` `match/index.ts`); mock e2e `26-characters` and `38-lighting` pass. The `24-engine` stress gate failed twice while 10–14 other workers' Electron instances ran (aerial orbit 28.6 fps, then 2.3 fps with the GL tally off). The stress scene loads no character or gadget GLBs, and GL tracking is opt-in, so this looks like machine load (as for units 47–55 above). It should be rerun on an idle machine before merging.
+
+## Map load time and first-use shader stalls
+
+Measured with the new `e2e/90-map-load.spec.ts` on real rounds (`-g "real round"`). It records time to the
+loading screen's ready, the `engine.map` phases, the frames in the first 10 s after ready (worst, count over
+100 ms, mean) and the programs created per frame (`engine.compileLog`). Output: `%TEMP%\r6-e2e\map-load\<R6_ML_TAG>.json`.
+`R6_ML_EARLY_EXP` applies an `engine.experiment` before the map loads, `R6_ML_CPUPROF=1|after` profiles the load or
+the 10 s after it, and `R6_ML_IOPROBE=1` times re-fetching the scene files.
+
+Machine: a VM with a shared NVIDIA Quadro P2200 (ANGLE D3D11, `KHR_parallel_shader_compile` on). Other e2e runs use
+the same GPU, so absolute times are noisy. Each round had two A runs and four B runs, interleaved, with a warm asset cache (a private copy). "No batch cap" are the first
+two B runs, made before the batch cap below. A = `{"programGate":false,"mapLoad":{"clipLater":false,"clipLaterAll":false,"finishLinked":false,"holdMs":0}}`,
+which is the old renderer behaviour; B = the defaults. The `serveFile` change is in the main process and on in both.
+
+| Round         | Run             | Ready (s) | `map` stage (s) | fetchBuffers (s) | Compile wait (s) | Programs at show | First 10 s worst (ms) | First 10 s frames > 100 ms | First 10 s mean (ms) |
+| ------------- | --------------- | --------- | --------------- | ---------------- | ---------------- | ---------------- | --------------------- | -------------------------- | -------------------- |
+| Chalet R04    | A               | 81.6–87.4 | 71.6–72.4       | 33.1–33.3        | 20.7–22.3        | 246–247          | 1,684–2,010           | 15–17                      | 78–89                |
+| Chalet R04    | B, no batch cap | 47.9–51.4 | 34.6–37.1       | 10.8–15.6        | 8.8–10.4         | 150–152          | 226–279               | 17–30                      | 74–78                |
+| Chalet R04    | B               | 47.9–48.1 | 35.0–38.1       | 13.4–14.1        | 10.1–11.0        | 148–150          | 188–221               | 7–8                        | 52–54                |
+| Clubhouse R03 | A               | 85.0–89.3 | 74.9–76.4       | 28.2–28.9        | 14.9–23.8        | 265–273          | 2,717–2,837           | 16–18                      | 190–255              |
+| Clubhouse R03 | B, no batch cap | 31.2–43.1 | 21.5–29.8       | 2.5–8.2          | 8.0–8.3          | 143–162          | 638–951               | 31–37                      | 128–189              |
+| Clubhouse R03 | B               | 40.5–41.4 | 28.3–32.4       | 8.0–9.7          | 7.4–8.2          | 162              | 461–911               | 36–37                      | 171–275              |
+
+Before this unit (old code, the main process included), Chalet R04 took 88.6–134 s to ready, with fetchBuffers at
+34–42 s. Clubhouse's mean frame is GPU-bound on this machine (170–275 ms with no new programs), so its frame counts
+over 100 ms are not compile stalls.
+
+| Change                    | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Program gate              | `EngineProgramGate.ts`. After three builds the render list of the main scene, items under the world whose program for this render state (instanced, skinned, clipped, canvas) is not linked yet are left out of the list. The renders after that compile them in batches and draw them once linked. No frame waits on a compile. The loading screen waits for the main-view entries (`pendingPrograms()`), capped at 30 s. `engine.experiment({programGate:false})` turns it off. |
+| Exact link wait           | three's `compileAsync` polls each material's _current_ program. It resolves early when a material has more than one program (main and clipped, instanced and plain). `compileNow` waits for the exact programs `renderer.compile` created. Once a program has linked, `finishLinked` runs three's first-use queries (uniform and attribute tables, info logs) away from the frame. Before, these blocked first draws for 50–1,158 ms each.                                        |
+| Clipped programs later    | The minimap's clipped variant of every map, character and destruction program is no longer compiled with the main one. It goes to a low-priority queue (4 objects per batch, 15 s after ready, only while nothing else is pending). The minimap draws clipped content once it has linked. `ClipUse` counts a material as drawn clipped only once it has linked. This cut the programs at show from about 250 to about 150.                                                        |
+| Render hold while loading | While the map stage loads under the overlay, the engine ticks at most every 250 ms (`mapLoad.holdMs`), so the main thread serves the scene files and decodes textures. fetchBuffers fell from 28–33 s to 2.5–16 s in the same window.                                                                                                                                                                                                                                             |
+| Batch cap                 | One render starts at most 8 held (material, render key) combinations. On Clubhouse, a destruction state change after ready had created 23 programs in one 650 ms frame.                                                                                                                                                                                                                                                                                                           |
+| Minimap tile epoch        | `programGateEpoch` is bumped only when map content becomes drawable, not characters, so the tile cache refreshes only when the map picture changes.                                                                                                                                                                                                                                                                                                                               |
+| `serveFile`               | `r6asset://` reads files up to 2 MB whole. Larger files are streamed in chunks of 64 KB to 4 MB (about 1/32 of the file) instead of 64 KB. Re-fetching geometry while the renderer was busy went from 3 MB/s to 22–89 MB/s.                                                                                                                                                                                                                                                       |
+| Compile log               | `EngineCompileLog.ts`, `engine.compileLog({since})`: programs created per frame, long frames, and first uses over 50 ms.                                                                                                                                                                                                                                                                                                                                                          |
+
+`mapTuning.ts` holds the defaults: `clipLater`, `clipLaterAll`, `finishLinked`, `clipDelayMs` 15,000, `holdMs` 250.
+`engine.experiment({mapLoad:{…}})` overrides them.
+
+**Still open**
+
+- About 10 s of the remaining map stage is texture fetch and decode, which is bound to the main thread (1–2 MB/s per
+  texture while the renderer works). The next step is to move texture fetch and decode to a worker, or to have the
+  main process send them as one stream.
+- Before ready, the destruction layer's precompile of its variants (`+destrHF`, `+destrS`, …) takes one 5–7 s frame
+  under the overlay (27–68 programs).
+- On Clubhouse, base map materials still get new programs after ready, 1–8 per frame for about 8 s. These are gate
+  entries whose (kind, render state) the load compile did not cover; a probable cause is split piece chunks after the
+  round binds. The batch cap spreads them out, but they should compile during load.
+- A cold asset cache was not measured. Map extraction runs in the main process before any of the above.
+- The stress test in `24-engine` (`aerialOrbit fpsAvg >= 58`) fails on this VM on master too (34–38 fps), so it is
+  not affected by this unit.

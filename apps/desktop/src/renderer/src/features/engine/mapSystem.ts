@@ -18,6 +18,7 @@ import { getLightingRig } from './lighting';
 import { prefetchMapLighting } from './lightingData';
 import { buildMapMaterial } from './map/materials';
 import { loadMapSceneGroup, type MapLoadOptions, type MapSceneHandle } from './mapLoader';
+import { mapLoadTuning } from './mapTuning';
 import { qualityOf } from './quality';
 import { registerSystem } from './registry';
 
@@ -156,12 +157,18 @@ export function register(): void {
     try {
       const cam = ctx.activeCamera ?? ctx.camera;
       res.root.updateMatrixWorld(true);
-      if (typeof ctx.renderer.compileAsync === 'function') {
-        const t0 = performance.now();
-        const done = ctx.renderer.compileAsync(res.root, cam, ctx.scene);
+      const t0 = performance.now();
+      const done = ctx.compilePrograms
+        ? ctx.compilePrograms(res.root, cam, { clipped: mapLoadTuning.clipLater ? 'later' : 'now' })
+        : typeof ctx.renderer.compileAsync === 'function'
+          ? ctx.renderer.compileAsync(res.root, cam, ctx.scene)
+          : null;
+      if (done) {
         res.stats.phases.compile = Math.round(performance.now() - t0);
+        const before = ctx.renderer.info.programs?.length ?? 0;
         await done;
         res.stats.phases.compileWait = Math.round(performance.now() - t0) - res.stats.phases.compile;
+        res.stats.phases.programsCompiled = before;
       }
     } catch {
       /* compile on first draw instead */
@@ -288,7 +295,7 @@ export function register(): void {
 
       const hooks = [
         registerTestHook('engine.map', () =>
-          current ? { ...current.stats, cull: current.culler.stats } : null,
+          current ? { ...current.stats, cull: current.culler.stats, baseUrl: ctx.map?.baseUrl } : null,
         ),
         registerTestHook('engine.ghost', () => {
           override = null;
