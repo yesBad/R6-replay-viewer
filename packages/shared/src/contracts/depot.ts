@@ -190,6 +190,17 @@ declare module './ipc' {
   }
 }
 
+declare module './replay' {
+  interface RoundData {
+    /**
+     * Which game build serves this round's assets (set by the library in main, unit 76). The renderer passes
+     * `build.buildKey` to `assets:ensureMapScene` / `assets:ensureCharacters`; when `available` is false the round
+     * still plays (tracks, HUD) and the loading screen offers the download (unit 81).
+     */
+    build?: ReplayBuildNeed;
+  }
+}
+
 declare module './library' {
   interface MatchSummary {
     /** Season from the header `version` (`Y11S3_Alpha04` → `Y11S3`). */

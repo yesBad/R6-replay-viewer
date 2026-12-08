@@ -1,6 +1,6 @@
 /**
  * Which game build serves a replay (unit 76 — STUB, filled in by unit 76). Until then: the detected install
- * serves every replay, and nothing is reported missing.
+ * serves every replay, and nothing is reported missing. Convention: the detected install's build key is `live`.
  */
 
 import type { GameBuild, ReplayBuildNeed, ReplayBuildQuery } from '@r6/shared';
