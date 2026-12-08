@@ -8,6 +8,7 @@
 import type { AttachmentAsset, AttachmentRef, RoundData, Vec3 } from '@r6/shared';
 import type * as THREE from 'three';
 import { invoke } from '../../bridge';
+import { assetBuildKey, assetBuildOptions } from '../../data/assetBuild';
 import { type LoadedWeapon, loadPart } from '../characters/assets';
 import type { WeaponKind } from '../characters/rig';
 import { type ComposedWeapon, composeWeapon, type LoadedAttachment } from './compose';
@@ -45,8 +46,10 @@ export class OpticsLibrary {
   private gen = 0;
   private loadouts = new Map<string, WeaponLoadout>();
   private weapons = new Map<string, ComposedWeapon>();
-  /** Loaded attachments across rounds (null = unavailable). */
+  /** Loaded attachments across rounds of one game build (null = unavailable). */
   private assets = new Map<string, LoadedAttachment | null>();
+  /** Game build `assets` came from (attachment models differ between seasons). */
+  private assetsBuild: string | undefined;
   private state: OpticsStats['state'] = 'idle';
   /** A/B switch (test hook `optics.enabled`): off = the operator export with the procedural optic. */
   enabled = true;
@@ -73,11 +76,16 @@ export class OpticsLibrary {
   }
 
   private async load(gen: number): Promise<void> {
+    const build = assetBuildKey();
+    if (build !== this.assetsBuild) {
+      this.assets.clear();
+      this.assetsBuild = build;
+    }
     const want = loadoutUids(this.loadouts.values()).filter((u) => !this.assets.has(u));
     if (want.length) {
       let refs: Record<string, AttachmentRef | null> = {};
       try {
-        refs = (await invoke('assets:ensureAttachments', want)) ?? {};
+        refs = (await invoke('assets:ensureAttachments', want, assetBuildOptions(build))) ?? {};
       } catch (e) {
         console.warn('[optics] ensureAttachments failed', e instanceof Error ? e.message : e);
       }

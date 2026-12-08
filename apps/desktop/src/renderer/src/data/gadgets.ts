@@ -12,6 +12,7 @@ import * as THREE from 'three';
 import { type GLTF, GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { invoke } from '../bridge';
+import { assetBuildOptions, buildTag } from './assetBuild';
 import { type AsyncState, useAsync } from './index';
 
 /** A loaded gadget model: the manifest and a template scene to clone per device. */
@@ -29,6 +30,8 @@ let loader: GLTFLoader | null = null;
 const isUid = (u: unknown): u is string => typeof u === 'string' && /^\d{1,20}$/.test(u) && /[1-9]/.test(u);
 /** Canonical cache key of a spawn resource uid (no leading zeros). */
 export const gadgetKey = (u: string): string => BigInt(u).toString();
+/** Model / manifest cache key: the uid within the current game build (older-season builds have their own models). */
+const cacheKey = (u: string): string => `${buildTag()}:${gadgetKey(u)}`;
 
 async function fetchManifest(ref: GadgetRef | null | undefined): Promise<GadgetAsset | null> {
   if (!ref) return null;
@@ -50,12 +53,14 @@ async function fetchManifest(ref: GadgetRef | null | undefined): Promise<GadgetA
  * (map objects) and non-uids resolve to null.
  */
 export async function loadGadgets(assetUids: readonly U64[]): Promise<Record<U64, GadgetAsset | null>> {
+  const build = buildTag();
+  const ck = (k: string): string => `${build}:${k}`;
   const keys = [...new Set(assetUids.filter(isUid).map(gadgetKey))];
-  const todo = keys.filter((k) => !manifests.has(k));
+  const todo = keys.filter((k) => !manifests.has(ck(k)));
   if (todo.length) {
     const refs = (async (): Promise<Record<string, GadgetRef | null>> => {
       try {
-        return (await invoke('assets:ensureGadgets', todo)) ?? {};
+        return (await invoke('assets:ensureGadgets', todo, assetBuildOptions())) ?? {};
       } catch (e) {
         // older main process / mock bridge without the channel: no models, proxies stay
         console.warn('[gadgets] ensureGadgets failed', e instanceof Error ? e.message : e);
@@ -64,15 +69,15 @@ export async function loadGadgets(assetUids: readonly U64[]): Promise<Record<U64
     })();
     for (const k of todo) {
       const p = refs.then((r) => fetchManifest(r[k]));
-      manifests.set(k, p);
+      manifests.set(ck(k), p);
       // a missing manifest may become available later (extraction enabled, Oodle found): retry next round
       p.then((a) => {
-        if (!a) manifests.delete(k);
+        if (!a) manifests.delete(ck(k));
       });
     }
   }
   const out: Record<U64, GadgetAsset | null> = {};
-  for (const u of assetUids) out[u] = isUid(u) ? await (manifests.get(gadgetKey(u)) ?? null) : null;
+  for (const u of assetUids) out[u] = isUid(u) ? await (manifests.get(ck(gadgetKey(u))) ?? null) : null;
   return out;
 }
 
@@ -80,10 +85,11 @@ export async function loadGadgets(assetUids: readonly U64[]): Promise<Record<U64
 export function gadgetModel(assetUid: U64): Promise<GadgetModel | null> {
   if (!isUid(assetUid)) return Promise.resolve(null);
   const k = gadgetKey(assetUid);
-  let p = models.get(k);
+  const ck = cacheKey(assetUid);
+  let p = models.get(ck);
   if (p) return p;
   p = (async () => {
-    const asset = await (manifests.get(k) ?? loadGadgets([k]).then((r) => r[k]));
+    const asset = await (manifests.get(ck) ?? loadGadgets([k]).then((r) => r[k]));
     if (!asset?.model) return null;
     try {
       loader ??= new GLTFLoader();
@@ -104,20 +110,20 @@ export function gadgetModel(assetUid: U64): Promise<GadgetModel | null> {
       return null;
     }
   })();
-  models.set(k, p);
+  models.set(ck, p);
   p.then(
     (m) => {
-      ready.set(k, m);
-      if (!m) models.delete(k);
+      ready.set(ck, m);
+      if (!m) models.delete(ck);
     },
-    () => models.delete(k),
+    () => models.delete(ck),
   );
   return p;
 }
 
 /** The model if it finished loading (synchronous, for per-frame code); undefined while pending. */
 export function readyGadgetModel(assetUid: U64): GadgetModel | null | undefined {
-  return isUid(assetUid) ? ready.get(gadgetKey(assetUid)) : null;
+  return isUid(assetUid) ? ready.get(cacheKey(assetUid)) : null;
 }
 
 /** A per-device instance of a loaded model (skinned models get their own skeleton). Materials are shared. */

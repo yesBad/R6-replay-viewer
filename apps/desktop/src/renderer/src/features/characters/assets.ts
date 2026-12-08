@@ -8,7 +8,7 @@ import type { CharacterAsset, CharacterRef, Vec3 } from '@r6/shared';
 import * as THREE from 'three';
 import { type GLTF, GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { invoke } from '../../bridge';
-import { getSettings } from '../../data';
+import { assetBuildOptions, getSettings } from '../../data';
 import { qualityOf } from '../engine/quality';
 import { type RigSkeleton, resolveSkeleton } from './skeleton';
 
@@ -367,7 +367,7 @@ export async function loadRoundCharacters(heroes: string[]): Promise<Map<string,
   if (!heroes.length) return out;
   let refs: Record<string, CharacterRef | null>;
   try {
-    refs = await invoke('assets:ensureCharacters', heroes);
+    refs = await invoke('assets:ensureCharacters', heroes, assetBuildOptions());
   } catch (e) {
     console.warn('[characters] ensureCharacters failed', e instanceof Error ? e.message : e);
     return out;
