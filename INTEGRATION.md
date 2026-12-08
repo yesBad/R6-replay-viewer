@@ -355,3 +355,52 @@ Spec `82-minimap-tiles` (real Chalet R04, the 628-shot round, first person, soft
 | Picture difference       |                       | mean 1.5 levels, 0.5 % of pixels by more than 32 |
 
 On the mock map the picture differs a little more (7.5 % of pixels), where effect lights lit the floor when the tile was rendered.
+
+### Look parity: lighting and exposure (spec 86)
+
+The question was whether interiors render darker than the game, and what in the shading or the post chain differs. The game's shader bank was disassembled again (7,850 DXIL containers) and the world's deferred resolve read: s02505 (GI atlas + SSAO) and s02551 (DDGI); s00485 … s00565 are the skin variants. Findings and changes are in docs/research/lighting.md § Look parity. Each change has an A/B switch: `engine.experiment({ look: { diffuseEnergy, meter } })`, and `reset` restores the defaults.
+
+| Switch                | Game data                                                                                                                                                                                                                                 | Shipped                    |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
+| `diffuseEnergy`       | Diffuse colour = albedo − albedo · metal, with no Fresnel or multiple-scattering factor, direct or indirect (s02505 / s02551). The DDGI irradiance × 1/π, as in the viewer. three took (1 − F) and (1 − single − multi) off the diffuse.  | on                         |
+| `meter`               | Histogram CS s00477: every pixel weighs 1 unless a mask is on (`AutoExposure` reg34.w; the `LocalExposure` pass draws that mask, it is not a tone operator); EV100 clamp −10 … 21. The viewer's meter is centre-weighted.                 | off: the key needs a refit |
+| (AO on indirect only) | Rejected: the resolve multiplies GI, the clustered lamps and the sun specular by lerp(1, ssao^p, `[4].x`) and the sun diffuse by lerp(1, ssao^p, `[4].y`), so nearly all light, as the viewer's composite does. Strengths: CPU constants. | not built                  |
+
+**References.** Ubisoft's official map pages (www.ubisoft.com/en-gb/game/rainbow-six/siege/game-info/maps/<map>, read 2026-12-08). Siege X `_INT` / `_EXT` stills of Chalet, Clubhouse, Kafe, Border and Bank, plus the Outback map art. The image URLs are listed in `e2e/86-look-parity.spec.ts` (`REFS`). The spec downloads them into its output folder at run time; none is committed. They are marketing stills, not registered to a pose, so they bound level and contrast only.
+
+**Measured.** Spec `86-look-parity` on real Chalet R04 (`Match-2026-11-25_20-06-26-22976`), Clubhouse R02 (`Match-2026-11-22_17-54-36-21624`) and Outback R02 (`Match-2026-11-22_15-47-23-21624`), on software GL at 960 × 540 on high. Each map has 3 interior and 1 exterior player-eye views (the camera 0.9 m ahead of the eye). Each view is rendered before (all switches off), after (shipped) and with each switch flipped. "Exposed" = log2 luminance through the inverse of the game's SDR chain.
+
+| View                    | Before: mean / exposed log2 / spread | After: mean / exposed log2 / spread | Δ exposed log2 |
+| ----------------------- | ------------------------------------ | ----------------------------------- | -------------- |
+| Chalet int1             | 0.0313 / −4.68 / 1.41                | 0.0319 / −4.65 / 1.44               | +0.03          |
+| Chalet int2             | 0.0592 / −4.05 / 3.86                | 0.0587 / −4.05 / 3.82               | 0.00           |
+| Chalet int3             | 0.0108 / −6.97 / 2.78                | 0.0111 / −6.92 / 2.83               | +0.05          |
+| Chalet ext1             | 0.0580 / −4.20 / 4.25                | 0.0580 / −4.20 / 4.25               | 0.00           |
+| Clubhouse int1          | 0.0230 / −5.71 / 3.97                | 0.0237 / −5.65 / 3.97               | +0.06          |
+| Clubhouse int2          | 0.0360 / −4.46 / 1.64                | 0.0339 / −4.56 / 1.56               | −0.10          |
+| Clubhouse int3          | 0.0123 / −6.69 / 2.75                | 0.0126 / −6.64 / 2.82               | +0.05          |
+| Clubhouse ext1          | 0.0430 / −4.32 / 2.63                | 0.0437 / −4.30 / 2.67               | +0.02          |
+| Outback int1            | 0.0230 / −5.21 / 1.59                | 0.0232 / −5.19 / 1.61               | +0.02          |
+| Outback int2            | 0.0328 / −5.03 / 3.12                | 0.0342 / −4.94 / 3.04               | +0.09          |
+| Outback int3            | 0.0836 / −3.66 / 4.76                | 0.0856 / −3.62 / 4.78               | +0.04          |
+| Outback ext1            | 0.1957 / −1.80 / 4.32                | 0.2002 / −1.77 / 4.38               | +0.04          |
+| Chalet hall (Ubisoft)   | 0.047 / −5.12 / 6.86                 |                                     |                |
+| Clubhouse bar (Ubisoft) | 0.042 / −5.64 / 6.67                 |                                     |                |
+
+Clubhouse int2 sits inside its map's EV range, where the exposure takes back the brighter diffuse. With `meter` on, the views inside a range display 0.26–0.42 EV darker (Chalet int2 and ext1, Clubhouse int2); the others do not change.
+
+**Reading.**
+
+- **Level.** The viewer's interiors are not darker than the published Siege X interiors of the same maps: median exposed log-mean −4.9 against −5.1 / −5.6. The exceptions are Chalet's snowmobile garage (−6.9) and a Clubhouse room (−6.6), both held at their map's minimum EV, which only more radiance could lift.
+- **Contrast.** The gap is contrast: 1.4–4.8 EV p5 … p95 against 6.7–6.9 EV (unit 70: the hub frames too). No scale fixes it.
+- **Exteriors** are 2–3 EV under the aerial art, which need not run the in-game exposure. No exposure, GI, lamp or sky constant was changed.
+
+**Open.**
+
+- Contrast: SSLR and local reflections, and the SSAO strengths `[4].x` / `[4].y` and power `[4].z` (CPU constants, not in the data).
+- The meter switch waits for a refit of `GAME_EXPO_KEY_LOG2` with the uniform meter (the unit 57 / 60 workbench frames).
+- The game's direct specular is normalised Blinn-Phong without Fresnel or visibility; it is not ported.
+
+**Caveat on the shots.** A followed player's magnified sight leaves a screen-centred disc in some free-camera shots (Chalet, Clubhouse int2; about 2.6 % of pixels, the same in every variant). This is the characters/optics area. `optics.enabled: false` does not remove it.
+
+Shots: `%TEMP%\r6-e2e\86\spec\<map>-<view>-<variant>.png`, with `stats.json` and `refs.json` (not committed). Gates: typecheck, lint (the pre-existing `docs/DEVELOPMENT.md` table format fixed), `R6_WORKER=1 bun run test` (2,163 passed), e2e 86 mock + real (2 / 2).

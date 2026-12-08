@@ -792,6 +792,81 @@ most likely made at run time. Reflections in the viewer still come from:
   kept 0.6 (a judgement);
 - a prefiltered analytic sky (PMREM) outside them.
 
+## Look parity (2026-12, spec 86)
+
+Shader bank re-read on the downloaded Y11S3.3 build (`ekshaderspcdx12compress.bin`: 815 zstd chunks, 7,850 DXIL
+containers in this extraction, disassembled with `dxc -dumpbin`; the indices match unit 70's, e.g. s00443).
+
+**"Local exposure" is a meter mask, not a tone operator.** The bank names `providers/localexposureshaderparams.hlsl`
+and a `ConcatenatedLocalExposureRenderPass` (2,368-byte cbuffer), used by seven shaders: two vertex shaders and
+five pixel shaders that draw geometry into a small target (s00055 / s00082 write a constant-ish value and
+alpha 1). No compute or full-screen pass applies a local exposure to colour, and the SDR chain (§ SDR display
+chain) has none. The histogram pass (compute s00477) takes a weight from a texture's alpha × 255 when
+`AutoExposure` reg34.w ≠ 0, else 1 per pixel; the mask is most likely that texture. Whether the game runs
+with it on is CPU state.
+
+**The game's meter vs the viewer's.** With the mask off, every pixel weighs 1 and its luminance is clamped to
+EV100 −10 … 21 in game units (the bin range). The viewer's meter (unit 38) is centre-weighted, with the top
+of the frame at half weight. Look switch `meter` (`lightingLook.ts`) runs the game's form; on spec 86's views
+it moves the metered EV by −0.02 … +1.45 and, inside a map's range, the display level by 0 … −0.42 EV
+(Chalet's bright snow and sky count fully). The exposure key (`GAME_EXPO_KEY_LOG2`, unit 60) was fitted on
+Villa's map art with the centre-weighted meter, so the switch ships **off** until the key is refitted
+through the unit 57 / 60 workbench.
+
+**The world's deferred resolve** (pixel shaders s02414 … s025xx; s02505 GI-atlas + SSAO, s02551 DDGI; s00485 …
+s00565 are the skin / SSS variants and s00443 / s00459 / s00504 / s00566 the reflection passes):
+
+- Sum: (clustered diffuse + clustered specular (clamped) + GI · diffuse colour) × AO_a + sun diffuse ×
+  AO_b + clamp(sun specular × AO_a, 0, 16384), then height fog. AO_a = lerp(1, ssao^p, `SSAOProvider[4].x`),
+  AO_b = lerp(1, ssao^p, `[4].y`), p = `[4].z` (a depth-blended `[4].w` on flagged pixels, likely the
+  viewmodel). The strengths are CPU constants. So the SSAO darkens nearly all light, as the viewer's composite
+  does (`mix(1, ao, 0.55)` on the whole HDR frame); AO on the indirect light only is **not** the game's rule,
+  and the viewer keeps it. World surfaces have no material AO (the `min(SSAO, material AO)` is skin only).
+- Diffuse colour = albedo − albedo · metal, with **no Fresnel or multiple-scattering energy factor** on
+  either the direct or the indirect diffuse. The DDGI variant multiplies the irradiance by 1/π (s02551
+  L3565–3567), as the viewer's Lambert term does; with `EKDeferredResolve[9].x` ≠ 0 the GI takes the AO
+  a second time. three's physical model takes (1 − F_Schlick) off the direct diffuse and (1 − single − multiple
+  scattering) off the indirect diffuse. Look switch `diffuseEnergy` (**on**) drops both
+  (`lightingShader.ts` `physicalParsChunk`, three's chunk with the two lines behind `r6DiffuseLoss`).
+- Sun and lamp specular are normalised Blinn-Phong, (n + 2) / 8 · N·H^n · F0 with n = 2 / α⁴ − 2, with no
+  Fresnel or visibility term (three: GGX, Smith, Schlick). Not changed: on rough interiors it moves little,
+  and it changes highlights, not levels.
+- The reflection passes add (SSLR · w + (1 − w) · probes) × envBRDF × specular occlusion to the lit target
+  (unit 70); s00443 / s00459 run with AO = 1, s00504 / s00566 with AO_a. A G-buffer flag (bit 64) enables
+  the SSAO per material, bit 32 the SSLR.
+
+**Against Ubisoft's map screenshots** (official map pages, 2026-12-08; marketing stills, not registered to a
+pose, URLs in `86-look-parity.spec.ts` `REFS`): spec 86 takes 3 interior and 1 exterior player-eye views per
+map from the replays (Chalet R04, Clubhouse R02, Outback R02; a ray straight up hitting within 12 m = interior)
+and measures the display-linear mean and percentiles and the exposed log2 mean and p5 … p95 spread (inverse of
+the game's SDR chain). Shipped look:
+
+| Interior                      | Mean (display-linear)        | Exposed log2 mean         | Spread p5 … p95 (EV)   |
+| ----------------------------- | ---------------------------- | ------------------------- | ---------------------- |
+| Chalet hall, Ubisoft          | 0.047                        | −5.12                     | 6.9                    |
+| Clubhouse bar, Ubisoft        | 0.042                        | −5.64                     | 6.7                    |
+| Kafe / Border / Bank, Ubisoft | 0.10 / 0.19 / 0.15           | −3.8 / −2.3 / −2.6        | 7.6 / 6.6 / 6.2        |
+| Viewer, 9 interior views      | 0.011 … 0.086 (median 0.032) | −3.6 … −6.9 (median −4.9) | 1.4 … 4.8 (median 2.8) |
+
+- **Level.** The median viewer interior matches the published Chalet and Clubhouse interiors (exposed log-mean
+  −4.9 against −5.1 / −5.6; mean linear 0.03 against 0.04–0.05). Two of the nine are darker: Chalet's
+  snowmobile garage (a bomb site; −6.9, 1.8 EV under the Chalet still) and a Clubhouse ground-floor room (−6.6,
+  1.0 EV under the bar). Both meter 1.4–2.1 EV under their map's minimum EV and are held there, so in the game
+  too only their radiance, not the exposure, could make them brighter (§ The game's display chain).
+- **Contrast is the gap.** The published interiors spread 6.7–6.9 EV; the viewer's interiors 1.4–4.8 EV, the
+  higher values only where a window is in view. Their highlights (lamp pools, glossy reflections, emissive
+  signs) are brighter and their shadows darker, as unit 70 found on the registered hub frames (6.4 / 10.8 /
+  4.2 EV against 3.0 / 7.3 / 2.9). No light, GI or exposure scale closes a contrast gap, so none was changed.
+  The candidates stay the screen-space and local reflections, the SSAO strengths and power (CPU constants)
+  and the probe contents the game builds at run time.
+- **Exteriors** sit 2–3 EV under the published aerial art (Chalet −4.2 against −2.3; Clubhouse −4.3 against
+  −0.6; Outback −1.8 against 0.0). Exteriors inside Chalet's wide range (−0.5 … 8 EV) display at the key's
+  level. Marketing stills need not run the in-game exposure (unit 57), so the key is not refitted on them.
+- **What the switches move** (spec 86, before → after): `diffuseEnergy` −0.10 … +0.09 EV exposed log-mean,
+  mean linear −5.8 … +4.3 % (lit interiors +0.03 … +0.09 EV; inside a map's EV range the exposure takes most
+  of it back). `meter` (off) moves the metered EV by −0.02 … +1.45 and the display by 0 … −0.42 EV, only where
+  the view sits inside the map's range (Chalet's snow, a Clubhouse room with a window).
+
 ## How the viewer renders it (units 38, 47, 53, 57, 60, 62, 65)
 
 - **Cache**: the MapScene build writes `lighting.json` (lights, volumes, sky estimate, environment) and
@@ -901,3 +976,6 @@ most likely made at run time. Reflections in the viewer still come from:
 - **SSAO in first person** (unit 60): the viewmodel clears the depth buffer mid-frame; the chain keeps
   the world's depth just before that clear and runs the SSAO over two layers, the arms and weapon with
   their own projection and a 0.08 m radius, the world with the camera's.
+- **Look switches** (spec 86, `lightingLook.ts`, `engine.experiment({ look })`): `diffuseEnergy` (on) draws the
+  diffuse without three's Fresnel / multiple-scattering loss, as the game's world resolve does; `meter` (off
+  until the key is refitted) meters every pixel the same within the game's EV100 −10 … 21 (§ Look parity).
