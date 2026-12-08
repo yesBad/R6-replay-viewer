@@ -1,10 +1,12 @@
 /**
  * Sandboxed preload (CommonJS, FROZEN): exposes a generic, allow-listed bridge as `window.r6`.
- * Adding IPC channels never requires changes here (IPC_CHANNEL_PATTERN gates every call).
+ * Adding channels to an existing domain needs no change here; a new IPC domain must be added to CHANNEL below
+ * as well as to IPC_CHANNEL_PATTERN (`channel.test.ts` checks they match).
  */
 import { contextBridge, ipcRenderer } from 'electron';
 
-const CHANNEL = /^(app|install|library|settings|assets|sound):[A-Za-z]+$/;
+// Mirrors IPC_CHANNEL_PATTERN in @r6/shared contracts/ipc.ts (kept literal: the sandboxed preload imports nothing but electron).
+const CHANNEL = /^(app|install|library|settings|assets|sound|depot):[A-Za-z]+$/;
 
 const bridge = {
   invoke(channel: string, ...args: unknown[]): Promise<unknown> {
