@@ -10,6 +10,12 @@ import type { Oodle } from './oodle';
 import { type ForgeFileInfo, readForgeInfo, walkForge } from './walker';
 
 export const INDEX_VERSION = 2;
+/**
+ * Version of the per-forge header/trailer info (`readForgeInfo`). An index whose infos are older is
+ * refreshed by `openForge`: trailers are re-read, unchanged forges are not re-walked.
+ * 2: package descriptors of builds that re-hashed its type ids (Y11S4).
+ */
+export const FORGE_INFO_VERSION = 2;
 
 export interface ForgeLocation {
   entry: number;
@@ -27,6 +33,8 @@ export interface ForgeIndexData {
   gameDir: string;
   builtAt: string;
   forges: ForgeFileInfo[];
+  /** `FORGE_INFO_VERSION` the forge infos were read with (1 = before the field existed). */
+  infoVersion?: number;
   assetForge: Uint16Array;
   assetPage: Uint32Array;
   entryUid: BigUint64Array;
@@ -238,6 +246,7 @@ export function buildIndex(gameDir: string, opts: BuildIndexOptions = {}): Forge
     gameDir,
     builtAt: new Date().toISOString(),
     forges: parts.map((p) => p.info),
+    infoVersion: FORGE_INFO_VERSION,
     assetForge,
     assetPage,
     entryUid: new BigUint64Array(nEntries),
@@ -268,6 +277,7 @@ export function serializeIndex(idx: ForgeIndex): Uint8Array {
     JSON.stringify({
       gameDir: d.gameDir,
       builtAt: d.builtAt,
+      infoVersion: d.infoVersion,
       forges: d.forges.map(({ path: _p, ...f }) => f),
     }),
   );
@@ -312,6 +322,7 @@ export function deserializeIndex(buf: Uint8Array, gameDirOverride?: string): For
   const meta = JSON.parse(new TextDecoder().decode(b.subarray(24, 24 + metaLen))) as {
     gameDir: string;
     builtAt: string;
+    infoVersion?: number;
     forges: Omit<ForgeFileInfo, 'path'>[];
   };
   const gameDir = gameDirOverride ?? meta.gameDir;
@@ -335,6 +346,7 @@ export function deserializeIndex(buf: Uint8Array, gameDirOverride?: string): For
   return new ForgeIndex({
     gameDir,
     builtAt: meta.builtAt,
+    infoVersion: meta.infoVersion ?? 1,
     forges: meta.forges.map((f) => ({ ...f, path: path.join(gameDir, f.name) })),
     assetForge,
     assetPage,

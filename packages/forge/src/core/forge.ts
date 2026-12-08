@@ -9,6 +9,7 @@ import { toUid } from './bytes';
 import {
   type BuildIndexOptions,
   buildIndex,
+  FORGE_INFO_VERSION,
   type ForgeIndex,
   loadIndex,
   saveIndex,
@@ -51,7 +52,10 @@ export async function openForge(opts: OpenForgeOptions): Promise<Forge> {
   const oodle = await loadOodle(opts.oodlePath);
   let index = opts.indexPath ? loadIndex(opts.indexPath, opts.gameDir) : undefined;
   if (index && path.resolve(index.gameDir) !== path.resolve(opts.gameDir)) index = undefined;
-  const needBuild = !index || (opts.refresh !== false && staleForges(index, opts.gameDir).length > 0);
+  const needBuild =
+    !index ||
+    (opts.refresh !== false &&
+      ((index.d.infoVersion ?? 1) < FORGE_INFO_VERSION || staleForges(index, opts.gameDir).length > 0));
   if (needBuild) {
     index = buildIndex(opts.gameDir, { oodle, previous: index, onProgress: opts.onIndexProgress });
     if (opts.indexPath) saveIndex(index, opts.indexPath);
