@@ -102,6 +102,17 @@ export interface EngineContext {
   emit<K extends keyof EngineEvents>(event: K, payload: EngineEvents[K]): void;
   /** Floor clip height (replay z) for overhead views; Infinity = none. */
   clipZ: number;
+  /**
+   * Compile `root`'s programs before its first draw (renderer.compileAsync: main-view and clipped keys, linked
+   * in parallel). `clipped: 'later'` resolves once the main-view programs are linked and compiles the clipped
+   * ones (overhead view only) in the background, a few at a time while nothing on screen waits for a program.
+   * Optional (test contexts).
+   */
+  compilePrograms?(
+    root: THREE.Object3D,
+    camera: THREE.Camera,
+    opts?: { clipped?: 'now' | 'later' },
+  ): Promise<unknown>;
 }
 
 // ── frame helpers (replay frame ↔ three) ──
