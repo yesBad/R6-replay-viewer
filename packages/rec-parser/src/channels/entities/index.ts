@@ -27,6 +27,8 @@ import {
   viewingFromChanges,
 } from '../possession';
 import {
+  CAM,
+  type CamLayout,
   cameraAbsent,
   dataView,
   parseCameraBlock,
@@ -36,7 +38,21 @@ import {
   spawnViewQuat,
 } from './pawnPayload';
 
-export { BONE, CAM, type CameraBlock, parseCameraBlock, parseFeet, parseHands } from './pawnPayload';
+export {
+  BONE,
+  CAM,
+  CAM_Y10S4,
+  type CameraBlock,
+  type CamLayout,
+  parseCameraBlock,
+  parseFeet,
+  parseHands,
+} from './pawnPayload';
+
+/** The camera-block layout of a round: its version profile's (`ctx.profile`), else Y11S3. */
+export function camLayout(ctx: Pick<DecodeContext, 'profile'>): CamLayout {
+  return ctx.profile?.constants?.pawn.camFlags ?? CAM;
+}
 
 /**
  * Eye height above the feet per stance (0 stand, 1 crouch, 2 prone), metres — `cli calibrate-eye` on
@@ -157,6 +173,7 @@ function emitSnapshot(a: Acc, s: PawnState, t: number): void {
 
 export function decodePawns(ps: PacketStream, ctx: DecodeContext): PawnsResult {
   const tl = possessionTimeline(ps, ctx);
+  const cam = camLayout(ctx);
   const accs = ctx.players.map(() => newAcc());
 
   // Windows per pawn, built from the possession spans the mapping (ctx.pawnToPlayer) agrees with.
@@ -249,7 +266,7 @@ export function decodePawns(ps: PacketStream, ctx: DecodeContext): PawnsResult {
         viewChanged = true;
       }
     } else if (u.mask & 0x08) {
-      const c = parseCameraBlock(b, dv, ft.end);
+      const c = parseCameraBlock(b, dv, ft.end, undefined, cam);
       if (c || !cameraAbsent(b, dv)) st.camFlagged++;
       if (c) {
         st.camParsed++;

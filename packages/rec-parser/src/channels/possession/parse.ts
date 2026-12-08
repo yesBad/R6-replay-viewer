@@ -12,7 +12,11 @@
  *   0x1000 f32 yaw, f32 pitch (device look angles, radians) · 0x400 u64 body pawn (0 = dead/none) ·
  *   0x800 u64 spectated player id (all-ones = none) · 0x2000 u32 n, n × { u64 playerId, u8 } ·
  *   0x01 / 0x02 / 0x04 / 0x200 carry no payload.
- * Those are the Y11S3 bits (`POSS`). Y11S4 moved them (`POSS_Y11S4`); the version profile picks the set.
+ *
+ * Those are the Y11S3 bits (`POSS`). Y10S4 (build 9429324, docs/research/rec-y10s4.md §3) has no view-type
+ * byte: every field above it moves down one bit (viewed 0x80, no-payload 0x100, body 0x200, spectating
+ * 0x400, look 0x800, list 0x1000). Y11S4 moved them again (`POSS_Y11S4`). The write order is the same in
+ * every layout; the version profile picks the set (`ctx.profile`).
  */
 
 /**
@@ -21,18 +25,18 @@
  * list, whatever their bit values.
  */
 export interface PossessionBits {
-  slot: number;
-  team: number;
-  recFlag: number;
-  index: number;
-  viewType: number;
-  viewed: number;
-  look: number;
-  body: number;
-  spectating: number;
-  list: number;
+  readonly slot: number;
+  readonly team: number;
+  readonly recFlag: number;
+  readonly index: number;
+  readonly viewType: number;
+  readonly viewed: number;
+  readonly look: number;
+  readonly body: number;
+  readonly spectating: number;
+  readonly list: number;
   /** Bits that carry no payload. */
-  noPayload: number;
+  readonly noPayload: number;
 }
 
 /** Y11S3 layout (rec-format.md §3). */
@@ -48,6 +52,21 @@ export const POSS = {
   spectating: 0x800,
   list: 0x2000,
   noPayload: 0x01 | 0x02 | 0x04 | 0x200,
+} as const satisfies PossessionBits;
+
+/** Y10S4 layout: no view-type byte, the fields above it one bit lower (measured, 39,717 records). */
+export const POSS_Y10S4 = {
+  slot: 0x08,
+  team: 0x10,
+  recFlag: 0x20,
+  index: 0x40,
+  viewType: 0,
+  viewed: 0x80,
+  look: 0x800,
+  body: 0x200,
+  spectating: 0x400,
+  list: 0x1000,
+  noPayload: 0x01 | 0x02 | 0x04 | 0x100,
 } as const satisfies PossessionBits;
 
 /**
@@ -122,14 +141,14 @@ function u64(dv: DataView, o: number): string {
 }
 
 /**
- * Parse one possession record (static or frame) with a profile's bit layout (default Y11S3). Never throws;
- * `exact` = consumed every byte.
+ * Parse one possession record (static or frame) with a profile's bit layout (default Y11S3 `POSS`;
+ * `POSS_Y10S4`, `POSS_Y11S4`). Never throws; `exact` = consumed every byte.
  */
 export function parsePossessionRecord(
   data: Uint8Array,
   bits: PossessionBits = POSS,
 ): { entries: PossessionEntry[]; exact: boolean } {
-  const KNOWN_BITS = knownBits(bits);
+  const known = knownBits(bits);
   const entries: PossessionEntry[] = [];
   if (data.length < 1) return { entries, exact: false };
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -141,7 +160,7 @@ export function parsePossessionRecord(
     const e: PossessionEntry = { playerId: u64(dv, o), flags: dv.getUint16(o + 8, true) };
     o += 10;
     const fl = e.flags;
-    if (fl & ~KNOWN_BITS) return { entries, exact: false };
+    if (fl & ~known) return { entries, exact: false };
     if (fl & bits.slot) {
       if (!need(1)) return { entries, exact: false };
       e.slot = data[o++];

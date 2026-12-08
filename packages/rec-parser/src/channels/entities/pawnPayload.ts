@@ -17,6 +17,9 @@
  *    from the end and forward-parsing each one; a candidate must consume the payload exactly
  *    (validated quaternion norm, zoom range, speed marker, small stance/lean). See
  *    docs/units/03-pawn-view.md for the corpus parse rate.
+ *  The flag bits above are the Y11S3 layout (`CAM`); `CAM_Y10S4` is the Y10S4 one (second quaternion at
+ *  0x4, device-view state at 0x40, the Y11S3 fields from 0x40 up one bit higher, a `20 n` list trailer).
+ *  The round's version profile picks the layout (`camLayout` in ./index.ts).
  */
 
 export const BONE = {
@@ -40,6 +43,38 @@ export function cameraAbsent(b: Uint8Array, dv: DataView): boolean {
   return b.length >= PRE_CAM_LENGTH && dv.getUint32(b.length - PRE_CAM_LENGTH, true) === PRE_CAM_COMPONENT;
 }
 
+/**
+ * Camera-block layout: the flag bit of each field (fields are written in this order). The optional fields
+ * exist in some versions only; a layout without them never reads them.
+ */
+export interface CamLayout {
+  readonly view: number;
+  readonly zoom: number;
+  readonly f10: number;
+  readonly ent20: number;
+  readonly f40: number;
+  readonly f80: number;
+  readonly b100: number;
+  readonly b200: number;
+  readonly b400: number;
+  readonly stance: number;
+  readonly lean: number;
+  readonly list: number;
+  readonly speed: number;
+  /** Y10S4: a second quaternion (16 B) right after the view quaternion (it tracks the view closely). */
+  readonly view2?: number;
+  /**
+   * Y10S4: device-view state, 19 B `{u8, u8 (01 recording player / ff), u8 index, u64 viewed entity,
+   * f32 yaw, f32 pitch}` after `ent20` (the possession channel's viewed-device fields, inside the pawn).
+   */
+  readonly device?: number;
+  /**
+   * Y10S4: a list component may follow the block: `u8 flag, u16 n, n × entry` (entries hold native
+   * pointers; `n = 0` is the usual `20 00 00`).
+   */
+  readonly trailerList?: { readonly flag: number; readonly entry: number };
+}
+
 export const CAM = {
   view: 0x2,
   zoom: 0x8,
@@ -57,20 +92,64 @@ export const CAM = {
   speed: 0x80000,
 } as const;
 
-const CAM_KNOWN =
-  CAM.view |
-  CAM.zoom |
-  CAM.f10 |
-  CAM.ent20 |
-  CAM.f40 |
-  CAM.f80 |
-  CAM.b100 |
-  CAM.b200 |
-  CAM.b400 |
-  CAM.stance |
-  CAM.lean |
-  CAM.list |
-  CAM.speed;
+/**
+ * Y10S4 camera block (docs/research/rec-y10s4.md §2): a second quaternion at 0x4 and the device-view struct
+ * at 0x40 are new; every Y11S3 field from 0x40 up sits one bit higher. 99.9 % of the flagged updates of
+ * the 63 Y10S4 rounds parse exactly.
+ */
+export const CAM_Y10S4: CamLayout = Object.freeze({
+  view: 0x2,
+  view2: 0x4,
+  zoom: 0x8,
+  f10: 0x10,
+  ent20: 0x20,
+  device: 0x40,
+  f40: 0x80,
+  f80: 0x100,
+  b100: 0x200,
+  b200: 0x400,
+  b400: 0x800,
+  stance: 0x8000,
+  lean: 0x10000,
+  list: 0x80000,
+  speed: 0x100000,
+  trailerList: Object.freeze({ flag: 0x20, entry: 65 }),
+});
+
+function camKnown(c: CamLayout): number {
+  return (
+    c.view |
+    (c.view2 ?? 0) |
+    c.zoom |
+    c.f10 |
+    c.ent20 |
+    (c.device ?? 0) |
+    c.f40 |
+    c.f80 |
+    c.b100 |
+    c.b200 |
+    c.b400 |
+    c.stance |
+    c.lean |
+    c.list |
+    c.speed
+  );
+}
+
+const CAM_KNOWN = camKnown(CAM);
+const camKnownCache = new WeakMap<CamLayout, number>();
+function knownOf(c: CamLayout): number {
+  if (c === CAM) return CAM_KNOWN;
+  let k = camKnownCache.get(c);
+  if (k === undefined) {
+    k = camKnown(c);
+    camKnownCache.set(c, k);
+  }
+  return k;
+}
+
+/** Device-view struct size (Y10S4 `device` field). */
+const DEVICE_STATE = 19;
 
 export interface CameraBlock {
   /** Offset of the flags u32 in the payload. */
@@ -143,62 +222,70 @@ interface FwdResult {
 }
 
 /** Forward-parse a camera flags block whose flags u32 is at `s`. Returns null when it is not valid. */
-function parseCamAt(b: Uint8Array, dv: DataView, s: number): FwdResult | null {
+function parseCamAt(b: Uint8Array, dv: DataView, s: number, cam: CamLayout): FwdResult | null {
   if (s < 0 || s + 5 > b.length) return null;
   const fl = dv.getUint32(s, true);
-  if (fl & ~CAM_KNOWN) return null;
+  if (fl & ~knownOf(cam)) return null;
   let o = s + 4;
   const len = b.length;
   const blk: CameraBlock = { at: s, flags: fl, magic: false };
-  if (fl & CAM.view) {
+  if (fl & cam.view) {
     if (o + 16 > len) return null;
     const q = readQuat(dv, o);
     if (!q) return null;
     blk.q = q;
     o += 16;
   }
-  if (fl & CAM.zoom) {
+  if (cam.view2 && fl & cam.view2) {
+    if (o + 16 > len || !readQuat(dv, o)) return null;
+    o += 16;
+  }
+  if (fl & cam.zoom) {
     if (o + 4 > len) return null;
     const z = dv.getFloat32(o, true);
     if (!(z > 0 && z <= 1.5)) return null;
     blk.zoom = z;
     o += 4;
   }
-  if (fl & CAM.f10) {
+  if (fl & cam.f10) {
     if (o + 4 > len || !Number.isFinite(dv.getFloat32(o, true))) return null;
     o += 4;
   }
-  if (fl & CAM.ent20) {
+  if (fl & cam.ent20) {
     if (o + 8 > len || dv.getUint32(o + 4, true) !== 0) return null;
     o += 8;
   }
-  for (const bit of [CAM.f40, CAM.f80]) {
+  if (cam.device && fl & cam.device) {
+    if (o + DEVICE_STATE > len) return null;
+    o += DEVICE_STATE;
+  }
+  for (const bit of [cam.f40, cam.f80]) {
     if (!(fl & bit)) continue;
     if (o + 4 > len || !Number.isFinite(dv.getFloat32(o, true))) return null;
     o += 4;
   }
-  if (fl & CAM.b100) o += 1;
-  if (fl & CAM.b200) o += 24;
-  if (fl & CAM.b400) o += 9;
-  if (fl & CAM.list) {
+  if (fl & cam.b100) o += 1;
+  if (fl & cam.b200) o += 24;
+  if (fl & cam.b400) o += 9;
+  if (fl & cam.list) {
     if (o + 4 > len) return null;
     const n = dv.getUint32(o, true);
     o += 4;
     if (n > 256 || o + n * 8 > len) return null;
     o += n * 8;
   }
-  if (fl & CAM.speed) {
+  if (fl & cam.speed) {
     if (o + 8 > len || dv.getUint32(o, true) !== SPEED_MARKER) return null;
     const v = dv.getFloat32(o + 4, true);
     if (!(v >= 0 && v < 30)) return null;
     blk.speed = v;
     o += 8;
   }
-  if (fl & CAM.stance) {
+  if (fl & cam.stance) {
     if (o + 1 > len || b[o] > 2) return null;
     blk.stance = b[o++];
   }
-  if (fl & CAM.lean) {
+  if (fl & cam.lean) {
     if (o + 1 > len || b[o] > 2) return null;
     blk.lean = b[o++];
   }
@@ -206,7 +293,7 @@ function parseCamAt(b: Uint8Array, dv: DataView, s: number): FwdResult | null {
   const term = b[o];
   const end = o + 1;
   // terminator 0 (optionally followed by the mask-0x04 player-link trailer) or 1 + one extra byte
-  if (term === 0 && end + trailerLength(b, end) === len) return { end, blk };
+  if (term === 0 && end + trailerLength(b, end, cam) === len) return { end, blk };
   if (term === 1 && end === len - 1) return { end, blk };
   return null;
 }
@@ -214,14 +301,17 @@ function parseCamAt(b: Uint8Array, dv: DataView, s: number): FwdResult | null {
 /**
  * Length of the small player-link component that follows the camera block in some mask-0x04 updates
  * (`u8 flags` + fields; 0x0f/0x07 forms end with the owning header player id). 0 when absent/unknown.
+ * A layout with `trailerList` (Y10S4) also accepts its `u8 flag, u16 n, n × entry` list component.
  */
-export function trailerLength(b: Uint8Array, at: number): number {
+export function trailerLength(b: Uint8Array, at: number, layout: CamLayout = CAM): number {
   const rest = b.length - at;
   if (rest <= 0) return 0;
   const f = b[at];
   if (f === 0x10 && rest === 2) return 2;
   if (f === 0x07 && rest === 11) return 11;
   if (f === 0x0f && rest === 15) return 15;
+  const tl = layout.trailerList;
+  if (tl && f === tl.flag && rest >= 3 && rest === 3 + (b[at + 1] | (b[at + 2] << 8)) * tl.entry) return rest;
   return 0;
 }
 
@@ -265,6 +355,7 @@ export function parseCameraBlock(
   dv: DataView,
   minOffset = 6,
   maxScan = 1600,
+  layout: CamLayout = CAM,
 ): CameraBlock | null {
   const len = b.length;
   if (len < minOffset + 5) return null;
@@ -279,8 +370,8 @@ export function parseCameraBlock(
   if (magicAt >= 0) {
     // header only (no flags u32): none of the view fields changed
     const hdrEnd = magicAt + 12;
-    if (hdrEnd + trailerLength(b, hdrEnd) === len) return { at: hdrEnd, flags: 0, magic: true };
-    const r = parseCamAt(b, dv, hdrEnd);
+    if (hdrEnd + trailerLength(b, hdrEnd, layout) === len) return { at: hdrEnd, flags: 0, magic: true };
+    const r = parseCamAt(b, dv, hdrEnd, layout);
     if (r) {
       r.blk.magic = true;
       return r.blk;
@@ -290,7 +381,7 @@ export function parseCameraBlock(
   const lo = Math.max(minOffset, len - maxScan);
   for (let s = len - 5; s >= lo; s--) {
     if (dv.getUint32(s, true) === 0) continue;
-    const r = parseCamAt(b, dv, s);
+    const r = parseCamAt(b, dv, s, layout);
     if (r) {
       r.blk.magic = magicAt >= 0 && s > magicAt;
       return r.blk;

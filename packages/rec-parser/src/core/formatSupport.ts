@@ -6,11 +6,17 @@
  * `profiles.ts` adds each profile's parse constants on top (`profileFor`).
  *
  * Rules, in order:
- *   1. **full**: container version 8 (the only layout in docs/research/rec-format.md) and a season at or
- *      after Y11S3. Y11S3 builds 10030685 / 10048442 are verified on the corpus; any other build or a newer
- *      season is decoded with the Y11S3 profile too (`verified: false`, a reason says so) and decoder
- *      failures are reported per round in `diagnostics.decoders`. A newer version is never refused outright.
- *      A container-8 header whose `version` is not a season string (`Y<yy>S<s>…`) is treated the same way.
+ *   1. **full**: container version 8 (the only layout in docs/research/rec-format.md) and a season some
+ *      `FULL_LAYOUTS` entry covers, decoded with the newest such layout:
+ *      - Y10S4 (verified build 9429324, docs/research/rec-y10s4.md) and the seasons measured with its layout
+ *        (`Y10S4_LAYOUT_SEASONS`: Y11S1). Checked before the legacy claim, which still covers these seasons
+ *        for tools that call the legacy parser directly;
+ *      - Y11S3 (verified builds 10030685 / 10048442);
+ *      - Y11S4 and every newer season (verified build 10050079, docs/research/rec-y11s4.md).
+ *      Any other build, a season listed but not the layout's own, or a season newer than the newest layout
+ *      is decoded the same way with `verified: false` and a reason; decoder failures are reported per round
+ *      in `diagnostics.decoders`. A newer version is never refused outright. A container-8 header whose
+ *      `version` is not a season string (`Y<yy>S<s>…`) gets the newest layout.
  *   2. **legacy**: whatever unit 79's `isLegacyFormat` claims (pre-Y11S3 formats, r6-dissect).
  *   3. **full, unverified**: an earlier Siege X season (Y10S1–Y11S2) on container 8 that the legacy parser
  *      does not claim (version.ts: Siege X replays share this layout; the Y11S2 overhaul is unit 79's call).
@@ -31,17 +37,36 @@ export const FULL_SINCE: GameVersion = { raw: 'Y11S3', year: 11, season: 3, id: 
 /** Build codes the Y11S3 profile was verified on (the 35-match corpus, 2026-11). */
 export const VERIFIED_CODES: readonly number[] = [10030685, 10048442];
 
+/** Y10S4: the oldest full layout (docs/research/rec-y10s4.md); the legacy parser reads the seasons before it. */
+export const Y10S4_SEASON: GameVersion = { raw: 'Y10S4', year: 10, season: 4, id: 'Y10S4' };
+
+/** Build codes the Y10S4 profile was verified on (12 matches, 63 rounds, 2026-01). */
+export const Y10S4_VERIFIED_CODES: readonly number[] = [9429324];
+
+/**
+ * Seasons decoded with the Y10S4 layout. Y11S1 (build 9636829) measured the same: 100 % exact possession,
+ * 99.26 % of camera blocks, every track, and the legacy reader's kill feed and winners (rec-y10s4.md §5).
+ */
+export const Y10S4_LAYOUT_SEASONS: readonly string[] = ['Y10S4', 'Y11S1'];
+
 /** A full layout: the season it starts at and the build codes it was verified on. */
 export interface FullLayout {
   since: GameVersion;
   verifiedCodes: readonly number[];
+  /**
+   * The seasons this layout decodes, for a layout older than `FULL_SINCE`: only seasons measured with it are
+   * listed, the others before `FULL_SINCE` stay with the legacy parser. Absent = every season from `since`.
+   */
+  seasons?: readonly string[];
 }
 
 /**
- * Every full layout, oldest first (docs/research/rec-y11s4.md). A season decodes with the newest layout whose
- * `since` is not after it; seasons after the newest one decode with the newest (unverified).
+ * Every full layout, oldest first (docs/research/rec-y10s4.md, rec-y11s4.md). A season decodes with the
+ * newest layout that covers it (`since` not after it and, when listed, one of its `seasons`); seasons after
+ * the newest one decode with the newest (unverified).
  */
 export const FULL_LAYOUTS: readonly FullLayout[] = [
+  { since: Y10S4_SEASON, verifiedCodes: Y10S4_VERIFIED_CODES, seasons: Y10S4_LAYOUT_SEASONS },
   { since: FULL_SINCE, verifiedCodes: VERIFIED_CODES },
   { since: { raw: 'Y11S4', year: 11, season: 4, id: 'Y11S4' }, verifiedCodes: [10050079] },
 ];
@@ -63,7 +88,7 @@ export interface ReplayIdentity {
 }
 
 export interface FormatSupport {
-  /** Profile id: `Y11S3` / `Y11S4` (full), `legacy:<season>` / `legacy`, or `unsupported`. */
+  /** Profile id: `Y10S4` / `Y11S3` / `Y11S4` (full), `legacy:<season>` / `legacy`, or `unsupported`. */
   id: string;
   support: ReplayFormatSupport;
   /** Why the format is legacy, unsupported, or full but not verified on real replays. */
@@ -99,16 +124,19 @@ export function formatSupport(input: ReplayIdentity): FormatSupport {
         verified: false,
         reason: `version ${JSON.stringify(version)} is not a season string; decoded with the ${newest} profile (unverified)`,
       };
-    if (compareGameVersions(v, FULL_SINCE) >= 0) {
-      const layout =
-        [...FULL_LAYOUTS].reverse().find((l) => compareGameVersions(v, l.since) >= 0) ?? NEWEST_LAYOUT;
+    const layout = [...FULL_LAYOUTS]
+      .reverse()
+      .find((l) => compareGameVersions(v, l.since) >= 0 && (!l.seasons || l.seasons.includes(v.id)));
+    if (layout) {
       const id = layout.since.id;
       const codes = layout.verifiedCodes;
       const sameSeason = v.id === id;
       const verified = sameSeason && code !== undefined && codes.includes(code);
       let reason: string | undefined;
       if (!sameSeason)
-        reason = `${v.id} is newer than the verified ${id} layout; decoded with the ${id} profile (unverified)`;
+        reason = layout.seasons
+          ? `${v.id} measured as the ${id} layout (not verified per build); decoded with the ${id} profile`
+          : `${v.id} is newer than the verified ${id} layout; decoded with the ${id} profile (unverified)`;
       else if (code === undefined)
         reason = `the header has no build code (verified: ${codes.join(', ')}); decoded with the ${id} profile`;
       else if (!verified)
