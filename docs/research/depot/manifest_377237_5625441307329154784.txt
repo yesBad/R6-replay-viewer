@@ -1,0 +1,36 @@
+Content Manifest for Depot 377237 
+
+Manifest ID / date     : 5625441307329154784 / 11/08/2026 22:50:32 
+Total number of files  : 26 
+Total number of chunks : 27 
+Total bytes on disk    : 5693127 
+Total bytes compressed : 5128768 
+
+
+          Size Chunks File SHA                                 Flags Name
+          3113      1 05bb13f70405468f6c23449804f1f7debb972cbe   100 359550_install.vdf
+       5443232      6 9b063127ded1e6d17d5553ec5ed7a49059042f64     0 defaultargs.dll
+             0      0 0000000000000000000000000000000000000000    40 EasyAntiCheat
+             0      0 0000000000000000000000000000000000000000    40 EasyAntiCheat\Certificates
+          7487      1 fe5f85e7e2eb8d4d690501f99a0605c3fa2d9379     0 EasyAntiCheat\Certificates\base.bin
+          1147      1 3fd073766664e59b43d417fdbbe2f43d73eec8ca     0 EasyAntiCheat\Certificates\base.cer
+          1108      1 c21371705d012b87f31ec5f866faeca24db4e365     0 EasyAntiCheat\Certificates\runtime.conf
+            14      1 86cba7d3fede09cb5fccb1668185daaf4d1b75be     0 localization.lang
+         37300      1 9501d4910d5df13831f2df67806f6f0884ddc162     0 streaminginstall.ini
+             0      0 0000000000000000000000000000000000000000    40 Support
+             0      0 0000000000000000000000000000000000000000    40 Support\ReadMe
+         13903      1 cb07b6a61a7e44842b571cb960c8aedf47544ccc     0 Support\ReadMe\ReadMe-br.txt
+         12252      1 141125228caf1f2133fe10f54f6a3f28cb9865a5     0 Support\ReadMe\ReadMe-cs.txt
+         12232      1 efca7605f7bfabe362862ee832704314ed19e308     0 Support\ReadMe\ReadMe-ct.txt
+         12486      1 bd8c6d28baca6912d91ab4875ee7842cd7b38aac     0 Support\ReadMe\ReadMe-cz.txt
+         14132      1 018307e8035c8dbbafe9ef7b7989df4c256c5df0     0 Support\ReadMe\ReadMe-de.txt
+         12729      1 8f5473f1150d3c1dc359ecc9cb1ce0e94a3db4df     0 Support\ReadMe\ReadMe-en.txt
+         11478      1 03d7af0b4ed3473fb40776eebc1ab8bd10fcc991     0 Support\ReadMe\ReadMe-es.txt
+         13819      1 d57ce4edf34cea4b3581e9513effc2b37a142c88     0 Support\ReadMe\ReadMe-fr.txt
+         11072      1 fa47b4b0b17dd83bffd85f810f8cd8e332861be9     0 Support\ReadMe\ReadMe-it.txt
+         12764      1 b98e52e13fdfdc99e3773c65af0bc006bbe63c50     0 Support\ReadMe\ReadMe-jp.txt
+         13939      1 8de26a5d19e0ef40d901dd489157f8bdd3b25f6e     0 Support\ReadMe\ReadMe-kr.txt
+         13989      1 f77c357563a3a687f01a6abc61497b1ed08d72f9     0 Support\ReadMe\ReadMe-mx.txt
+         11185      1 79402cae3e8c44f859821ebb856e5d6b841f8f3f     0 Support\ReadMe\ReadMe-nl.txt
+         13476      1 0fc002f8a052f15f312b1998ce250527dc4333cb     0 Support\ReadMe\ReadMe-pl.txt
+         20270      1 e777798f014baade71b449ad2c428b91476afd46     0 Support\ReadMe\ReadMe-ru.txt
