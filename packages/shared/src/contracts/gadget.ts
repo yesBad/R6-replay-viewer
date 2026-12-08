@@ -8,7 +8,7 @@
  * The GLB is authored in the GAME MODEL FRAME (metres, Z up, +Y forward), pivot = the prefab root, which
  * is the entity root the replay positions. Draw it under the device's replay pose as is.
  */
-import { cacheUrl, type JobState } from './assets';
+import { type AssetBuildOptions, cacheUrl, type JobState } from './assets';
 import type { U64, Vec3 } from './common';
 import type { Box3 } from './mapscene';
 
@@ -92,7 +92,7 @@ export function gadgetUrl(assetUid: U64, file = 'manifest.json'): string {
 declare module './ipc' {
   interface IpcInvokeMap {
     /** Resolves when gadget models for the given spawn resource uids are available (null = none). */
-    'assets:ensureGadgets': { args: [U64[]]; result: Record<U64, GadgetRef | null> };
+    'assets:ensureGadgets': { args: [U64[], AssetBuildOptions?]; result: Record<U64, GadgetRef | null> };
   }
 }
 

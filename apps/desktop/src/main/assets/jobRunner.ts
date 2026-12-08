@@ -38,6 +38,8 @@ export interface JobRecord {
   jobId: string;
   kind: JobKind;
   key?: string;
+  /** Game build the job reads (unit 77); undefined = the live install. */
+  buildKey?: string;
   req: JobRequest;
   state: JobPhase;
   priority: number;
@@ -113,8 +115,13 @@ interface Internal extends JobRecord {
 const ACTIVE: ReadonlySet<JobPhase> = new Set(['queued', 'running']);
 const TRANSIENT = /worker exited|worker crashed|terminated/i;
 
-export function dedupeKey(req: Pick<JobRequest, 'kind' | 'key'>): string {
-  return `${req.kind}:${req.key ?? ''}`;
+/**
+ * Identity of a job: `kind:build:key` (unit 77). The live install (`buildKey` omitted or `live`) is `live`, so
+ * the same asset of two game builds is two jobs, and the same asset of one build is one.
+ */
+export function dedupeKey(req: Pick<JobRequest, 'kind' | 'key' | 'buildKey'>): string {
+  const build = req.buildKey && req.buildKey !== 'live' ? req.buildKey : 'live';
+  return `${req.kind}:${build}:${req.key ?? ''}`;
 }
 
 function errorMessage(e: unknown): string {
@@ -180,6 +187,7 @@ export class JobRunner {
       jobId,
       kind: req.kind,
       key: req.key,
+      buildKey: req.buildKey && req.buildKey !== 'live' ? req.buildKey : undefined,
       req: { ...req },
       state: 'queued',
       priority,
@@ -259,15 +267,15 @@ export class JobRunner {
     return this.jobs.get(jobId);
   }
 
-  /** The queued/running job for (kind, key), if any. */
-  findActive(kind: JobKind, key?: string): JobRecord | undefined {
-    const k = dedupeKey({ kind, key });
+  /** The queued/running job for (kind, key) of a game build (default: the live install), if any. */
+  findActive(kind: JobKind, key?: string, buildKey?: string): JobRecord | undefined {
+    const k = dedupeKey({ kind, key, buildKey });
     return this.active().find((j) => dedupeKey(j) === k);
   }
 
-  /** Most recent job (any state) for (kind, key). */
-  latest(kind: JobKind, key?: string): JobRecord | undefined {
-    const k = dedupeKey({ kind, key });
+  /** Most recent job (any state) for (kind, key) of a game build (default: the live install). */
+  latest(kind: JobKind, key?: string, buildKey?: string): JobRecord | undefined {
+    const k = dedupeKey({ kind, key, buildKey });
     let best: JobRecord | undefined;
     for (const j of this.jobs.values())
       if (dedupeKey(j) === k && (!best || j.createdAt >= best.createdAt)) best = j;
@@ -285,7 +293,7 @@ export class JobRunner {
   }
 
   toProgress(job: JobRecord): ExtractionProgress {
-    return {
+    const p: ExtractionProgress = {
       jobId: job.jobId,
       kind: job.kind,
       key: job.key,
@@ -295,6 +303,9 @@ export class JobRunner {
       total: job.total,
       message: job.state === 'error' ? job.error : job.message,
     };
+    // live jobs keep the pre-phase-5 shape (no buildKey field at all)
+    if (job.buildKey) p.buildKey = job.buildKey;
+    return p;
   }
 
   /** Resolves when nothing is queued or running. */

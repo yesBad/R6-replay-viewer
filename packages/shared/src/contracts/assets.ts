@@ -101,6 +101,8 @@ export interface ExtractionProgress {
   done: number;
   total: number;
   message?: string;
+  /** Game build the job reads (phase 5, unit 77); omitted = the live install. */
+  buildKey?: string;
 }
 
 export interface OodleCandidate {
@@ -133,8 +135,42 @@ export interface AssetStatus {
   cacheBytes?: number;
   /** Bytes per cache sub-dir (ui, mapscene, characters, sound, index). */
   cacheByKind?: Partial<Record<AssetKind, number>>;
-  /** Queued + running jobs, running first. */
+  /**
+   * Queued + running jobs, running first. One serial queue for every game build: entries of a non-live build
+   * carry `buildKey` (phase 5).
+   */
   queue?: ExtractionProgress[];
+  /**
+   * Phase 5 (unit 77): state of every game build other than the live install, by build key. The other fields
+   * (except `queue`) stay the live install's. A build whose files folder is gone but whose cache remains is
+   * listed with `orphan: true`; `assets:clearCache('all', { buildKey })` then removes its whole cache folder.
+   */
+  builds?: Record<string, AssetBuildStatus>;
+}
+
+/** Asset state of one non-live game build (unit 77), cached under `<cacheDir>/builds/<buildKey>/`. */
+export interface AssetBuildStatus {
+  buildKey: string;
+  label?: string;
+  gameDir?: string;
+  /** Why this build's assets cannot be extracted right now (folder missing, no forges, …). */
+  error?: string;
+  /** Cache folder of a build that no longer exists. */
+  orphan?: boolean;
+  /** Download scopes present (`core`, `map:<worldId>`, `all`), from the build. */
+  scopes?: string[];
+  /** Number of `.forge` files in the build folder. */
+  forges?: number;
+  /** Cache dir of this build (absolute). */
+  cacheDir: string;
+  cacheBytes?: number;
+  index: JobState & { entries?: number };
+  ui: JobState;
+  sound: JobState;
+  mapScenes: Record<U64, JobState>;
+  characters: Record<U64, JobState>;
+  gadgets?: Record<U64, JobState>;
+  attachments?: Record<U64, JobState>;
 }
 
 export interface MapSceneRef {
@@ -174,6 +210,21 @@ export function mapSceneUrl(worldId: U64, file = 'manifest.json'): string {
 }
 export function characterUrl(heroName: U64, file = 'manifest.json'): string {
   return cacheUrl(`characters/${heroName}/${file}`);
+}
+
+/** Build key of the detected install (phase 5 convention). */
+export const LIVE_BUILD_KEY = 'live';
+
+/**
+ * Cache-relative path of a file of game build `buildKey` (unit 77): the live install (omitted / `live`) keeps the
+ * frozen layout above; every other build lives under `builds/<buildKey>/` with the same layout inside.
+ */
+export function buildCacheRel(buildKey: string | undefined, relPath: string): string {
+  return !buildKey || buildKey === LIVE_BUILD_KEY ? relPath : `builds/${buildKey}/${relPath}`;
+}
+/** r6asset URL of a cache file of game build `buildKey` (= `cacheUrl` for the live install). */
+export function buildCacheUrl(buildKey: string | undefined, relPath: string): string {
+  return cacheUrl(buildCacheRel(buildKey, relPath));
 }
 
 /**

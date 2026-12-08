@@ -15,7 +15,7 @@
  * `{ optic: 'glass' }` (lens / window, colour = the game material's colour) and
  * `{ optic: 'reticle', reticle: <index into AttachmentAsset.reticles> }`.
  */
-import { cacheUrl, type JobState } from './assets';
+import { type AssetBuildOptions, cacheUrl, type JobState } from './assets';
 import type { U64, Vec3 } from './common';
 import type { Box3 } from './mapscene';
 
@@ -146,7 +146,10 @@ export function attachmentUrl(uid: U64, file = 'manifest.json'): string {
 declare module './ipc' {
   interface IpcInvokeMap {
     /** Resolves when attachment models for the given loadout uids are available (null = none). */
-    'assets:ensureAttachments': { args: [U64[]]; result: Record<U64, AttachmentRef | null> };
+    'assets:ensureAttachments': {
+      args: [U64[], AssetBuildOptions?];
+      result: Record<U64, AttachmentRef | null>;
+    };
   }
 }
 

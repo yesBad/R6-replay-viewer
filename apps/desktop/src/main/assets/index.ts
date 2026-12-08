@@ -9,11 +9,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { assetCodeVersion } from '@r6/forge';
-import { ANIM_LIBRARY_DIR } from '@r6/shared';
+import { ANIM_LIBRARY_DIR, type AssetBuildOptions } from '@r6/shared';
 import type { MainContext } from '../context';
 import { WorkerClient } from '../workers/client';
 import { AnimLibraryService } from './anim';
 import createAnimWorker from './anim.worker?nodeWorker';
+import { buildCacheDir, perBuild } from './builds';
 import { DecalLibraryService, installFingerprint } from './decals';
 import createDecalWorker from './decals.worker?nodeWorker';
 import { mockExecutor, workerExecutor } from './executors';
@@ -47,6 +48,8 @@ export function registerAssets(ctx: MainContext): void {
       update: (patch) => ctx.use('settings').update(patch),
     },
     detectGameDir: async () => (ctx.mock ? undefined : (await ctx.use('install').detect()).gameDir),
+    // unit 76's resolver: every build the app can read (the live install, downloaded builds)
+    listBuilds: () => ctx.use('builds').list(),
     executor: ctx.mock ? mockExecutor() : workerExecutor(ctx.workers.extract),
     oodle: workerOodleBackend(oodleWorker),
     emit: (event, payload) => ctx.emit(event, payload),
@@ -61,29 +64,11 @@ export function registerAssets(ctx: MainContext): void {
     w.unref();
     return w;
   });
-  const decals = new DecalLibraryService({
-    mock: ctx.mock,
-    cacheDir: () => ctx.paths.cacheDir(),
-    canExtract: () => service.canExtract(),
-    indexFresh: async () => (await service.indexInfo()).state === 'fresh',
-    fingerprint: installFingerprint,
-    build: (env) => decalWorker.call('build', [env]),
-    log: (msg) => ctx.log('assets', msg),
-  });
   // unit 45: animation library (own cache dir `anims/`, built in its own worker once characters are ensured)
   const animWorker = new WorkerClient('anims', (options) => {
     const w = createAnimWorker(options);
     w.unref();
     return w;
-  });
-  const anims = new AnimLibraryService({
-    mock: ctx.mock,
-    cacheDir: () => ctx.paths.cacheDir(),
-    canExtract: () => service.canExtract(),
-    indexFresh: async () => (await service.indexInfo()).state === 'fresh',
-    fingerprint: installFingerprint,
-    build: (env) => animWorker.call('build', [env]),
-    log: (msg) => ctx.log('assets', msg),
   });
   // unit 44: particle sprite library (own cache dir `fx/`, built in its own worker after a map scene is ensured)
   const fxWorker = new WorkerClient('fx', (options) => {
@@ -91,18 +76,61 @@ export function registerAssets(ctx: MainContext): void {
     w.unref();
     return w;
   });
-  const fxLib = createFxLibrary({
-    mock: ctx.mock,
-    cacheDir: () => ctx.paths.cacheDir(),
-    service,
-    build: (env) => fxWorker.call('build', [env]),
-    muzzles: (env, req) => fxWorker.call('muzzles', [env, req]) as never,
-    log: (msg) => ctx.log('assets', msg),
+
+  // unit 77: the decal / animation / fx libraries of each game build (`<cache>/builds/<key>/{decals,anims,fx}`;
+  // the live install's stay at `<cache>/{decals,anims,fx}`), each reading its own build's forges and index
+  const libraries = perBuild((key) => {
+    const cacheDir = () => buildCacheDir(ctx.paths.cacheDir(), key);
+    const canExtract = () => service.canExtract(key);
+    const indexInfo = () => service.indexInfo(key);
+    const indexFresh = async () => (await indexInfo()).state === 'fresh';
+    const log = (msg: string) => ctx.log('assets', key ? `[build ${key}] ${msg}` : msg);
+    return {
+      decals: new DecalLibraryService({
+        mock: ctx.mock,
+        cacheDir,
+        canExtract,
+        indexFresh,
+        fingerprint: installFingerprint,
+        build: (env) => decalWorker.call('build', [env]),
+        log,
+      }),
+      anims: new AnimLibraryService({
+        mock: ctx.mock,
+        cacheDir,
+        canExtract,
+        indexFresh,
+        fingerprint: installFingerprint,
+        build: (env) => animWorker.call('build', [env]),
+        log,
+      }),
+      fx: createFxLibrary({
+        mock: ctx.mock,
+        cacheDir,
+        service: { canExtract, indexInfo },
+        build: (env) => fxWorker.call('build', [env]),
+        muzzles: (env, req) => fxWorker.call('muzzles', [env, req]) as never,
+        log,
+      }),
+    };
   });
-  const ensureMapScene = async (worldId: string) => {
-    const ref = await service.ensureMapScene(worldId);
-    void decals.ensure();
-    void fxLib.ensure();
+  const live = libraries(undefined);
+  /** The canonical build of a request (a build that is the live install's folder is the live install). */
+  const buildOf = async (opts?: AssetBuildOptions): Promise<string | undefined | null> => {
+    try {
+      return (await service.scope(opts?.buildKey)).buildKey;
+    } catch {
+      return null; // malformed key: the service call returns null refs and logs it
+    }
+  };
+  const ensureMapScene = async (worldId: string, opts?: AssetBuildOptions) => {
+    const ref = await service.ensureMapScene(worldId, opts);
+    const key = await buildOf(opts);
+    if (key !== null) {
+      const libs = libraries(key);
+      void libs.decals.ensure();
+      void libs.fx.ensure();
+    }
     return ref;
   };
 
@@ -116,23 +144,37 @@ export function registerAssets(ctx: MainContext): void {
     'assets:startJob': (req) => service.startJob(req),
     'assets:cancelJob': (jobId) => service.cancelJob(jobId),
     'assets:ensureMapScene': ensureMapScene,
-    'assets:ensureCharacters': async (heroNames) => {
-      const refs = await service.ensureCharacters(heroNames);
-      void anims.ensure();
+    'assets:ensureCharacters': async (heroNames, opts) => {
+      const refs = await service.ensureCharacters(heroNames, opts);
+      const key = await buildOf(opts);
+      if (key !== null) void libraries(key).anims.ensure();
       return refs;
     },
-    'assets:ensureGadgets': (assetUids) => service.ensureGadgets(assetUids),
-    'assets:ensureAttachments': (uids) => service.ensureAttachments(uids),
-    'assets:fxMuzzles': (req) => fxLib.muzzles(req), // unit 59
+    'assets:ensureGadgets': (assetUids, opts) => service.ensureGadgets(assetUids, opts),
+    'assets:ensureAttachments': (uids, opts) => service.ensureAttachments(uids, opts),
+    'assets:fxMuzzles': (req) => live.fx.muzzles(req), // unit 59 (live install)
     'assets:getSoundMap': () => service.getSoundMap(),
-    'assets:clearCache': async (what) => {
-      await service.clearCache(what);
+    'assets:clearCache': async (what, opts) => {
+      const root = await service.clearCache(what, opts);
       // the animation library is character data: clearing characters rebuilds it too
       if (what === 'all' || what === 'characters')
-        fs.rmSync(path.join(ctx.paths.cacheDir(), ANIM_LIBRARY_DIR), { recursive: true, force: true });
+        fs.rmSync(path.join(root, ANIM_LIBRARY_DIR), { recursive: true, force: true });
     },
   });
+  // unit 77: a build the depot service deleted (its folder gone, checked against the builds list) loses its
+  // asset cache; files added to a build (a map download) re-list its forges so its index updates incrementally.
+  // registerDepot runs after registerAssets, so subscribe once every domain is registered.
+  queueMicrotask(() => {
+    try {
+      ctx.use('depot').onBuildChanged((build) => {
+        void service.onBuildChanged(build).catch((e) => ctx.log('assets', `build change: ${String(e)}`));
+      });
+    } catch (e) {
+      ctx.log('assets', `depot service unavailable, build changes are not tracked: ${String(e)}`);
+    }
+  });
   service.start();
+  const { decals, anims, fx: fxLib } = live;
   void anims.ensure(); // under R6_MOCK this writes the mock library at once
   if (!ctx.e2e) setTimeout(() => void decals.ensure(), 5000).unref();
   if (!ctx.e2e) setTimeout(() => void fxLib.ensure(), 5000).unref();

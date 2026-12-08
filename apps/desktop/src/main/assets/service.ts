@@ -10,34 +10,53 @@
  *  - on-demand: ensureMapScene / ensureCharacters / getSoundMap / getManifest wait for (or trigger) the
  *    build and return null when the asset can't be produced
  *  - cache: validity stamps (install fingerprint + texture tier), sizes, clearing
+ *  - game builds (unit 77): every request may name a `buildKey`; omitted / `live` is the detected install with
+ *    the cache layout above, unchanged. Any other build (`ctx.use('builds').list()`) reads its own `gameDir`
+ *    and has its own cache under `<cache>/builds/<key>/` (own forge index, scenes, characters, …), its own jobs
+ *    (dedupe `kind:build:key`, chained behind that build's index) and its own status (`AssetStatus.builds`).
+ *    See ./builds.ts and docs/units/77-asset-per-build.md.
  * Under R6_MOCK the mock MapScene / characters are written directly (as before) and jobs run on a mock
  * executor that simulates progress.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  type AssetBuildOptions,
+  type AssetBuildStatus,
   type AssetManifest,
   type AssetStatus,
   type AttachmentRef,
+  attachmentUrl,
+  buildCacheUrl,
   type CharacterRef,
-  characterUrl,
   createMockSoundMap,
   type DeepPartial,
   type ExtractionProgress,
   type GadgetRef,
-  gadgetUrl,
+  type GameBuild,
   type IpcEventMap,
   type JobKind,
   type JobRequest,
   type JobState,
   type MapSceneRef,
   MOCK_WORLD_ID,
-  mapSceneUrl,
   type OodleCandidate,
   type Settings,
   type SoundMap,
 } from '@r6/shared';
 import { type AttachHost, attachmentStates, ensureAttachmentsWith } from './attach';
+import {
+  buildCacheDir,
+  describeAsset,
+  isDir,
+  listBuildCacheKeys,
+  MissingBuildFilesError,
+  missingScopes,
+  normalizeBuildKey,
+  relocateManifests,
+  safeBuildKey,
+  sameDir,
+} from './builds';
 import {
   type AssetStamp,
   assetDir,
@@ -46,11 +65,13 @@ import {
   CLEARABLE,
   type ClearableDir,
   cacheBytesByKind,
+  dirBytes,
   dirJobKind,
   exists,
   type ForgeStat,
   type Freshness,
   fingerprintOf,
+  forgeEntries,
   INDEX_REL,
   isU64,
   listForgeStats,
@@ -91,6 +112,8 @@ const DEMAND_BOOST: Record<JobKind, number> = {
   index: 0,
 };
 const demand = (kind: JobKind) => PRIORITY.demand + DEMAND_BOOST[kind];
+/** Fingerprint no stamp carries: the freshness of a build that cannot be read. */
+const UNAVAILABLE = 'unavailable';
 const OODLE_RETRY_MS = 30_000;
 /** Kinds the loading screen waits for, and the kinds that yield to them (`preemptWarmup`). */
 const YIELDS_TO: ReadonlySet<JobKind> = new Set(['mapScene', 'characters', 'gadgets', 'attachments']);
@@ -124,6 +147,11 @@ export interface AssetServiceDeps {
   settings: { get(): Settings; update(patch: DeepPartial<Settings>): Promise<Settings> };
   /** Siege install dir (install service), undefined when not found. */
   detectGameDir(): Promise<string | undefined>;
+  /**
+   * Every game build the app can read (unit 76 `ctx.use('builds').list()`): resolves the `buildKey` of a request
+   * to its `gameDir`. Omitted = only the live install exists (a request for any other build fails).
+   */
+  listBuilds?(): Promise<GameBuild[]>;
   executor: ExtractExecutor;
   oodle: OodleBackend;
   emit<E extends 'assets:progress' | 'assets:status'>(event: E, payload: IpcEventMap[E]): void;
@@ -162,12 +190,36 @@ export interface IndexInfo {
 
 type ExtractCheck = { ok: true; env: JobEnv } | { ok: false; reason: string };
 
+/**
+ * Where one game build's assets come from and go to (unit 77). `buildKey` undefined = the live install (also
+ * when a requested build is the live install's own folder, so its caches are shared, never duplicated).
+ */
+export interface BuildScope {
+  buildKey?: string;
+  /** Asset cache root of the build: `<cacheDir>` (live) or `<cacheDir>/builds/<key>`. */
+  cacheDir: string;
+  /** Folder holding the build's `.forge` files, when known. */
+  gameDir?: string;
+  build?: GameBuild;
+  /** Why this build cannot be read (unknown key, folder missing). */
+  error?: string;
+  /**
+   * A downloaded build only grows (unit 75 adds a map's forges to it): its assets stay fresh while the forges
+   * they were built from are unchanged (`Freshness.forges`), instead of the whole-install fingerprint.
+   */
+  additive: boolean;
+}
+
+/** What `onBuildChanged` did. */
+export type BuildChangeAction = 'cleared' | 'refreshed' | 'kept';
+
 export class AssetService {
   readonly runner: JobRunner;
   private oodleState: { explicit?: string; result: ResolvedOodle; at: number } | undefined;
   private oodleResolving: { explicit?: string; promise: Promise<ResolvedOodle> } | undefined;
   private probes = new Map<string, OodleProbe>();
-  private forgeCache: { gameDir: string; at: number; forges: ForgeStat[]; fingerprint: string } | undefined;
+  /** Forge listing per game dir (fingerprint / index freshness), reused for `installCacheMs`. */
+  private forgeCache = new Map<string, { at: number; forges: ForgeStat[]; fingerprint: string }>();
   private failures = new Map<string, number>();
   private memo = new Map<string, { mtimeMs: number; size: number; value: unknown }>();
   private sizes: {
@@ -175,6 +227,9 @@ export class AssetService {
     value?: Record<string, number>;
     computing?: Promise<Record<string, number>>;
   } = { dirty: true };
+  /** Total cache bytes per non-live build, valid for one generation of that build (bumped by its jobs / clears). */
+  private buildSizes = new Map<string, { gen: number; bytes: number }>();
+  private sizeGen = new Map<string, number>();
   private statusTimer: ReturnType<typeof setTimeout> | undefined;
   private warmupTimer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
@@ -227,42 +282,110 @@ export class AssetService {
 
   // ───────────────────────── paths / install ─────────────────────────
 
+  /** Asset cache root of the live install. */
   cacheDir(): string {
     return this.d.cacheDir();
   }
 
-  indexPath(): string {
-    return path.join(this.cacheDir(), INDEX_REL);
+  /** Forge index file of a build (default: the live install, `<cache>/index/forge-index.bin`). */
+  indexPath(buildKey?: string): string {
+    return path.join(buildCacheDir(this.cacheDir(), normalizeBuildKey(buildKey)), INDEX_REL);
   }
 
-  private async forgeStats(): Promise<
-    { gameDir: string; forges: ForgeStat[]; fingerprint: string } | undefined
-  > {
-    const gameDir = await this.d.detectGameDir();
+  private liveScope(gameDir: string | undefined): BuildScope {
+    return { cacheDir: this.cacheDir(), gameDir, additive: false };
+  }
+
+  /** The builds list (unit 76); [] when unavailable. */
+  private async listBuilds(): Promise<GameBuild[]> {
+    if (!this.d.listBuilds) return [];
+    try {
+      return (await this.d.listBuilds()) ?? [];
+    } catch (e) {
+      this.d.log(`builds: ${e instanceof Error ? e.message : String(e)}`);
+      return [];
+    }
+  }
+
+  /** A build's scope from its builds-list entry (no lookups). */
+  private scopeOf(key: string, build: GameBuild | undefined): BuildScope {
+    const cacheDir = buildCacheDir(this.cacheDir(), key);
+    const error = this.d.mock
+      ? undefined
+      : !build
+        ? `game build ${key} not found`
+        : !isDir(build.gameDir)
+          ? `game build ${key}: its folder is missing (${build.gameDir})`
+          : undefined;
+    return {
+      buildKey: key,
+      cacheDir,
+      gameDir: build?.gameDir,
+      build,
+      error,
+      additive: build?.source === 'depot',
+    };
+  }
+
+  /**
+   * Resolve a request's build: omitted / `live` → the detected install; any other key → its entry in the builds
+   * list (a build whose folder is the live install's is the live install). Throws on a malformed key; an
+   * unknown or missing build comes back with `error` set.
+   */
+  async scope(buildKey?: string): Promise<BuildScope> {
+    const key = normalizeBuildKey(buildKey);
+    if (!key) return this.liveScope(this.d.mock ? undefined : await this.d.detectGameDir());
+    if (this.d.mock) return this.scopeOf(key, undefined);
+    const build = (await this.listBuilds()).find((b) => b.key === key);
+    if (build && build.source !== 'depot') {
+      const live = await this.d.detectGameDir();
+      if (sameDir(build.gameDir, live)) return this.liveScope(live);
+    }
+    return this.scopeOf(key, build);
+  }
+
+  private async forgeStats(
+    gameDir: string | undefined,
+  ): Promise<{ forges: ForgeStat[]; fingerprint: string } | undefined> {
     if (!gameDir) return undefined;
-    const c = this.forgeCache;
-    if (c && c.gameDir === gameDir && Date.now() - c.at < (this.d.installCacheMs ?? 10_000)) return c;
+    const c = this.forgeCache.get(gameDir);
+    if (c && Date.now() - c.at < (this.d.installCacheMs ?? 10_000)) return c;
     const forges = listForgeStats(gameDir);
-    this.forgeCache = { gameDir, at: Date.now(), forges, fingerprint: fingerprintOf(forges) };
-    return this.forgeCache;
+    const entry = { at: Date.now(), forges, fingerprint: fingerprintOf(forges) };
+    this.forgeCache.set(gameDir, entry);
+    return entry;
   }
 
-  private async freshness(kind: JobKind): Promise<Freshness> {
+  private async freshness(kind: JobKind, scope?: BuildScope): Promise<Freshness> {
     if (this.d.mock) return {};
-    const stats = await this.forgeStats();
+    // a build that cannot be read (unknown, folder gone): its cached assets are stale — still served, like a
+    // live asset that cannot be rebuilt, but never reported as up to date
+    if (scope?.error) return { fingerprint: UNAVAILABLE };
+    const gameDir = scope ? scope.gameDir : await this.d.detectGameDir();
+    const stats = await this.forgeStats(gameDir);
     const tiered =
       kind === 'mapScene' || kind === 'characters' || kind === 'gadgets' || kind === 'attachments';
+    const additive = !!scope?.additive && !!stats;
     return {
-      fingerprint: stats?.fingerprint,
+      fingerprint: additive ? undefined : stats?.fingerprint,
+      forges: additive ? stats?.forges : undefined,
       textureTier: tiered ? this.d.settings.get().assets.textureTier : undefined,
       code: this.d.codeVersion?.(kind),
     };
   }
 
-  /** Persistent forge index state (header only; seeds from the dev index when the cache has none). */
-  async indexInfo(): Promise<IndexInfo> {
-    const file = this.indexPath();
-    if (!this.d.mock) {
+  /**
+   * Persistent forge index state of a build (header only; the live install's seeds from the dev index when
+   * the cache has none). A downloaded build's index is stale whenever its forge list changed (a map was added),
+   * so its next index job is an incremental update.
+   */
+  async indexInfo(buildKey?: string): Promise<IndexInfo> {
+    return this.indexInfoOf(await this.scope(buildKey));
+  }
+
+  private async indexInfoOf(scope: BuildScope): Promise<IndexInfo> {
+    const file = path.join(scope.cacheDir, INDEX_REL);
+    if (!this.d.mock && !scope.buildKey) {
       try {
         if (seedIndexFile(file, this.d.devIndexPath))
           this.d.log(`forge index seeded from ${this.d.devIndexPath}`);
@@ -272,7 +395,7 @@ export class AssetService {
     }
     const h = readIndexHeader(file);
     if (!h) return { state: 'missing', path: file };
-    const cur = await this.forgeStats();
+    const cur = await this.forgeStats(scope.gameDir);
     const stale = cur ? staleForgeNames(h, cur.forges).length : 0;
     return {
       state: stale ? 'stale' : 'fresh',
@@ -395,19 +518,37 @@ export class AssetService {
     return this.status();
   }
 
-  async canExtract(): Promise<ExtractCheck> {
-    const cacheDir = this.cacheDir();
+  /** Whether a build's assets can be extracted now, and the job environment (game dir, index, cache) if so. */
+  async canExtract(buildKey?: string): Promise<ExtractCheck> {
+    let scope: BuildScope;
+    try {
+      scope = await this.scope(buildKey);
+    } catch (e) {
+      return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+    }
+    return this.canExtractIn(scope);
+  }
+
+  private async canExtractIn(scope: BuildScope): Promise<ExtractCheck> {
+    const cacheDir = scope.cacheDir;
+    const indexPath = path.join(cacheDir, INDEX_REL);
     const textureTier = this.d.settings.get().assets.textureTier;
-    if (this.d.mock)
-      return { ok: true, env: { gameDir: '', indexPath: this.indexPath(), cacheDir, textureTier } };
-    const gameDir = await this.d.detectGameDir();
+    if (this.d.mock) return { ok: true, env: { gameDir: '', indexPath, cacheDir, textureTier } };
+    if (scope.error) return { ok: false, reason: scope.error };
+    const gameDir = scope.gameDir;
     if (!gameDir) return { ok: false, reason: 'Rainbow Six Siege install not found' };
+    if (scope.buildKey && !(await this.forgeStats(gameDir))?.forges.length)
+      return {
+        ok: false,
+        reason: new MissingBuildFilesError(
+          scope.buildKey,
+          ['core'],
+          `any asset (no .forge files in ${gameDir})`,
+        ).message,
+      };
     const oodle = await this.resolveOodle();
     if (!oodle.ok || !oodle.path) return { ok: false, reason: oodle.error ?? 'no Oodle DLL' };
-    return {
-      ok: true,
-      env: { gameDir, indexPath: this.indexPath(), oodlePath: oodle.path, cacheDir, textureTier },
-    };
+    return { ok: true, env: { gameDir, indexPath, oodlePath: oodle.path, cacheDir, textureTier } };
   }
 
   // ───────────────────────── jobs ─────────────────────────
@@ -415,6 +556,13 @@ export class AssetService {
   /** Validate a request coming over IPC. */
   normalizeRequest(req: JobRequest): JobRequest {
     if (!req || !JOB_KINDS.has(req.kind)) throw new Error(`unknown job kind ${String(req?.kind)}`);
+    const buildKey = normalizeBuildKey(req.buildKey);
+    const r = this.normalizeKind(req);
+    // live requests keep their pre-phase-5 shape (no buildKey field)
+    return buildKey ? { ...r, buildKey } : r;
+  }
+
+  private normalizeKind(req: JobRequest): JobRequest {
     const force = req.force === true || undefined;
     if (req.kind === 'mapScene') {
       if (!isU64(req.key)) throw new Error('mapScene job needs key = worldId (decimal U64)');
@@ -456,14 +604,20 @@ export class AssetService {
     return { kind: req.kind, force };
   }
 
-  /** Queue a job behind the index (when the index must be built first). */
+  /**
+   * Queue a job behind its build's index (when that index must be built first). `req.buildKey` must already be
+   * canonical (`normalizeRequest`, or a scope's key): undefined for the live install.
+   */
   async submit(req: JobRequest, priority: number): Promise<JobHandle> {
     let after: string | undefined;
     if (!this.d.mock && req.kind !== 'index') {
-      const active = this.runner.findActive('index');
+      const b = req.buildKey;
+      const active = this.runner.findActive('index', undefined, b);
       if (active) after = this.runner.submit(active.req, { priority }).jobId;
-      else if ((await this.indexInfo()).state !== 'fresh')
-        after = this.runner.submit({ kind: 'index' }, { priority }).jobId;
+      else if ((await this.indexInfo(b)).state !== 'fresh')
+        after = this.runner.submit(b ? { kind: 'index', buildKey: b } : { kind: 'index' }, {
+          priority,
+        }).jobId;
     }
     const h = this.runner.submit(req, { priority, after });
     // after queueing, so the demanded job is what runs next once the warm-up job has stopped
@@ -486,9 +640,12 @@ export class AssetService {
   }
 
   async startJob(raw: JobRequest): Promise<{ jobId: string }> {
-    const req = this.normalizeRequest(raw);
-    const can = await this.canExtract();
+    const norm = this.normalizeRequest(raw);
+    const scope = await this.scope(norm.buildKey);
+    const can = await this.canExtractIn(scope);
     if (!can.ok) throw new Error(`cannot extract assets: ${can.reason}`);
+    const { buildKey: _b, ...rest } = norm;
+    const req: JobRequest = scope.buildKey ? { ...rest, buildKey: scope.buildKey } : rest;
     const h = await this.submit(req, PRIORITY.user);
     return { jobId: h.jobId };
   }
@@ -509,22 +666,32 @@ export class AssetService {
     const live = () => {
       if (signal.aborted) throw new JobCancelledError(jobId);
     };
-    const can = await this.canExtract();
+    // the job's own build: game dir, forge index and cache dir are per job (unit 77)
+    const scope = await this.scope(req.buildKey);
+    live();
+    const can = await this.canExtractIn(scope);
     live();
     if (!can.ok) throw new Error(can.reason);
     const env = can.env;
     if (this.d.mock) return this.d.executor.run(run, env, onProgress);
 
+    // a partial download (core + some maps) without the files this asset needs: say what to download
+    if (scope.buildKey && scope.build) {
+      const miss = missingScopes(scope.build, req.kind, req.key);
+      if (miss.length)
+        throw new MissingBuildFilesError(scope.buildKey, miss, describeAsset(req.kind, req.key));
+    }
+
     const cacheDir = env.cacheDir;
-    const want = await this.freshness(req.kind);
+    const want = await this.freshness(req.kind, scope);
     live();
     let effective = req;
     if (req.kind === 'index') {
       // always runs in the worker: a fresh index is just loaded + checked (and warms the worker's Forge),
       // a stale one is rebuilt incrementally, a forced one from scratch. The worker caches its Forge per
       // (gameDir, indexPath, oodle), so it must be reset or it would keep serving the old index.
-      seedIndexFile(env.indexPath, this.d.devIndexPath);
-      const info = await this.indexInfo();
+      if (!scope.buildKey) seedIndexFile(env.indexPath, this.d.devIndexPath);
+      const info = await this.indexInfoOf(scope);
       live();
       if (req.force && attempt === 1) fs.rmSync(env.indexPath, { force: true });
       if (req.force || info.state !== 'fresh') {
@@ -557,12 +724,30 @@ export class AssetService {
       return { key, dir: assetDir(cacheDir, effective.kind, key), main, before: mtimeOf(main) };
     });
     for (const o of outputs) removeStamp(o.dir);
+    const written = (o: (typeof outputs)[number]) => {
+      const now = mtimeOf(o.main);
+      return now !== undefined && now !== o.before;
+    };
+    /**
+     * Builders write live-layout r6asset URLs into some manifests: point every manifest this run wrote at the
+     * build's folder — also after a failure or cancel, since an unstamped manifest is still served as stale.
+     */
+    const relocateWritten = () => {
+      if (!scope.buildKey) return;
+      for (const o of outputs)
+        if (written(o))
+          try {
+            relocateManifests(o.dir, scope.buildKey);
+          } catch (e) {
+            this.d.log(`relocate ${o.dir}: ${e instanceof Error ? e.message : String(e)}`);
+          }
+    };
     /** Stamp the outputs this run (re)wrote — never a leftover file from an older build. */
     const stampWritten = (): number => {
+      relocateWritten();
       let n = 0;
       for (const o of outputs) {
-        const now = mtimeOf(o.main);
-        if (now === undefined || now === o.before) continue;
+        if (!written(o)) continue;
         const s: AssetStamp = {
           v: 1,
           kind: effective.kind,
@@ -573,6 +758,7 @@ export class AssetService {
           textureTier: want.textureTier,
           code: want.code,
         };
+        if (want.forges) s.forges = forgeEntries(want.forges);
         writeStamp(o.dir, s);
         n++;
       }
@@ -589,15 +775,16 @@ export class AssetService {
       // heroes completed before a failure are kept (never after a cancel: the dir may be being cleared)
       if (MULTI_KEY.has(effective.kind) && !signal.aborted && !(e instanceof JobCancelledError))
         stampWritten();
-      throw e;
+      else relocateWritten();
+      throw partialBuildHint(e, scope);
     }
   }
 
   private onJobState(job: JobRecord): void {
     if (job.state === 'done' || job.state === 'error' || job.state === 'cancelled') {
-      this.sizes.dirty = true;
-      if (job.kind === 'index') this.forgeCache = undefined;
-      if (job.state === 'done') this.failures.delete(this.failureKey(job.kind, job.key));
+      this.markDirty(job.buildKey);
+      if (job.kind === 'index') this.forgeCache.clear();
+      if (job.state === 'done') this.failures.delete(this.failureKey(job.kind, job.key, job.buildKey));
       if (job.state === 'error')
         this.d.log(`job ${job.jobId} ${job.kind}${job.key ? ` ${job.key}` : ''}: ${job.error}`);
     }
@@ -606,95 +793,143 @@ export class AssetService {
 
   // ───────────────────────── on demand ─────────────────────────
 
-  private failureKey(kind: JobKind, key?: string): string {
-    return dedupeKey({ kind, key });
+  private failureKey(kind: JobKind, key?: string, buildKey?: string): string {
+    return dedupeKey({ kind, key, buildKey });
   }
 
-  private inCooldown(kind: JobKind, key?: string): boolean {
-    const t = this.failures.get(this.failureKey(kind, key));
+  private inCooldown(kind: JobKind, key?: string, buildKey?: string): boolean {
+    const t = this.failures.get(this.failureKey(kind, key, buildKey));
     return t !== undefined && Date.now() - t < (this.d.failureCooldownMs ?? 60_000);
+  }
+
+  /** A request's build scope; null (logged) for a malformed key. */
+  private async requestScope(what: string, opts?: AssetBuildOptions): Promise<BuildScope | null> {
+    try {
+      return await this.scope(opts?.buildKey);
+    } catch (e) {
+      this.d.log(`${what}: ${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    }
+  }
+
+  /** A job request of a scope's build (live requests keep their pre-phase-5 shape). */
+  private req(scope: BuildScope, kind: JobKind, key?: string): JobRequest {
+    const r: JobRequest = { kind, key };
+    if (scope.buildKey) r.buildKey = scope.buildKey;
+    return r;
+  }
+
+  /** Active jobs of a kind that read a scope's build. */
+  private activeOf(kind: JobKind, scope: BuildScope): JobRecord[] {
+    return this.runner.active().filter((j) => j.kind === kind && j.buildKey === scope.buildKey);
   }
 
   /**
    * Make sure an asset is built (waiting for an active job or starting one). Returns whether its output
    * exists afterwards — a stale build is still served when a rebuild is impossible or fails.
    */
-  private async ensureAsset(kind: 'ui' | 'sound' | 'mapScene', key?: string): Promise<boolean> {
-    const cacheDir = this.cacheDir();
-    const st = assetState(cacheDir, kind, key, await this.freshness(kind));
+  private async ensureAsset(
+    kind: 'ui' | 'sound' | 'mapScene',
+    key: string | undefined,
+    scope: BuildScope,
+  ): Promise<boolean> {
+    const cacheDir = scope.cacheDir;
+    const b = scope.buildKey;
+    const st = assetState(cacheDir, kind, key, await this.freshness(kind, scope));
     if (st === 'fresh') return true;
     const usable = () => exists(assetMainFile(cacheDir, kind, key));
-    if (!this.runner.findActive(kind, key)) {
-      if (!this.d.settings.get().assets.autoExtract || this.inCooldown(kind, key)) return usable();
-      const can = await this.canExtract();
-      if (!can.ok) return usable();
+    if (!this.runner.findActive(kind, key, b)) {
+      if (!this.d.settings.get().assets.autoExtract || this.inCooldown(kind, key, b)) return usable();
+      const can = await this.canExtractIn(scope);
+      if (!can.ok) {
+        if (b) this.d.log(`${describeAsset(kind, key)} of build ${b} unavailable: ${can.reason}`);
+        return usable();
+      }
     }
     try {
-      await (await this.submit({ kind, key }, demand(kind))).promise;
+      await (await this.submit(this.req(scope, kind, key), demand(kind))).promise;
     } catch (e) {
       if (!(e instanceof JobCancelledError)) {
-        this.failures.set(this.failureKey(kind, key), Date.now());
+        this.failures.set(this.failureKey(kind, key, b), Date.now());
         this.d.log(
-          `${kind}${key ? ` ${key}` : ''} unavailable: ${e instanceof Error ? e.message.split('\n')[0] : e}`,
+          `${kind}${key ? ` ${key}` : ''}${b ? ` (build ${b})` : ''} unavailable: ${e instanceof Error ? e.message.split('\n')[0] : e}`,
         );
       }
     }
     return usable();
   }
 
-  async ensureMapScene(worldId: string): Promise<MapSceneRef | null> {
+  /**
+   * The MapScene of `worldId` from a game build (`opts.buildKey`, default the live install), building it when
+   * needed. A non-live build's ref points into `builds/<key>/mapscene/<worldId>/`.
+   */
+  async ensureMapScene(worldId: string, opts?: AssetBuildOptions): Promise<MapSceneRef | null> {
     if (!isU64(worldId)) {
       this.d.log(`ensureMapScene: bad worldId ${JSON.stringify(worldId)}`);
       return null;
     }
+    const scope = await this.requestScope('ensureMapScene', opts);
+    if (!scope) return null;
+    const url = (w: string) => buildCacheUrl(scope.buildKey, `mapscene/${w}/manifest.json`);
     if (this.d.mock || worldId === MOCK_WORLD_ID) {
-      writeMockMapScene(this.cacheDir());
-      this.sizes.dirty = true;
-      return { worldId: MOCK_WORLD_ID, manifestUrl: mapSceneUrl(MOCK_WORLD_ID) };
+      writeMockMapScene(scope.cacheDir);
+      this.markDirty(scope.buildKey);
+      return { worldId: MOCK_WORLD_ID, manifestUrl: url(MOCK_WORLD_ID) };
     }
-    return (await this.ensureAsset('mapScene', worldId))
-      ? { worldId, manifestUrl: mapSceneUrl(worldId) }
+    return (await this.ensureAsset('mapScene', worldId, scope))
+      ? { worldId, manifestUrl: url(worldId) }
       : null;
   }
 
-  async ensureCharacters(heroIds: string[]): Promise<Record<string, CharacterRef | null>> {
+  async ensureCharacters(
+    heroIds: string[],
+    opts?: AssetBuildOptions,
+  ): Promise<Record<string, CharacterRef | null>> {
     const out: Record<string, CharacterRef | null> = {};
     const list = Array.isArray(heroIds) ? heroIds : [];
     const heroes = [...new Set(list.filter(isU64))];
     for (const h of list) if (typeof h === 'string' && !isU64(h)) out[h] = null;
-    const cacheDir = this.cacheDir();
-    const ref = (h: string): CharacterRef => ({ heroName: h, manifestUrl: characterUrl(h) });
+    const scope = await this.requestScope('ensureCharacters', opts);
+    if (!scope) {
+      for (const h of heroes) out[h] = null;
+      return out;
+    }
+    const cacheDir = scope.cacheDir;
+    const b = scope.buildKey;
+    const ref = (h: string): CharacterRef => ({
+      heroName: h,
+      manifestUrl: buildCacheUrl(b, `characters/${h}/manifest.json`),
+    });
     if (this.d.mock) {
       for (const h of heroes) {
         writeMockCharacter(cacheDir, h);
         out[h] = ref(h);
       }
-      this.sizes.dirty = true;
+      this.markDirty(b);
       return out;
     }
-    const want = await this.freshness('characters');
+    const want = await this.freshness('characters', scope);
     const missing = heroes.filter((h) => assetState(cacheDir, 'characters', h, want) !== 'fresh');
     const waits: Promise<unknown>[] = [];
     if (missing.length) {
-      // heroes already part of an active characters job: wait for that job
+      // heroes already part of an active characters job of this build: wait for that job
       const covered = new Set<string>();
-      for (const j of this.runner.active()) {
-        if (j.kind !== 'characters') continue;
+      for (const j of this.activeOf('characters', scope)) {
         const inJob = (j.key ?? '').split(',');
         if (!missing.some((h) => inJob.includes(h))) continue;
         for (const h of inJob) covered.add(h);
         waits.push(this.runner.submit(j.req, { priority: demand('characters') }).promise);
       }
-      const todo = missing.filter((h) => !covered.has(h) && !this.inCooldown('characters', h));
-      if (todo.length && this.d.settings.get().assets.autoExtract && (await this.canExtract()).ok) {
+      const todo = missing.filter((h) => !covered.has(h) && !this.inCooldown('characters', h, b));
+      if (todo.length && this.d.settings.get().assets.autoExtract && (await this.canExtractIn(scope)).ok) {
         const key = todo.sort().join(',');
-        const h = await this.submit({ kind: 'characters', key }, demand('characters'));
+        const h = await this.submit(this.req(scope, 'characters', key), demand('characters'));
         waits.push(
           h.promise.catch((e) => {
             if (e instanceof JobCancelledError) return;
             for (const hero of todo)
               if (!exists(assetMainFile(cacheDir, 'characters', hero)))
-                this.failures.set(this.failureKey('characters', hero), Date.now());
+                this.failures.set(this.failureKey('characters', hero, b), Date.now());
             throw e;
           }),
         );
@@ -710,42 +945,53 @@ export class AssetService {
    * mirroring ensureCharacters: one gadgets job for the missing uids, waiting for active jobs that cover
    * them. null = no manifest (can't extract, failed); a manifest may itself say `error` (no model).
    */
-  async ensureGadgets(assetUids: string[]): Promise<Record<string, GadgetRef | null>> {
+  async ensureGadgets(
+    assetUids: string[],
+    opts?: AssetBuildOptions,
+  ): Promise<Record<string, GadgetRef | null>> {
     const out: Record<string, GadgetRef | null> = {};
     const list: unknown[] = Array.isArray(assetUids) ? assetUids : [];
     const uids = gadgetKeys(list);
     for (const u of list) if (typeof u === 'string' && (!isU64(u) || !/[1-9]/.test(u))) out[u] = null;
-    const cacheDir = this.cacheDir();
-    const ref = (u: string): GadgetRef => ({ assetUid: u, manifestUrl: gadgetUrl(u) });
+    const scope = await this.requestScope('ensureGadgets', opts);
+    if (!scope) {
+      for (const u of uids) out[u] = null;
+      return out;
+    }
+    const cacheDir = scope.cacheDir;
+    const b = scope.buildKey;
+    const ref = (u: string): GadgetRef => ({
+      assetUid: u,
+      manifestUrl: buildCacheUrl(b, `gadgets/${u}/manifest.json`),
+    });
     if (this.d.mock) {
       for (const u of uids) {
         writeMockGadget(cacheDir, u);
         out[u] = ref(u);
       }
-      this.sizes.dirty = true;
+      this.markDirty(b);
       return out;
     }
-    const want = await this.freshness('gadgets');
+    const want = await this.freshness('gadgets', scope);
     const missing = uids.filter((u) => assetState(cacheDir, 'gadgets', u, want) !== 'fresh');
     if (missing.length) {
       const waits: Promise<unknown>[] = [];
       const covered = new Set<string>();
-      for (const j of this.runner.active()) {
-        if (j.kind !== 'gadgets') continue;
+      for (const j of this.activeOf('gadgets', scope)) {
         const inJob = (j.key ?? '').split(',');
         if (!missing.some((u) => inJob.includes(u))) continue;
         for (const u of inJob) covered.add(u);
         waits.push(this.runner.submit(j.req, { priority: demand('gadgets') }).promise);
       }
-      const todo = missing.filter((u) => !covered.has(u) && !this.inCooldown('gadgets', u));
-      if (todo.length && this.d.settings.get().assets.autoExtract && (await this.canExtract()).ok) {
-        const h = await this.submit({ kind: 'gadgets', key: todo.sort().join(',') }, demand('gadgets'));
+      const todo = missing.filter((u) => !covered.has(u) && !this.inCooldown('gadgets', u, b));
+      if (todo.length && this.d.settings.get().assets.autoExtract && (await this.canExtractIn(scope)).ok) {
+        const h = await this.submit(this.req(scope, 'gadgets', todo.sort().join(',')), demand('gadgets'));
         waits.push(
           h.promise.catch((e) => {
             if (e instanceof JobCancelledError) return;
             for (const u of todo)
               if (!exists(assetMainFile(cacheDir, 'gadgets', u)))
-                this.failures.set(this.failureKey('gadgets', u), Date.now());
+                this.failures.set(this.failureKey('gadgets', u, b), Date.now());
             throw e;
           }),
         );
@@ -760,24 +1006,34 @@ export class AssetService {
    * Weapon attachment models (unit 55) for loadout attachment uids (`Loadout.attachments[].uid`), mirroring
    * ensureGadgets: one attachments job for the missing uids. null = no manifest (can't extract, failed).
    */
-  async ensureAttachments(uidList: string[]): Promise<Record<string, AttachmentRef | null>> {
-    return ensureAttachmentsWith(this.attachHost(), uidList);
+  async ensureAttachments(
+    uidList: string[],
+    opts?: AssetBuildOptions,
+  ): Promise<Record<string, AttachmentRef | null>> {
+    const scope = await this.requestScope('ensureAttachments', opts);
+    if (!scope) {
+      const out: Record<string, AttachmentRef | null> = {};
+      for (const u of Array.isArray(uidList) ? uidList : []) if (typeof u === 'string') out[u] = null;
+      return out;
+    }
+    return ensureAttachmentsWith(this.attachHost(scope), uidList);
   }
 
-  private attachHost(): AttachHost {
+  private attachHost(scope: BuildScope): AttachHost {
+    const b = scope.buildKey;
     return {
       mock: this.d.mock,
-      cacheDir: () => this.cacheDir(),
-      freshness: () => this.freshness('attachments'),
-      active: () => this.runner.active(),
+      cacheDir: () => scope.cacheDir,
+      url: (u) => (b ? buildCacheUrl(b, `attachments/${u}/manifest.json`) : attachmentUrl(u)),
+      freshness: () => this.freshness('attachments', scope),
+      active: () => this.activeOf('attachments', scope),
       rejoin: (req) => this.runner.submit(req, { priority: demand('attachments') }).promise,
-      inCooldown: (u) => this.inCooldown('attachments', u),
-      canSubmit: async () => this.d.settings.get().assets.autoExtract && (await this.canExtract()).ok,
-      submit: async (key) => (await this.submit({ kind: 'attachments', key }, demand('attachments'))).promise,
-      fail: (u) => this.failures.set(this.failureKey('attachments', u), Date.now()),
-      dirty: () => {
-        this.sizes.dirty = true;
-      },
+      inCooldown: (u) => this.inCooldown('attachments', u, b),
+      canSubmit: async () => this.d.settings.get().assets.autoExtract && (await this.canExtractIn(scope)).ok,
+      submit: async (key) =>
+        (await this.submit(this.req(scope, 'attachments', key), demand('attachments'))).promise,
+      fail: (u) => this.failures.set(this.failureKey('attachments', u, b), Date.now()),
+      dirty: () => this.markDirty(b),
     };
   }
 
@@ -794,32 +1050,104 @@ export class AssetService {
     }
   }
 
+  /** The sound map (live install only: `r6snd://` and the sound service read the live install). */
   async getSoundMap(): Promise<SoundMap | null> {
     if (this.d.mock) return createMockSoundMap();
-    if (!(await this.ensureAsset('sound'))) return null;
-    return this.readJson<SoundMap>(assetMainFile(this.cacheDir(), 'sound'));
+    const scope = await this.scope();
+    if (!(await this.ensureAsset('sound', undefined, scope))) return null;
+    return this.readJson<SoundMap>(assetMainFile(scope.cacheDir, 'sound'));
   }
 
+  /** Menu art (live install only). */
   async getManifest(): Promise<AssetManifest | null> {
     if (this.d.mock) return null;
-    if (!(await this.ensureAsset('ui'))) return null;
-    return this.readJson<AssetManifest>(assetMainFile(this.cacheDir(), 'ui'));
+    const scope = await this.scope();
+    if (!(await this.ensureAsset('ui', undefined, scope))) return null;
+    return this.readJson<AssetManifest>(assetMainFile(scope.cacheDir, 'ui'));
   }
 
   // ───────────────────────── cache management ─────────────────────────
 
-  async clearCache(what: ClearableDir | 'all'): Promise<void> {
+  /** A build's cache changed (default: the live install's): its size is recomputed on the next status. */
+  private markDirty(buildKey?: string): void {
+    if (!buildKey) this.sizes.dirty = true;
+    else this.sizeGen.set(buildKey, (this.sizeGen.get(buildKey) ?? 0) + 1);
+  }
+
+  /**
+   * Clear cache kinds of a build (`opts.buildKey`, default the live install: `<cache>/<dir>`; another build:
+   * `<cache>/builds/<key>/<dir>`), cancelling that build's jobs of those kinds first. The forge index is kept —
+   * except for `all` on a build that no longer exists (unknown key or folder gone, `AssetBuildStatus.orphan`):
+   * then its whole cache folder goes (`clearBuildCache`). Returns the cache root that was cleared.
+   */
+  async clearCache(what: ClearableDir | 'all', opts?: AssetBuildOptions): Promise<string> {
     const dirs: readonly ClearableDir[] = what === 'all' ? CLEARABLE : [what];
     if (!dirs.every((d) => (CLEARABLE as readonly string[]).includes(d)))
       throw new Error(`clearCache: unknown cache ${String(what)}`);
+    // the build's own cache (a key that is the live install's folder clears the live cache)
+    const scope = await this.scope(opts?.buildKey);
+    const b = scope.buildKey;
+    if (b && what === 'all' && scope.error) {
+      await this.clearBuildCache(b);
+      return scope.cacheDir;
+    }
     const kinds = new Set<JobKind>(dirs.map(dirJobKind));
-    await this.runner.cancelWhere((j) => kinds.has(j.kind));
-    const root = this.cacheDir();
-    for (const d of dirs) removeDir(path.join(root, d));
+    await this.runner.cancelWhere((j) => kinds.has(j.kind) && j.buildKey === b);
+    for (const d of dirs) removeDir(path.join(scope.cacheDir, d));
     this.memo.clear();
     this.failures.clear();
-    this.sizes.dirty = true;
+    this.markDirty(b);
     this.scheduleStatus();
+    return scope.cacheDir;
+  }
+
+  /**
+   * Remove a non-live build's whole cache folder (`<cache>/builds/<key>`, forge index included), after
+   * cancelling its jobs. For a build that was deleted (see `onBuildChanged`, `orphanBuildCaches`). The live
+   * install's cache is never removed this way.
+   */
+  async clearBuildCache(buildKey: string): Promise<void> {
+    const b = normalizeBuildKey(buildKey);
+    if (!b) throw new Error('clearBuildCache: the live install cache is cleared with clearCache');
+    await this.runner.cancelWhere((j) => j.buildKey === b);
+    removeDir(buildCacheDir(this.cacheDir(), b));
+    this.memo.clear();
+    for (const k of [...this.failures.keys()]) if (k.split(':')[1] === b) this.failures.delete(k);
+    this.markDirty(b);
+    this.scheduleStatus();
+  }
+
+  /**
+   * Build keys with a cache folder but no readable build any more (not in the builds list, or its folder is
+   * gone). Nothing is deleted: a build on an unplugged drive looks the same, so clearing stays a decision
+   * (`clearBuildCache`, or `assets:clearCache('all', { buildKey })` from the UI).
+   */
+  async orphanBuildCaches(): Promise<string[]> {
+    const builds = await this.listBuilds();
+    return listBuildCacheKeys(this.cacheDir()).filter(
+      (k) => !builds.some((b) => b.key === k && isDir(b.gameDir)),
+    );
+  }
+
+  /**
+   * The depot service reports a build changed (`ctx.use('depot').onBuildChanged`): files were added (a map
+   * download: the forge listing is re-read, so the index goes stale and its next job is incremental) or the
+   * build was deleted. Its cache is cleared only after checking that the build's folder is gone and that the
+   * builds list serves this key from no other existing folder.
+   */
+  async onBuildChanged(build: Pick<GameBuild, 'key' | 'gameDir'>): Promise<BuildChangeAction> {
+    this.forgeCache.clear();
+    const b = safeBuildKey(build?.key);
+    this.markDirty(b ?? undefined);
+    this.scheduleStatus();
+    if (!b) return 'refreshed';
+    if (isDir(build.gameDir)) return 'refreshed';
+    const still = (await this.listBuilds()).some((x) => x.key === b && isDir(x.gameDir));
+    if (still) return 'kept';
+    if (!exists(buildCacheDir(this.cacheDir(), b))) return 'kept';
+    await this.clearBuildCache(b);
+    this.d.log(`build ${b} was removed: its asset cache was cleared`);
+    return 'cleared';
   }
 
   async cacheSizes(): Promise<Record<string, number>> {
@@ -876,10 +1204,101 @@ export class AssetService {
     const gameDir = this.d.mock ? this.d.settings.get().core.gameDir : await this.d.detectGameDir();
     const oodle = this.d.mock ? undefined : await this.resolveOodle().catch(() => undefined);
     const jobs = this.runner.list();
-    const latest = (kind: JobKind, key?: string) => this.runner.latest(kind, key);
+    const s = await this.scopeStates(this.liveScope(this.d.mock ? undefined : gameDir), jobs);
+
+    const sizes = await this.cacheSizes().catch(() => undefined);
+    const cacheBytes = sizes ? Object.values(sizes).reduce((a, b) => a + b, 0) : undefined;
+    const out: AssetStatus = {
+      gameDir,
+      oodle: {
+        path: oodle?.path,
+        found: !!oodle?.ok,
+        source: oodle?.source,
+        version: oodle?.version,
+        ok: oodle ? oodle.ok : undefined,
+        error: oodle?.error,
+      },
+      index: s.index,
+      ui: s.ui,
+      sound: s.sound,
+      mapScenes: s.mapScenes,
+      characters: s.characters,
+      gadgets: s.gadgets,
+      attachments: s.attachments,
+      cacheDir,
+      cacheBytes,
+      cacheByKind: sizes,
+      queue: this.runner.active().map((j) => this.runner.toProgress(j)),
+    };
+    const builds = await this.buildStatuses(jobs, this.d.mock ? undefined : gameDir);
+    if (Object.keys(builds).length) out.builds = builds;
+    return out;
+  }
+
+  /**
+   * Every non-live build the app knows (builds list, cache folders, jobs) with its asset states. A builds-list
+   * entry that is the live install's folder is the live install (reported above, not here).
+   */
+  private async buildStatuses(
+    jobs: readonly JobRecord[],
+    liveDir: string | undefined,
+  ): Promise<Record<string, AssetBuildStatus>> {
+    const known = new Map<string, GameBuild | undefined>();
+    for (const b of await this.listBuilds()) {
+      const k = safeBuildKey(b.key);
+      if (!k || (b.source !== 'depot' && sameDir(b.gameDir, liveDir))) continue;
+      known.set(k, b);
+    }
+    for (const k of listBuildCacheKeys(this.cacheDir())) if (!known.has(k)) known.set(k, undefined);
+    // a job still queued/running for a build no longer listed (finished ones of a removed build are history)
+    for (const j of jobs)
+      if (j.buildKey && !known.has(j.buildKey) && (j.state === 'queued' || j.state === 'running'))
+        known.set(j.buildKey, undefined);
+    const out: Record<string, AssetBuildStatus> = {};
+    for (const [k, b] of known) {
+      const scope = this.scopeOf(k, b);
+      const s = await this.scopeStates(scope, jobs);
+      const memo = this.buildSizes.get(k);
+      const gen = this.sizeGen.get(k) ?? 0;
+      let bytes: number;
+      if (memo && memo.gen === gen) bytes = memo.bytes;
+      else {
+        // a job of this build finishing meanwhile bumps its generation: this result is recomputed next time
+        bytes = await dirBytes(scope.cacheDir);
+        this.buildSizes.set(k, { gen, bytes });
+      }
+      const forges =
+        scope.gameDir && !scope.error ? (await this.forgeStats(scope.gameDir))?.forges.length : undefined;
+      const st: AssetBuildStatus = { buildKey: k, cacheDir: scope.cacheDir, cacheBytes: bytes, ...s };
+      if (b) {
+        st.label = b.label;
+        st.gameDir = b.gameDir;
+        if (b.scopes) st.scopes = b.scopes;
+      }
+      if (forges !== undefined) st.forges = forges;
+      if (scope.error) st.error = scope.error;
+      else if (forges === 0)
+        st.error = new MissingBuildFilesError(k, ['core'], 'any asset (no .forge files)').message;
+      if (scope.error && bytes > 0 && !this.d.mock) st.orphan = true;
+      out[k] = st;
+    }
+    return out;
+  }
+
+  /** Index, ui, sound, map scene, character, gadget and attachment states of one build. */
+  private async scopeStates(
+    scope: BuildScope,
+    allJobs: readonly JobRecord[],
+  ): Promise<
+    Pick<AssetStatus, 'index' | 'ui' | 'sound' | 'mapScenes' | 'characters' | 'gadgets' | 'attachments'>
+  > {
+    const cacheDir = scope.cacheDir;
+    const b = scope.buildKey;
+    const jobs = allJobs.filter((j) => j.buildKey === b);
+    const latest = (kind: JobKind, key?: string) => this.runner.latest(kind, key, b);
 
     // index
-    const info = this.d.mock ? undefined : await this.indexInfo();
+    const info = this.d.mock ? undefined : await this.indexInfoOf(scope);
     const idxJob = latest('index');
     let index: AssetStatus['index'];
     if (this.d.mock) index = idxJob ? this.jobState(idxJob) : { state: 'idle' };
@@ -892,12 +1311,12 @@ export class AssetService {
     }
 
     // one install listing for every freshness check below
-    const wantUi = await this.freshness('ui');
+    const wantUi = await this.freshness('ui', scope);
     // same install listing (cached), but each kind's own tier and builder code version
-    const wantSound = await this.freshness('sound');
-    const wantMap = await this.freshness('mapScene');
-    const wantChars = await this.freshness('characters');
-    const wantGadgets = await this.freshness('gadgets');
+    const wantSound = await this.freshness('sound', scope);
+    const wantMap = await this.freshness('mapScene', scope);
+    const wantChars = await this.freshness('characters', scope);
+    const wantGadgets = await this.freshness('gadgets', scope);
     // mock ui jobs write nothing to the cache: like the index, their state is the job's own
     const uiJob = latest('ui');
     const ui =
@@ -948,34 +1367,11 @@ export class AssetService {
       gadgets[u] = this.combine(assetState(cacheDir, 'gadgets', u, wantGadgets), gadgetJob.get(u));
     }
 
-    const attachments = attachmentStates(cacheDir, jobs, await this.freshness('attachments'), (s, j) =>
+    const attachments = attachmentStates(cacheDir, jobs, await this.freshness('attachments', scope), (s, j) =>
       this.combine(s, j),
     );
 
-    const sizes = await this.cacheSizes().catch(() => undefined);
-    const cacheBytes = sizes ? Object.values(sizes).reduce((a, b) => a + b, 0) : undefined;
-    return {
-      gameDir,
-      oodle: {
-        path: oodle?.path,
-        found: !!oodle?.ok,
-        source: oodle?.source,
-        version: oodle?.version,
-        ok: oodle ? oodle.ok : undefined,
-        error: oodle?.error,
-      },
-      index,
-      ui,
-      sound,
-      mapScenes,
-      characters,
-      gadgets,
-      attachments,
-      cacheDir,
-      cacheBytes,
-      cacheByKind: sizes,
-      queue: this.runner.active().map((j) => this.runner.toProgress(j)),
-    };
+    return { index, ui, sound, mapScenes, characters, gadgets, attachments };
   }
 
   /** Coalesced `assets:status` broadcast. */
@@ -996,4 +1392,22 @@ export class AssetService {
     const j = this.runner.get(jobId);
     return j ? this.runner.toProgress(j) : undefined;
   }
+}
+
+/**
+ * A job of a partially downloaded build failed (e.g. a forge it needs is not there): say so in the first line
+ * of the message (the line status shows), with the scopes the build has. Cancels and scope errors pass through.
+ */
+function partialBuildHint(e: unknown, scope: BuildScope): unknown {
+  const b = scope.build;
+  if (!scope.buildKey || !b || b.complete) return e;
+  if (!(e instanceof Error) || e instanceof JobCancelledError || e instanceof MissingBuildFilesError)
+    return e;
+  const [first, ...rest] = e.message.split('\n');
+  const have = b.scopes?.length ? b.scopes.join(', ') : 'unknown';
+  e.message = [
+    `${first} (game build ${scope.buildKey} is a partial download with scopes ${have}: the asset may need another download)`,
+    ...rest,
+  ].join('\n');
+  return e;
 }
