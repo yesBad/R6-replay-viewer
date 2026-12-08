@@ -8,6 +8,7 @@
 import type {
   DepotJob,
   DepotLogin,
+  DepotOodleStatus,
   DepotQrPrompt,
   DepotStatus,
   DepotToolStatus,
@@ -31,6 +32,8 @@ export interface DepotStore {
   tool?: DepotToolStatus;
   /** Steam login; undefined until known. */
   login?: DepotLogin;
+  /** Oodle DLL fetched from a free Steam game (depot:fetchOodle). */
+  oodle?: DepotOodleStatus;
   /** Downloaded builds; undefined until known. */
   builds?: GameBuild[];
   jobs: DepotJob[];
@@ -84,6 +87,7 @@ export function applyDepotStatus(status: DepotStatus): void {
     // While a QR login runs, the snapshot may predate it: keep the local "pending".
     login: s.loginActive ? s.login : status.login,
     builds: status.builds ?? [],
+    oodle: status.oodle ?? s.oodle,
     jobs: mergeStatusJobs(s.jobs, status.jobs ?? [], Date.now()),
     loaded: true,
     unavailable: undefined,
@@ -252,4 +256,18 @@ export function resetDepotForTest(): void {
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = undefined;
   useDepotStore.setState({ ...INITIAL, dialog: { ...INITIAL.dialog } }, true);
+}
+
+/** Download the Oodle DLL from a free Steam game (asks for the QR login first when there is none). */
+export async function fetchOodle(force = false): Promise<DepotOodleStatus> {
+  set({ oodle: { state: 'downloading' } });
+  try {
+    const st = await depotInvoke('depot:fetchOodle', { force });
+    set({ oodle: st });
+    return st;
+  } catch (e) {
+    const st: DepotOodleStatus = { state: 'error', error: errorText(e) };
+    set({ oodle: st });
+    return st;
+  }
 }

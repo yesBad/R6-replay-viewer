@@ -6,7 +6,8 @@ import { openSettings } from '../settings/store';
 
 export { BuildsSection } from './BuildsSection';
 export { cancelDepotLogin, DepotLoginHost, QrCode, requestDepotLogin } from './LoginDialog';
-export { initDepot, refreshDepot, useDepot, useDepotStore } from './store';
+export { OodleDownload } from './OodleDownload';
+export { fetchOodle, initDepot, refreshDepot, useDepot, useDepotStore } from './store';
 
 /** Open Settings at the "Game files" section. */
 export function openBuildsPanel(): void {

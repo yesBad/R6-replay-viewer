@@ -337,6 +337,51 @@ export class DepotService implements DepotServiceApi {
 
   // ── internals: settings / state ──
 
+  /** True when a remembered Steam login exists (downloads can run without the QR prompt). */
+  hasLogin(): boolean {
+    return !!this.username();
+  }
+
+  /**
+   * Download files from another Steam app's depot with the remembered login (e.g. the Oodle DLL from a free
+   * game; DepotDownloader requests the free license itself). Uses its own logon id so it can run next to a
+   * build download. Throws `DepotJobError` (`login` when not signed in).
+   */
+  async fetchAppFiles(o: {
+    app: number;
+    depot: number;
+    filelist: string;
+    dir: string;
+    signal: AbortSignal;
+    onLine?: (line: DepotLine) => void;
+  }): Promise<void> {
+    const username = this.username();
+    if (!username)
+      throw new DepotJobError(
+        'a Steam login is needed: sign in with the QR code in Settings › Game files',
+        'login',
+      );
+    const tool = await this.ensureTool();
+    const args = [
+      '-app',
+      String(o.app),
+      '-depot',
+      String(o.depot),
+      '-dir',
+      o.dir,
+      '-filelist',
+      o.filelist,
+      '-username',
+      username,
+      '-remember-password',
+      '-loginid',
+      String((this.loginId() + 1) >>> 0),
+    ];
+    const r = await this.run(tool, args, o.signal, o.onLine);
+    if (r.error || (r.exitCode !== null && r.exitCode !== 0))
+      throw this.runError(r, `DepotDownloader failed for app ${o.app}`);
+  }
+
   private depotSettings(): Partial<DepotSettings> {
     return this.d.settings.get().depot ?? {};
   }

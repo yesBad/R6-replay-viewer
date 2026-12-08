@@ -12,7 +12,9 @@ import path from 'node:path';
 import { parseManifestListing, selectDepotFiles, toFilelist } from '@r6/forge';
 import { buildForCode, buildForManifest, codesForManifest, manifestsForCode } from '@r6/game-data';
 import { app } from 'electron';
+import { inspectDllFile } from '../assets/oodle';
 import type { MainContext } from '../context';
+import { OodleFetcher } from './oodle';
 import { DepotService, findToolUnder } from './service';
 import { DEPOT_TOOL_RELEASE, depotTool, toolInstallDir } from './tool';
 
@@ -34,6 +36,8 @@ function envLoginId(): number | undefined {
 }
 
 export function registerDepot(ctx: MainContext): void {
+  let oodle: OodleFetcher | undefined;
+  let loggedIn = false;
   const service = new DepotService({
     userData: ctx.paths.userData,
     mock: ctx.mock,
@@ -67,16 +71,41 @@ export function registerDepot(ctx: MainContext): void {
       const info = await ctx.use('install').detect();
       return info.exists && info.gameDir ? { gameDir: info.gameDir, manifests: info.manifests } : undefined;
     },
-    emitStatus: (s) => ctx.emit('depot:status', s),
+    emitStatus: (s) => {
+      ctx.emit('depot:status', { ...s, oodle: oodle?.status() });
+      // a fresh Steam login: fetch the Oodle DLL now if none is on this PC
+      const now = s.login.state === 'remembered';
+      if (now && !loggedIn) void oodle?.auto();
+      loggedIn = now;
+    },
     emitProgress: (j) => ctx.emit('depot:progress', j),
     emitQr: (p) => ctx.emit('depot:qr', p),
     log: (msg) => ctx.log('depot', msg),
   });
 
+  oodle = new OodleFetcher({
+    userData: ctx.paths.userData,
+    mock: ctx.mock,
+    fetchAppFiles: (o) => service.fetchAppFiles(o),
+    hasLogin: () => service.hasLogin(),
+    inspect: (file) => inspectDllFile(file),
+    assets: () => {
+      try {
+        const a = ctx.use('assetService');
+        return { resolveOodle: () => a.resolveOodle(), setOodlePath: (p) => a.setOodlePath(p) };
+      } catch {
+        return undefined;
+      }
+    },
+    onChange: () => ctx.emit('depot:status', { ...service.status(), oodle: oodle?.status() }),
+    log: (msg) => ctx.log('depot', service.redact(msg)),
+  });
+  loggedIn = service.hasLogin();
+
   ctx.provide('depot', service);
   ctx.provide('depotService', service);
   ctx.handle('depot', {
-    'depot:getStatus': () => service.status(),
+    'depot:getStatus': () => ({ ...service.status(), oodle: oodle?.status() }),
     'depot:installTool': () => service.installTool(),
     'depot:setToolPath': (p) => service.setToolPath(p),
     'depot:login': () => service.loginWithQr(),
@@ -86,6 +115,7 @@ export function registerDepot(ctx: MainContext): void {
     'depot:cancel': (jobId) => service.cancel(jobId),
     'depot:deleteBuild': (key) => service.deleteBuild(key),
     'depot:resolveReplay': async (q) => (await ctx.use('builds').resolve(q)).need,
+    'depot:fetchOodle': (o) => (oodle as OodleFetcher).fetch(o ?? {}),
   });
 
   const rescan = () =>
@@ -111,6 +141,11 @@ export function registerDepot(ctx: MainContext): void {
     /* settings store not registered (tests) */
   }
   // quitting stops a running DepotDownloader (download or QR login) instead of leaving it behind
-  app.on('before-quit', () => service.dispose());
+  app.on('before-quit', () => {
+    oodle?.cancel();
+    service.dispose();
+  });
   rescan();
+  // startup: no Oodle DLL anywhere and a remembered login → fetch it in the background
+  setTimeout(() => void oodle?.auto(), 5_000).unref?.();
 }

@@ -129,6 +129,24 @@ export interface DepotStatus {
   login: DepotLogin;
   builds: GameBuild[];
   jobs: DepotJob[];
+  /** Oodle DLL fetched from a free Steam game when none is on this PC (additive, phase 5 integration). */
+  oodle?: DepotOodleStatus;
+}
+
+/**
+ * Oodle fetch: Siege links Oodle statically, so when no `oo2core_*_win64.dll` is found on the PC, the app
+ * downloads that one file from a free-to-play Steam game's depot with the remembered Steam login. The DLL
+ * stays in the user's app data; it is never bundled or redistributed.
+ */
+export interface DepotOodleStatus {
+  state: 'idle' | 'downloading' | 'done' | 'error';
+  /** Fetched DLL on disk (`<userData>/tools/oodle/…`). */
+  path?: string;
+  /** Where it came from, e.g. "Destiny 2 (app 1085660, depot 1085661)". */
+  source?: string;
+  error?: string;
+  /** Needs the Steam QR login first. */
+  needsLogin?: boolean;
 }
 
 /** A replay's build identity (from its header). */
@@ -175,6 +193,8 @@ declare module './ipc' {
     'depot:deleteBuild': { args: [GameBuildKey]; result: void };
     /** Which build serves a replay (header version + code) on map `worldId`. Never starts a download. */
     'depot:resolveReplay': { args: [ReplayBuildQuery]; result: ReplayBuildNeed };
+    /** Download the Oodle DLL from a free Steam game (only when none is found; `force` re-downloads). */
+    'depot:fetchOodle': { args: [{ force?: boolean }?]; result: DepotOodleStatus };
   }
   interface IpcEventMap {
     'depot:status': DepotStatus;

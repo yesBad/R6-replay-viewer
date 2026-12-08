@@ -4,6 +4,7 @@ import { clsx } from 'clsx';
 import { useCallback, useEffect, useState } from 'react';
 import { invoke } from '../../bridge';
 import { Badge, type BadgeTone, Button, formatBytes, PathPicker, ProgressBar, Spinner } from '../../ui';
+import { OodleDownload } from '../builds/OodleDownload';
 import {
   applyStatus,
   cancelJob,
@@ -198,6 +199,15 @@ export function OodlePicker({ testId = 'oodle' }: { testId?: string }) {
         onChange={(p) => p && void use(p)}
         testId={`${testId}-browse`}
       />
+      {!current?.found && (
+        <OodleDownload
+          testId={`${testId}-download`}
+          onDone={() => {
+            void search();
+            void invoke('assets:getStatus').then(applyStatus);
+          }}
+        />
+      )}
       {error && <div className="text-xs text-accent">{error}</div>}
     </div>
   );
