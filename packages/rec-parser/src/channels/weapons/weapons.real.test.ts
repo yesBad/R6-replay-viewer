@@ -44,7 +44,7 @@ function killWeaponHashes(ps: PacketStream): { t: number; hash: string }[] {
 
 const RESEARCH_MATCH = 'Match-2026-11-25_20-06-26-22976'; // rec-format.md §4.2: "R04 has 628 shots" (Chalet)
 
-describe.skipIf(!env.real)('weapons on real replays', () => {
+describe.skipIf(!env.realReplays)('weapons on real replays', () => {
   const rounds = corpus(true).flatMap((m) => corpusRounds(m));
 
   it('decodes every corpus round with attributed, consistent shots', async () => {

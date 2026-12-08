@@ -382,7 +382,7 @@ describe('decodePawns (synthetic)', () => {
 
 // ── real data (R6_REAL=1) ──
 const env = testEnv();
-describe.skipIf(!env.real)('pawn & view tracks on the real corpus', () => {
+describe.skipIf(!env.realReplays)('pawn & view tracks on the real corpus', () => {
   const files = corpus().flatMap((m) => corpusRounds(m));
   const model: EyeModel = { height: [...EYE_HEIGHT_BY_STANCE], lean: [...LEAN_EYE_OFFSET] };
 

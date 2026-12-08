@@ -3,11 +3,12 @@
  * tests and CLIs work without configuration; set the variable to override.
  *
  *   R6_GAME_DIR      game install (read-only!)            default: Steam path below
- *   R6_REPLAY_DIR    MatchReplay folder                   default: <gameDir>/MatchReplay
+ *   R6_REPLAY_DIR    MatchReplay folder                   default: <gameDir>/MatchReplay, else the nearest
+ *                    `MatchReplay` folder walking up from cwd (the repo root's test replays, gitignored)
  *   R6_OODLE_DLL     Oodle core DLL (never bundled)       default: first existing of KNOWN_OODLE
  *   R6_FIXTURES_DIR  generated fixtures (gitignored)      default: nearest `.fixtures` walking up from cwd
  *   R6_FORGE_INDEX   persistent forge index               default: <fixturesDir>/forge-index.bin
- *   R6_REAL=1        enable real-data tests (slow; needs the game install)
+ *   R6_REAL=1        enable real-data tests (slow; `real` needs the game install, `realReplays` only replays)
  *   R6_WORKER=1      running inside a batch worker (fewer test workers)
  *
  * Worktrees live under `<repo>/.claude/worktrees/<name>/`, so walking up from a worktree finds the main
@@ -42,6 +43,8 @@ export interface TestEnv {
   repoRoot?: string;
   /** R6_REAL=1 and the game + replays exist. */
   real: boolean;
+  /** R6_REAL=1 and the replays exist (parser tests that need no game files). */
+  realReplays: boolean;
   worker: boolean;
   hasGame: boolean;
   hasReplays: boolean;
@@ -83,7 +86,9 @@ export function testEnv(refresh = false): TestEnv {
   if (cached && !refresh) return cached;
   const e = process.env;
   const gameDir = e.R6_GAME_DIR || DEFAULT_GAME_DIR;
-  const replayDir = e.R6_REPLAY_DIR || path.join(gameDir, 'MatchReplay');
+  const gameReplays = path.join(gameDir, 'MatchReplay');
+  const replayDir =
+    e.R6_REPLAY_DIR || (exists(gameReplays) ? gameReplays : (findUp('MatchReplay') ?? gameReplays));
   const oodleDll = e.R6_OODLE_DLL || KNOWN_OODLE.find((p) => exists(p));
   const repoRoot = findRepoRoot();
   const fixturesDir =
@@ -99,6 +104,7 @@ export function testEnv(refresh = false): TestEnv {
     forgeIndex,
     repoRoot,
     real: e.R6_REAL === '1' && hasGame && hasReplays,
+    realReplays: e.R6_REAL === '1' && hasReplays,
     worker: e.R6_WORKER === '1',
     hasGame,
     hasReplays,

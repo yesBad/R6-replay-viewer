@@ -11,6 +11,7 @@ import { app, BrowserWindow, ipcMain } from 'electron';
 import { registerApp } from './app';
 import { registerAssets } from './assets';
 import type { MainContext, MainServices } from './context';
+import { registerDepot } from './depot';
 import { registerInstall } from './install';
 import { readLaunchOptions, replayFromArgv, replayFromPath, selftestPath } from './launch';
 import { registerLibrary } from './library';
@@ -218,6 +219,7 @@ function boot(): void {
     registerApp(c);
     registerLibrary(c);
     registerAssets(c);
+    registerDepot(c);
     registerSound(c);
     registerProtocolHandlers(c);
     mainWindow = createWindow(c);

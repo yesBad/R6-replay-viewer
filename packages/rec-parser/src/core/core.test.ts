@@ -40,7 +40,7 @@ describe('propertyTree', () => {
 });
 
 const env = testEnv();
-describe.skipIf(!env.real)('real replays', () => {
+describe.skipIf(!env.realReplays)('real replays', () => {
   const m = corpus()[0];
   const files = corpusRounds(m);
   it('opens, demuxes and tokenizes every property record', async () => {

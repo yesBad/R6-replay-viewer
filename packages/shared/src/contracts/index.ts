@@ -5,6 +5,7 @@ export * from './camera';
 export * from './character';
 export * from './common';
 export * from './decals';
+export * from './depot';
 export * from './destruction';
 export * from './fx';
 export * from './gadget';

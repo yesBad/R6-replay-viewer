@@ -159,7 +159,7 @@ describe('decodeLoadouts (synthetic)', () => {
 });
 
 const env = testEnv();
-describe.skipIf(!env.real)('decodeLoadouts (real primary round)', () => {
+describe.skipIf(!env.realReplays)('decodeLoadouts (real primary round)', () => {
   it('decodes all 10 loadouts with primary and secondary weapons', async () => {
     const f = primaryRound();
     if (!f) return;

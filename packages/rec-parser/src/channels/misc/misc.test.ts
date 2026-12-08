@@ -106,7 +106,7 @@ describe('decals and pings', () => {
 });
 
 const env = testEnv();
-describe.skipIf(!env.real)('decodeMisc (real primary round)', () => {
+describe.skipIf(!env.realReplays)('decodeMisc (real primary round)', () => {
   it('finds bullet impacts, pings and barricades', async () => {
     const f = primaryRound();
     if (!f) return;

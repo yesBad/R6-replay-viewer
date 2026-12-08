@@ -16,6 +16,8 @@ export * from './core/PacketStream';
 export * from './core/propertyTree';
 export * from './core/rawTransforms';
 export * from './core/summary';
+export * from './core/version';
 export * from './core/zstd';
+export { isLegacyFormat, type LegacyParseOptions, parseLegacyRound } from './legacy';
 export * from './match';
 export * from './serialize';

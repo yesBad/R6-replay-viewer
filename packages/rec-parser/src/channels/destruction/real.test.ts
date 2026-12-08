@@ -35,7 +35,7 @@ function boxDist(b: Box, p: readonly number[]): number {
   return Math.sqrt(s);
 }
 
-describe.skipIf(!env.real)('decodeDestruction (real corpus)', () => {
+describe.skipIf(!env.realReplays)('decodeDestruction (real corpus)', () => {
   it('parses the destructible component of every corpus round it opens', async () => {
     for (const m of corpus()) {
       for (const f of corpusRounds(m).slice(0, 2)) {

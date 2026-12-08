@@ -20,3 +20,5 @@ apps/desktop/playwright-report/
 *.wem
 *.bnk
 extracted/
+# replays for local tests (never committed)
+/MatchReplay/

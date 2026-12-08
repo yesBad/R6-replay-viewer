@@ -2,7 +2,12 @@
   "$comment": "Path ownership per work unit (enforced by `bun run check-owned <NN>` against tag `scaffold`). Every unit may also add docs/units/<NN>-*.md and apps/desktop/e2e/<NN>-*.spec.ts. Additive edits under packages/shared/src/contracts/** are allowed but reported. Paths in `frozen` are coordinator-only.",
   "base": "scaffold",
   "shared": ["docs/units/{NN}-*.md", "apps/desktop/e2e/{NN}-*.spec.ts"],
-  "reported": ["packages/shared/src/contracts/**"],
+  "reported": [
+    "packages/shared/src/contracts/**",
+    "apps/desktop/src/main/depot/contracts.ts",
+    "packages/rec-parser/src/core/version.ts",
+    "apps/desktop/src/main/context.ts"
+  ],
   "frozen": [
     "package.json",
     "bun.lock",
@@ -593,6 +598,64 @@
         "docs/research/{animation,characters,attachments}.md"
       ]
     },
+    "72": {
+      "slug": "depot-tool",
+      "paths": ["apps/desktop/src/main/depot/tool/**"]
+    },
+    "73": {
+      "slug": "build-catalog",
+      "paths": ["packages/game-data/src/builds*.ts", "docs/research/game-builds.md", "docs/research/depot/**"]
+    },
+    "74": {
+      "slug": "depot-filelist",
+      "paths": ["packages/forge/src/depot/**"]
+    },
+    "75": {
+      "slug": "depot-service",
+      "paths": [
+        "apps/desktop/src/main/depot/*.ts",
+        "apps/desktop/src/main/depot/{store,queue,service,login,resolve}/**",
+        "apps/desktop/src/main/index.ts"
+      ]
+    },
+    "76": {
+      "slug": "build-resolution",
+      "paths": ["apps/desktop/src/main/install/**", "apps/desktop/src/main/library/**"]
+    },
+    "77": {
+      "slug": "asset-per-build",
+      "paths": ["apps/desktop/src/main/assets/**", "apps/desktop/src/main/workers/**"]
+    },
+    "78": {
+      "slug": "rec-version",
+      "paths": [
+        "packages/rec-parser/src/core/**",
+        "packages/rec-parser/src/match/**",
+        "packages/rec-parser/src/cli/**",
+        "packages/rec-parser/src/cli.ts",
+        "packages/rec-parser/src/index.ts",
+        "packages/rec-parser/src/channels/**/*.test.ts"
+      ]
+    },
+    "79": {
+      "slug": "rec-legacy",
+      "paths": ["packages/rec-parser/src/legacy/**", "docs/research/rec-legacy.md"]
+    },
+    "80": {
+      "slug": "builds-ui",
+      "paths": [
+        "apps/desktop/src/renderer/src/features/builds/**",
+        "apps/desktop/src/renderer/src/features/settings/**"
+      ]
+    },
+    "81": {
+      "slug": "library-ui",
+      "paths": [
+        "apps/desktop/src/renderer/src/features/library/**",
+        "apps/desktop/src/renderer/src/features/loading/**",
+        "apps/desktop/src/renderer/src/features/player/**"
+      ]
+    },
     "01": {
       "slug": "match-events",
       "paths": ["packages/rec-parser/src/channels/properties/**"]
@@ -633,5 +696,6 @@
       "paths": ["packages/forge/src/world/**", "packages/shared/src/math/worldToThree.ts"]
     }
   },
-  "phase4Base": "phase4"
+  "phase4Base": "phase4",
+  "phase5Base": "phase5"
 }

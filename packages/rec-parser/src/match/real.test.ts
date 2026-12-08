@@ -15,7 +15,7 @@ import { isPlainData } from './plain';
 
 const env = testEnv();
 
-describe.skipIf(!env.real)('parseMatchFolder on the real corpus', () => {
+describe.skipIf(!env.realReplays)('parseMatchFolder on the real corpus', () => {
   for (const c of corpus(true)) {
     it(`${c.folder} (${c.map})`, async () => {
       const files = corpusRounds(c);

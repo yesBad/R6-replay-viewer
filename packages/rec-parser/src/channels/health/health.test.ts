@@ -224,7 +224,7 @@ describe('decodeHealth (synthetic)', () => {
 });
 
 const env = testEnv();
-describe.skipIf(!env.real)('decodeHealth (real corpus)', () => {
+describe.skipIf(!env.realReplays)('decodeHealth (real corpus)', () => {
   const makeCtx = (ps: PacketStream): DecodeContext => {
     const { header, players } = headerFromKV(ps.header);
     const ctx: DecodeContext = {

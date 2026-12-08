@@ -174,7 +174,7 @@ describe('decodePossession (synthetic)', () => {
 });
 
 const env = testEnv();
-describe.skipIf(!env.real)('possession on the real corpus', () => {
+describe.skipIf(!env.realReplays)('possession on the real corpus', () => {
   const files = corpus().flatMap((m) => corpusRounds(m));
   it('parses ≥ 99 % of records exactly and attributes a body to every header player', async () => {
     expect(files.length).toBeGreaterThan(0);

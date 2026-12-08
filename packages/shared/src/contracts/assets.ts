@@ -88,6 +88,8 @@ export interface JobRequest {
   /** worldId for mapScene, heroName list (comma separated) for characters. */
   key?: string;
   force?: boolean;
+  /** Game build to read (phase 5, unit 77); omitted = the live install. */
+  buildKey?: string;
 }
 
 export interface ExtractionProgress {
@@ -172,4 +174,12 @@ export function mapSceneUrl(worldId: U64, file = 'manifest.json'): string {
 }
 export function characterUrl(heroName: U64, file = 'manifest.json'): string {
   return cacheUrl(`characters/${heroName}/${file}`);
+}
+
+/**
+ * Which game build an asset request reads (phase 5). Omitted = the live install (the `install:detect` game dir),
+ * so callers written before phase 5 keep their behaviour. Unit 77 keys caches and forge indexes per build.
+ */
+export interface AssetBuildOptions {
+  buildKey?: string;
 }

@@ -5,6 +5,7 @@
  */
 
 import type {
+  AssetBuildOptions,
   DeepPartial,
   InstallInfo,
   IpcDomain,
@@ -34,7 +35,8 @@ export interface MainServices {
   settings: { get(): Settings; update(patch: DeepPartial<Settings>): Promise<Settings> };
   install: { detect(): Promise<InstallInfo> };
   library: { getRound(ref: RoundRef | { mock: number }): Promise<RoundData> };
-  assets: { ensureMapScene(worldId: string): Promise<MapSceneRef | null> };
+  /** `opts.buildKey` (phase 5): build the scene from that game build's files (unit 77); default = the live install. */
+  assets: { ensureMapScene(worldId: string, opts?: AssetBuildOptions): Promise<MapSceneRef | null> };
   /** r6snd:// request handler (unit 14). */
   sound: { handle(request: Request): Promise<Response> };
 }

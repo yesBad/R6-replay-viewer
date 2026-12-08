@@ -16,7 +16,7 @@ const ofKind = <K extends GameEvent['kind']>(events: GameEvent[], kind: K) =>
   events.filter((e): e is Extract<GameEvent, { kind: K }> => e.kind === kind);
 
 const env = testEnv();
-describe.skipIf(!env.real)('matchEvents on the corpus', () => {
+describe.skipIf(!env.realReplays)('matchEvents on the corpus', () => {
   for (const m of corpus(true)) {
     it(`${m.map} ${m.folder.slice(6, 25)}`, async () => {
       const files = corpusRounds(m);

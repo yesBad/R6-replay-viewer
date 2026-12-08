@@ -6,6 +6,7 @@
  */
 
 import type {
+  AssetBuildOptions,
   AssetManifest,
   AssetStatus,
   CharacterRef,
@@ -91,9 +92,9 @@ export interface IpcInvokeMap {
   'assets:startJob': { args: [JobRequest]; result: { jobId: string } };
   'assets:cancelJob': { args: [string]; result: void };
   /** Resolves when the MapScene for worldId is available (building it if needed); null if impossible. */
-  'assets:ensureMapScene': { args: [U64]; result: MapSceneRef | null };
+  'assets:ensureMapScene': { args: [U64, AssetBuildOptions?]; result: MapSceneRef | null };
   /** Resolves when character assets for the given heroName uids are available. */
-  'assets:ensureCharacters': { args: [U64[]]; result: Record<U64, CharacterRef | null> };
+  'assets:ensureCharacters': { args: [U64[], AssetBuildOptions?]; result: Record<U64, CharacterRef | null> };
   'assets:getSoundMap': { args: []; result: SoundMap | null };
   'assets:clearCache': { args: ['ui' | 'mapscene' | 'characters' | 'sound' | 'all']; result: void };
   'sound:catalog': { args: [SoundCatalogQuery]; result: SoundCatalogPage };
@@ -120,8 +121,8 @@ export interface IpcEventMap {
 
 export type IpcChannel = keyof IpcInvokeMap;
 export type IpcEvent = keyof IpcEventMap;
-export type IpcDomain = 'app' | 'install' | 'library' | 'settings' | 'assets' | 'sound';
-export const IPC_CHANNEL_PATTERN = /^(app|install|library|settings|assets|sound):[A-Za-z]+$/;
+export type IpcDomain = 'app' | 'install' | 'library' | 'settings' | 'assets' | 'sound' | 'depot';
+export const IPC_CHANNEL_PATTERN = /^(app|install|library|settings|assets|sound|depot):[A-Za-z]+$/;
 
 export type ChannelsOf<D extends IpcDomain> = Extract<IpcChannel, `${D}:${string}`>;
 export type IpcArgs<C extends IpcChannel> = IpcInvokeMap[C]['args'];

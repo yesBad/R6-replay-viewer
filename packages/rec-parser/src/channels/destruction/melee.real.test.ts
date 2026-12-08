@@ -15,7 +15,7 @@ import { MELEE_MERGE_S } from './index';
 
 const env = testEnv();
 
-describe.skipIf(!env.real)('melee events (real corpus)', () => {
+describe.skipIf(!env.realReplays)('melee events (real corpus)', () => {
   it('emits one sourced event per swing and every melee kill once', async () => {
     const rows: Record<string, unknown>[] = [];
     let swings = 0;

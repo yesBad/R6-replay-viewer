@@ -12,6 +12,7 @@ import type { InstallInfo } from '@r6/shared';
 import { DEFAULT_GAME_DIR } from '@r6/shared/node';
 import { app } from 'electron';
 import type { MainContext } from '../context';
+import { registerBuilds } from './builds';
 import { discoverInstall, documentsCandidates, findGameSettings, type GameSettingsHit } from './discovery';
 import { hubVideos, importFovOnce, replayDirInfo } from './gameInfo';
 
@@ -112,6 +113,7 @@ export function registerInstall(ctx: MainContext): void {
   }
 
   ctx.provide('install', { detect });
+  registerBuilds(ctx);
   ctx.handle('install', {
     // Explicit requests re-run detection (the user may just have installed / moved the game).
     'install:detect': () => {
