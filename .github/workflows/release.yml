@@ -93,6 +93,12 @@ jobs:
       - name: Lint
         run: bun run lint
 
+      # The README screenshots need game files, so they are made locally before tagging
+      # (`bun run readme:shots`, docs/RELEASING.md); a release fails until they match its version.
+      - name: README screenshots are current
+        if: github.event_name == 'push' || inputs.draft
+        run: node scripts/check-readme-shots.mjs --version "${{ steps.version.outputs.version }}"
+
       - name: Unit tests
         run: bun run test
 

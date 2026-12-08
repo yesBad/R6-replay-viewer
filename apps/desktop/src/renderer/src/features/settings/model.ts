@@ -150,7 +150,12 @@ export function sectionDefaults(section: SettingsSectionId): DeepPartial<Setting
     case 'hud':
       return {
         hud: d.hud,
-        ui: { reducedMotion: d.ui.reducedMotion, showIntroVideo: d.ui.showIntroVideo, scale: d.ui.scale },
+        ui: {
+          reducedMotion: d.ui.reducedMotion,
+          showIntroVideo: d.ui.showIntroVideo,
+          scale: d.ui.scale,
+          hidePlayerNames: d.ui.hidePlayerNames,
+        },
       };
     case 'playback':
       return { playback: d.playback };

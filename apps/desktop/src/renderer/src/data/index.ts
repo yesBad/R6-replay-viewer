@@ -22,11 +22,12 @@ import {
   type Settings,
   type SoundMap,
 } from '@r6/shared';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { create } from 'zustand';
 import { invoke } from '../bridge';
 import { subscribe } from './events';
 import { finishRound, initLoadSignals, trackMapScene } from './loading';
+import { setPlayerNamesHidden, trackPlayerNames, useNamesVersion } from './playerNames';
 
 export { subscribe, subscriptionStats } from './events';
 export {
@@ -42,6 +43,13 @@ export {
   refKey,
   useLoadSignals,
 } from './loading';
+export {
+  applyPlayerNames,
+  playerLabels,
+  setPlayerNamesHidden,
+  teamPlayerLabel,
+  useNamesVersion,
+} from './playerNames';
 
 export interface AsyncState<T> {
   data: T | undefined;
@@ -111,9 +119,14 @@ export function useLibrary(): AsyncState<MatchSummary[]> & { rescan(): Promise<v
       }),
     [],
   );
-  const st = useAsync(`library:list:${ver}`, () => invoke('library:list'));
+  const st = useAsync(`library:list:${ver}`, async () => withNames(await invoke('library:list')));
+  // new identities when names are shown / hidden, so memoised rows pick up the relabelled data
+  const names = useNamesVersion();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `names` is the trigger
+  const data = useMemo(() => st.data?.map((m) => ({ ...m })), [st.data, names]);
   return {
     ...st,
+    data,
     rescan: async () => {
       await invoke('library:rescan');
       invalidate('library:list');
@@ -123,9 +136,21 @@ export function useLibrary(): AsyncState<MatchSummary[]> & { rescan(): Promise<v
 }
 
 export function useMatch(matchId: string | undefined): AsyncState<MatchDetail | null> {
-  return useAsync(matchId ? `library:match:${matchId}` : null, () =>
-    invoke('library:getMatch', matchId as string),
-  );
+  const st = useAsync(matchId ? `library:match:${matchId}` : null, async () => {
+    const m = await invoke('library:getMatch', matchId as string);
+    return m ? (await withNames([m]))[0] : m;
+  });
+  const names = useNamesVersion();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `names` is the trigger
+  const data = useMemo(() => (st.data ? { ...st.data } : st.data), [st.data, names]);
+  return { ...st, data };
+}
+
+/** Replay data as the renderer shows it: player names hidden when the setting says so (./playerNames). */
+async function withNames<T extends MatchSummary | MatchDetail | RoundData>(list: T[]): Promise<T[]> {
+  await settingsReady();
+  for (const d of list) trackPlayerNames(d);
+  return list;
 }
 
 export function roundKey(ref: RoundRef | { mock: number }): string {
@@ -146,7 +171,7 @@ async function loadRound(ref: RoundRef | { mock: number }): Promise<RoundData> {
   initLoadSignals();
   const key = roundKey(ref);
   try {
-    const round = await invoke('library:getRound', ref as RoundRef);
+    const [round] = await withNames([await invoke('library:getRound', ref as RoundRef)]);
     finishRound(key);
     return round;
   } catch (e) {
@@ -161,12 +186,21 @@ interface SettingsStore {
   loaded: boolean;
 }
 export const useSettingsStore = create<SettingsStore>(() => ({ settings: defaultSettings(), loaded: false }));
-let settingsInit = false;
-function initSettings() {
-  if (settingsInit) return;
-  settingsInit = true;
-  invoke('settings:get').then((s) => useSettingsStore.setState({ settings: s, loaded: true }));
+let settingsInit: Promise<void> | undefined;
+function initSettings(): Promise<void> {
+  if (settingsInit) return settingsInit;
+  useSettingsStore.subscribe((st) => setPlayerNamesHidden(st.settings.ui.hidePlayerNames === true));
   subscribe('settings:changed', (s) => useSettingsStore.setState({ settings: s, loaded: true }));
+  settingsInit = invoke('settings:get').then(
+    (s) => useSettingsStore.setState({ settings: s, loaded: true }),
+    (e) => console.warn('[settings] load failed, using defaults', e),
+  );
+  return settingsInit;
+}
+
+/** Resolves once the stored settings are in (or failed to load): replay data waits for the names setting. */
+export function settingsReady(): Promise<void> {
+  return initSettings();
 }
 
 export function useSettings(): {

@@ -5,7 +5,7 @@ R6 Replay Viewer turns two kinds of local files into an interactive replay:
 - **`.rec` replays** (`<game>\MatchReplay\Match-*\*-Rxx.rec`): who was where, looking where, doing what, and when.
 - **`.forge` archives** (the game install, 314 files, about 77.5 GB): what the world looks and sounds like.
 
-Both are read-only inputs. Everything derived from them (parsed rounds, the forge index, map scenes, characters, decoded audio) is cached in the user's profile. This page describes the processes, the packages and the data flow. Byte-level details are in [docs/research/](research/), and the shared conventions (time, coordinate frame, ids) are in [packages/shared/CONVENTIONS.md](../packages/shared/CONVENTIONS.md).
+Both are read-only inputs. Everything derived from them (parsed rounds, the forge index, map scenes, characters, decoded audio) is cached in the user's profile. This page describes the processes, the packages and the data flow. Building, testing and releasing: [DEVELOPMENT.md](DEVELOPMENT.md) and [RELEASING.md](RELEASING.md). Byte-level details are in [docs/research/](research/), and the shared conventions (time, coordinate frame, ids) are in [packages/shared/CONVENTIONS.md](../packages/shared/CONVENTIONS.md).
 
 ## Processes
 

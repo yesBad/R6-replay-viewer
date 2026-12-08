@@ -6,6 +6,7 @@
 import type { RoundData } from '@r6/shared';
 import { clsx } from 'clsx';
 import { type PointerEvent as ReactPointerEvent, useMemo, useRef, useState } from 'react';
+import { useNamesVersion } from '../../data';
 import { playback } from '../playback/store';
 import { buildMarkers, formatElapsed, nearestMarker, type TimelineMarker } from './markers';
 
@@ -73,7 +74,9 @@ export interface ScrubberProps {
 export function Scrubber({ round, time }: ScrubberProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<{ x: number; t: number; w: number } | null>(null);
-  const markers = useMemo(() => buildMarkers(round), [round]);
+  const names = useNamesVersion();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: tooltips name players: `names` is a trigger
+  const markers = useMemo(() => buildMarkers(round), [round, names]);
   const dur = round.duration > 0 ? round.duration : 1;
   const { actionStart, plantAt, end } = round.phases;
 

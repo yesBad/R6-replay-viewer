@@ -1,6 +1,6 @@
 # Development guide
 
-How to build, run, test and package R6 Replay Viewer. For how the pieces fit together, see [ARCHITECTURE.md](ARCHITECTURE.md).
+How to build, run, test and package R6 Replay Viewer. For how the pieces fit together, see [ARCHITECTURE.md](ARCHITECTURE.md); for cutting a release and refreshing the README screenshots, see [RELEASING.md](RELEASING.md). Users: [USER_GUIDE.md](USER_GUIDE.md).
 
 ## Prerequisites
 
@@ -37,18 +37,20 @@ Conventions (time, coordinate frame, ids, the "plain objects and typed arrays" r
 
 Run from the repo root.
 
-| Script                     | What it does                                                                                         |
-| -------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `bun run dev`              | electron-vite dev server with hot reload (renderer) and restart (main).                              |
-| `bun run build`            | Production bundles into `apps/desktop/out/{main,preload,renderer}`.                                  |
-| `bun run typecheck`        | Guard, then the TypeScript 7 native `tsc` over every package.                                        |
-| `bun run lint` / `format`  | Biome check, or check and write. Biome also formats Markdown, JSON and YAML.                         |
-| `bun run test`             | Vitest projects: `shared`, `rec-parser`, `game-data`, `forge`, `desktop-main`, and the renderer.     |
-| `bun run e2e [spec]`       | Builds, then runs the Playwright + Electron specs in `apps/desktop/e2e`.                             |
-| `bun run dist:dir`         | Build, then `electron-builder --win --dir` → `apps/desktop/release/win-unpacked/R6ReplayViewer.exe`. |
-| `bun run dist`             | Build, then the NSIS installer and the portable exe in `apps/desktop/release/`.                      |
-| `bun run check-owned <NN>` | Fails if the branch touches paths outside work unit NN (see `ownership.json`).                       |
-| `bun run fixtures:build`   | Regenerates `.fixtures/` (forge index, mock map scene, position clouds) from the real install.       |
+| Script                     | What it does                                                                                           |
+| -------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `bun run dev`              | electron-vite dev server with hot reload (renderer) and restart (main).                                |
+| `bun run build`            | Production bundles into `apps/desktop/out/{main,preload,renderer}`.                                    |
+| `bun run typecheck`        | Guard, then the TypeScript 7 native `tsc` over every package.                                          |
+| `bun run lint` / `format`  | Biome check, or check and write. Biome also formats Markdown, JSON and YAML.                           |
+| `bun run test`             | Vitest projects: `shared`, `rec-parser`, `game-data`, `forge`, `desktop-main`, and the renderer.       |
+| `bun run e2e [spec]`       | Builds, then runs the Playwright + Electron specs in `apps/desktop/e2e`.                               |
+| `bun run dist:dir`         | Build, then `electron-builder --win --dir` → `apps/desktop/release/win-unpacked/R6ReplayViewer.exe`.   |
+| `bun run dist`             | Build, then the NSIS installer and the portable exe in `apps/desktop/release/`.                        |
+| `bun run check-owned <NN>` | Fails if the branch touches paths outside work unit NN (see `ownership.json`).                         |
+| `bun run fixtures:build`   | Regenerates `.fixtures/` (forge index, mock map scene, position clouds) from the real install.         |
+| `bun run readme:shots`     | Regenerates the README screenshots in `docs/images/` from a real round ([RELEASING.md](RELEASING.md)). |
+| `bun run readme:check`     | Fails when `docs/images/shots.json` is not from the current version (run by the release workflow).     |
 
 Package CLIs (read-only on the game; output goes to `--out` or `%TEMP%\r6-e2e\<name>`):
 
@@ -189,6 +191,8 @@ Measured on this repo at 0.1.0: `win-unpacked` is 313 MiB (mostly the Electron r
 In PowerShell, quote electron-builder overrides, because PowerShell splits a bare `-c.x=y` at the dot: `node scripts/release/dist.mjs -- '-c.compression=maximum'`.
 
 ### GitHub releases (`.github/workflows/release.yml`)
+
+The full release procedure, including the README screenshot step, is in [RELEASING.md](RELEASING.md).
 
 The Release workflow builds on `windows-latest` and attaches four files to a GitHub Release: the
 installer (`-setup-x64.exe`), the portable exe (`-portable-x64.exe`), a zip of the unpacked app
