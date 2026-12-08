@@ -184,6 +184,7 @@ export function createReticleMaterial(
     transparent: true,
     depthWrite: false,
     side: THREE.DoubleSide,
+    forceSinglePass: true,
     toneMapped: false,
   });
   // unit 56: the e2e probe reads the quad size and axis (vmProbe.ts); the A/B switch re-reads the axis
@@ -259,6 +260,8 @@ export function createGlassMaterial(color: readonly [number, number, number]): T
     metalness: 0,
     depthWrite: false,
     side: THREE.DoubleSide,
+    // one pass for both faces (no per-draw program look-ups; see map/materials.ts)
+    forceSinglePass: true,
   });
 }
 

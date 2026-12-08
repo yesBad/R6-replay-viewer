@@ -61,8 +61,13 @@ describe('install identity', () => {
       season: 'Y11S3',
       codeFrom: 'catalog',
     });
-    // Known Steam build without a replay code yet: the season is exact, the code unknown.
-    expect(installIdentity({ manifests: { '359551': Y11S4_CONTENT } })).toEqual({ season: 'Y11S4' });
+    expect(installIdentity({ manifests: { '359551': Y11S4_CONTENT } })).toEqual({
+      code: 10050079,
+      season: 'Y11S4',
+      codeFrom: 'catalog',
+    });
+    // Known Steam build without a replay code: the season is exact, the code unknown (Y11S3.2).
+    expect(installIdentity({ manifests: { '359551': '4418122303792612371' } })).toEqual({ season: 'Y11S3' });
   });
 
   it('falls back to the newest replay, unless the install was updated after it', () => {

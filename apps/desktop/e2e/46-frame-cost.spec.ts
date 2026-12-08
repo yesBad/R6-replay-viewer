@@ -5,7 +5,8 @@
  *   2. a real round (R6_REAL=1, R6_SHOTS_ROUND=<.rec>, R6_SHOTS_CACHE=<copy of an asset cache>): the
  *      replay views at R6_46_TIMES (default 30.04,60,90) and free-camera poses around the map.
  * Optional R6_46_EXP='{"name": {experiment}, …}' repeats every measurement after `engine.experiment(x)`
- * (A/B switches: post preset fields, minimap interval, env map, lighting shader config).
+ * (A/B switches: post preset fields, minimap interval, env map, lighting shader config). R6_46_CPUPROF=1 adds a
+ * sampled JS CPU profile (top self / total functions) per real view.
  * Output: %TEMP%\r6-e2e\46\<R6_46_TAG|run>-{stress,real}.json.
  */
 import fs from 'node:fs';
@@ -79,7 +80,13 @@ function compact(p: Profile): Record<string, string> {
 
 async function measure(page: Page, label: string, frames = 240) {
   await hook(page, 'engine.resetFps');
+  const tiles0 = (await hook<{ minimapTiles?: { rendered: number } }>(page, 'tactical').catch(() => null))
+    ?.minimapTiles;
   const prof = await hook<Profile>(page, 'engine.profile', { frames });
+  const tactical = await hook<{ minimapTiles?: { rendered: number } }>(page, 'tactical').catch(() => null);
+  const tiles = tactical?.minimapTiles
+    ? { ...tactical.minimapTiles, renderedDuring: tactical.minimapTiles.rendered - (tiles0?.rendered ?? 0) }
+    : undefined;
   const st = (await page.evaluate(() => window.__r6test?.call('engine'))) as {
     fpsAvg: number;
     frames: number;
@@ -96,6 +103,7 @@ async function measure(page: Page, label: string, frames = 240) {
     keyNames: (prof as unknown as { keyNames: string[] }).keyNames,
     aux: (prof as unknown as { aux: unknown }).aux,
     clipWarm: (prof as unknown as { clipWarm: unknown }).clipWarm,
+    minimapTiles: tiles,
     bench,
     sections: compact(prof),
   };
@@ -285,6 +293,8 @@ test('real round: per-pass frame cost', async () => {
     await page
       .waitForFunction(() => window.__r6test?.isReady('characters') ?? false, undefined, { timeout: 600_000 })
       .catch(() => undefined);
+    results.sceneStats = await hook(page, 'engine.sceneStats').catch(() => null);
+    console.log('[46] sceneStats', JSON.stringify(results.sceneStats));
     results.phases = await page.evaluate(
       () => (window.__r6test?.call('engine.map') as { phases?: unknown } | null)?.phases,
     );
@@ -305,6 +315,14 @@ test('real round: per-pass frame cost', async () => {
         );
         await page.waitForTimeout(2500);
         await measureAll(page, `t${t}-${v}`, results);
+        if (process.env.R6_46_MATRIX === '1') {
+          results[`t${t}-${v}-matrix`] = await hook(page, 'engine.matrixCalls', { frames: 10 });
+          console.log(`[46] matrix t${t}-${v}`, JSON.stringify(results[`t${t}-${v}-matrix`], null, 1));
+        }
+        if (process.env.R6_46_CPUPROF === '1') {
+          results[`t${t}-${v}-cpuprofile`] = await cpuProfile(page, 4000);
+          console.log(`[46] cpu t${t}-${v}`, JSON.stringify(results[`t${t}-${v}-cpuprofile`], null, 1));
+        }
       }
     }
     // free-camera poses over the map bounds

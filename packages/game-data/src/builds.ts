@@ -289,7 +289,8 @@ const STEAM_NOTES: Record<string, string> = {
     '(11-26 … 11-30). No Steam depot changed between those code groups.',
   '4626296325385318099':
     'Y11S4 launch (Operation Vital Signal): adds videos\\ui\\y11s4_* and videos\\y11s4_battlepass.webm; RainbowSix.exe ' +
-    '349,163,072 B (was 128,456,256). Created 2026-11-25 22:52 but public only on 2026-12-01; no replay with its code yet.',
+    '349,163,072 B (was 128,456,256). Created 2026-11-25 22:52 but public only on 2026-12-01; serves replay code ' +
+    '10050079 (Y11S4_Alpha05, 2026-12-08).',
 };
 
 /** Replay codes seen per 359551 manifest (from `CODE_ROWS`, filled below). */
@@ -359,6 +360,19 @@ const dissect = (code: number, label: string, steam?: string, notes?: string): C
 /** Replay codes, newest first. */
 const CODE_ROWS: CodeRow[] = [
   {
+    code: 10050079,
+    season: 'Y11S4',
+    versions: ['Y11S4_Alpha05'],
+    label: 'Y11S4.0',
+    seen: ['2026-12-08', '2026-12-08'],
+    steam: '4626296325385318099',
+    verified: true,
+    sources: [BUILD_SOURCES.replays, BUILD_SOURCES.steamdb359551, BUILD_SOURCES.depotDownloader],
+    notes:
+      '4 matches recorded 2026-12-08, inside the public window of 4626296325385318099 (Y11S4 launch, public ' +
+      'since 2026-12-01 and still the live manifest on 2026-12-08). Decoded with the Y11S3 profile.',
+  },
+  {
     code: 10048442,
     season: 'Y11S3',
     versions: ['Y11S3_Alpha04'],
@@ -385,6 +399,19 @@ const CODE_ROWS: CodeRow[] = [
       '23 matches, 2026-11-21 21:13Z … 2026-11-25 20:14Z, all inside the public window of 531256703915714247 ' +
       '(2026-11-12 … 2026-12-01); manifest fetched with DepotDownloader (created 2026-11-08 22:47:45).',
   },
+  {
+    code: 9429324,
+    season: 'Y10S4',
+    versions: ['Y10S4_01'],
+    label: 'Y10S4.1',
+    seen: ['2026-01-03', '2026-01-06'],
+    steam: '8940650768731128085',
+    verified: false,
+    sources: [BUILD_SOURCES.replays, BUILD_SOURCES.steamdb359551],
+    notes:
+      '12 matches recorded 2026-01-03 … 2026-01-06, inside the public window of 8940650768731128085 (2025-12-18 … ' +
+      '2026-01-13). Inferred from the dates; not checked by a download.',
+  },
   dissect(9211553, 'Y10S3_1', '5441402203099330374'),
   dissect(9199003, 'Y10S3', '3386993545255462336'),
   dissect(9158643, 'Y10S2_5'),
@@ -398,6 +425,28 @@ const CODE_ROWS: CodeRow[] = [
   dissect(8863180, 'Y10S1_1', '1124664615834747603'),
   dissect(8825661, 'Y10S1', '8542711540144632540'),
   dissect(8673114, 'Y9S4'),
+  {
+    code: 8605680,
+    season: 'Y9S3',
+    versions: ['Y9S3'],
+    label: 'Y9S3',
+    seen: ['2024-11-15', '2024-11-28'],
+    verified: false,
+    sources: [BUILD_SOURCES.replays],
+    notes:
+      '3 matches. No Steam build linked: SteamDB has no 359551 history between 2024-03-12 and 2025-02-18, so ' +
+      'its manifests are unknown and its files cannot be downloaded by manifest.',
+  },
+  {
+    code: 8583286,
+    season: 'Y9S3',
+    versions: ['Y9S3'],
+    label: 'Y9S3',
+    seen: ['2024-11-06', '2024-11-06'],
+    verified: false,
+    sources: [BUILD_SOURCES.replays],
+    notes: '1 match. No Steam build linked (see 8605680).',
+  },
   dissect(8506016, 'Y9S3'),
   dissect(8303162, 'Y9S2'),
   dissect(8211379, 'Y9S1Update3'),

@@ -476,6 +476,11 @@ export function buildMapMaterial(m: MapMaterial, opts: MaterialBuildOptions): TH
     mat.transparent = true;
     mat.depthWrite = false;
     mat.opacity = THREE.MathUtils.clamp(glass && a >= 0.999 ? 0.35 : a, 0, 1);
+    // one pass for both faces: three draws a transparent double-sided material back faces first, then front
+    // faces, flagging `needsUpdate` around each pass, which re-derives its program twice per draw (glass:
+    // ~80 program look-ups a frame on real maps). Panes are flat, no depth write, and two layers of the
+    // same colour blend the same in either order.
+    mat.forceSinglePass = true;
   }
   if (decal) {
     mat.polygonOffset = true;
