@@ -115,6 +115,8 @@ export function register(): void {
 
   let markers: MarkerLayer | null = null;
   let caps: SectionCaps | null = null;
+  /** The placed gadgets' group (characters system), found among the world's direct children's children. */
+  let devicesGroup: THREE.Object3D | null = null;
   let overlay: OverheadOverlay | null = null;
   const minimap = new MinimapRenderer();
   /** Floor / zoom hotkeys, bound only while the overhead is the active view. */
@@ -261,8 +263,15 @@ export function register(): void {
   };
 
   /** The opposite of hideDynamic: hide the map and the caps (drawn from the tiles) for the dynamic pass. */
-  const hideStatic = (ctx: EngineContext): (() => void) => {
+  const hideStatic = (ctx: EngineContext, mpp = 0): (() => void) => {
     const hidden: THREE.Object3D[] = [];
+    // placed gadgets smaller than ~1.5 minimap pixels: hundreds of draws (real Chalet R04: 846 of the pass's
+    // 1,298) for nothing visible; the markers show what matters
+    if (mpp > 0) {
+      const minR = 1.5 * mpp;
+      if (devicesGroup?.parent?.parent !== ctx.world) devicesGroup = devicesOf(ctx.world);
+      for (const o of devicesGroup?.children ?? []) if (o.visible && radiusOf(o) < minR) hidden.push(o);
+    }
     for (const o of ctx.world.children)
       if (o.visible && (o === ctx.map?.root || o === caps?.group || o.userData.minimapStatic === true))
         hidden.push(o);
@@ -360,7 +369,7 @@ export function register(): void {
                 cx: p.pos[0],
                 cy: p.pos[1],
                 radius: half * Math.SQRT2,
-                hideStatic: () => hideStatic(ctx),
+                hideStatic: () => hideStatic(ctx, mpp),
                 slab: slabOf(eyeZ, clipZ, dimZForFloor(src.floors, minimapAuto)),
               }
             : undefined,
@@ -535,6 +544,9 @@ export function register(): void {
           minimapTiles: {
             cached: minimap.tiles.size,
             rendered: minimap.tiles.rendered,
+            destructionEpoch: destructionEpoch.value,
+            rootChildren: ctx.map?.root.children.length ?? 0,
+            capTwins: caps?.twinCount ?? 0,
             dynamicDraws: minimap.dynamicDraws,
             dynamicNames: minimap.dynamicNames,
           },
@@ -594,6 +606,25 @@ function hasLight(o: THREE.Object3D): boolean {
   });
   lightCache.set(o, found);
   return found;
+}
+
+/** The `devices` group of a direct child of the world (the character overlays), if any. */
+function devicesOf(world: THREE.Object3D): THREE.Object3D | null {
+  for (const c of world.children) for (const d of c.children) if (d.name === 'devices') return d;
+  return null;
+}
+
+/** Bounding radius (m) of an object's subtree, cached until its child count changes (a model arriving). */
+const radiusCache = new WeakMap<THREE.Object3D, { r: number; n: number }>();
+const _box = new THREE.Box3();
+const _sphere = new THREE.Sphere();
+function radiusOf(o: THREE.Object3D): number {
+  const hit = radiusCache.get(o);
+  if (hit && hit.n === o.children.length) return hit.r;
+  _box.setFromObject(o);
+  const r = _box.isEmpty() ? 0 : _box.getBoundingSphere(_sphere).radius;
+  radiusCache.set(o, { r, n: o.children.length });
+  return r;
 }
 
 /** Camera depth range from an eye at `eyeZ` looking down: the clip height to 0.3 m below the floor base. */

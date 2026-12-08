@@ -128,6 +128,7 @@ export class AimIndicators {
           opacity: 0.1,
           depthWrite: false,
           side: THREE.DoubleSide,
+          forceSinglePass: true, // additive: order-free, one pass (no per-draw program look-ups)
           blending: THREE.AdditiveBlending,
           toneMapped: false,
         }),

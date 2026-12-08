@@ -390,7 +390,15 @@ export class MinimapRenderer {
           };
           const items = [...list.opaque, ...list.transmissive, ...list.transparent];
           this.dynamicDraws = items.length;
-          this.dynamicNames = items.slice(0, 12).map((i) => pathName(i.object));
+          const groups = new Map<string, number>();
+          for (const i of items) {
+            const k = topName(i.object);
+            groups.set(k, (groups.get(k) ?? 0) + 1);
+          }
+          this.dynamicNames = [...groups.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 12)
+            .map(([k, n]) => `${n} ${k}`);
         } finally {
           cam.near = near0;
           cam.far = far0;
@@ -482,9 +490,15 @@ export class MinimapRenderer {
   }
 }
 
-/** `parent/child` names of an object (e2e diagnostics). */
-function pathName(o: THREE.Object3D): string {
+/** The two top-most names under the world / scene of an object (e2e diagnostics: draws per subtree). */
+function topName(o: THREE.Object3D): string {
   const parts: string[] = [];
-  for (let c: THREE.Object3D | null = o; c && parts.length < 4; c = c.parent) parts.unshift(c.name || c.type);
-  return parts.join('/');
+  for (let c: THREE.Object3D | null = o; c?.parent; c = c.parent) {
+    if (c.parent.name === 'world' || c.parent.type === 'Scene') {
+      parts.unshift(c.name || c.type);
+      break;
+    }
+    parts.unshift(c.name || c.type);
+  }
+  return parts.slice(0, 2).join('/');
 }

@@ -22,6 +22,7 @@ import {
   type WeaponModelInfo,
 } from './proxy';
 import type { RigPose, WeaponKind } from './rig';
+import { RigFrameSkeleton, RigSkinnedMesh } from './rigSkin';
 import {
   CANON,
   hashFromName,
@@ -34,7 +35,9 @@ import { flashTexture } from './textures';
 
 interface SkinEntry {
   meshes: THREE.SkinnedMesh[];
+  /** Rig-frame bones (not in the scene graph, see ./rigSkin.ts). */
   bones: THREE.Bone[];
+  skeleton: RigFrameSkeleton;
   drivers: Int16Array;
   /** null → identity bind (proxy mannequin). */
   bindWorld: THREE.Matrix4[] | null;
@@ -172,17 +175,14 @@ export class SkinnedRig {
     owned: THREE.Material[],
     ownsGeometry: boolean,
   ) {
-    for (const b of bones) {
-      b.matrixAutoUpdate = false;
-      this.group.add(b);
-    }
+    // the bones stay out of the scene graph: their matrices are in the rig frame (./rigSkin.ts)
+    for (const b of bones) b.matrixAutoUpdate = false;
     const inverses = bindWorld
       ? bindWorld.map((m) => m.clone().invert())
       : bones.map(() => new THREE.Matrix4());
-    const skeleton = new THREE.Skeleton(bones, inverses);
+    const skeleton = new RigFrameSkeleton(bones, inverses);
     const make = (mat: THREE.Material | THREE.Material[], order: number) => {
-      const m = new THREE.SkinnedMesh(geometry, mat);
-      m.bind(skeleton, new THREE.Matrix4());
+      const m = new RigSkinnedMesh(geometry, mat, skeleton);
       m.frustumCulled = false;
       m.renderOrder = order;
       this.group.add(m);
@@ -199,7 +199,7 @@ export class SkinnedRig {
       this.xray.push(xray);
       meshes.push(hull, xray);
     }
-    this.entries.push({ meshes, bones, drivers, bindWorld, owned });
+    this.entries.push({ meshes, bones, skeleton, drivers, bindWorld, owned });
   }
 
   setOutline(hull: boolean, xray: boolean): void {
@@ -219,8 +219,8 @@ export class SkinnedRig {
           if (collapseAt) bone.matrix.setPosition(collapseAt[0], collapseAt[1], collapseAt[2]);
         } else if (e.bindWorld) bone.matrix.multiplyMatrices(this.dm[d], e.bindWorld[j]);
         else bone.matrix.copy(this.dm[d]);
-        bone.matrixWorldNeedsUpdate = true;
       }
+      e.skeleton.touch();
     }
     for (const r of this.rigid) {
       r.mesh.visible = !hidden?.(r.driver);
@@ -239,11 +239,9 @@ export class SkinnedRig {
     for (const e of this.entries) {
       const J = e.joints;
       const n = e.bones.length;
+      e.skeleton.touch();
       if (!J) {
-        for (const b of e.bones) {
-          b.matrix.makeScale(1e-4, 1e-4, 1e-4);
-          b.matrixWorldNeedsUpdate = true;
-        }
+        for (const b of e.bones) b.matrix.makeScale(1e-4, 1e-4, 1e-4);
         continue;
       }
       const done = new Uint8Array(n);
@@ -269,7 +267,6 @@ export class SkinnedRig {
             ok[j] = 1;
           } else bone.matrix.makeScale(1e-4, 1e-4, 1e-4);
         }
-        bone.matrixWorldNeedsUpdate = true;
       };
       for (let j = 0; j < n; j++) visit(j, 0);
     }

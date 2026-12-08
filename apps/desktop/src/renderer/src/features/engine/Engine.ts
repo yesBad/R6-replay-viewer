@@ -50,6 +50,7 @@ import { FrameProfiler, MINIMAP_TUNING, minimapTuning, type ProfileResult } from
 import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineVariants';
 import { LightingRig, type LightingStats, setLightingRig } from './lighting';
 import { hookTree, lightingShaderConfig, programKeyCalls, setLightingShaderConfig } from './lightingShader';
+import { changeOnlyMatricesInstalled, installChangeOnlyMatrices } from './matrixUpdates';
 import { PostPipeline, type PostStats } from './post/PostPipeline';
 import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
@@ -180,6 +181,8 @@ export class Engine {
   private prof: FrameProfiler | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
+    // world matrices recomputed only for what moved (./matrixUpdates.ts)
+    installChangeOnlyMatrices(true);
     registerAllSystems();
     const settings = getSettings();
     const renderer = new THREE.WebGLRenderer({
@@ -392,6 +395,11 @@ export class Engine {
         )) as unknown as () => unknown),
       registerTestHook('engine.tune', ((p: Record<string, number>) =>
         this.tune(p)) as unknown as () => unknown),
+      // scene graph size per subtree: what every scene render's updateMatrixWorld walks (unit 46 follow-up)
+      registerTestHook('engine.sceneStats', () => sceneStats(this.ctx.scene)),
+      // per frame: world-matrix updates by object kind and matrix multiplies by caller (sampled stacks)
+      registerTestHook('engine.matrixCalls', ((o?: { frames?: number }) =>
+        matrixCalls(o?.frames ?? 10)) as unknown as () => unknown),
       registerTestHook('engine.pick', ((x: number, y: number) =>
         this.pick(x, y)) as unknown as () => unknown),
       // compiled programs (name, cache key, users): what the shader compile time at map load is spent on
@@ -876,7 +884,8 @@ export class Engine {
   /**
    * e2e / profiling switches (unit 46): post preset fields, minimap interval (ms; 0 = off), near-plane
    * floor cut, ClipUse, instancing variants, aux cull, sky env map, lighting shader config, shadows,
-   * the viewmodel's own near plane (`vmNear`) and first-person items (`fpItems`, unit 58); `reset`
+   * the viewmodel's own near plane (`vmNear`), first-person items (`fpItems`, unit 58) and change-only
+   * matrix updates (`changeOnlyMatrices`, ./matrixUpdates.ts); `reset`
    * restores all. Returns the resulting state.
    */
   experiment(o: Record<string, unknown>): Record<string, unknown> {
@@ -891,6 +900,7 @@ export class Engine {
       this.savedShader = null;
       vmPass.ownNear = true;
       fpItemFlags.items = true;
+      installChangeOnlyMatrices(true);
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
       o = { env: true };
@@ -924,6 +934,10 @@ export class Engine {
     if (typeof o.shadows === 'boolean') this.lighting.setShadows(o.shadows ? q.shadowMapSize : 0);
     if (typeof o.vmNear === 'boolean') vmPass.ownNear = o.vmNear;
     if (typeof o.fpItems === 'boolean') fpItemFlags.items = o.fpItems;
+    if (typeof o.changeOnlyMatrices === 'boolean') {
+      installChangeOnlyMatrices(o.changeOnlyMatrices);
+      this.ctx.scene.updateMatrixWorld(true);
+    }
     return {
       post: this.post.stats(),
       minimap: { ...minimapTuning, clipUse: this.clipUseOn },
@@ -934,6 +948,7 @@ export class Engine {
       shadows: this.ctx.renderer.shadowMap.enabled,
       vmNear: vmPass.ownNear,
       fpItems: fpItemFlags.items,
+      changeOnlyMatrices: changeOnlyMatricesInstalled(),
     };
   }
 
@@ -1008,3 +1023,68 @@ export class Engine {
 }
 
 let readyMarked = false;
+
+/** Objects per subtree (scene and world children): all, with matrixAutoUpdate, and meshes. */
+function sceneStats(scene: THREE.Scene): Record<string, { objects: number; auto: number; meshes: number }> {
+  const out: Record<string, { objects: number; auto: number; meshes: number }> = {};
+  const count = (label: string, root: THREE.Object3D) => {
+    const row = { objects: 0, auto: 0, meshes: 0 };
+    root.traverse((o) => {
+      row.objects++;
+      if (o.matrixAutoUpdate) row.auto++;
+      if ((o as THREE.Mesh).isMesh) row.meshes++;
+    });
+    out[label] = row;
+  };
+  count('scene', scene);
+  for (const c of scene.children) {
+    if (c.name === 'world') for (const w of c.children) count(`world/${w.name || w.type}#${w.id}`, w);
+    else count(`${c.name || c.type}#${c.id}`, c);
+  }
+  return out;
+}
+
+/** Count `updateMatrixWorld` (by object type and whether it multiplied) and `multiplyMatrices` (by caller). */
+async function matrixCalls(frames: number) {
+  const o3 = THREE.Object3D.prototype;
+  const m4 = THREE.Matrix4.prototype;
+  const umw = o3.updateMatrixWorld;
+  const mm = m4.multiplyMatrices;
+  const worlds = new Map<string, number>();
+  const callers = new Map<string, number>();
+  let mmCalls = 0;
+  o3.updateMatrixWorld = function (this: THREE.Object3D, force?: boolean) {
+    const k = `${this.type}${force || this.matrixWorldNeedsUpdate || this.matrixAutoUpdate ? '' : ' (clean)'}${force ? ' forced' : ''}`;
+    worlds.set(k, (worlds.get(k) ?? 0) + 1);
+    return umw.call(this, force);
+  };
+  m4.multiplyMatrices = function (this: THREE.Matrix4, a: THREE.Matrix4, b: THREE.Matrix4) {
+    mmCalls++;
+    if (mmCalls % 97 === 0) {
+      const st = (new Error().stack ?? '')
+        .split('\n')
+        .slice(2, 4)
+        .map((l) => l.trim().replace(/\(.*\/assets\//, '('))
+        .join(' < ');
+      callers.set(st, (callers.get(st) ?? 0) + 97);
+    }
+    return mm.call(this, a, b);
+  };
+  try {
+    for (let i = 0; i < frames; i++) await new Promise((r) => requestAnimationFrame(r));
+  } finally {
+    o3.updateMatrixWorld = umw;
+    m4.multiplyMatrices = mm;
+  }
+  const top = (m: Map<string, number>) =>
+    [...m.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 25)
+      .map(([k, v]) => `${Math.round(v / frames)} ${k}`);
+  return {
+    frames,
+    multiplyPerFrame: Math.round(mmCalls / frames),
+    worlds: top(worlds),
+    callers: top(callers),
+  };
+}

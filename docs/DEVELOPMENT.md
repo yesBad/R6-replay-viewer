@@ -88,12 +88,29 @@ Dev runs use `userData` = `%APPDATA%\@r6\desktop`. Packaged builds use `%APPDATA
 | Variable          | Default                                                                                    |
 | ----------------- | ------------------------------------------------------------------------------------------ |
 | `R6_GAME_DIR`     | `C:\Program Files (x86)\Steam\steamapps\common\Tom Clancy's Rainbow Six Siege` (read-only) |
-| `R6_REPLAY_DIR`   | `<game>\MatchReplay`                                                                       |
+| `R6_REPLAY_DIR`   | `<game>\MatchReplay`, else the nearest `MatchReplay/` above the working directory          |
 | `R6_OODLE_DLL`    | The first known Oodle DLL that exists. It is never bundled or committed.                   |
 | `R6_FIXTURES_DIR` | The nearest `.fixtures/` folder (gitignored) walking up from the working directory.        |
 | `R6_FORGE_INDEX`  | `<fixtures>\forge-index.bin`                                                               |
 | `R6_REAL=1`       | Enables real-data tests. They are slow and need the game install.                          |
 | `R6_WORKER=1`     | Fewer Vitest workers, for parallel batch runs.                                             |
+
+### Test replays (`MatchReplay/`)
+
+Replays are never committed. Put match folders (`Match-*`, each holding `Match-*-R01.rec` …) in `MatchReplay/` at the repo root (gitignored). `testEnv` falls back to the nearest `MatchReplay/` walking up from the working directory when `R6_REPLAY_DIR` is unset, so worktrees find it too. `bun run --cwd packages/rec-parser cli versions <dir>` lists every match with its version, season, build code, decoding profile and failures.
+
+What the suite and the real e2e specs expect, by season:
+
+| Season (header `version`) | Build code(s)      | What it exercises                                                                                   | Game files to render it                               |
+| ------------------------- | ------------------ | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| Y11S3 (`Y11S3_Alpha04`)   | 10030685, 10048442 | The verified layout: every decoder, the real-data tests, the frame-cost and parity specs.           | Steam build 531256703915714247 (the Y11S3.3 hotfix)   |
+| Y11S4 (`Y11S4_Alpha05`)   | 10050079           | The live season: decoded with the Y11S3 profile until a Y11S4 profile lands (positions incomplete). | The live Steam build 4626296325385318099              |
+| Y10S4 (`Y10S4_01`)        | 9429324            | A pre-Siege X layout: the legacy reader (header, players, kill feed, outcome).                      | Steam build 8940650768731128085 (inferred from dates) |
+| Y9S3 (`Y9S3`)             | 8583286, 8605680   | The legacy reader on older headers.                                                                 | Unknown (SteamDB has no manifests for late 2024)      |
+
+Reference rounds used in the docs and specs: Chalet `Match-2026-11-25_20-06-26-22976` R04 (the 628-shot round; frame cost, minimap), Villa R04 (views and sound), Oregon R03 / Clubhouse R03 / Outback R02 (lighting and effects). Keep at least one match per season above; more maps make the real-data checks broader.
+
+Game files for a season other than the installed one come from Steam through the app's DepotDownloader pipeline (**Settings › Game files**, or `R6_DEPOT_TOOL` / `R6_DEPOT_BUILDS_DIR` for tests). A full build is about 53 GB; a map subset a few GB. Point `R6_GAME_DIR` at `<builds>\m<content manifest>` to run the real tests against a downloaded build.
 
 Tooling: `ELECTRON_OVERRIDE_DIST_PATH` points the e2e harness at another Electron build. electron-vite sets `ELECTRON_RENDERER_URL` in dev.
 

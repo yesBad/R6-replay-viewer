@@ -94,7 +94,7 @@ describe('STEAM_BUILDS', () => {
     expect(cur.date).toBe('2026-11-25T22:52:33Z');
     expect(cur.season).toBe('Y11S4');
     expect(cur.until).toBeUndefined();
-    expect(cur.codes).toEqual([]);
+    expect(cur.codes).toEqual([10050079]); // Y11S4_Alpha05 replays, 2026-12-08
     expect(cur.files).toBe(483);
     expect(cur.bytes).toBe(52963963405);
     expect(CATALOG_CHECKED >= cur.from.slice(0, 10)).toBe(true);
@@ -150,8 +150,8 @@ describe('codes', () => {
     }
     expect(codesForManifest('359551', '531256703915714247')).toEqual([10030685, 10048442]);
     expect(buildForManifest('359551', '531256703915714247')?.code).toBe(10048442);
-    expect(buildForManifest('359551', LIVE['359551'])).toBeUndefined();
-    expect(codesForManifest('359551', LIVE['359551'])).toEqual([]);
+    expect(buildForManifest('359551', LIVE['359551'])?.code).toBe(10050079);
+    expect(codesForManifest('359551', LIVE['359551'])).toEqual([10050079]);
   });
 
   it('GAME_BUILDS is newest first, unique, and every linked manifest is a known Steam build', () => {
@@ -215,7 +215,7 @@ describe('codes', () => {
     const newer = classifyCode(10100000);
     expect(newer.status).toBe('newer');
     if (newer.status === 'newer') {
-      expect(newer.newestKnown.code).toBe(10048442);
+      expect(newer.newestKnown.code).toBe(10050079);
       expect(newer.current.manifests).toEqual(LIVE);
     }
     expect(classifyCode(6000000)).toMatchObject({ status: 'older', oldestKnown: { code: 6884476 } });
