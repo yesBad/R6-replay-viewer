@@ -272,6 +272,15 @@ None.
 
 ## Known gaps
 
+- **The final code has not passed against real Steam.** `real.test.ts` passed once, on the code before depot
+  batching, which ran one DepotDownloader process per depot. The numbers above and `real-run.json` come from
+  that run. After the change, three reruns (the last after a 10-minute wait) all failed on Steam's
+  per-account `RateLimitExceeded`, which the service reported as designed. So the batched multi-depot form
+  (`-depot 359551 377237 -manifest A B`, in `-manifest-only` and in downloads) is covered by the fakes only.
+  DepotDownloader's `GetParameterList` reads several values after one flag. If the batched form fails, the
+  fallback is a one-line change in `fetchListings` and `downloadFiles`: always use one run per depot, as the
+  collision path already does. Rerun with `R6_REAL=1` once Steam stops rate-limiting the shared account.
+
 - **No byte progress inside large files.** DepotDownloader 3.4.0 prints one line per finished file.
   `bytesDone` moves only when a file finishes, using the run's percentage. A 9 GB forge shows no progress
   until it is done.
