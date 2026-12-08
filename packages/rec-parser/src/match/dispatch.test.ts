@@ -59,8 +59,8 @@ describe('parseRound dispatch', () => {
 
   it('full, unverified: a newer season is decoded and says so', async () => {
     const r = await parseRound(buildRec({ version: 'Y12S1_Release', code: 12000000 }).bytes);
-    expect(r.diagnostics).toMatchObject({ profile: 'Y11S3', format: 'full' });
-    expect(r.diagnostics.formatReason).toMatch(/Y12S1 is newer/);
+    expect(r.diagnostics).toMatchObject({ profile: 'Y11S4', format: 'full' });
+    expect(r.diagnostics.formatReason).toMatch(/Y12S1 is newer than the verified Y11S4 layout/);
   });
 
   it('unsupported: throws UnsupportedReplayError with the version and season', async () => {

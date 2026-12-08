@@ -72,7 +72,7 @@ export function destructionEvents(
 }
 
 export function decodeDestruction(ps: PacketStream, ctx: DecodeContext): DestructionResult {
-  const scan = scanDestruction(ps);
+  const scan = scanDestruction(ps, ctx.profile?.constants?.destruction);
   const { events, counts } = destructionEvents(scan, ctx.pawnToPlayer);
   if (counts.failed) ctx.warnings.push(`destruction: ${counts.failed} destructible update(s) not parsed`);
   return { events };

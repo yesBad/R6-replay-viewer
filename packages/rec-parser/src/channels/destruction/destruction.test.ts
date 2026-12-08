@@ -1,6 +1,7 @@
 import type { DestructionEvent, DeviceTrack, GameEvent, KillEvent, MeleeEvent } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
 import { CHANNEL } from '../../core/PacketStream';
+import { profileFor } from '../../core/profiles';
 import { assembleDestruction } from '../../match/destruction';
 import { ENT_SPAWN, ENT_SPAWN_MAP, ENT_UPDATE } from '../devices/entityScan';
 import { Bytes, despawnPayload, entityRecord, fakeCtx, fakeStream, spawnPayload } from '../devices/testkit';
@@ -10,6 +11,8 @@ import {
   destructionEvents,
   emptyDestructionScan,
   feedDestructionRecord,
+  HIT_LAYOUT,
+  HIT_LAYOUT_Y11S4,
   learnShooterIds,
   MELEE_MERGE_S,
   meleeEvents,
@@ -36,6 +39,8 @@ interface HitSpec {
   dmg?: bigint;
   k?: number;
   entries?: { p: V3; n?: V3; idx?: number; s?: number }[];
+  /** Y11S4 layout: one more byte (0) after `x`, before the entry count. */
+  y11s4?: boolean;
 }
 
 function hit(b: Bytes, h: HitSpec): Bytes {
@@ -58,6 +63,7 @@ function hit(b: Bytes, h: HitSpec): Bytes {
     .u16(0);
   for (const v of [1, 0, 0, 0, 1, 0, 0, 0, 1]) b.f32(v);
   b.u32(0xffffffff);
+  if (h.y11s4) b.u8(0);
   const es = h.entries ?? [];
   b.u32(es.length);
   for (const e of es) {
@@ -133,6 +139,27 @@ describe('destruction byte layout', () => {
     const bad = Uint8Array.from(bytes);
     bad[4] = 7;
     expect(parseElements(bad, 4, bad.length, 2)).toBeUndefined();
+  });
+
+  it('reads the Y11S4 hit layout (109-byte header, count at +105) only with its profile layout', () => {
+    const spec: HitSpec = { inst: PAWN, k: 2, entries: [{ p: [1, 0, 2], idx: 1024 }, { p: [1.5, 0, 2] }] };
+    const bytes = list(new Bytes(), [{ ...spec, y11s4: true }, 'destroyed']).bytes();
+    expect(HIT_LAYOUT_Y11S4).toEqual({ hitHead: 109, hitCountAt: 105 });
+    const r = parseElements(bytes, 4, bytes.length, 2, HIT_LAYOUT_Y11S4);
+    expect(r?.end).toBe(bytes.length);
+    const [h, fe] = r?.elements ?? [];
+    expect(fe).toEqual({ destroyed: true });
+    if (!h || h.destroyed) throw new Error('expected a hit');
+    expect(h).toMatchObject({ instigator: PAWN.toString(), k: 2, x: -1 });
+    expect(h.entries.map((e) => e.p[0])).toEqual([1, 1.5]);
+    expect(h.entries[0].idx).toBe(1024);
+    // the Y11S3 layout misreads the count and fails; the Y11S3 bytes still parse with it
+    expect(parseElements(bytes, 4, bytes.length, 2, HIT_LAYOUT)).toBeUndefined();
+    const y3 = list(new Bytes(), [spec]).bytes();
+    expect(parseElements(y3, 4, y3.length, 1)?.end).toBe(y3.length);
+    // same hit identity (bytes without the state byte) regardless of the copy
+    const again = parseElements(bytes, 4, bytes.length, 2, HIT_LAYOUT_Y11S4)?.elements[0];
+    expect(again && !again.destroyed && again.key).toBe(h.key);
   });
 
   it('frames map-object updates (delta and full)', () => {
@@ -303,6 +330,31 @@ describe('decodeDestruction (synthetic)', () => {
       source: 'destruction',
     });
     expect(d.at(-1)).toMatchObject({ action: 'break', t: 12, cause: 'melee', player: 0 });
+  });
+
+  it('decodes Y11S4 hits with the profile on the context (and reports them unparsed without it)', () => {
+    const shot: HitSpec = {
+      inst: PAWN,
+      origin: [1, -1, 1],
+      dir: [0, 1, 0],
+      entries: [{ p: [1, 0, 1] }],
+      y11s4: true,
+    };
+    const ps = stream([
+      { t: 5, items: [{ id: MAP_UID, payload: mapSpawn() }] },
+      { t: 6, items: [{ id: MAP_UID, payload: mapUpdate([shot]) }] },
+    ]);
+    const ctx = fakeCtx(players, { [PAWN.toString()]: 1 });
+    ctx.profile = profileFor({ version: 'Y11S4_Alpha05', code: 10050079, containerVersion: 8 });
+    const d = decodeDestruction(ps, ctx).events.filter(
+      (e): e is DestructionEvent => e.kind === 'destruction',
+    );
+    expect(d).toHaveLength(1);
+    expect(d[0]).toMatchObject({ action: 'hole', player: 1, pos: [10, 1, 1] });
+    expect(ctx.warnings).toEqual([]);
+    const y3 = fakeCtx(players, { [PAWN.toString()]: 1 });
+    expect(decodeDestruction(ps, y3).events).toEqual([]);
+    expect(y3.warnings).toEqual(['destruction: 1 destructible update(s) not parsed']);
   });
 
   it('keeps hits from the static snapshot and leaves unattributed hits without a player', () => {

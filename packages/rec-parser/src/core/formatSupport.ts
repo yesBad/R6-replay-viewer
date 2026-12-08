@@ -25,14 +25,32 @@ import { compareGameVersions, type GameVersion, parseGameVersion, UnsupportedRep
 /** Container versions whose layout the full parser reads (rec-format.md §1.1: `u32 8` after the magic). */
 export const KNOWN_CONTAINER_VERSIONS: readonly number[] = [8];
 
-/** The verified full layout (Siege X, Y11S3): its season and every later one decode with it. */
+/** The first verified full layout (Siege X, Y11S3): older Siege X seasons are tried with it. */
 export const FULL_SINCE: GameVersion = { raw: 'Y11S3', year: 11, season: 3, id: 'Y11S3' };
-
-/** First Siege X season (version.ts: Siege X replays use the rec-format.md layout). */
-export const SIEGE_X_SINCE: GameVersion = { raw: 'Y10S1', year: 10, season: 1, id: 'Y10S1' };
 
 /** Build codes the Y11S3 profile was verified on (the 35-match corpus, 2026-11). */
 export const VERIFIED_CODES: readonly number[] = [10030685, 10048442];
+
+/** A full layout: the season it starts at and the build codes it was verified on. */
+export interface FullLayout {
+  since: GameVersion;
+  verifiedCodes: readonly number[];
+}
+
+/**
+ * Every full layout, oldest first (docs/research/rec-y11s4.md). A season decodes with the newest layout whose
+ * `since` is not after it; seasons after the newest one decode with the newest (unverified).
+ */
+export const FULL_LAYOUTS: readonly FullLayout[] = [
+  { since: FULL_SINCE, verifiedCodes: VERIFIED_CODES },
+  { since: { raw: 'Y11S4', year: 11, season: 4, id: 'Y11S4' }, verifiedCodes: [10050079] },
+];
+
+/** The newest full layout. */
+export const NEWEST_LAYOUT: FullLayout = FULL_LAYOUTS[FULL_LAYOUTS.length - 1];
+
+/** First Siege X season (version.ts: Siege X replays use the rec-format.md layout). */
+export const SIEGE_X_SINCE: GameVersion = { raw: 'Y10S1', year: 10, season: 1, id: 'Y10S1' };
 
 /** Header identity a profile is chosen from. */
 export interface ReplayIdentity {
@@ -45,7 +63,7 @@ export interface ReplayIdentity {
 }
 
 export interface FormatSupport {
-  /** Profile id: `Y11S3` (full), `legacy:<season>` / `legacy`, or `unsupported`. */
+  /** Profile id: `Y11S3` / `Y11S4` (full), `legacy:<season>` / `legacy`, or `unsupported`. */
   id: string;
   support: ReplayFormatSupport;
   /** Why the format is legacy, unsupported, or full but not verified on real replays. */
@@ -55,7 +73,7 @@ export interface FormatSupport {
   version: string;
   code?: number;
   containerVersion?: number;
-  /** True when this exact build was verified on real replays (Y11S3, codes in VERIFIED_CODES). */
+  /** True when this exact build was verified on real replays (its season's layout lists the code). */
   verified: boolean;
 }
 
@@ -72,25 +90,30 @@ export function formatSupport(input: ReplayIdentity): FormatSupport {
   const label = version ? `${version}${code !== undefined ? ` (build ${code})` : ''}` : 'unknown version';
 
   if (known(containerVersion)) {
+    const newest = NEWEST_LAYOUT.since.id;
     if (!v)
       return {
         ...base,
-        id: FULL_SINCE.id,
+        id: newest,
         support: 'full',
         verified: false,
-        reason: `version ${JSON.stringify(version)} is not a season string; decoded with the ${FULL_SINCE.id} profile (unverified)`,
+        reason: `version ${JSON.stringify(version)} is not a season string; decoded with the ${newest} profile (unverified)`,
       };
     if (compareGameVersions(v, FULL_SINCE) >= 0) {
-      const sameSeason = v.id === FULL_SINCE.id;
-      const verified = sameSeason && code !== undefined && VERIFIED_CODES.includes(code);
+      const layout =
+        [...FULL_LAYOUTS].reverse().find((l) => compareGameVersions(v, l.since) >= 0) ?? NEWEST_LAYOUT;
+      const id = layout.since.id;
+      const codes = layout.verifiedCodes;
+      const sameSeason = v.id === id;
+      const verified = sameSeason && code !== undefined && codes.includes(code);
       let reason: string | undefined;
       if (!sameSeason)
-        reason = `${v.id} is newer than the verified ${FULL_SINCE.id} layout; decoded with the ${FULL_SINCE.id} profile (unverified)`;
+        reason = `${v.id} is newer than the verified ${id} layout; decoded with the ${id} profile (unverified)`;
       else if (code === undefined)
-        reason = `the header has no build code (verified: ${VERIFIED_CODES.join(', ')}); decoded with the ${FULL_SINCE.id} profile`;
+        reason = `the header has no build code (verified: ${codes.join(', ')}); decoded with the ${id} profile`;
       else if (!verified)
-        reason = `build ${code} was not verified (verified: ${VERIFIED_CODES.join(', ')}); decoded with the ${FULL_SINCE.id} profile`;
-      return { ...base, id: FULL_SINCE.id, support: 'full', verified, reason };
+        reason = `build ${code} was not verified (verified: ${codes.join(', ')}); decoded with the ${id} profile`;
+      return { ...base, id, support: 'full', verified, reason };
     }
   }
 
