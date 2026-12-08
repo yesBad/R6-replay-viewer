@@ -80,6 +80,36 @@ export const PROP = {
   siteActive: 0xf62aa42c,
 } as const;
 
+/**
+ * Localised feed messages: `feedText` holds a localisation id (not −1) and its array carries
+ * `[1] u8 n` then n × (`[2k] u32 argument hash`, `[2k+1] value`), with no literal text at element 0.
+ * Y11S4 (build 10050079) sends "… has found the bombs" this way; Y11S3 sent it as literal text
+ * (docs/research/rec-y11s4.md §3). Only templates whose wording is known from Y11S3 are rendered.
+ */
+export const FEED_TEMPLATE = {
+  /** "<player> has found the bombs" (args: player, site 1, site 2). */
+  bombsFound: '7277816997831086437', // 0x6500000000059165
+} as const;
+
+/** Argument hashes of localised feed messages. */
+export const FEED_ARG = {
+  player: 0x0eb17f3c,
+  site1: 0xd301fff0,
+  site2: 0xf82cac33,
+} as const;
+
+/** Text of a localised feed message whose template is known; undefined otherwise. */
+export function feedTemplateText(
+  id: string | undefined,
+  args: Record<number, string> | undefined,
+): string | undefined {
+  if (id === FEED_TEMPLATE.bombsFound) {
+    const player = args?.[FEED_ARG.player];
+    return player ? `${player} has found the bombs` : undefined;
+  }
+  return undefined;
+}
+
 /** Link hashes (`0x1b parent -hash-> child`). */
 export const LINK = {
   /** player entity → its stats (scoreboard) entity. */

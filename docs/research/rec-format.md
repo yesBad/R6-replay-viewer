@@ -7,6 +7,9 @@ Every byte up to EOF parses structurally. All integers little-endian. Offsets in
 
 The implemented container reader lives in `packages/rec-parser/src/core/container.ts`; use it, don't re-parse.
 
+**Y11S4** (`Y11S4_Alpha05`, build 10050079) keeps this layout except for the possession bits (§3), one byte in
+the destructible hit header (§2.4) and localised feed messages (§4.1): see [rec-y11s4.md](rec-y11s4.md).
+
 ## 1. Container
 
 ### 1.1 Fixed prefix + key/value header (uncompressed)
@@ -240,6 +243,8 @@ One swing's hits usually arrive within 0.05 s. A swing that cuts neighbouring ce
 Hit-indicator nodes (`86BA476F` children, §5.2) carry no damage type, and the one measured melee kill has none.
 
 ## 3. Possession `35C4A4AC`
+
+Y11S4 moved the bits (`index` and `view type` are gone, every higher bit is two places lower): [rec-y11s4.md](rec-y11s4.md) §1.
 
 Static = `u64 len, u8 count`; records = `u8 count; count × {u64 playerId, u16 flags, fields in ascending bit order}`. Initial copy begins `u64 0xc6, u8 9`.
 

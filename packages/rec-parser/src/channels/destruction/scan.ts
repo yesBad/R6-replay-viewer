@@ -18,7 +18,14 @@ import {
   parseSpawnPayload,
   placed,
 } from '../devices/entityScan';
-import { COMP_TRANSFORM, type DestructionHit, destructibleBit, readDestructible } from './parse';
+import {
+  COMP_TRANSFORM,
+  type DestructionHit,
+  destructibleBit,
+  HIT_LAYOUT,
+  type HitLayout,
+  readDestructible,
+} from './parse';
 
 export type Quat = [number, number, number, number];
 
@@ -60,7 +67,7 @@ export interface DestructionScan {
   searched: number;
 }
 
-const cache = new WeakMap<PacketStream, DestructionScan>();
+const cache = new WeakMap<PacketStream, { layout: HitLayout; scan: DestructionScan }>();
 
 function normQuat(q: Quat): Quat | undefined {
   const n = Math.hypot(q[0], q[1], q[2], q[3]);
@@ -86,6 +93,7 @@ export function feedDestruction(
   entityId: string,
   payload: Uint8Array,
   t: number,
+  layout: HitLayout = HIT_LAYOUT,
 ): void {
   if (payload.length < 4) return;
   const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
@@ -151,7 +159,7 @@ export function feedDestruction(
       if (q) life.q = q;
     }
   }
-  const r = readDestructible(payload, tr.dbit, life.tags);
+  const r = readDestructible(payload, tr.dbit, life.tags, layout);
   if (!r) return;
   life.updates++;
   if (!r.ok) {
@@ -191,6 +199,7 @@ export function feedDestructionRecord(
   live: Map<string, Tracking>,
   data: Uint8Array,
   t: number,
+  layout: HitLayout = HIT_LAYOUT,
 ): void {
   const r = new ByteReader(data);
   if (r.remaining < 2) return;
@@ -199,19 +208,20 @@ export function feedDestructionRecord(
     const id = r.u64s();
     const len = r.u32();
     if (len > r.remaining) break;
-    feedDestruction(scan, live, id, r.bytes(len), t);
+    feedDestruction(scan, live, id, r.bytes(len), t, layout);
   }
 }
 
-/** Scan the entity channel once per PacketStream. */
-export function scanDestruction(ps: PacketStream): DestructionScan {
+/** Scan the entity channel once per PacketStream (and hit layout: the version profile's, default Y11S3). */
+export function scanDestruction(ps: PacketStream, layout: HitLayout = HIT_LAYOUT): DestructionScan {
   const hit = cache.get(ps);
-  if (hit) return hit;
+  if (hit && hit.layout.hitHead === layout.hitHead && hit.layout.hitCountAt === layout.hitCountAt)
+    return hit.scan;
   const scan = emptyDestructionScan();
   const live = new Map<string, Tracking>();
   const st = ps.static(CHANNEL.entities);
-  if (st) feedDestructionRecord(scan, live, st, 0);
-  for (const p of ps.byType(CHANNEL.entities)) feedDestructionRecord(scan, live, p.data, p.t);
-  cache.set(ps, scan);
+  if (st) feedDestructionRecord(scan, live, st, 0, layout);
+  for (const p of ps.byType(CHANNEL.entities)) feedDestructionRecord(scan, live, p.data, p.t, layout);
+  cache.set(ps, { layout, scan });
   return scan;
 }

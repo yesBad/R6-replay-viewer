@@ -39,6 +39,12 @@ export interface FeedSnapshot {
   weapon?: string;
   /** Literal text (array element 0 of `feedText`). */
   text?: string;
+  /** Localisation id of `feedText` (decimal u64; '18446744073709551615' = literal text). */
+  textId?: string;
+  /** Arguments of a localised message: argument hash → value text. */
+  args?: Record<number, string>;
+  /** Argument hash per array index (pairs `[2k]` hash, `[2k+1]` value). */
+  argHashes?: Record<number, number>;
   initial: boolean;
 }
 
@@ -200,6 +206,17 @@ export function collectFacts(staticData: Uint8Array | undefined, records: PropRe
         else if (h === PROP.feedText && op === TOK.arr && tok.index === 0)
           s.text =
             tok.len !== 1 && tok.len !== 4 && looksLikeText(data, tok) ? valText(data, tok) : undefined;
+        else if (h === PROP.feedText && op !== TOK.arr && tok.len === 8) s.textId = valId(data, tok);
+        else if (h === PROP.feedText && op === TOK.arr && (tok.index ?? 0) >= 2) {
+          const i = tok.index ?? 0;
+          // localised message arguments: [2k] u32 argument hash, [2k+1] value
+          if (i % 2 === 0) {
+            if (tok.len === 4) s.argHashes = { ...s.argHashes, [i]: valNum(data, tok) };
+          } else {
+            const hash = s.argHashes?.[i - 1];
+            if (hash !== undefined) s.args = { ...s.args, [hash]: valText(data, tok) };
+          }
+        }
         continue;
       }
 

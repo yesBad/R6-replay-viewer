@@ -7,11 +7,13 @@
  * container version; round assembly puts it on the decode context (`ctx.profile`) and records its id in
  * `RoundData.diagnostics.profile`.
  *
- * Only one layout is known: Y11S3 (Siege X), verified on builds 10030685 and 10048442. Its constants are the
- * channel decoders' own exported constants, by reference (the decoder sources belong to their units): the
- * profile and the decoders read the very same objects, so decoding is byte-identical. Moving the decoders to
- * read `ctx.profile.constants` instead of their module constants is listed for the coordinator in
- * docs/units/78-rec-version.md (as are the few layout numbers the decoders keep private).
+ * Two layouts are known:
+ *  - Y11S3 (Siege X), verified on builds 10030685 and 10048442. Its constants are the channel decoders' own
+ *    exported constants, by reference: the profile and the decoders read the very same objects, so decoding
+ *    is byte-identical.
+ *  - Y11S4, verified on build 10050079: the Y11S3 constants with the groups whose layout changed replaced
+ *    (docs/research/rec-y11s4.md). The decoders of those groups read `ctx.profile.constants` (falling back
+ *    to the Y11S3 constants when a context has no profile).
  */
 
 import {
@@ -19,6 +21,8 @@ import {
   DESTROYED,
   ENTRY_SIZE,
   HIT_HEAD,
+  HIT_LAYOUT,
+  HIT_LAYOUT_Y11S4,
   MAX_ELEMENTS,
   MAX_ENTRIES,
   TAG_DEPLOYABLE,
@@ -30,11 +34,12 @@ import { BONE, CAM, CAM_MAGIC, PRE_CAM_COMPONENT, SPEED_MARKER } from '../channe
 import { PAWN_WEAPON_COMPS } from '../channels/loadout';
 import { PT, SLOT_FIELDS } from '../channels/loadout/playerTree';
 import { DECAL_BLOOD, DECAL_KIND_IMPACT, DECAL_SIZE, PING_SIZE } from '../channels/misc';
-import { POSS } from '../channels/possession/parse';
+import { POSS, POSS_Y11S4 } from '../channels/possession/parse';
 import { CLASS, LINK, PROP } from '../channels/properties/hashes';
 import { SLOT_BY_HASH, WH } from '../channels/weapons/hashes';
 import {
   type FormatSupport,
+  FULL_LAYOUTS,
   FULL_SINCE,
   formatSupport,
   KNOWN_CONTAINER_VERSIONS,
@@ -47,10 +52,13 @@ import { ENTITY_CLASS_SPAWN, ENTITY_CLASS_UPDATE } from './rawTransforms';
 
 export {
   type FormatSupport,
+  FULL_LAYOUTS,
   FULL_SINCE,
+  type FullLayout,
   formatSupport,
   identityFromKV,
   KNOWN_CONTAINER_VERSIONS,
+  NEWEST_LAYOUT,
   type ReplayIdentity,
   SIEGE_X_SINCE,
   unsupportedError,
@@ -96,6 +104,8 @@ function y11s3Constants() {
       componentTransform: COMP_TRANSFORM,
       destroyed: DESTROYED,
       hitHead: HIT_HEAD,
+      /** Offset of the hit's `u32 n` entry count (`HitLayout`). */
+      hitCountAt: HIT_LAYOUT.hitCountAt,
       entrySize: ENTRY_SIZE,
       maxElements: MAX_ELEMENTS,
       maxEntries: MAX_ENTRIES,
@@ -110,7 +120,30 @@ function y11s3Constants() {
   } as const;
 }
 
-export type ProfileConstants = ReturnType<typeof y11s3Constants>;
+/** Literal number / string types widened, so another layout's constants fit the same shape. */
+type Widen<T> = T extends number
+  ? number
+  : T extends string
+    ? string
+    : T extends (...args: never[]) => unknown
+      ? T
+      : T extends object
+        ? { readonly [K in keyof T]: Widen<T[K]> }
+        : T;
+
+export type ProfileConstants = Widen<ReturnType<typeof y11s3Constants>>;
+
+/**
+ * The Y11S4 parse constants (build 10050079, docs/research/rec-y11s4.md): the Y11S3 groups (by reference)
+ * with the groups whose layout changed replaced.
+ */
+function y11s4Constants(base: ProfileConstants): ProfileConstants {
+  return {
+    ...base,
+    possession: POSS_Y11S4,
+    destruction: { ...base.destruction, ...HIT_LAYOUT_Y11S4 },
+  };
+}
 
 /** A replay layout the full parser decodes. */
 export interface VersionProfile {
@@ -132,8 +165,18 @@ export const Y11S3: VersionProfile = Object.freeze({
   constants: Object.freeze(y11s3Constants()),
 });
 
-/** Every full profile, oldest first. */
-export const PROFILES: readonly VersionProfile[] = [Y11S3];
+const Y11S4_LAYOUT = FULL_LAYOUTS[1];
+
+export const Y11S4: VersionProfile = Object.freeze({
+  id: Y11S4_LAYOUT.since.id,
+  containerVersions: KNOWN_CONTAINER_VERSIONS,
+  since: Y11S4_LAYOUT.since.id,
+  verifiedCodes: Y11S4_LAYOUT.verifiedCodes,
+  constants: Object.freeze(y11s4Constants(Y11S3.constants)),
+});
+
+/** Every full profile, oldest first (one per `FULL_LAYOUTS` entry). */
+export const PROFILES: readonly VersionProfile[] = [Y11S3, Y11S4];
 
 /** The profile chosen for a replay: support level, reason, and (for `full`) the constants to decode with. */
 export interface ProfileResolution extends FormatSupport {

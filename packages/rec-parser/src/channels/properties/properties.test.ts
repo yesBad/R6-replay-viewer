@@ -12,6 +12,9 @@ import {
   CLASS,
   collectFacts,
   decodeMatchEventsFrom,
+  FEED_ARG,
+  FEED_TEMPLATE,
+  feedTemplateText,
   LINK,
   PROP,
   type PropertySource,
@@ -604,6 +607,45 @@ describe('decodeMatchEvents (feed rows and bomb edge cases)', () => {
     ]);
     expect(ofKind(res.events, 'message').map((x) => x.text)).toEqual(['first', 'second']);
     expect(ctx.warnings).toEqual([]);
+  });
+
+  it('renders the Y11S4 localised "found the bombs" message (template id + arguments, no literal text)', () => {
+    const r = new Round().prepAndAction(96);
+    const m = r.feedEntry({ type: 2 });
+    const loc = m.toks
+      .prop(PROP.feedText, V.u64(FEED_TEMPLATE.bombsFound))
+      .arr(PROP.feedText, 1, V.u8(3))
+      .arr(PROP.feedText, 2, V.u32(FEED_ARG.player))
+      .arr(PROP.feedText, 3, V.str(name(3)))
+      .arr(PROP.feedText, 4, V.u32(FEED_ARG.site1))
+      .arr(PROP.feedText, 5, V.str('2F Office'))
+      .arr(PROP.feedText, 6, V.u32(FEED_ARG.site2))
+      .arr(PROP.feedText, 7, V.str('2F Bedroom'));
+    r.add(90, undefined, loc);
+    // an unknown template is not rendered
+    const u = r.feedEntry({ type: 2 });
+    r.add(
+      92,
+      undefined,
+      u.toks
+        .prop(PROP.feedText, V.u64(0x6500000000012345n))
+        .arr(PROP.feedText, 1, V.u8(1))
+        .arr(PROP.feedText, 2, V.u32(FEED_ARG.player))
+        .arr(PROP.feedText, 3, V.str(name(4))),
+    );
+    r.clock(126.5, 0, 3);
+    const ctx = makeCtx([1, 0]);
+    const res = decodeMatchEventsFrom(r, ctx);
+    expect(ofKind(res.events, 'message').map((x) => [x.t, x.text])).toEqual([[90, 'P3 has found the bombs']]);
+    expect(ctx.warnings).toEqual([]);
+  });
+
+  it('feedTemplateText needs a known template and its player argument', () => {
+    const args = { [FEED_ARG.player]: 'A', [FEED_ARG.site1]: 'x' };
+    expect(feedTemplateText(FEED_TEMPLATE.bombsFound, args)).toBe('A has found the bombs');
+    expect(feedTemplateText(FEED_TEMPLATE.bombsFound, { [FEED_ARG.site1]: 'x' })).toBeUndefined();
+    expect(feedTemplateText('18446744073709551615', args)).toBeUndefined();
+    expect(feedTemplateText(undefined, undefined)).toBeUndefined();
   });
 
   it('completes a defuse whose idle state arrives after the round end', () => {

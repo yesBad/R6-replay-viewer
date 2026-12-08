@@ -1,6 +1,7 @@
 import type { RoundTruncation } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
-import { POSS } from '../channels/possession/parse';
+import { HIT_LAYOUT_Y11S4 } from '../channels/destruction/parse';
+import { POSS, POSS_Y11S4 } from '../channels/possession/parse';
 import { PROP } from '../channels/properties/hashes';
 import { WH } from '../channels/weapons/hashes';
 import { checkBlobChunks } from '../cli/versions';
@@ -13,7 +14,7 @@ import {
   readHeader,
 } from './container';
 import { CHANNEL, PacketStream } from './PacketStream';
-import { formatSupport, identityFromKV, profileFor, Y11S3 } from './profiles';
+import { formatSupport, identityFromKV, PROFILES, profileFor, Y11S3, Y11S4 } from './profiles';
 import { buildRec, fixtureRecords } from './recFixture';
 import { UnsupportedReplayError } from './version';
 
@@ -34,10 +35,13 @@ describe('formatSupport / profileFor', () => {
     const noCode = profileFor({ version: 'Y11S3_Alpha04', containerVersion: 8 });
     expect(noCode).toMatchObject({ support: 'full', verified: false });
     expect(noCode.reason).toMatch(/no build code/);
+    // a season after the newest layout decodes with the newest profile
     const newer = profileFor({ version: 'Y12S1_Release', code: 11000000, containerVersion: 8 });
-    expect(newer).toMatchObject({ id: 'Y11S3', support: 'full', verified: false, season: 'Y12S1' });
-    expect(newer.reason).toMatch(/Y12S1 is newer than the verified Y11S3 layout/);
-    expect(newer.constants).toBe(Y11S3.constants);
+    expect(newer).toMatchObject({ id: 'Y11S4', support: 'full', verified: false, season: 'Y12S1' });
+    expect(newer.reason).toMatch(
+      /Y12S1 is newer than the verified Y11S4 layout; decoded with the Y11S4 profile/,
+    );
+    expect(newer.constants).toBe(Y11S4.constants);
     // a container-8 header whose version is not a season string is tried too (never refused outright)
     expect(formatSupport({ version: 'Release_2027', containerVersion: 8 })).toMatchObject({
       support: 'full',
@@ -59,6 +63,34 @@ describe('formatSupport / profileFor', () => {
     const cv = formatSupport({ version: 'Y12S2', containerVersion: 9 });
     expect(cv).toMatchObject({ support: 'unsupported', season: 'Y12S2' });
     expect(cv.reason).toMatch(/container version 9 is not a known layout \(known: 8\)/);
+  });
+
+  it('Y11S4 replays get the Y11S4 profile (verified on build 10050079)', () => {
+    const p = profileFor({ version: 'Y11S4_Alpha05', code: 10050079, containerVersion: 8 });
+    expect(p).toMatchObject({ id: 'Y11S4', support: 'full', verified: true, season: 'Y11S4' });
+    expect(p.reason).toBeUndefined();
+    expect(p.profile).toBe(Y11S4);
+    expect(p.constants).toBe(Y11S4.constants);
+    const other = profileFor({ version: 'Y11S4_Alpha07', code: 10060000, containerVersion: 8 });
+    expect(other).toMatchObject({ id: 'Y11S4', verified: false });
+    expect(other.reason).toMatch(
+      /build 10060000 was not verified \(verified: 10050079\); decoded with the Y11S4 profile/,
+    );
+    // Y11S3 is unchanged
+    expect(profileFor({ version: 'Y11S3_Alpha04', code: 10048442, containerVersion: 8 }).constants).toBe(
+      Y11S3.constants,
+    );
+    expect(PROFILES.map((x) => x.id)).toEqual(['Y11S3', 'Y11S4']);
+  });
+
+  it('the Y11S4 constants replace only the groups whose layout changed', () => {
+    const [a, b] = [Y11S3.constants, Y11S4.constants];
+    expect(b.possession).toBe(POSS_Y11S4);
+    expect(b.destruction).toMatchObject({ ...a.destruction, ...HIT_LAYOUT_Y11S4 });
+    expect(a.destruction).toMatchObject({ hitHead: 108, hitCountAt: 104 });
+    for (const k of Object.keys(a) as (keyof typeof a)[])
+      if (k !== 'possession' && k !== 'destruction') expect(b[k], k).toBe(a[k]);
+    expect(Object.isFrozen(Y11S4)).toBe(true);
   });
 
   it('the Y11S3 constants are the decoders’ own (by reference: decoding is unchanged)', () => {

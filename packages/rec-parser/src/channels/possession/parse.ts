@@ -12,8 +12,30 @@
  *   0x1000 f32 yaw, f32 pitch (device look angles, radians) · 0x400 u64 body pawn (0 = dead/none) ·
  *   0x800 u64 spectated player id (all-ones = none) · 0x2000 u32 n, n × { u64 playerId, u8 } ·
  *   0x01 / 0x02 / 0x04 / 0x200 carry no payload.
+ * Those are the Y11S3 bits (`POSS`). Y11S4 moved them (`POSS_Y11S4`); the version profile picks the set.
  */
 
+/**
+ * Entry flag bits of one possession layout (a version profile picks it; 0 = the field does not exist).
+ * Fields are written in this order: slot, team, recFlag, index, viewType, viewed, look, body, spectating,
+ * list, whatever their bit values.
+ */
+export interface PossessionBits {
+  slot: number;
+  team: number;
+  recFlag: number;
+  index: number;
+  viewType: number;
+  viewed: number;
+  look: number;
+  body: number;
+  spectating: number;
+  list: number;
+  /** Bits that carry no payload. */
+  noPayload: number;
+}
+
+/** Y11S3 layout (rec-format.md §3). */
 export const POSS = {
   slot: 0x08,
   team: 0x10,
@@ -25,22 +47,44 @@ export const POSS = {
   body: 0x400,
   spectating: 0x800,
   list: 0x2000,
-} as const;
+  noPayload: 0x01 | 0x02 | 0x04 | 0x200,
+} as const satisfies PossessionBits;
 
-/** Bits without payload. */
-const NO_PAYLOAD = 0x01 | 0x02 | 0x04 | 0x200;
-const KNOWN_BITS =
-  NO_PAYLOAD |
-  POSS.slot |
-  POSS.team |
-  POSS.recFlag |
-  POSS.index |
-  POSS.viewType |
-  POSS.viewed |
-  POSS.look |
-  POSS.body |
-  POSS.spectating |
-  POSS.list;
+/**
+ * Y11S4 layout (build 10050079, docs/research/rec-y11s4.md §1): the `index` (old 0x40) and `viewType`
+ * (old 0x80) fields are gone and every higher bit moved down two places (viewed 0x100 → 0x40, the
+ * payload-less 0x200 → 0x80, body 0x400 → 0x100, spectating 0x800 → 0x200, look 0x1000 → 0x400,
+ * list 0x2000 → 0x800). The write order is unchanged.
+ */
+export const POSS_Y11S4 = {
+  slot: 0x08,
+  team: 0x10,
+  recFlag: 0x20,
+  index: 0,
+  viewType: 0,
+  viewed: 0x40,
+  look: 0x400,
+  body: 0x100,
+  spectating: 0x200,
+  list: 0x800,
+  noPayload: 0x01 | 0x02 | 0x04 | 0x80,
+} as const satisfies PossessionBits;
+
+function knownBits(b: PossessionBits): number {
+  return (
+    b.noPayload |
+    b.slot |
+    b.team |
+    b.recFlag |
+    b.index |
+    b.viewType |
+    b.viewed |
+    b.look |
+    b.body |
+    b.spectating |
+    b.list
+  );
+}
 
 const U64_NONE = '18446744073709551615';
 
@@ -77,8 +121,15 @@ function u64(dv: DataView, o: number): string {
   return dv.getBigUint64(o, true).toString(10);
 }
 
-/** Parse one possession record (static or frame). Never throws; `exact` = consumed every byte. */
-export function parsePossessionRecord(data: Uint8Array): { entries: PossessionEntry[]; exact: boolean } {
+/**
+ * Parse one possession record (static or frame) with a profile's bit layout (default Y11S3). Never throws;
+ * `exact` = consumed every byte.
+ */
+export function parsePossessionRecord(
+  data: Uint8Array,
+  bits: PossessionBits = POSS,
+): { entries: PossessionEntry[]; exact: boolean } {
+  const KNOWN_BITS = knownBits(bits);
   const entries: PossessionEntry[] = [];
   if (data.length < 1) return { entries, exact: false };
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -91,49 +142,49 @@ export function parsePossessionRecord(data: Uint8Array): { entries: PossessionEn
     o += 10;
     const fl = e.flags;
     if (fl & ~KNOWN_BITS) return { entries, exact: false };
-    if (fl & POSS.slot) {
+    if (fl & bits.slot) {
       if (!need(1)) return { entries, exact: false };
       e.slot = data[o++];
     }
-    if (fl & POSS.team) {
+    if (fl & bits.team) {
       if (!need(1)) return { entries, exact: false };
       e.team = data[o++];
     }
-    if (fl & POSS.recFlag) {
+    if (fl & bits.recFlag) {
       if (!need(1)) return { entries, exact: false };
       e.recFlag = data[o++];
     }
-    if (fl & POSS.index) {
+    if (fl & bits.index) {
       if (!need(1)) return { entries, exact: false };
       e.index = data[o++];
     }
-    if (fl & POSS.viewType) {
+    if (fl & bits.viewType) {
       if (!need(1)) return { entries, exact: false };
       e.viewType = data[o++];
     }
-    if (fl & POSS.viewed) {
+    if (fl & bits.viewed) {
       if (!need(8)) return { entries, exact: false };
       e.viewed = u64(dv, o);
       o += 8;
     }
-    if (fl & POSS.look) {
+    if (fl & bits.look) {
       if (!need(8)) return { entries, exact: false };
       e.yaw = dv.getFloat32(o, true);
       e.pitch = dv.getFloat32(o + 4, true);
       o += 8;
     }
-    if (fl & POSS.body) {
+    if (fl & bits.body) {
       if (!need(8)) return { entries, exact: false };
       e.body = u64(dv, o);
       o += 8;
     }
-    if (fl & POSS.spectating) {
+    if (fl & bits.spectating) {
       if (!need(8)) return { entries, exact: false };
       const v = u64(dv, o);
       e.spectating = v === U64_NONE || v === '0' ? null : v;
       o += 8;
     }
-    if (fl & POSS.list) {
+    if (fl & bits.list) {
       if (!need(4)) return { entries, exact: false };
       const c = dv.getUint32(o, true);
       o += 4;
