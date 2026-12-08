@@ -4,7 +4,8 @@
  *
  * Per frame (systems run before the camera and the map culling): fold the round's events to the playhead
  * (runtime.ts → fold.ts), push changes to the state textures / hole atlas / culler / raycaster, advance the
- * debris clock (`r6DTime` = playback time) and show replay-entity barricades (barricades.ts). Seeking is
+ * debris clock (`r6DTime` = playback time) and show replay-entity barricades (barricades.ts), hard-breach cuts
+ * and breaks of deployed reinforcements (reinforcements.ts) and breach-charge debris (chargeDebris.ts). Seeking is
  * just another fold target; a seek also refreshes the static shadow map at once (while playing, changes
  * refresh it at most once per second).
  *
@@ -12,6 +13,7 @@
  * barricades, melee counts). Raycasts through holes: `engine.raycast` (map system).
  */
 import type { DestructionEvent, RoundData, Vec3 } from '@r6/shared';
+import { gadgetInfo } from '../../data/gadgets';
 import { registerTestHook } from '../../test/r6test';
 import type { EngineContext } from '../engine/context';
 import { getLightingRig } from '../engine/lighting';
@@ -19,7 +21,9 @@ import type { MapBreakables } from '../engine/mapLoader';
 import { registerSystem } from '../engine/registry';
 import { BarricadeHoles, barricadeHoleEvents } from './barricadeHoles';
 import { BarricadeLayer, type RayFn, setBarricadeModelProvider } from './barricades';
+import { ChargeDebris, chargeDetonations, chargeKindOfUid } from './chargeDebris';
 import { realBarricadeProvider } from './realBarricades';
+import { deviceLookup, ReinforcementHoles, reinforcementIds, reinforcementPlans } from './reinforcements';
 import { DestructionRuntime, type SubjectSummary } from './runtime';
 import { compileProxies, ELEM_MODE } from './shader';
 
@@ -46,6 +50,11 @@ export function register(): void {
   let boundRound: RoundData | null | undefined;
   let layer: BarricadeLayer | null = null;
   let bholes: BarricadeHoles | null = null;
+  let rholes: ReinforcementHoles | null = null;
+  let debris: ChargeDebris | null = null;
+  /** Charges of the bound round whose kind was not known yet (gadget manifests still loading). */
+  let debrisPending = false;
+  let reinforcementSet: Set<string> = new Set();
   let shadowDue = false;
   let lastShadow = 0;
   let seeked = false;
@@ -66,6 +75,10 @@ export function register(): void {
       layer = new BarricadeLayer(ray);
       // bullet / melee / blast holes in the real barricade models
       bholes = new BarricadeHoles(ctx.world);
+      // hard-breach cuts / breaks in the devices layer's reinforcement models
+      rholes = new ReinforcementHoles(ctx.world, deviceLookup(ctx.world));
+      debris = new ChargeDebris();
+      ctx.world.add(debris.group);
       ctx.world.add(layer.group);
       ctx.addRaycastTarget(layer.group);
       const offSeek = ctx.on('seek', () => {
@@ -84,7 +97,7 @@ export function register(): void {
         import('./testing/stressBreakables').then((m) => {
           if (!runtime) return null;
           stressExtra = m.stressEvents(runtime.objects, o?.t ?? ctx.time + 0.1, o);
-          runtime.bindRound(ctx.round, stressExtra);
+          runtime.bindRound(ctx.round, stressExtra, reinforcementSet);
           destructionEpoch.value++;
           layer?.bind(runtime.barricades);
           seeked = true;
@@ -104,6 +117,13 @@ export function register(): void {
         }
         bholes?.dispose();
         bholes = null;
+        rholes?.dispose();
+        rholes = null;
+        if (debris) {
+          ctx.world.remove(debris.group);
+          debris.dispose();
+          debris = null;
+        }
         runtime?.dispose();
         runtime = null;
         boundRoot = null;
@@ -124,9 +144,12 @@ export function register(): void {
       if (!runtime) return;
       if (boundRound !== ctx.round) {
         boundRound = ctx.round;
-        runtime.bindRound(ctx.round, stressExtra);
+        reinforcementSet = reinforcementIds(ctx.round);
+        runtime.bindRound(ctx.round, stressExtra, reinforcementSet);
         layer?.bind(runtime.barricades);
         bholes?.bind(barricadeHoleEvents(ctx.round, new Set(runtime.barricades.map((b) => b.entityId))));
+        rholes?.bind(reinforcementPlans(ctx.round, reinforcementSet));
+        debrisPending = true;
         precompile(ctx, runtime);
         seeked = true;
       }
@@ -138,6 +161,12 @@ export function register(): void {
         layer.update(ctx.time, (s) => rt.fold.states[s]);
       }
       bholes?.update(ctx.time);
+      rholes?.update(ctx.time);
+      if (debris) {
+        if (debrisPending) bindDebris(ctx, runtime);
+        debris.group.visible = ctx.settings.render?.showBreakables !== false;
+        debris.update(ctx.time);
+      }
       if (runtime.takeVisibilityChange()) shadowDue = true;
       if (shadowDue) {
         const now = performance.now() / 1000;
@@ -151,6 +180,30 @@ export function register(): void {
       seeked = false;
     },
   });
+
+  /**
+   * Breach-charge debris needs the charges' gadget names (manifests load with the devices layer): bind once
+   * every gadget track of the round has its info, or after 20 s with what is known.
+   */
+  let debrisSince = 0;
+  function bindDebris(ctx: EngineContext, rt: DestructionRuntime) {
+    if (!debris) return;
+    const now = performance.now() / 1000;
+    if (!debrisSince) debrisSince = now;
+    const gadgets = (ctx.round?.devices ?? []).filter((d) => d.kind === 'gadget');
+    const known = gadgets.every((d) => {
+      const uid = (d as { assetUid?: string }).assetUid;
+      return !uid || uid === '0' || chargeKindOfUid(uid) !== undefined || gadgetInfo(uid) !== undefined;
+    });
+    if (!known && now - debrisSince < 20) return;
+    debrisPending = false;
+    debrisSince = 0;
+    const floorAt = (x: number, y: number, top: number) => {
+      const h = rt.map.raycaster.raycast([x, y, top], [0, 0, -1], 40, { skipElements: true });
+      return h ? h.point[2] : null;
+    };
+    debris.bind(chargeDetonations(ctx.round), floorAt);
+  }
 
   /**
    * The round's destruction variants are new programs: link them in parallel now (compileAsync) instead of
@@ -219,6 +272,8 @@ export function register(): void {
       ].slice(0, 400),
       barricades: layer?.summary() ?? [],
       barricadeHoles: bholes?.shown() ?? {},
+      reinforcements: rholes?.summary(now) ?? [],
+      chargeDebris: debris?.summary(now) ?? null,
     };
   }
 }

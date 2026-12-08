@@ -406,6 +406,7 @@ export class DeviceProxies {
     const accent = newAccent(color);
     const obj = new THREE.Group();
     obj.name = `device-${d.kind}`;
+    obj.userData.entityId = d.entityId; // destruction (reinforcement breaches) finds the model by entity
     const it: Item = {
       kind: d.kind,
       uid: info?.uid,
