@@ -1,11 +1,34 @@
 /**
- * DepotDownloader binary and process runner (unit 72 — STUB, filled in by unit 72).
+ * DepotDownloader binary and process runner (unit 72). Plain Node (no `electron` import): unit 75 passes
+ * `userData` in, and vitest runs it directly.
  *
  * DepotDownloader (https://github.com/SteamRE/DepotDownloader) is GPL-2.0: the app downloads the official release
  * at runtime and runs its CLI. None of its code is copied or bundled.
+ *
+ *   ensureTool      override / `R6_DEPOT_TOOL`, else the pinned release, SHA-256 checked, unpacked to the FIXED
+ *                   path `<userData>/tools/DepotDownloader/<version>/` (the remembered Steam login is keyed by the
+ *                   exe's location, see ./install.ts)
+ *   runDepot        spawn, parsed lines, QR prompts, cancel (process tree), "login ok, then silent" (./run.ts)
+ *   parseDepotLine  one output line → `DepotLine` (./parse.ts)
+ *   buildDepotArgs  argument vectors without passwords (./args.ts)
+ *
+ * Secrets: DepotDownloader never prints a password or token, and this module never passes one. It does print
+ * the Steam username (`Logging '<user>' into Steam3...`, the QR success line); `runDepot` hands it to the caller,
+ * which must pass anything it logs through `redactUsername`.
  */
 
-import type { DepotLine, DepotRunOptions, DepotRunResult, DepotToolApi } from '../contracts';
+import type { DepotLine, DepotToolApi } from '../contracts';
+import { type EnsureToolOptions, ensureToolImpl } from './install';
+import { parseDepotLine as parse } from './parse';
+import { type RunDepotOptions, type RunDepotResult, runDepotImpl } from './run';
+
+export type { DepotArgsOptions } from './args';
+export { buildDepotArgs } from './args';
+export type { EnsureToolOptions, ToolRelease } from './install';
+export { systemTar, toolInstallDir } from './install';
+export { QR_CHANGED, QR_START, redactUsername } from './parse';
+export type { RunDepotOptions, RunDepotResult } from './run';
+export { DEFAULT_SILENT_AFTER_LOGIN_MS } from './run';
 
 /** Pinned release (coordinator-verified 2026-12-08). */
 export const DEPOT_TOOL_RELEASE = {
@@ -15,27 +38,21 @@ export const DEPOT_TOOL_RELEASE = {
   exe: 'DepotDownloader.exe',
 } as const;
 
-const todo = (what: string): Error => new Error(`${what}: not implemented (unit 72)`);
-
 /** Path of a ready DepotDownloader.exe: `override` / `R6_DEPOT_TOOL`, else the pinned release under `<userData>/tools`. */
-export async function ensureTool(_opts: {
-  userData: string;
-  override?: string;
-  onProgress?(fraction: number): void;
-}): Promise<string> {
-  throw todo('ensureTool');
+export async function ensureTool(opts: EnsureToolOptions): Promise<string> {
+  return ensureToolImpl(opts, DEPOT_TOOL_RELEASE);
 }
 
 export async function runDepot(
-  _tool: string,
-  _args: string[],
-  _opts?: DepotRunOptions,
-): Promise<DepotRunResult> {
-  throw todo('runDepot');
+  tool: string,
+  args: string[],
+  opts?: RunDepotOptions,
+): Promise<RunDepotResult> {
+  return runDepotImpl(tool, args, opts);
 }
 
 export function parseDepotLine(raw: string): DepotLine {
-  return { kind: 'text', text: raw };
+  return parse(raw);
 }
 
 export const depotTool: DepotToolApi = { ensureTool, runDepot, parseDepotLine };
