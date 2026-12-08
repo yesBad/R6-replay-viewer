@@ -2,7 +2,8 @@
  * Real-corpus checks for melee events (unit 43, R6_REAL=1) over the first and last round of every match
  * folder in the replay directory (not only the 5 test-corpus matches): one event per swing, every event derived from recorded data (`source`), kill-feed melee kills
  * present exactly once. Writes per-round counts to %TEMP%/r6-e2e/43/melee-corpus.json. Truncated files
- * (unit 78) have no frame data: they are checked to assemble header-only, then skipped and listed.
+ * (unit 78) have no frame data: they are checked to assemble header-only, then skipped and listed. Matches the
+ * full parser does not decode (legacy seasons such as Y9S3) are skipped.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,12 +11,24 @@ import { MELEE_WEAPON_HASH } from '@r6/game-data';
 import type { DestructionEvent, KillEvent, MeleeEvent } from '@r6/shared';
 import { corpusRounds, scratchDir, testEnv } from '@r6/shared/node';
 import { describe, expect, it } from 'vitest';
-import { describeDamage } from '../../core/container';
+import { describeDamage, inspectHeader } from '../../core/container';
+import { formatSupport } from '../../core/formatSupport';
 import { PacketStream } from '../../core/PacketStream';
 import { parseRoundFromStream } from '../../match';
 import { MELEE_MERGE_S } from './index';
 
 const env = testEnv();
+
+/** The first MiB of a file (enough for the header). */
+function head(file: string, n = 1 << 20): Uint8Array {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const b = new Uint8Array(n);
+    return b.subarray(0, fs.readSync(fd, b, 0, n, 0));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 describe.skipIf(!env.realReplays)('melee events (real corpus)', () => {
   it('emits one sourced event per swing and every melee kill once', async () => {
@@ -29,8 +42,13 @@ describe.skipIf(!env.realReplays)('melee events (real corpus)', () => {
           .filter((d) => d.startsWith('Match-'))
           .sort()
       : [];
+    let legacy = 0;
     for (const m of folders) {
       const files = corpusRounds(m);
+      if (files.length && formatSupport(inspectHeader(head(files[0]))).support !== 'full') {
+        legacy++;
+        continue;
+      }
       for (const f of [...new Set([files[0], files.at(-1)])].filter(Boolean) as string[]) {
         const ps = await PacketStream.open(f);
         const rd = parseRoundFromStream(ps, { file: f });
@@ -103,6 +121,7 @@ describe.skipIf(!env.realReplays)('melee events (real corpus)', () => {
       path.join(scratchDir('43'), 'melee-corpus.json'),
       JSON.stringify({ swings, kills, rows, truncated }, null, 1),
     );
+    if (legacy) console.log(`melee: skipped ${legacy} match(es) the full parser does not decode (legacy)`);
     if (truncated.length)
       console.log(
         `melee: skipped ${truncated.length} truncated round(s):\n  ${truncated.map((t) => `${t.round}: ${t.damage}`).join('\n  ')}`,

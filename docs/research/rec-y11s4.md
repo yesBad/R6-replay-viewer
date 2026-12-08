@@ -3,7 +3,8 @@
 Y11S4 replays (`version` = `Y11S4_Alpha05`, `code` 10050079) keep the Y11S3 container, channels and most
 record layouts in [rec-format.md](rec-format.md). This page lists only what changed and what was checked
 unchanged. The parser decodes them with the **`Y11S4` version profile** (`packages/rec-parser/src/core/profiles.ts`,
-`profileFor`): the Y11S3 constants with the changed groups replaced.
+`profileFor`): the Y11S3 constants with the changed groups replaced. `Y11S4` is the newest entry of
+`FULL_LAYOUTS` (`Y10S4`, `Y11S3`, `Y11S4`), so later seasons are decoded with it too (`verified: false`).
 
 **Measured** on 4 matches, 28 rounds (2026-12-08; Coastline, Oregon, Villa, Chalet). The comparison set is the
 35 Y11S3 matches of the corpus (builds 10030685 and 10048442). Nothing was taken from other sources.
@@ -194,3 +195,9 @@ show too.
 Output for every other version is unchanged. Each round of every local match folder was decoded with
 `parseMatchFolder` before and after the change, and its whole RoundData was hashed with timing fields left out.
 That covers 205 Y11S3 rounds and 102 legacy rounds (Y9S3, Y10S4, Y11S1). Only the 28 Y11S4 rounds changed.
+
+**Since the merge with the Y10S4 profile** (2026-12-08), Y10S4 and Y11S1 are no longer legacy: they decode
+with the `Y10S4` profile ([rec-y10s4.md](rec-y10s4.md) §5, §8). The Y11S4 constants (possession bits
+`POSS_Y11S4`, the 109-byte hit header) are unchanged by it, and `cli match --json` on every Y11S3 and Y11S4
+match is identical before and after the merge. Of the replays here, only Y9S3 is still read by the legacy
+reader.

@@ -7,13 +7,17 @@
  * container version; round assembly puts it on the decode context (`ctx.profile`) and records its id in
  * `RoundData.diagnostics.profile`.
  *
- * Two layouts are known:
+ * Three layouts are known (`FULL_LAYOUTS`, oldest first):
+ *  - Y10S4, verified on build 9429324 and measured on Y11S1 (docs/research/rec-y10s4.md): the Y11S3
+ *    constants with the possession entry layout (no view-type byte, `POSS_Y10S4`) and the pawn camera-block
+ *    layout (two more fields, `CAM_Y10S4`) replaced.
  *  - Y11S3 (Siege X), verified on builds 10030685 and 10048442. Its constants are the channel decoders' own
  *    exported constants, by reference: the profile and the decoders read the very same objects, so decoding
  *    is byte-identical.
  *  - Y11S4, verified on build 10050079: the Y11S3 constants with the groups whose layout changed replaced
- *    (docs/research/rec-y11s4.md). The decoders of those groups read `ctx.profile.constants` (falling back
- *    to the Y11S3 constants when a context has no profile).
+ *    (docs/research/rec-y11s4.md).
+ * The decoders of the replaced groups read `ctx.profile.constants` (falling back to the Y11S3 constants when
+ * a context has no profile).
  */
 
 import {
@@ -30,11 +34,19 @@ import {
 } from '../channels/destruction/parse';
 import { TAG } from '../channels/devices/classify';
 import { ENT_DESPAWN, ENT_SPAWN, ENT_SPAWN_MAP, ENT_UPDATE } from '../channels/devices/entityScan';
-import { BONE, CAM, CAM_MAGIC, PRE_CAM_COMPONENT, SPEED_MARKER } from '../channels/entities/pawnPayload';
+import {
+  BONE,
+  CAM,
+  CAM_MAGIC,
+  CAM_Y10S4,
+  type CamLayout,
+  PRE_CAM_COMPONENT,
+  SPEED_MARKER,
+} from '../channels/entities/pawnPayload';
 import { PAWN_WEAPON_COMPS } from '../channels/loadout';
 import { PT, SLOT_FIELDS } from '../channels/loadout/playerTree';
 import { DECAL_BLOOD, DECAL_KIND_IMPACT, DECAL_SIZE, PING_SIZE } from '../channels/misc';
-import { POSS, POSS_Y11S4 } from '../channels/possession/parse';
+import { POSS, POSS_Y10S4, POSS_Y11S4, type PossessionBits } from '../channels/possession/parse';
 import { CLASS, LINK, PROP } from '../channels/properties/hashes';
 import { SLOT_BY_HASH, WH } from '../channels/weapons/hashes';
 import {
@@ -63,6 +75,9 @@ export {
   SIEGE_X_SINCE,
   unsupportedError,
   VERIFIED_CODES,
+  Y10S4_LAYOUT_SEASONS,
+  Y10S4_SEASON,
+  Y10S4_VERIFIED_CODES,
 } from './formatSupport';
 
 /** The Y11S3 parse constants (references to the decoders' exported constants; rec-format.md §1.5–§4). */
@@ -89,12 +104,12 @@ function y11s3Constants() {
     pawn: {
       bones: BONE,
       camMagic: CAM_MAGIC,
-      camFlags: CAM,
+      camFlags: CAM as CamLayout,
       speedMarker: SPEED_MARKER,
       preCamComponent: PRE_CAM_COMPONENT,
     },
     /** Possession `35C4A4AC` entry bits (§3). */
-    possession: POSS,
+    possession: POSS as PossessionBits,
     /** Spawn tags that classify devices (§2.3). */
     devices: { tags: TAG },
     /** Destructible component layout (§2.4). */
@@ -165,7 +180,23 @@ export const Y11S3: VersionProfile = Object.freeze({
   constants: Object.freeze(y11s3Constants()),
 });
 
-const Y11S4_LAYOUT = FULL_LAYOUTS[1];
+/**
+ * The Y10S4 parse constants: the Y11S3 ones with the Y10S4 possession entry layout (no view-type byte) and
+ * camera-block layout (second view quaternion, device-view struct, upper fields one bit higher).
+ */
+function y10s4Constants(base: ProfileConstants): ProfileConstants {
+  return { ...base, possession: POSS_Y10S4, pawn: { ...base.pawn, camFlags: CAM_Y10S4 } };
+}
+
+const [Y10S4_LAYOUT, , Y11S4_LAYOUT] = FULL_LAYOUTS;
+
+export const Y10S4: VersionProfile = Object.freeze({
+  id: Y10S4_LAYOUT.since.id,
+  containerVersions: KNOWN_CONTAINER_VERSIONS,
+  since: Y10S4_LAYOUT.since.id,
+  verifiedCodes: Y10S4_LAYOUT.verifiedCodes,
+  constants: Object.freeze(y10s4Constants(Y11S3.constants)),
+});
 
 export const Y11S4: VersionProfile = Object.freeze({
   id: Y11S4_LAYOUT.since.id,
@@ -176,7 +207,7 @@ export const Y11S4: VersionProfile = Object.freeze({
 });
 
 /** Every full profile, oldest first (one per `FULL_LAYOUTS` entry). */
-export const PROFILES: readonly VersionProfile[] = [Y11S3, Y11S4];
+export const PROFILES: readonly VersionProfile[] = [Y10S4, Y11S3, Y11S4];
 
 /** The profile chosen for a replay: support level, reason, and (for `full`) the constants to decode with. */
 export interface ProfileResolution extends FormatSupport {

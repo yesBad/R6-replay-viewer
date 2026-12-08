@@ -44,6 +44,9 @@ Not legacy:
 
 - Y11S3: codes 10030685 and later in the local replays. Unit 77 owns it.
 - Y11S4: the fork's first build is 10050079.
+- Y10S4 and Y11S1 on container 8: `formatSupport` sends them to the full parser with the `Y10S4` profile
+  before this check ([rec-y10s4.md](rec-y10s4.md)). `isLegacyFormat` still claims them, so
+  `parseLegacyRound` reads them when called directly.
 - Anything older than Y7S1: r6-dissect does not read it. The fork's container v4 (Y6S1) is opened, but its
   code is below Y7S1, so `isLegacyFormat` is false.
 
