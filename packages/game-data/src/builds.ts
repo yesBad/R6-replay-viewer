@@ -400,6 +400,19 @@ const CODE_ROWS: CodeRow[] = [
       '(2026-11-12 … 2026-12-01); manifest fetched with DepotDownloader (created 2026-11-08 22:47:45).',
   },
   {
+    code: 9636829,
+    season: 'Y11S1',
+    versions: ['Y11S1_Alpha03'],
+    label: 'Y11S1.2',
+    seen: ['2026-04-28', '2026-04-28'],
+    steam: '1467679724586919633',
+    verified: false,
+    sources: [BUILD_SOURCES.replays, BUILD_SOURCES.steamdb359551],
+    notes:
+      '3 matches recorded 2026-04-28, inside the public window of 1467679724586919633 (2026-04-23 … 2026-05-05). ' +
+      'Inferred from the dates; not checked by a download.',
+  },
+  {
     code: 9429324,
     season: 'Y10S4',
     versions: ['Y10S4_01'],
