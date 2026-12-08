@@ -30,7 +30,8 @@ export type DepotChannel =
   | 'depot:cancelLogin'
   | 'depot:logout'
   | 'depot:cancel'
-  | 'depot:deleteBuild';
+  | 'depot:deleteBuild'
+  | 'depot:fetchOodle';
 
 export type DepotEvent = 'depot:status' | 'depot:progress' | 'depot:qr';
 
