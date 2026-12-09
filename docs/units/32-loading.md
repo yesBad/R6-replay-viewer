@@ -60,10 +60,10 @@ fades out when the map is on screen.
   - Replay data 6. Map scene 45 when it builds, collapsing to 3 when it comes from the cache. Map 40. Operators 6, or 20 when models are being extracted. Renderer 2.
   - Cached stages collapse their weight **only once done**, so the bar jumps forward, never back.
   - `overall` stays below 99.5 % until ready. The session keeps it monotonic with a running max.
-- **Phase shares inside a stage** (calibrated on Outback, see the findings):
-  - build: placements .03 · meshes .15 · materials .02 · textures .62 · pack .14 · validate .04. A forge index pass first takes 30 % of the stage.
+- **Phase shares inside a stage** (calibrated on Outback, see the findings; the build shares were re-derived by unit 96):
+  - build: placements .15 · meshes .08 · materials .02 · textures .44 · pack .12 (+ .01 silent writes) · lighting .09 · emissive-bake .08 · validate .01 (unit 96, from 7 cold builds; `docs/units/96-loading-eta.md`). A forge index pass first takes 30 % of the stage.
   - map: textures .83 · merge .13 · compile .04.
-- **Readable details and notes.** Details: "Decoding player movement", "Building map scene: textures 844 / 1533", "Queued behind menu art (72%)", "Textures 759 / 1385", "Building geometry 218 / 700", "Compiling shaders". Notes: "From asset cache", "Built in 13 s", "Already in memory", "From disk cache", "Already loaded" (same map).
+- **Readable details and notes.** Details: "Decoding player movement", "Building map scene: textures 844 / 1533", "Queued behind menu art (72%)", "Textures 759 / 1385", "Building geometry 218 / 700", "Compiling shaders". Notes: "From asset cache", "Built in 13 s", "Already in memory", "From round cache", "Parsed (9.1 MB)", "From memory cache" (the renderer already had the round, unit 96), "Already loaded" (same map).
 - **Failure handling.**
   - **Fatal:** the replay cannot be read. The loading screen stays with the message, **Retry** and **Back to library**.
   - **Degraded:** the map build or map load failed, or no scene exists. The loading screen ends on the ghost map with the reason ("Ghost map — …"). If the build or load _failed_, a panel offers "Watch without map" plus Back, and continues by itself after 10 s.
@@ -126,7 +126,7 @@ fades out when the map is on screen.
 
 - Build, 15.2 s: placements 2.1 s (14 %) · meshes 1.0 s (6 %) · materials 0.1 s · textures 10.1 s (66 %) · pack 1.6 s (10.5 %) · validate 0.25 s (1.6 %).
 - Map: textures (including the buffer fetch) 82–83 % · merge 13 % · compile 4 %. This held on both the cold (9.65 s) and warm (10.7 s) loads.
-- The constants (`BUILD_PHASES`, `MAP_PHASES`) are set to these shares. Stage weights follow the same timings: build 45 against map 40, and replay data and operators 6 each, since they are short or run in parallel.
+- The constants (`BUILD_PHASES`, `MAP_PHASES`) were set to these shares. Unit 96 re-derived `BUILD_PHASES` from 7 cold builds of the current builder, which added `lighting` and `emissive-bake`. Stage weights follow the same timings: build 45 against map 40, and replay data and operators 6 each, since they are short or run in parallel.
 
 **Same-map switch** (real, U menu → round 3, `switch.json`, `switch-NN.png`): ready in **7.7 s**. Map scene and map show "Already loaded" (no map reload; before this unit a switch reloaded the map). The round arrived in 0.13 s.
 
@@ -211,6 +211,6 @@ None.
 - **Mock mode** always serves a cached map scene, so the build stage shows only in real runs. It is covered by the stage-model unit tests and the real cold run.
 - **Readiness for map, operators and sound** comes through the test API's readiness flags. They are always installed, and their meaning is unchanged.
 - **Map load (warm):** the first ~2.4 s after the map load starts has no counter (buffers download before the first texture completes). The stage says "Fetching map scene" at 0 % for that time.
-- **No ETA.** Elapsed time is shown per stage and overall, but no estimate of the time left.
-- **Renderer stalls freeze the overlay too.** The loading screen cannot animate while the main thread is blocked: on a same-map switch it sits at 6 % on "Preparing the scene" for 3.7 s. The Renderer gate only makes sure the screen does not fade out into such a stall. The fix is asynchronous program compilation (Integration needs).
-- **Round note without a source.** When the round reply arrives without any cache or parse event for it (e.g. a request answered from the renderer's request cache), the replay-data note is a plain "Ready".
+- **No ETA.** Fixed by unit 96: "about N s left" overall and per stage, from this load's rates and earlier loads' timings.
+- **Renderer stalls freeze the overlay too.** Unit 96 made every moving part of the screen a compositor animation (bar fills are scaled, a light sweep crosses the bars, spinners rotate), so the screen keeps moving while the main thread is blocked. The numbers still cannot change during a stall; the fix for the stall itself is asynchronous program compilation (Integration needs).
+- **Round note without a source.** Fixed by unit 96: a round the renderer already had reads "From memory cache"; a reply whose events carry no source reads "Received from the library"; main's own prefetch of the launch round, requested again after the player's request finished, no longer hides where the round came from.

@@ -1,7 +1,18 @@
-import type { ExtractionProgress } from '@r6/shared';
+import { type ExtractionProgress, MAP_SCENE_BUILD_PHASES } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
 import type { JobSignal, MapLoadSignal, MapSceneSignal, RoundSignal } from '../../data';
-import { computeStages, MAP_PHASES, phaseFraction, type StageInput, WEIGHTS } from './stages';
+import {
+  BUILD_PHASES,
+  computeStages,
+  MAP_PHASES,
+  overallOf,
+  phaseFraction,
+  phaseSpan,
+  roundNote,
+  type Stage,
+  type StageInput,
+  WEIGHTS,
+} from './stages';
 
 const W = '441825219764';
 const SINCE = 1000;
@@ -465,5 +476,151 @@ describe('finished stages', () => {
     );
     expect(byId(reloaded).map.state).toBe('done');
     expect(reloaded.ready).toBe(true);
+  });
+});
+
+describe('build phases (unit 96)', () => {
+  const base = { roundLoaded: true, attached: true, mapScene: scene('ensuring'), map: map({}) };
+  const building = (phase: string, done: number, total: number, extra: Partial<StageInput> = {}) =>
+    byId(
+      computeStages(
+        input({
+          ...base,
+          jobs: { [`mapScene:${W}`]: job({ kind: 'mapScene', key: W, phase, done, total }) },
+          ...extra,
+        }),
+      ),
+    ).build;
+
+  it('every phase the map scene builder reports has a share, in build order', () => {
+    expect(BUILD_PHASES.map(([p]) => p)).toEqual([...MAP_SCENE_BUILD_PHASES]);
+    for (const p of MAP_SCENE_BUILD_PHASES) expect(phaseFraction(BUILD_PHASES, p, 0, 1)).toBeDefined();
+    const sum = BUILD_PHASES.reduce((a, [, share, tail = 0]) => a + share + tail, 0);
+    expect(sum).toBeCloseTo(1, 6);
+    expect(phaseFraction(BUILD_PHASES, 'validate', 1, 1)).toBeCloseTo(1, 6);
+  });
+
+  it('emissive-bake moves the build stage forward (it used to drop back to 0)', () => {
+    const pack = building('pack', 10, 10).progress ?? 0;
+    const bake = building('emissive-bake', 0, 1);
+    expect(bake.progress ?? 0).toBeGreaterThan(pack);
+    expect(bake.detail).toBe('Building map scene: emissive-bake');
+    expect(building('emissive-bake', 1, 1).progress ?? 0).toBeGreaterThan(bake.progress ?? 0);
+    expect(building('validate', 0, 1).progress ?? 0).toBeCloseTo(
+      building('emissive-bake', 1, 1).progress ?? 0,
+      9,
+    );
+  });
+
+  it('an unknown future phase holds the stage where it was', () => {
+    const prev = building('pack', 5, 10);
+    const held = building('future-phase', 3, 7, { previous: { build: prev } });
+    expect(held.state).toBe('running');
+    expect(held.progress).toBe(prev.progress);
+    expect(held.detail).toBe('Building map scene: future-phase 3 / 7');
+    // without a previous stage it holds at the start of the build, never below what the stage had
+    expect(building('future-phase', 0, 1).progress).toBe(0);
+  });
+
+  it('single-step phases and silent work after a phase set a ceiling', () => {
+    // placements reports 0 / 1 then 1 / 1: the ceiling is its end
+    const pl = building('placements', 0, 1);
+    expect(pl.progress).toBe(0);
+    expect(pl.ceiling).toBeCloseTo(0.15, 6);
+    // pack complete: breakables and file writes follow without reports (its tail)
+    const packDone = building('pack', 10, 10);
+    expect(packDone.ceiling ?? 0).toBeCloseTo((packDone.progress ?? 0) + 0.01, 6);
+    // the lighting read reports 0 / 1, then 1 / 1
+    const light = building('lighting', 0, 1);
+    expect(light.progress ?? 0).toBeGreaterThan(packDone.progress ?? 0);
+    expect((light.ceiling ?? 0) - (light.progress ?? 0)).toBeCloseTo(0.09, 6);
+    // counted phases: the next count
+    const tex = building('textures', 10, 100);
+    expect((tex.ceiling ?? 0) - (tex.progress ?? 0)).toBeCloseTo(0.44 / 100, 6);
+    // a finished phase without a tail has no ceiling
+    expect(building('materials', 5, 5).ceiling).toBeUndefined();
+  });
+
+  it('phaseSpan matches phaseFraction and returns undefined for unknown phases', () => {
+    expect(phaseSpan(BUILD_PHASES, 'nope', 1, 1)).toBeUndefined();
+    expect(phaseSpan(MAP_PHASES, 'compile', 0, 1)).toEqual({ progress: 0.96, ceiling: 1 });
+    expect(phaseSpan(BUILD_PHASES, 'textures', 5, 10)?.progress).toBe(
+      phaseFraction(BUILD_PHASES, 'textures', 5, 10),
+    );
+  });
+
+  it('a build queued behind a queued forge index starts at 0 (the index runs first)', () => {
+    const jobs = {
+      'index:': job({ kind: 'index', state: 'queued', phase: 'queued' }),
+      [`mapScene:${W}`]: job({ kind: 'mapScene', key: W, state: 'queued', phase: 'queued' }),
+    };
+    expect(byId(computeStages(input({ ...base, jobs }))).build.progress).toBe(0);
+  });
+
+  it('a build queued after the forge index keeps the index share', () => {
+    const jobs = {
+      'index:': job({ kind: 'index', state: 'done', phase: 'done', done: 1, total: 1 }),
+      [`mapScene:${W}`]: job({ kind: 'mapScene', key: W, state: 'queued', phase: 'queued' }),
+    };
+    const b = byId(computeStages(input({ ...base, jobs }))).build;
+    expect(b.detail).toBe('Queued');
+    expect(b.progress).toBeCloseTo(0.3, 6);
+  });
+
+  it('the map load compile step eases to the end of the stage', () => {
+    const m = byId(
+      computeStages(
+        input({ ...base, mapScene: scene('ready'), map: map({ phase: 'compile', done: 0, total: 1 }) }),
+      ),
+    ).map;
+    expect(m.progress).toBeCloseTo(0.96, 6);
+    expect(m.ceiling).toBe(1);
+  });
+
+  it('overallOf weighs finished stages as complete', () => {
+    const st = (state: Stage['state'], weight: number, progress?: number) =>
+      ({ state, weight, progress }) as Pick<Stage, 'state' | 'progress' | 'weight'>;
+    expect(overallOf([st('done', 2), st('running', 2, 0.5)])).toBeCloseTo(0.75, 6);
+    expect(overallOf([st('skipped', 0), st('running', 4)])).toBe(0);
+    expect(overallOf([])).toBe(0);
+  });
+});
+
+describe('round notes (unit 96)', () => {
+  it('names where the round came from', () => {
+    expect(roundNote(sig({ phase: 'done', source: 'memory' }), SINCE)).toBe('Already in memory');
+    expect(roundNote(sig({ phase: 'done', source: 'disk' }), SINCE)).toBe('From round cache');
+    expect(roundNote(sig({ phase: 'done', source: 'parse', bytes: 5 * 1048576 }), SINCE)).toBe(
+      'Parsed (5.0 MB)',
+    );
+    expect(roundNote(sig({ phase: 'done', source: 'mock' }), SINCE)).toBe('Mock round');
+    expect(roundNote(sig({ phase: 'done' }), SINCE)).toBe('Received from the library');
+  });
+
+  it('a later duplicate request (main’s own prefetch) does not hide where the round came from', () => {
+    const dup = sig({
+      phase: 'queued',
+      progress: 0,
+      earlier: [{ source: 'parse', bytes: 1048576, at: SINCE + 5 }],
+    });
+    expect(roundNote(dup, SINCE)).toBe('Parsed (1.0 MB)');
+    // ... also once that later request finished from memory
+    expect(roundNote({ ...dup, phase: 'done', progress: 1, source: 'memory' }, SINCE)).toBe(
+      'Parsed (1.0 MB)',
+    );
+    // an earlier request that finished before this session does not count: this session's request did
+    const old = { ...dup, earlier: [{ source: 'parse' as const, at: SINCE - 1 }] };
+    expect(roundNote({ ...old, phase: 'done', progress: 1, source: 'memory' }, SINCE)).toBe(
+      'Already in memory',
+    );
+  });
+
+  it('a round the renderer already had (no request in this session) is from the memory cache', () => {
+    expect(roundNote(undefined, SINCE)).toBe('From memory cache');
+    expect(roundNote(sig({ phase: 'done', source: 'parse', at: SINCE - 5000 }), SINCE)).toBe(
+      'From memory cache',
+    );
+    const r = byId(computeStages(input({ roundLoaded: true }))).round;
+    expect(r).toMatchObject({ state: 'done', note: 'From memory cache' });
   });
 });

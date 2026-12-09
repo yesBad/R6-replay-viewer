@@ -45,6 +45,8 @@ The match **scoreboard** in the library (kills, deaths, assists, headshots and m
 
 Open a match in the library and pick a round. The control bar at the bottom has play/pause, rewind, speed, the camera modes, the player buttons and the timeline. Kills, the plant, the defuse and the end of the prep phase are marked on the timeline.
 
+Until the round is ready, a loading screen shows each step (replay data, map scene, map, operators, renderer) with its progress, and where the round came from (for example **From memory cache** or **Parsed (9.1 MB)**). Once the app has seen how long a step takes on your computer, it also shows the time left, for example **About 12 s left**. That estimate improves with every load. The first time a map is opened, and again after a game update, its scene is built from the game files, which takes about a minute.
+
 **Hide player names** (Settings › HUD & interface) is a streamer mode: every player name in the HUD, kill feed, scoreboard, name tags, timeline and library becomes a neutral label, "Blue 1" … "Blue 5" and "Orange 1" … "Orange 5", numbered in the same order as the follow keys below. This includes the match details the library fills in while it parses in the background, such as the scoreboard and "Recorded by".
 
 The same section turns single HUD elements on and off: top bar, kill feed, player cards, minimap, first-person HUD, control bar, aim indicators, name tags and crosshair. The team-coloured operator outlines are under **Settings › Graphics › Operator outlines**.
