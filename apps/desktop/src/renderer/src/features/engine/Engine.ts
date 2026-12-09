@@ -131,7 +131,7 @@ import {
 } from './map/foliagePrepass';
 import { MAP_LOAD_TUNING, mapLoadTuning } from './mapTuning';
 import { cameraPoseFlags, changeOnlyMatricesInstalled, installChangeOnlyMatrices } from './matrixUpdates';
-import { memoryDefaults } from './memoryDefaults';
+import { memoryDefaults, pinMemorySwitch, unpinMemorySwitches } from './memoryDefaults';
 import { memoryFlags, setMemoryFlags } from './memoryFlags';
 import { installMemoryHooks } from './memoryStats';
 import { PostPipeline, type PostStats, postFlags } from './post/PostPipeline';
@@ -1588,6 +1588,7 @@ export class Engine {
       this.variantsOn = true;
       this.gate.enabled = true;
       // the map worker and the pre-pass batch: this machine's defaults (off on memory-tight PCs, ./memoryDefaults.ts)
+      unpinMemorySwitches();
       Object.assign(mapLoadTuning, MAP_LOAD_TUNING, { worker: memoryDefaults.current.mapWorker });
       Object.assign(lodTuning, LOD_TUNING);
       lightingUniforms.r6GiBounds.value = 0;
@@ -1675,14 +1676,20 @@ export class Engine {
     }
     if (typeof o.variants === 'boolean') this.variantsOn = o.variants;
     if (typeof o.programGate === 'boolean') this.gate.enabled = o.programGate;
-    if (o.mapLoad && typeof o.mapLoad === 'object') Object.assign(mapLoadTuning, o.mapLoad);
+    if (o.mapLoad && typeof o.mapLoad === 'object') {
+      Object.assign(mapLoadTuning, o.mapLoad);
+      if ('worker' in o.mapLoad) pinMemorySwitch('mapWorker');
+    }
     if (typeof o.gameLod === 'number') lodTuning.game = o.gameLod;
     if (typeof o.gameLodOrtho === 'number') lodTuning.ortho = o.gameLodOrtho;
     if (typeof o.giBounds === 'boolean') lightingUniforms.r6GiBounds.value = o.giBounds ? 1 : 0;
     if (typeof o.giLoop === 'number' || typeof o.giLoop === 'boolean') setGiLoop(Number(o.giLoop));
     if (typeof o.foliagePrepass === 'boolean') setFoliagePrepass(o.foliagePrepass ? 1 : 0);
     else if (typeof o.foliagePrepass === 'number') setFoliagePrepass(o.foliagePrepass);
-    if (typeof o.prepassBatch === 'boolean') setPrepassBatch(o.prepassBatch);
+    if (typeof o.prepassBatch === 'boolean') {
+      setPrepassBatch(o.prepassBatch);
+      pinMemorySwitch('prepassBatch');
+    }
     if (typeof o.sideVariants === 'boolean') sideVariantFlags.on = o.sideVariants;
     if (typeof o.deviceMerge === 'boolean') setDeviceMerge(o.deviceMerge);
     if (typeof o.aux === 'boolean') this.auxOn = o.aux;

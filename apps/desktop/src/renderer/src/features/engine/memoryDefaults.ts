@@ -9,8 +9,8 @@
  *
  * Both start off when the hardware detection put this PC in the low tier (unit 107: integrated and 2 GB GPUs,
  * ≤ 4 GB memory, ≤ 2 cores), or when the machine has 8 GB of RAM or less (unit 99's `LOW_RAM_BYTES`; an
- * integrated GPU's video memory is that RAM). `engine.experiment` switches still override them, and its `reset`
- * restores these defaults, not the full-memory ones.
+ * integrated GPU's video memory is that RAM). `engine.experiment` switches still override them (pinned until its
+ * `reset`), and `reset` restores these defaults, not the full-memory ones.
  */
 import type { HardwareTier } from '@r6/shared';
 import { LOW_RAM_BYTES } from './engineKeep';
@@ -56,21 +56,61 @@ export const memoryDefaults: { current: MemoryDefaults; facts: MemoryDefaultFact
   facts: {},
 };
 
+/** Switches an `engine.experiment` set (Engine.experiment pins them, its `reset` unpins): left alone here. */
+export const memoryPins = { mapWorker: false, prepassBatch: false };
+
+export function pinMemorySwitch(k: keyof typeof memoryPins): void {
+  memoryPins[k] = true;
+}
+
+export function unpinMemorySwitches(): void {
+  memoryPins.mapWorker = false;
+  memoryPins.prepassBatch = false;
+}
+
 /**
  * New facts (app start: the RAM; later: the hardware detection's tier). Facts not given keep their last value.
- * A switch still at the previous default moves to the new one; one an `engine.experiment` changed is left alone.
- * The map worker is read when a map load starts, the pre-pass batch when a map's batches are built, so a change
- * applies from the next map on.
+ * A switch an experiment set is left alone. The map worker is read when a map load starts (which waits for
+ * pending facts, `memoryFactsSettled`), the pre-pass batch when a map's batches are built after the load.
  */
 export function applyMemoryDefaults(f: MemoryDefaultFacts): MemoryDefaults {
   const facts = { ...memoryDefaults.facts };
   if ('tier' in f) facts.tier = f.tier;
   if ('totalBytes' in f) facts.totalBytes = f.totalBytes;
-  const prev = memoryDefaults.current;
   const next = memoryDefaultsFor(facts);
-  if (mapLoadTuning.worker === prev.mapWorker) mapLoadTuning.worker = next.mapWorker;
-  if (prepassBatchFlags.on === prev.prepassBatch) setPrepassBatch(next.prepassBatch);
+  if (!memoryPins.mapWorker) mapLoadTuning.worker = next.mapWorker;
+  if (!memoryPins.prepassBatch && prepassBatchFlags.on !== next.prepassBatch)
+    setPrepassBatch(next.prepassBatch);
   memoryDefaults.facts = facts;
   memoryDefaults.current = next;
   return next;
+}
+
+let pendingFacts: Promise<void> | null = null;
+
+/** App start: facts on their way (the RAM, over IPC); applied when they arrive, and map loads wait for them. */
+export function awaitMemoryFacts(p: Promise<MemoryDefaultFacts>): Promise<void> {
+  const done: Promise<void> = p
+    .then(
+      (f) => void applyMemoryDefaults(f),
+      () => undefined,
+    )
+    .finally(() => {
+      if (pendingFacts === done) pendingFacts = null;
+    });
+  pendingFacts = done;
+  return done;
+}
+
+/**
+ * Resolves once pending facts are applied (at most `timeoutMs`), at once when none are pending, so the first
+ * map of a round opened at launch already loads with this machine's defaults (the IPC answers in a few ms).
+ */
+export function memoryFactsSettled(timeoutMs = 1000): Promise<void> {
+  const p = pendingFacts;
+  if (!p) return Promise.resolve();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([p, new Promise<void>((r) => (timer = setTimeout(r, timeoutMs)))]).finally(() =>
+    clearTimeout(timer),
+  );
 }

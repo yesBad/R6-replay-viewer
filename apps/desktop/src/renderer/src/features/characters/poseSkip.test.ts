@@ -137,6 +137,7 @@ describe('switches', () => {
     expect(charCpuState()).toEqual({
       charPoseCull: false,
       charAnimRate: { on: true, px: [80, 40], every: [2, 3] },
+      charAnimRateActive: true,
       boneUploadDirty: false,
     });
     setCharCpuFlags({ charAnimRate: false });
@@ -175,6 +176,7 @@ describe('Target 60 fps step (unit 102)', () => {
     qualityOverrides.current = o;
     expect(animRateOn()).toBe(true);
     expect(charCpuFlags.animRate).toBe(false);
+    expect(charCpuState()).toMatchObject({ charAnimRate: { on: false }, charAnimRateActive: true });
     const s = { outside: false, every: 2, frame: 1, index: 0, fresh: true, snap: false };
     expect(poseSkipOf(needs(), s, { poseCull: true, animRate: animRateOn() })).toBe('rate');
     qualityOverrides.current = baseOverrides();

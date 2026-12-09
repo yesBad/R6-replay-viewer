@@ -21,6 +21,7 @@ import { prewarmMapWorker } from './map/mapPrepClient';
 import { buildMapMaterial } from './map/materials';
 import { loadMapSceneGroup, type MapLoadOptions, type MapSceneHandle } from './mapLoader';
 import { mapLoadTuning } from './mapTuning';
+import { memoryFactsSettled } from './memoryDefaults';
 import { qualityOf } from './quality';
 import { registerSystem } from './registry';
 import { mapMipSkip } from './textureBudget';
@@ -227,11 +228,14 @@ export function register(): void {
     loadedWorld = loadKey;
     markReady('map', false);
     mapLoadProgress.begin(worldId);
-    if (worldId && mapLoadTuning.worker) prewarmMapWorker(); // unit 98: started while the manifest loads
     const ac = new AbortController();
     abort = ac;
     const run = (async () => {
       try {
+        // memory-tight PCs load without the worker (./memoryDefaults.ts): wait for the RAM figure at launch
+        await memoryFactsSettled();
+        if (ac.signal.aborted) return;
+        if (worldId && mapLoadTuning.worker) prewarmMapWorker(); // unit 98: started while the manifest loads
         if (override) await attach(ctx, override, ac);
         else if (!worldId) showGhost(ctx);
         else {

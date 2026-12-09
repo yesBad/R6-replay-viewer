@@ -13,7 +13,7 @@ import { registerTestHook } from '../../test/r6test';
 import { Engine } from './Engine';
 import { EngineHost, type EngineHostState } from './EngineHost';
 import { heapFacts, type KeepLoadedMode, keepMode, type MemoryFacts } from './engineKeep';
-import { applyMemoryDefaults } from './memoryDefaults';
+import { applyMemoryDefaults, awaitMemoryFacts } from './memoryDefaults';
 
 let modeOverride: KeepLoadedMode | null = null;
 let simulated: MemoryFacts | null = null;
@@ -86,7 +86,7 @@ export function installEngineHost(): () => void {
     }
   };
   applyMemoryDefaults({ tier: tierOf() });
-  void memoryFacts().then((m) => applyMemoryDefaults({ totalBytes: m.totalBytes }));
+  void awaitMemoryFacts(memoryFacts().then((m) => ({ totalBytes: m.totalBytes })));
   const onHide = () => void engineHost.releaseKept('page-hide');
   window.addEventListener('pagehide', onHide);
   const offSettings = useSettingsStore.subscribe((s, prev) => {

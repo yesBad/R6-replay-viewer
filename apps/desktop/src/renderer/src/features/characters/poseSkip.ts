@@ -108,6 +108,8 @@ export function charCpuState(): Record<string, unknown> {
   return {
     charPoseCull: f.poseCull,
     charAnimRate: { on: f.animRate, px: [...f.ratePx], every: [...f.rateEvery] },
+    // in effect: the switch or Target 60 fps's step (`ANIM_RATE_STEP`)
+    charAnimRateActive: animRateOn(f),
     boneUploadDirty: f.boneDirty,
   };
 }
