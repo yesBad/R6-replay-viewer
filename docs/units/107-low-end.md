@@ -69,8 +69,9 @@ The settings file holds the full settings, so "the user chose" needs its own fla
 
 ### Where it shows
 
-- **Settings › Graphics › Render quality**: "Chosen for this PC: Medium · change any time" (or "Recommended for this
-  PC: Medium" after an own pick), with the reasons in the hint panel. `data-testid="setting-auto-quality"`.
+- **Settings › Graphics › Render quality**: "Chosen for this PC: Medium · change any time" (or "Recommended for
+  this PC: Medium" after an own pick); the reasons are in the hint panel and the tooltip
+  (`data-testid="setting-auto-quality"`).
 - **Settings › Graphics › Reduced texture memory**: a new toggle (`setting-render-reduced-textures`).
 - **First run › Ready**: a "Graphics chosen for this PC" line with the preset and reasons (`firstrun-graphics`).
 
@@ -101,11 +102,11 @@ Notes:
   2, 4, 4) and a blend across it plus a small sub-pixel term; flat areas exit early. The composite renders into an
   8-bit target and the AA pass writes the canvas. It runs only with MSAA off and at full render scale; when Target
   60 fps lowers the scale, the existing upscale + sharpen pass replaces it.
-- **Shadows**: Low now has a sun shadow map (it had none). Without a shadow map the sun reaches interiors (faded only by the probes) and the sun bounce
-  relight is off. The map is static (rendered on load and when the map changes, as at every preset), so it costs
-  memory, not frame time.
-- **GI visibility** stays on at Low (as before): without it the 1 m interior probes next to exterior walls leak sky light about
-  400× the interior level, which interior exposure turns white (measured below as `giOff`).
+- **Shadows**: Low now has a sun shadow map (it had none). Without one the sun reaches interiors (faded only by
+  the probes) and the sun bounce relight is off. The map is static (rendered on load and when the map changes, as
+  at every preset), so it costs memory, not frame time.
+- **GI visibility** stays on at Low (as before): without it the 1 m interior probes next to exterior walls leak sky
+  light about 400× the interior level, which interior exposure turns white.
 - **Target 60 fps** works at Low as at the other presets (dynamic resolution needs the post chain, which Low now
   has); it is still off by default (the user decided against turning it on unasked).
 
@@ -118,9 +119,10 @@ the map's load key, so turning the toggle reloads the map. Character textures ar
 
 ### High-performance GPU on hybrid laptops (`main/index.ts`)
 
-The renderer already asked for `powerPreference: 'high-performance'`, but on Windows Chromium picks one GPU for its whole GPU process at start, so the hint alone does not select the dedicated GPU; the
-`force_high_performance_gpu` switch makes it take the high-performance adapter. Main now sets it (no effect on a PC with one GPU); `R6_GPU=default`
-leaves the choice to Windows, and `R6_SWGL=1` still wins.
+The renderer already asked for `powerPreference: 'high-performance'`, but on Windows Chromium picks one GPU for its
+whole GPU process at start, so the hint alone does not select the dedicated GPU; the `force_high_performance_gpu`
+switch makes it take the high-performance adapter. Main now sets it (no effect on a PC with one GPU);
+`R6_GPU=default` leaves the choice to Windows, and `R6_SWGL=1` still wins.
 
 ## Measurements
 
@@ -173,14 +175,24 @@ category; process private bytes from `app.getAppMetrics`; one session per preset
 - Low already capped map and character textures at 512 px; at the snapshot fewer character textures were
   resident (42 against 328), as the LOD scale keeps more operators on their lower levels. Renderbuffers shrink
   with MSAA off. Draw calls in the follow view: 1,112 against 1,268.
-- Load times are only what this machine gave: a second High run took 722 s, Clubhouse R03 at High 606 s.
+- Load times are only what this machine gave: a second High run took 722 s.
 
-CLUBHOUSE_MEM
+**Memory, Clubhouse R03** (same measurement; the three sessions ran back to back once the machine was quieter, so
+their load times compare better):
+
+| Clubhouse R03                | High                               | Low                             | Low + Reduced texture memory + 400 m |
+| ---------------------------- | ---------------------------------- | ------------------------------- | ------------------------------------ |
+| GL textures                  | 1,185 MB (map 696, characters 181) | 449 MB (map 258, characters 22) | 257 MB (map 66, characters 22)       |
+| GL buffers / renderbuffers   | 666 / 74 MB                        | 611 / 13 MB                     | 611 / 13 MB                          |
+| GPU process private          | 4,033 MB                           | 3,218 MB                        | 2,693 MB                             |
+| Renderer process private     | 1,756 MB                           | 1,633 MB                        | 1,669 MB                             |
+| JS heap                      | 159 MB                             | 141 MB                          | 135 MB                               |
+| Ready after (texture upload) | 247 s (110 s)                      | 89 s (13 s)                     | 75 s (7.5 s)                         |
 
 **Frame cost, estimated.** Unit 46 measured on this card (Chalet, first person at 60 s, 1600 × 900, GPU p10
 about 17 ms at High): MSAA ×4 4.8 ms, SSAO 0.8 ms, bloom 0.2 ms, all local lights 1.2 ms, minimap 0.1 ms; the
 shadow map is static (no per-frame cost). Low drops MSAA, SSAO and bloom and keeps 4 instead of 16 lights, and
-adds one full-screen edge pass (13–25 texture reads per edge pixel, fewer on flat ones; not timed here). That
+adds one full-screen edge pass (5 texture reads on flat pixels, up to 23 on edges; not timed here). That
 puts Low at about 10–11 ms GPU for this view on the P2200, about a third less than High; on a 1.5× high-DPI
 screen High also renders 2.25× the pixels. The CPU side changes little (fewer character draws, the 10 Hz
 minimap): unit 46 measured 13–25 ms CPU p50 on Chalet and 22–49 ms on Clubhouse, and in CPU-bound views Low is
@@ -199,10 +211,17 @@ chips:
 | Iris Xe      | 25–33 ms | 18–24 ms                                        | 43–51 ms |
 | UHD 620      | 70–90 ms | 50–65 ms: not usable for playback at this size  | > 120 ms |
 
-Memory on those devices comes out of system RAM: Low with Reduced texture memory needs 335 MB (map 60, characters 18) of textures
-on Chalet against 1.4 GB at High.
+Memory on those devices comes out of system RAM: Low with Reduced texture memory needs 335 MB of textures on
+Chalet (257 MB on Clubhouse) against 1.2–1.4 GB at High.
 
-**High is unchanged.** SPEC86
+**High is unchanged.** Spec 83's fixed pose (Chalet R04 paused at 60 s, first person on player 0, 1600 × 900,
+canvas only) at High on master and on this branch: mean difference 0.000, max 0, byte-identical (each run's repeat
+shot: 0.000–0.001). High on this branch allocates 1,385 MB of GL textures, 459 MB of buffers and 74 MB of
+renderbuffers, as in the first High run. Spec 86 could not serve as the A/B on this machine: it takes its views
+from the replay's timing, and under the load two runs of the same build landed on different poses (mean
+difference 14). At High the code differs only in assignments of the values it already had (character LOD scale 1,
+minimap 33 ms), a mip skip of 0 (the texture itself is returned), the edge-pass target that is only allocated
+without MSAA, and `force_high_performance_gpu` (no effect with one GPU).
 
 ## Tests
 
@@ -227,10 +246,14 @@ on Chalet against 1.4 GB at High.
     the preset.
   - `20-design-system.spec.ts` (new test): the note, an own pick turning it into "Recommended", the Reduced
     texture memory toggle persisting, Restore defaults detecting again.
-  - Both: 6 passed (3.2 min). E2E24
+  - Both: 6 passed (3.2 min).
+  - `24-engine` back to back with master: the same 3 of 4 pass on both; the stress scene's 60 fps check fails on
+    both (aerialOrbit below 58 fps on the shared GPU).
 - Screenshots looked at (all under `%TEMP%`, none committed): the mock Low views (first person, playing, at
-  the reduced render scale), the first run's Ready step, Settings › Graphics with the note; the real Chalet High
-  frame from spec 83. A real-round Low frame could not be taken: under the load the canvas screenshot timed out.
+  the reduced render scale), the first run's Ready step, Settings › Graphics with the note; on Chalet R04 the High
+  frame from spec 83 and spec 46's Low frames (first person at Low, with High's post chain, on the old direct path;
+  the overhead). Reduced texture memory on a real round is checked by load and memory (spec 83), not by a
+  screenshot: under the load spec 83's canvas screenshots timed out.
 
 ## Defaults and switches
 
