@@ -22,6 +22,21 @@ export interface CharacterPart {
   url: string; // r6asset URL of a .glb
   bones?: number; // joint count
   triangles?: number;
+  /** Additive (character LODs): the game's reduced meshes of this part, LOD 1…n. */
+  lods?: CharacterPartLods;
+}
+
+/**
+ * `<part>_lods.glb`: LOD 1…n of a skinned part's meshes (the levels the game's mesh resources carry after
+ * LOD0). Same rig nodes and skin joints as the part's own GLB; each mesh node is `<lod0 node>_lod<k>` with
+ * extras `{ r6lod: { level: k, node: <lod0 node> } }`. Its materials carry the LOD0 materials' names but no
+ * textures: the renderer draws a level with the part's LOD0 materials. A mesh with fewer levels has no node
+ * past its last one (its last level stands in).
+ */
+export interface CharacterPartLods {
+  url: string;
+  /** Triangles of the whole part at LOD 1…n (a mesh with fewer levels counts its last one). */
+  triangles: number[];
 }
 
 export interface CharacterWeapon {

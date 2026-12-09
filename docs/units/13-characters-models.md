@@ -6,14 +6,15 @@ Owner paths: `packages/forge/src/character/**`.
 
 `buildCharacter(ctx, heroName, opts?)` turns a replay `heroname` into `<cacheDir>/characters/<heroName>/`:
 
-| File                                    | Content                                                                                                                                                                 |
-| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `manifest.json`                         | `CharacterAsset`: skeleton (hash, Mixamo name, parent, inverse bind, bind position), sockets, heights, part and weapon URLs. Always rewritten, and always written last. |
-| `body.glb`, `head.glb`                  | Third-person skinned parts. They share one rig: every rig node is a glTF node with TRS and `extras.hash`, and each binding is one mesh with its own standard glTF skin. |
-| `fparms.glb`                            | First-person body (group 2 of the body appearance). It has its own rig.                                                                                                 |
-| `weapon_<slot>.glb`                     | Rigid weapon models (slot 2 primary, 3 secondary, …), LOD0.                                                                                                             |
-| `build.json`                            | Cache key (build version, forge-set key, texture tier, previews) and per-part statistics.                                                                               |
-| `preview_front.png`, `preview_side.png` | Optional bind-pose previews. Without decoded geometry these show a stick figure of the skeleton.                                                                        |
+| File                                    | Content                                                                                                                                                                                                                                                                                                          |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `manifest.json`                         | `CharacterAsset`: skeleton (hash, Mixamo name, parent, inverse bind, bind position), sockets, heights, part and weapon URLs. Always rewritten, and always written last.                                                                                                                                          |
+| `body.glb`, `head.glb`                  | Third-person skinned parts. They share one rig: every rig node is a glTF node with TRS and `extras.hash`, and each binding is one mesh with its own standard glTF skin.                                                                                                                                          |
+| `body_lods.glb`, `head_lods.glb`        | The game's own LOD 1…n of the third-person parts (the mesh resource's later island-table LODs, about half the triangles per level): same rig and skin joints, nodes `<node>_lod<k>` with extras `r6lod`, untextured materials named like LOD0's. `CharacterPart.lods` lists the URL and the triangles per level. |
+| `fparms.glb`                            | First-person body (group 2 of the body appearance). It has its own rig.                                                                                                                                                                                                                                          |
+| `weapon_<slot>.glb`                     | Rigid weapon models (slot 2 primary, 3 secondary, …), LOD0.                                                                                                                                                                                                                                                      |
+| `build.json`                            | Cache key (build version, forge-set key, texture tier, previews) and per-part statistics.                                                                                                                                                                                                                        |
+| `preview_front.png`, `preview_side.png` | Optional bind-pose previews. Without decoded geometry these show a stick figure of the skeleton.                                                                                                                                                                                                                 |
 
 The pipeline modules, all in `packages/forge/src/character/`:
 
@@ -21,7 +22,7 @@ The pipeline modules, all in `packages/forge/src/character/`:
 - `forgeRead.ts`: uid-verified sub-file reads (see Integration needs).
 - `resolve.ts`: heroname → operator record → slot items → appearance groups → model containers `0x590E73FB`, scanned recursively, → bindings and skeletons.
 - `rig.ts`: rebuilds the bone hierarchy. It merges the main skeleton with attachment and sub-skeletons by bone hash, places each skeleton's relative frame through a node it shares with an already-placed skeleton, and builds the manifest skeleton.
-- `glb.ts`: LOD0 extraction, skin weights, bind-pose bake, and the `@gltf-transform/core` writers.
+- `glb.ts`: LOD extraction (`extractLod0`, `extractLod`), skin weights, bind-pose bake, and the `@gltf-transform/core` writers.
 - `materials.ts`: unit 11 materials and textures converted to embedded PNGs.
 - `preview.ts`: bind-pose previews.
 - `cli.ts`: `cli character <heroName…> [--out dir] [--force] [--tier N] [--no-preview]`, plus `character list` and `character inspect <heroName>`.

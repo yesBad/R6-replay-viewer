@@ -34,6 +34,7 @@ import { markReady, registerTestHook } from '../../test/r6test';
 import { outlineFlags } from '../characters/character';
 import { charCullFlags } from '../characters/cull';
 import { fpItemFlags } from '../characters/fpItems';
+import { CHAR_LOD_PX, charLodFlags } from '../characters/lod';
 import { vmPass } from '../characters/viewmodel';
 import { getSceneAt } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
@@ -1091,7 +1092,8 @@ export class Engine {
    * floor cut, ClipUse, instancing variants, aux cull, sky env map, lighting shader config, shadows,
    * the viewmodel's own near plane (`vmNear`), first-person items (`fpItems`, unit 58) and change-only
    * matrix updates (`changeOnlyMatrices`, ./matrixUpdates.ts), character culling as one sphere (`charCull`,
-   * characters/cull.ts), one outline mesh per character (`outlineMerge`, characters/character.ts), the
+   * characters/cull.ts), character LODs by projected size (`charLod`: boolean or `{ on, px }`,
+   * characters/lod.ts), one outline mesh per character (`outlineMerge`, characters/character.ts), the
    * minimap without its live 3D pass (`minimapIcons`, tactical/index.ts) and without its pixel read-back
    * (`minimapDraw`, tactical/minimapRender.ts), minimap tiles re-rendered as the adaptation moves
    * (`tileAdapt`, tactical/index.ts), opaque draws grouped by program (`programSort`,
@@ -1123,6 +1125,8 @@ export class Engine {
       vmPass.ownNear = true;
       fpItemFlags.items = true;
       charCullFlags.on = true;
+      charLodFlags.on = true;
+      charLodFlags.px = [...CHAR_LOD_PX];
       outlineFlags.merge = true;
       programSortFlags.on = true;
       frameReadbackFlags.on = true;
@@ -1145,6 +1149,12 @@ export class Engine {
     if (typeof o.minimapDraw === 'boolean') minimapTuning.draw = o.minimapDraw;
     if (typeof o.tileAdapt === 'boolean') minimapTuning.tileAdapt = o.tileAdapt;
     if (typeof o.charCull === 'boolean') charCullFlags.on = o.charCull;
+    if (typeof o.charLod === 'boolean') charLodFlags.on = o.charLod;
+    else if (o.charLod && typeof o.charLod === 'object') {
+      const c = o.charLod as { on?: unknown; px?: unknown };
+      if (typeof c.on === 'boolean') charLodFlags.on = c.on;
+      if (Array.isArray(c.px) && c.px.every((x) => typeof x === 'number')) charLodFlags.px = [...c.px];
+    }
     if (typeof o.outlineMerge === 'boolean') outlineFlags.merge = o.outlineMerge;
     if (typeof o.programSort === 'boolean') programSortFlags.on = o.programSort;
     if (typeof o.frameReadback === 'boolean') frameReadbackFlags.on = o.frameReadback;
@@ -1203,6 +1213,7 @@ export class Engine {
       vmNear: vmPass.ownNear,
       fpItems: fpItemFlags.items,
       charCull: charCullFlags.on,
+      charLod: { on: charLodFlags.on, px: [...charLodFlags.px] },
       outlineMerge: outlineFlags.merge,
       programSort: programSortFlags.on,
       frameReadback: frameReadbackFlags.on,

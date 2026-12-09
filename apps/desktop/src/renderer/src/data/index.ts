@@ -50,6 +50,7 @@ export {
   playerLabels,
   setPlayerNamesHidden,
   teamPlayerLabel,
+  trackPlayerNames,
   useNamesVersion,
 } from './playerNames';
 

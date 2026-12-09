@@ -43,8 +43,34 @@ interface SkinEntry {
   /** null → identity bind (proxy mannequin). */
   bindWorld: THREE.Matrix4[] | null;
   owned: THREE.Material[];
+  /** glTF node of the source mesh (LOD matching). */
+  node?: string;
   /** Unit 54: joint hashes, nearest-joint parents and original (uncurled) bind worlds of a GLB part. */
   joints?: { hash: Uint32Array; parent: Int16Array; bind: THREE.Matrix4[] };
+}
+
+/** A LOD mesh (./lod.ts) on the skeleton of LOD0 entry `entry`. */
+interface LodMesh {
+  mesh: RigSkinnedMesh;
+  entry: number;
+}
+
+/** One glTF node of a part (one binding) and its LOD meshes by level. */
+interface LodGroup {
+  /** LOD0 entries (one per primitive). */
+  lod0: number[];
+  levels: Map<number, LodMesh[]>;
+}
+
+/** Level a group draws for a requested one: the highest it has up to `level` (0: its LOD0 entries). */
+function groupLevel(g: LodGroup, level: number): number {
+  let best = 0;
+  for (const k of g.levels.keys()) if (k <= level && k > best) best = k;
+  return best;
+}
+
+function sameJoints(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((n, i) => n === b[i]);
 }
 
 /** Unit 54: explicit joint transforms (rig frame) by bone hash, for `SkinnedRig.applyJoints`. */
@@ -93,6 +119,12 @@ export class SkinnedRig {
   private xray: THREE.Object3D[] = [];
   /** One outline hull and x-ray mesh for every skinned part (`mergeOutlines`). */
   private merged: { hull: THREE.SkinnedMesh; xray: THREE.SkinnedMesh } | null = null;
+  /** Merged outline geometry per LOD level (built on first use). */
+  private mergedGeo: (THREE.BufferGeometry | undefined)[] = [];
+  /** Character LODs (./lod.ts): the parts' nodes with LOD meshes, the highest level and the one drawn. */
+  private lodGroups: LodGroup[] = [];
+  private lodMax = 0;
+  private lodLevel = 0;
 
   constructor(
     readonly skeleton: RigSkeleton,
@@ -111,6 +143,7 @@ export class SkinnedRig {
 
   /** GLB part: skinned meshes re-bound to flat bones by joint name; rigid meshes follow a socket bone. */
   addPart(part: LoadedPart, fallbackSocket: number): void {
+    const first = this.entries.length;
     for (const src of part.skinned) {
       const bones = src.jointNames.map((n) => {
         const b = new THREE.Bone();
@@ -148,6 +181,7 @@ export class SkinnedRig {
         src.jointParents,
       );
       const entry = this.entries[this.entries.length - 1];
+      entry.node = src.node;
       entry.joints = {
         hash: Uint32Array.from(src.jointNames, (n) => jointHash(n)),
         parent: Int16Array.from(src.jointNames, (_, j) => src.jointParents?.[j] ?? -1),
@@ -170,8 +204,98 @@ export class SkinnedRig {
       this.rigid.push({ mesh, driver: d >= 0 ? d : fallbackSocket, local: r.matrix.clone() });
       this.group.add(mesh);
     }
+    if (part.lods) this.addLods(part, part.lods, first);
   }
 
+  /**
+   * A part's LOD 1…n meshes (./lod.ts), each on the skeleton of a LOD0 entry of the node it stands in for (same
+   * binding: same joints, so the same bone matrices), drawn with that part's LOD0 materials (matched by name;
+   * the LOD file carries no textures). Hidden until `setLod` picks their level.
+   */
+  private addLods(part: LoadedPart, lods: LoadedPart, first: number): void {
+    const groups = new Map<string, LodGroup>();
+    const mats = new Map<string, THREE.Material>();
+    for (let e = first; e < this.entries.length; e++) {
+      const entry = this.entries[e];
+      if (!entry.node) continue;
+      let g = groups.get(entry.node);
+      if (!g) {
+        g = { lod0: [], levels: new Map() };
+        groups.set(entry.node, g);
+      }
+      g.lod0.push(e);
+      const src = part.skinned[e - first];
+      const orig = Array.isArray(src?.material) ? src.material : src ? [src.material] : [];
+      entry.owned.forEach((m, i) => {
+        const name = orig[i]?.name;
+        if (name && !mats.has(name)) mats.set(name, m);
+      });
+    }
+    for (const src of lods.skinned) {
+      if (!src.lod || src.lod.level < 1) continue;
+      const g = groups.get(src.lod.node);
+      const e = g?.lod0.find((i) => {
+        const j = this.entries[i].joints;
+        return !!j && sameJoints(part.skinned[i - first]?.jointNames ?? [], src.jointNames);
+      });
+      if (!g || e === undefined) continue;
+      const srcMats = Array.isArray(src.material) ? src.material : [src.material];
+      const use = srcMats.map((m) => mats.get(m.name));
+      if (use.some((m) => !m)) continue;
+      const mat = Array.isArray(src.material) ? (use as THREE.Material[]) : (use[0] as THREE.Material);
+      const mesh = new RigSkinnedMesh(src.geometry, mat, this.entries[e].skeleton);
+      mesh.name = `lod${src.lod.level}`;
+      mesh.frustumCulled = false;
+      mesh.renderOrder = this.opts.renderOrder;
+      mesh.castShadow = !!this.opts.castShadow;
+      mesh.visible = false;
+      this.group.add(mesh);
+      let list = g.levels.get(src.lod.level);
+      if (!list) {
+        list = [];
+        g.levels.set(src.lod.level, list);
+      }
+      list.push({ mesh, entry: e });
+      this.lodMax = Math.max(this.lodMax, src.lod.level);
+    }
+    for (const g of groups.values()) if (g.levels.size) this.lodGroups.push(g);
+  }
+
+  /** Highest LOD level of the parts (0: none). */
+  get lodLevels(): number {
+    return this.lodMax;
+  }
+
+  /** The level drawn (`setLod`). */
+  get lod(): number {
+    return this.lodLevel;
+  }
+
+  /**
+   * Draw LOD `level` (clamped; each node falls back to its highest level up to it). The outline follows only
+   * as one merged mesh: with per-part outlines (`outlineMerge` off) the rig stays at LOD0.
+   */
+  setLod(level: number): void {
+    let k = Math.max(0, Math.min(this.lodMax, Math.floor(level)));
+    if (this.opts.outline && !(this.merged && outlineFlags.merge)) k = 0;
+    if (k === this.lodLevel) return;
+    this.lodLevel = k;
+    for (const g of this.lodGroups) {
+      const c = groupLevel(g, k);
+      for (const e of g.lod0) {
+        const m = this.entries[e]?.meshes[0];
+        if (m) m.visible = c === 0;
+      }
+      for (const [lvl, list] of g.levels) for (const x of list) x.mesh.visible = lvl === c;
+    }
+    if (this.merged) {
+      const geo = this.outlineGeometry(k);
+      if (geo) {
+        this.merged.hull.geometry = geo;
+        this.merged.xray.geometry = geo;
+      }
+    }
+  }
   private addEntry(
     geometry: THREE.BufferGeometry,
     material: THREE.Material | THREE.Material[],
@@ -228,13 +352,53 @@ export class SkinnedRig {
   mergeOutlines(): void {
     const o = this.opts.outline;
     if (!o || this.merged || this.entries.length < 2) return;
+    const geo = this.outlineGeometry(0);
+    if (!geo) return;
+    const skeleton = new MergedRigSkeleton(this.entries.map((e) => e.skeleton));
+    const make = (mat: THREE.Material, order: number) => {
+      const m = new RigSkinnedMesh(geo, mat, skeleton);
+      m.name = 'outline';
+      m.frustumCulled = false;
+      m.renderOrder = order;
+      m.visible = false;
+      this.group.add(m);
+      return m;
+    };
+    this.merged = { hull: make(o.hull, RENDER_ORDER.body), xray: make(o.xray, RENDER_ORDER.xray) };
+  }
+
+  /**
+   * The merged outline geometry of LOD `level` (cached): the meshes that level draws, each with its bone indices
+   * offset to its entry's skeleton in the MergedRigSkeleton. Undefined when a mesh lacks what the outline reads.
+   */
+  private outlineGeometry(level: number): THREE.BufferGeometry | undefined {
+    const hit = this.mergedGeo[level];
+    if (hit) return hit;
+    const parts: { geometry: THREE.BufferGeometry; entry: number }[] = [];
+    const shown = new Set<number>();
+    for (const g of this.lodGroups) {
+      const c = groupLevel(g, level);
+      if (c === 0) continue;
+      for (const e of g.lod0) shown.add(e);
+      for (const x of g.levels.get(c) ?? []) parts.push({ geometry: x.mesh.geometry, entry: x.entry });
+    }
+    this.entries.forEach((e, i) => {
+      if (!shown.has(i) && e.meshes[0]) parts.push({ geometry: e.meshes[0].geometry, entry: i });
+    });
+    parts.sort((a, b) => a.entry - b.entry);
+    const boneBase: number[] = [];
+    let b = 0;
+    for (const e of this.entries) {
+      boneBase.push(b);
+      b += e.bones.length;
+    }
     let nv = 0;
     let ni = 0;
-    for (const e of this.entries) {
-      const a = e.meshes[0]?.geometry.attributes;
-      if (!a?.position || !a.normal || !a.skinIndex || !a.skinWeight) return;
+    for (const p of parts) {
+      const a = p.geometry.attributes;
+      if (!a.position || !a.normal || !a.skinIndex || !a.skinWeight) return undefined;
       nv += a.position.count;
-      ni += e.meshes[0].geometry.index?.count ?? a.position.count;
+      ni += p.geometry.index?.count ?? a.position.count;
     }
     const pos = new Float32Array(nv * 3);
     const nor = new Float32Array(nv * 3);
@@ -243,10 +407,10 @@ export class SkinnedRig {
     const index = nv > 65535 ? new Uint32Array(ni) : new Uint16Array(ni);
     let v0 = 0;
     let i0 = 0;
-    let b0 = 0;
-    for (const e of this.entries) {
-      const g = e.meshes[0].geometry;
+    for (const p of parts) {
+      const g = p.geometry;
       const a = g.attributes;
+      const b0 = boneBase[p.entry];
       const n = a.position.count;
       for (let k = 0; k < n; k++) {
         const v = v0 + k;
@@ -270,7 +434,6 @@ export class SkinnedRig {
       for (let k = 0; k < m; k++) index[i0 + k] = (idx ? idx.getX(k) : k) + v0;
       v0 += n;
       i0 += m;
-      b0 += e.bones.length;
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
@@ -278,17 +441,8 @@ export class SkinnedRig {
     geo.setAttribute('skinIndex', new THREE.BufferAttribute(si, 4));
     geo.setAttribute('skinWeight', new THREE.BufferAttribute(sw, 4));
     geo.setIndex(new THREE.BufferAttribute(index, 1));
-    const skeleton = new MergedRigSkeleton(this.entries.map((e) => e.skeleton));
-    const make = (mat: THREE.Material, order: number) => {
-      const m = new RigSkinnedMesh(geo, mat, skeleton);
-      m.name = 'outline';
-      m.frustumCulled = false;
-      m.renderOrder = order;
-      m.visible = false;
-      this.group.add(m);
-      return m;
-    };
-    this.merged = { hull: make(o.hull, RENDER_ORDER.body), xray: make(o.xray, RENDER_ORDER.xray) };
+    this.mergedGeo[level] = geo;
+    return geo;
   }
 
   /** Write bone matrices from the pose deltas; `hidden(driver)` collapses bones to `collapseAt`. */
@@ -369,10 +523,15 @@ export class SkinnedRig {
       for (const m of ms) m.dispose();
     }
     if (this.merged) {
-      this.merged.hull.geometry.dispose();
       this.merged.hull.skeleton.dispose();
       this.merged = null;
     }
+    for (const g of this.mergedGeo) g?.dispose();
+    this.mergedGeo = [];
+    // LOD meshes: geometries belong to the cached GLTF, materials and skeletons to their LOD0 entries
+    this.lodGroups = [];
+    this.lodMax = 0;
+    this.lodLevel = 0;
     this.entries = [];
     this.rigid = [];
     this.group.clear();
@@ -649,6 +808,16 @@ export class CharacterView {
     }
     this.root.add(this.flash);
     this.cull = new CharacterCull(this.root);
+  }
+
+  /** Character LOD level to draw (./lod.ts; clamped to the parts' levels, 0 for capsules and proxies). */
+  setLod(level: number): void {
+    this.rig?.setLod(level);
+  }
+
+  /** The LOD level drawn. */
+  get lod(): number {
+    return this.rig?.lod ?? 0;
   }
 
   setOutline(hull: boolean, xray: boolean): void {

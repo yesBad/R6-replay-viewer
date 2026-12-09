@@ -57,9 +57,24 @@ export interface LodGeometry {
 
 /** LOD0 triangles (all indices when the mesh has no LOD table), vertices compacted to the used set. */
 export function extractLod0(mesh: DecodedMesh): LodGeometry {
-  const subs = mesh.lods[0]?.submeshes?.length
-    ? mesh.lods[0].submeshes
-    : [{ start: 0, count: mesh.indices.length, slot: 0 }];
+  return extractLod(mesh, 0);
+}
+
+/** LODs in a mesh's island table (1 when it has none). */
+export function lodCount(mesh: DecodedMesh): number {
+  return Math.max(1, mesh.lods.filter((l) => l.submeshes.length).length);
+}
+
+/**
+ * The triangles of LOD `level` (the game's own reduced meshes: the island table's later LODs index the same
+ * vertex buffer), vertices compacted to the used set. Level 0 without a LOD table takes every index.
+ */
+export function extractLod(mesh: DecodedMesh, level: number): LodGeometry {
+  const subs = mesh.lods[level]?.submeshes?.length
+    ? mesh.lods[level].submeshes
+    : level === 0
+      ? [{ start: 0, count: mesh.indices.length, slot: 0 }]
+      : [];
   const remap = new Int32Array(mesh.vertexCount).fill(-1);
   const source: number[] = [];
   const bySlot = new Map<number, number[]>();
@@ -381,6 +396,12 @@ export interface SkinnedPartMesh {
   /** Inverse bind per binding bone (rig-consistent, see `rigInverseBinds`); default: the binding's. */
   inverseBinds?: number[][];
   materials: (MaterialInput | undefined)[];
+  /**
+   * LOD level (default 0). A LOD file holds several levels: an eye film's depth fade sees only the opaque
+   * geometry of its own level, and the node is named `<name>_lod<level>` with extras
+   * `{ r6lod: { level, node: <name> } }` (the LOD0 node it stands in for).
+   */
+  lod?: number;
 }
 
 export interface GlbResult {
@@ -433,13 +454,24 @@ export async function buildSkinnedGlb(
   let vertices = 0;
   let joints = 0;
   const films = meshes.some((m) => m.materials.some((x) => x?.depthFade));
-  const occluders = films ? opaqueSoup(meshes) : [];
+  const soups = new Map<number, TriangleSoup[]>();
+  const occludersOf = (lod: number) => {
+    let o = soups.get(lod);
+    if (!o) {
+      o = films ? opaqueSoup(meshes.filter((m) => (m.lod ?? 0) === lod)) : [];
+      soups.set(lod, o);
+    }
+    return o;
+  };
   for (const m of meshes) {
     if (!m.geo.vertexCount) continue;
-    const mesh = addMeshPrimitives(doc, m.name, m.geo, m.materials, cache, m.skin, occluders);
-    const node = doc.createNode(m.name).setMesh(mesh);
+    const lod = m.lod ?? 0;
+    const name = lod ? `${m.name}_lod${lod}` : m.name;
+    const mesh = addMeshPrimitives(doc, name, m.geo, m.materials, cache, m.skin, occludersOf(lod));
+    const node = doc.createNode(name).setMesh(mesh);
+    if (lod) node.setExtras({ r6lod: { level: lod, node: m.name } });
     if (m.skin) {
-      const skin: Skin = doc.createSkin(`${m.name}_skin`);
+      const skin: Skin = doc.createSkin(`${name}_skin`);
       const ibm = new Float32Array(m.binding.bones.length * 16);
       const roots = new Set<number>();
       m.binding.bones.forEach((b, i) => {
@@ -448,7 +480,7 @@ export async function buildSkinnedGlb(
         roots.add(rootOf(idx));
         ibm.set(m.inverseBinds?.[i] ?? b.inverseBind, i * 16);
       });
-      skin.setInverseBindMatrices(doc.createAccessor(`${m.name}_ibm`, buffer).setType('MAT4').setArray(ibm));
+      skin.setInverseBindMatrices(doc.createAccessor(`${name}_ibm`, buffer).setType('MAT4').setArray(ibm));
       if (roots.size === 1) skin.setSkeleton(nodes[[...roots][0]]);
       node.setSkin(skin);
       if (!joints) joints = m.binding.bones.length;
