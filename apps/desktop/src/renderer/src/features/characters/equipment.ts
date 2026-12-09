@@ -25,7 +25,9 @@
  * shader groups compiled / planned. Nothing blocks forever (`equipmentCaps`, engine/warmFlags.ts): once the map
  * is in, the stage ends after `warmMs`, or when nothing (model, library, shader group, extraction job) has
  * progressed for `stallMs`; the rest keeps loading and compiling in the background. `registerWarmup('equipment')`
- * publishes the pending count for the scene gate (unit 94; the Equipment stage itself gates the reveal today).
+ * publishes the pending count in unit 94's warm-up registry (engine/warmups.ts). The Equipment stage gates the
+ * reveal before the scene gate runs, and the count drops to 0 once the stage is complete (or capped), so the
+ * loading screen counts this work once: in the Equipment stage, never again in "Compiling shaders (N left)".
  * Switches: `engine.experiment({ equipmentWarm, equipmentCaps })`. Test hook: `characters.equipment`.
  */
 import type { RoundData } from '@r6/shared';
@@ -175,7 +177,7 @@ export class EquipmentPrefetch {
     private readonly deps: EquipmentDeps,
   ) {
     this.offs = [
-      registerWarmup('equipment', { pending: () => this.pending() }),
+      registerWarmup('equipment', () => this.pending()),
       registerTestHook('characters.equipment', () => this.stats()),
       // the scene's users of these materials, then the gadget templates the warm-up compiled
       registerTestHook('characters.equipmentUsers', ((names: string[]) => [
@@ -188,7 +190,7 @@ export class EquipmentPrefetch {
     ];
   }
 
-  /** Groups still to compile, or 1 while the prefetch is not complete. */
+  /** Groups still to compile, or 1 while the prefetch is not complete; 0 once complete or capped (counted once). */
   pending(): number {
     if (!this.round) return 0;
     const n = this.queue.length + this.inflight;

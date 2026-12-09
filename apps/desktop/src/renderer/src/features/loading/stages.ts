@@ -89,8 +89,16 @@ export interface StageInput {
   /**
    * Frame pacing once every other gate is done (session.ts): `waiting` for smooth frames, `settled`, or
    * `timeout` (gave up after SETTLE_CAP_MS). Undefined = not measured (treated as settled).
+   * Unit 94: `detail` / `progress` while waiting (lighting, programs and warm-ups left), `note` once finished
+   * (the lighting fell back to the default sun and sky).
    */
-  settle?: { state: 'waiting' | 'settled' | 'timeout'; ms?: number };
+  settle?: {
+    state: 'waiting' | 'settled' | 'timeout';
+    ms?: number;
+    detail?: string;
+    progress?: number;
+    note?: string;
+  };
   /**
    * Stages that already finished in this session (done / failed), used as they are: a finished stage never
    * goes back, e.g. when the engine reloads the map for a test scene or a quality change meanwhile.
@@ -654,14 +662,13 @@ function sceneStage(i: StageInput, before: Stage[]): Stage {
   const othersDone = before.every((st) => !st.gate || TERMINAL.has(st.state));
   if (!othersDone || !i.attached || before.some((st) => st.id === 'round' && st.state === 'failed')) return s;
   const st = i.settle;
-  if (st?.state === 'waiting') return { ...s, state: 'running', detail: 'Compiling shaders' };
+  if (st?.state === 'waiting')
+    return { ...s, state: 'running', detail: st.detail ?? 'Compiling shaders', progress: st.progress };
   const secs = st?.ms !== undefined && st.ms >= 1000 ? ` after ${(st.ms / 1000).toFixed(1)} s` : '';
-  return {
-    ...s,
-    state: 'done',
-    progress: 1,
-    note: st?.state === 'timeout' ? `Still busy${secs}, continuing` : secs ? `Smooth${secs}` : undefined,
-  };
+  const pacing =
+    st?.state === 'timeout' ? `Still busy${secs}, continuing` : secs ? `Smooth${secs}` : undefined;
+  const note = [st?.note, pacing].filter(Boolean).join(' · ') || undefined;
+  return { ...s, state: 'done', progress: 1, note };
 }
 
 /** Weighted progress of the stages (finished ones count as complete). */

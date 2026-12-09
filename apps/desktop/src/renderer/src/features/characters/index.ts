@@ -34,6 +34,8 @@ import { eyeHeight, sampleView } from '../camera';
 import type { EngineContext } from '../engine/context';
 import { minimapTuning, profileMark } from '../engine/EngineProfile';
 import { registerSystem } from '../engine/registry';
+import { warmFlags } from '../engine/warmFlags';
+import { registerWarmup, trackWarmup, warmupState } from '../engine/warmups';
 import { setFlashSpriteProvider } from '../fx/muzzle';
 import { OpticsLibrary } from '../optics';
 import { adsPolish, adsPolishHook } from './adsPolish';
@@ -365,10 +367,12 @@ class CharacterSystem {
       character: (hero) => this.loaded.get(hero),
       charactersSettled: () => this.heroesSettled,
     });
-    this.devices.warm = (template) =>
-      void ctx
-        .compilePrograms?.(template, ctx.activeCamera ?? ctx.camera, { clipped: 'later' })
-        .catch(() => undefined);
+    // unit 94: a warm-up the loading screen waits for (engine/warmups.ts)
+    this.devices.warm = (template) => {
+      const clipped = warmFlags.scene ? 'load' : 'later';
+      const p = ctx.compilePrograms?.(template, ctx.activeCamera ?? ctx.camera, { clipped });
+      if (p) void trackWarmup('gadgets', p).catch(() => undefined);
+    };
     ctx.world.add(this.group, this.overlay);
     ctx.scene.add(this.viewmodel.root, this.viewmodel.light);
     // unit 59: fx asks for the third-person flash sprites through this provider (not a scan by name); while
@@ -391,6 +395,7 @@ class CharacterSystem {
       },
     });
     this.offs.push(() => setFlashSpriteProvider(null));
+    this.offs.push(registerWarmup('viewmodels', () => this.viewmodelsPending()));
     this.offs.push(
       ctx.on('round', (r) => this.setRound(r)),
       ctx.on('seek', () => {
@@ -676,6 +681,27 @@ class CharacterSystem {
     });
   }
 
+  /** Unit 46: queue what every player's viewmodel can show (./vmWarm.ts; known groups are skipped). */
+  private queueViewmodels(round: RoundData): void {
+    for (const p of round.players) {
+      const hero = p.operator.heroName;
+      this.vmWarm.add(hero ? this.loaded.get(hero) : undefined, this.optics.playerWeapons(p.index));
+    }
+  }
+
+  /**
+   * Unit 94: viewmodel warm-up items the loading screen waits for (engine/warmups.ts): 1 while the replay
+   * weapons load, then the groups queued or compiling. While loading, queues what is new first (the per-frame
+   * check runs every 30 frames only); otherwise it only reads.
+   */
+  private viewmodelsPending(): number {
+    const round = this.ctx.round;
+    if (!vmWarmFlags.on || !round) return 0;
+    if (!this.optics.ready) return 1;
+    if (warmupState.loading) this.queueViewmodels(round);
+    return this.vmWarm.pending;
+  }
+
   /** Test hook: local mock melee events merged into the timeline of a mock round (never a real one). */
   private injectMockMelee() {
     const round = this.ctx.round;
@@ -759,11 +785,7 @@ class CharacterSystem {
     // unit 49: clip locomotion on a real round, a bounded number of fetches once its characters are loaded
     this.locoPoll.poll(animLibrary, round, this.loaded.size > 0);
     // unit 46: the viewmodels of every player, compiled ahead (a check every 30 frames, one group at a time)
-    if (vmWarmFlags.on && this.optics.ready && this.vmWarmTick++ % 30 === 0)
-      for (const p of round.players) {
-        const hero = p.operator.heroName;
-        this.vmWarm.add(hero ? this.loaded.get(hero) : undefined, this.optics.playerWeapons(p.index));
-      }
+    if (vmWarmFlags.on && this.optics.ready && this.vmWarmTick++ % 30 === 0) this.queueViewmodels(round);
     if (vmWarmFlags.on) this.vmWarm.step(ctx);
 
     for (const p of snap.players) {

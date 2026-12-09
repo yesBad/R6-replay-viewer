@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { applyJobProgress, resetLoadSignals } from '../../data/loading';
 import type { EngineContext } from '../engine/context';
 import { equipmentCaps, setEquipmentCaps, warmFlags } from '../engine/warmFlags';
-import { pendingWarmups } from '../engine/warmups';
+import { warmupsByName } from '../engine/warmups';
 import { equipmentSignal, reportLibrary, resetEquipmentProgress } from '../equipment/progress';
 import type { OpticsLibrary } from '../optics';
 import { EquipmentPrefetch } from './equipment';
@@ -122,7 +122,7 @@ describe('EquipmentPrefetch', () => {
       complete: false,
       detail: 'Gadget models 0 / 2',
     });
-    expect(pendingWarmups().by.equipment).toBe(1);
+    expect(warmupsByName().equipment ?? 0).toBe(1);
     await settle();
     expect(equipmentSignal(r)).toMatchObject({
       done: 2,
@@ -147,7 +147,7 @@ describe('EquipmentPrefetch', () => {
       complete: true,
     });
     expect(equipmentSignal(r)?.timedOut).toBeUndefined();
-    expect(pendingWarmups().by.equipment).toBe(0);
+    expect(warmupsByName().equipment ?? 0).toBe(0);
     const t = eq.stats().warm.timing;
     expect(t && t.startMs >= 0 && t.spanMs >= 0 && t.maxMs >= t.meanMs).toBe(true);
   });
@@ -190,7 +190,7 @@ describe('EquipmentPrefetch', () => {
     clock += equipmentCaps.stallMs;
     await settle(1);
     expect(equipmentSignal(r)).toMatchObject({ complete: true, timedOut: 1 });
-    expect(pendingWarmups().by.equipment).toBe(0);
+    expect(warmupsByName().equipment ?? 0).toBe(0);
   });
 
   it('never blocks: a slow but steady warm-up ends at the warm cap', async () => {

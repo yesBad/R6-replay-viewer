@@ -9,6 +9,7 @@ import type { EngineContext } from '../engine/context';
 import { detectTextureCaps } from '../engine/map/textures';
 import { qualityOf } from '../engine/quality';
 import { warmFlags } from '../engine/warmFlags';
+import { registerWarmup, trackWarmup } from '../engine/warmups';
 import { CONFORM_MIN_EXTENT, type ConformedGeometry, ConformJob, type RaycastFn } from './conform';
 import { atlasCell, type DecalFrame, decalFrame, frameMatrix, SURFACE_LIFT } from './frame';
 import {
@@ -139,6 +140,7 @@ export class DecalSystem {
   private readonly warmed = new Set<string>();
   private warmGeo: THREE.BufferGeometry | null = null;
   private warmStats = { compiled: 0, waiting: 0 };
+  private readonly offWarm: () => void;
   private readonly fetchBytes: FetchBytes;
   readonly cap: number;
 
@@ -150,6 +152,18 @@ export class DecalSystem {
     this.cap = opts.cap ?? DEFAULT_DECAL_CAP;
     this.group.name = 'decals';
     ctx.world.add(this.group);
+    this.offWarm = registerWarmup('decals', () => this.warmPending());
+  }
+
+  /**
+   * Unit 94: decal warm-up items the loading screen waits for (engine/warmups.ts): the library's first fetch,
+   * a model to rebuild, definitions whose textures are still loading (their compiles are tracked as well).
+   * A missing library is not waited for: it retries in the background.
+   */
+  private warmPending(): number {
+    if (!warmFlags.decals || !this.ctx.map || !this.alive) return 0;
+    if (this.libState === 'loading' && this.polling) return 1;
+    return (this.dirtyModel && this.catalog ? 1 : 0) + this.warmDefs.length;
   }
 
   // ── library ──
@@ -465,9 +479,10 @@ export class DecalSystem {
     this.warmStats.waiting = rest.length;
     if (!root.children.length) return;
     this.warmStats.compiled += root.children.length / 2;
-    void ctx
-      .compilePrograms(root, ctx.activeCamera ?? ctx.camera, { clipped: 'later' })
-      .catch(() => undefined);
+    const p = ctx.compilePrograms(root, ctx.activeCamera ?? ctx.camera, {
+      clipped: warmFlags.scene ? 'load' : 'later',
+    });
+    void trackWarmup('decals', p).catch(() => undefined);
   }
 
   // ── conform ──
@@ -707,6 +722,7 @@ export class DecalSystem {
 
   dispose(): void {
     this.alive = false;
+    this.offWarm();
     this.disposeRender();
     this.textures?.dispose();
     this.textures = null;

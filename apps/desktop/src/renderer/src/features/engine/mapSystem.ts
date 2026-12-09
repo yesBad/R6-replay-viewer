@@ -21,6 +21,7 @@ import { loadMapSceneGroup, type MapLoadOptions, type MapSceneHandle } from './m
 import { mapLoadTuning } from './mapTuning';
 import { qualityOf } from './quality';
 import { registerSystem } from './registry';
+import { warmFlags } from './warmFlags';
 
 export interface SceneSource {
   manifest: MapSceneManifest;
@@ -125,6 +126,10 @@ export function register(): void {
     if (rig) rig.shadowPending = true;
   };
 
+  /** Unit 94: the clipped programs before the reveal (with the scene gate's sweep), or 15 s after the map shows. */
+  const clipMode = () =>
+    !mapLoadTuning.clipLater ? 'now' : mapLoadTuning.clipDuringLoad && warmFlags.scene ? 'load' : 'later';
+
   const attach = async (ctx: EngineContext, src: SceneSource, ac: AbortController) => {
     const q = qualityOf(ctx.settings);
     loadedQuality = loadQualityKey(ctx);
@@ -159,7 +164,7 @@ export function register(): void {
       res.root.updateMatrixWorld(true);
       const t0 = performance.now();
       const done = ctx.compilePrograms
-        ? ctx.compilePrograms(res.root, cam, { clipped: mapLoadTuning.clipLater ? 'later' : 'now' })
+        ? ctx.compilePrograms(res.root, cam, { clipped: clipMode() })
         : typeof ctx.renderer.compileAsync === 'function'
           ? ctx.renderer.compileAsync(res.root, cam, ctx.scene)
           : null;

@@ -9,8 +9,15 @@
  * held item in its third-person and viewmodel holders, the ownership light) compiled before the reveal
  * (characters/equipment.ts). Switch: `engine.experiment({ equipmentWarm })`. `equipmentClip`: their overhead
  * (clipped) variants too, instead of later in the background as the map's (`equipmentClip: false`).
+ *
+ * Unit 94 (scene gate): `scene` — the scene gate waits for lighting and for every warm-up (./warmups.ts), and
+ * sweeps the whole scene before the reveal (./EngineSceneWarm.ts). Switch: `engine.experiment({ sceneWarm })`,
+ * or `R6_EXPERIMENT='{"sceneWarm":false}'` at launch for the first load (the master behaviour: the gate counts
+ * the program gate only, no sweep, the map's clipped programs 15 s after the reveal).
  */
-export const warmFlags = { decals: true, gadgets: true, equipment: true, equipmentClip: true };
+import { invoke } from '../../bridge';
+
+export const warmFlags = { decals: true, gadgets: true, equipment: true, equipmentClip: true, scene: true };
 
 /**
  * Unit 93: how long the equipment prefetch may hold the loading screen once the map and its lighting are in
@@ -36,3 +43,12 @@ export function setEquipmentCaps(o: unknown): void {
     if (typeof v === 'number' && v >= 0) equipmentCaps[k] = v;
   }
 }
+
+/** Launch options → `sceneWarm` (e2e A/B of a first load: the switch must be set before the map loads). */
+export function applyLaunchWarm(launch: { e2e?: boolean; experiment?: Record<string, unknown> }): void {
+  const v = launch.e2e ? launch.experiment?.sceneWarm : undefined;
+  if (typeof v === 'boolean') warmFlags.scene = v;
+}
+
+// the launch options arrive before the player screen (and so the first map load) exists
+void invoke('app:getLaunchOptions').then(applyLaunchWarm, () => undefined);
