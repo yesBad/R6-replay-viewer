@@ -46,8 +46,14 @@ const MOCK_PHASES: Record<string, string[]> = {
   sound: ['media', 'soundmap'],
 };
 
-export function mockExecutor(opts: { stepMs?: number; stepsPerPhase?: number } = {}): ExtractExecutor {
-  const stepMs = opts.stepMs ?? 60;
+export function mockExecutor(
+  opts: {
+    stepMs?: number;
+    stepsPerPhase?: number;
+    /** Whole-job duration per kind (ms), overriding `stepMs` (e2e: R6_MOCK_CHARACTERS_MS, unit 92). */
+    jobMs?: Partial<Record<string, number>>;
+  } = {},
+): ExtractExecutor {
   const perPhase = opts.stepsPerPhase ?? 2;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   return {
@@ -59,6 +65,8 @@ export function mockExecutor(opts: { stepMs?: number; stepsPerPhase?: number } =
           : [];
       const phases = heroes.length ? heroes.map(() => kind) : (MOCK_PHASES[kind] ?? [kind]);
       const total = Math.max(1, phases.length * perPhase);
+      const jobMs = opts.jobMs?.[kind];
+      const stepMs = jobMs ? jobMs / total : (opts.stepMs ?? 60);
       for (let i = 0; i < total; i++) {
         if (job.signal.aborted) throw new JobCancelledError(job.jobId);
         const phase = phases[Math.floor(i / perPhase)] ?? kind;

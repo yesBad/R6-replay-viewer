@@ -201,6 +201,12 @@ export interface AssetServiceDeps {
   installCacheMs?: number;
   runner?: Partial<Omit<JobRunnerOptions, 'executor' | 'onProgress' | 'onStateChange'>>;
   statusDebounceMs?: number;
+  /**
+   * e2e under R6_MOCK (unit 92): `job` runs a mock characters job (with progress) before the mock characters
+   * are written (R6_MOCK_CHARACTERS_MS); `broken` gives the first n heroes (sorted) a body GLB that fails to
+   * load (R6_MOCK_CHARACTER_FAIL).
+   */
+  mockCharacters?: { job?: boolean; broken?: number };
 }
 
 export interface ResolvedOodle {
@@ -1002,8 +1008,17 @@ export class AssetService {
       manifestUrl: buildCacheUrl(b, `characters/${h}/manifest.json`),
     });
     if (this.d.mock) {
+      const mc = this.d.mockCharacters;
+      if (mc?.job && heroes.length) {
+        const h = await this.submit(
+          this.req(scope, 'characters', [...heroes].sort().join(',')),
+          demand('characters'),
+        );
+        await h.promise.catch(() => undefined);
+      }
+      const broken = new Set([...heroes].sort().slice(0, mc?.broken ?? 0));
       for (const h of heroes) {
-        writeMockCharacter(cacheDir, h);
+        writeMockCharacter(cacheDir, h, broken.has(h));
         out[h] = ref(h);
       }
       this.markDirty(b);

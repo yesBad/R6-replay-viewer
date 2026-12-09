@@ -183,6 +183,14 @@ export interface CharacterRef {
   manifestUrl: string;
 }
 
+/** `assets:ensureAnimLibrary` (unit 92): the animation library (unit 45) after the main process ensured it. */
+export interface AnimLibraryEnsure {
+  /** A fresh library is in the cache (`animLibraryUrl()`). */
+  ready: boolean;
+  /** Why not: cannot extract, forge index not built, the build failed (its message). */
+  reason?: string;
+}
+
 // ─────────────── r6asset:// URL builders (frozen) ───────────────
 
 export const R6ASSET_SCHEME = 'r6asset';

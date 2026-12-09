@@ -55,7 +55,7 @@ import {
   evictStaleCharacters,
   type LoadedCharacter,
   type LoadedWeapon,
-  loadRoundCharacters,
+  releaseCharacter,
 } from './assets';
 import { CharacterView, disposeCapsuleGeometry, disposeSharedWeaponResources, showFlash } from './character';
 import { DeviceProxies } from './devices';
@@ -125,7 +125,9 @@ import {
   poseSkipOf,
   TAG_MARGIN_PX,
 } from './poseSkip';
+import { characterLoadSignal, setCharacterLoad } from './readiness';
 import { type RigInput, type RigPose, solveRig, solveViewmodel, staticInput } from './rig';
+import { loadRound } from './roundLoad';
 import {
   clearShieldCache,
   type PawnShieldState,
@@ -182,7 +184,6 @@ import { litNow, ViewmodelWarm, vmWarmFlags, type WarmStats } from './vmWarm';
 export { solveTwoBone } from './ik';
 export { selectPoseKind, selectTier } from './pose';
 
-const ASSET_READY_TIMEOUT_MS = 12_000;
 const TAG_FADE_NEAR = 45;
 const TAG_FADE_FAR = 65;
 
@@ -256,6 +257,10 @@ class CharacterSystem {
   /** Loaded characters by hero, kept across rounds (operators repeat within a match). */
   private loaded = new Map<string, LoadedCharacter>();
   private unavailable = new Set<string>();
+  /** Unit 92: what failed to load per hero (files or the whole operator), a note for later rounds. */
+  private failed = new Map<string, string[]>();
+  /** Unit 92: why an earlier round found no animation library (a note for later rounds, not a failure). */
+  private animMissing: string | undefined;
   /** Game build `loaded` came from: a round on another build (older season) reloads its characters. */
   private loadedBuild: string | undefined;
   private readonly team: [TeamMaterials, TeamMaterials];
@@ -396,6 +401,8 @@ class CharacterSystem {
         }
       }),
       registerTestHook('characters', () => this.stats()),
+      // unit 92: the round's operator load as the loading screen sees it
+      registerTestHook('characters.load', () => characterLoadSignal()),
       // unit 55: attachment stats + the viewmodel's sight line; `optics.enabled` switches real attachments (A/B)
       registerTestHook('optics', () => ({
         ...this.optics.stats(),
@@ -533,6 +540,8 @@ class CharacterSystem {
     if (build !== this.loadedBuild) {
       this.loaded.clear();
       this.unavailable.clear();
+      this.failed.clear();
+      this.animMissing = undefined;
       this.loadedBuild = build;
     }
     this.timeline = round ? buildTimeline(round) : null;
@@ -570,26 +579,48 @@ class CharacterSystem {
       ? [...new Set(round.players.map((p) => p.operator.heroName).filter((h): h is string => !!h))]
       : [];
     // memory unit: free the GLBs of operators neither this round nor the previous one uses
-    evictStaleCharacters(this.loaded, heroes);
-    // only heroes not loaded (or known missing) yet; the views above already use the cached ones
-    const missing = heroes.filter((h) => !this.loaded.has(h) && !this.unavailable.has(h));
-    if (!missing.length) {
+    for (const h of evictStaleCharacters(this.loaded, heroes)) this.failed.delete(h);
+    if (!round) {
+      setCharacterLoad(null);
       markReady('characters');
       return;
     }
+    // only heroes not loaded (or known missing) yet; the views above already use the cached ones
+    const missing = heroes.filter((h) => !this.loaded.has(h) && !this.unavailable.has(h));
+    // unit 92: ready once every operator's models and the animation library are in, or failed with a
+    // reason the loading screen shows (./roundLoad.ts); never a silent stand-in after a timeout
     markReady('characters', false);
-    const timer = setTimeout(() => gen === this.gen && markReady('characters'), ASSET_READY_TIMEOUT_MS);
-    loadRoundCharacters(missing)
-      .then((map) => {
+    const load = loadRound({
+      round,
+      missing,
+      carried: heroes.filter((h) => !missing.includes(h)).flatMap((h) => this.failed.get(h) ?? []),
+      animKnownUnavailable: this.animMissing,
+      store: animLibrary,
+      current: () => gen === this.gen,
+      onModels: (map, failed) => {
+        // a round of another build replaced the caches meanwhile: these belong to none of them
+        if (this.loadedBuild !== build) {
+          for (const c of map.values()) releaseCharacter(c);
+          return;
+        }
         for (const h of missing) if (!map.has(h)) this.unavailable.add(h);
         for (const [h, c] of map) this.loaded.set(h, c);
+        for (const [h, f] of failed) {
+          if (f.length) this.failed.set(h, f);
+          else this.failed.delete(h);
+        }
         if (gen === this.gen && map.size) this.rebuildViews();
-      })
-      .catch((e) => console.warn('[characters] asset load failed', e))
-      .finally(() => {
-        clearTimeout(timer);
-        if (gen === this.gen) markReady('characters');
-      });
+      },
+    });
+    this.locoPoll.waitFor(round, load.anim);
+    void load.anim.then((ok) => {
+      if (this.loadedBuild !== build) return;
+      if (ok) this.animMissing = undefined;
+      else this.animMissing = load.tracker.animUnavailable ?? this.animMissing;
+    });
+    void load.done.then(() => {
+      if (gen === this.gen) markReady('characters');
+    });
   }
 
   private rebuildViews() {

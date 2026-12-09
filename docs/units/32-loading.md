@@ -16,7 +16,7 @@ fades out when the map is on screen.
 | **Replay data**          | new `library:roundProgress` event: queued → cache lookup (memory / disk) → read → container → each decoder → assemble → transfer                              | `main/workers/parseProgress.ts`, `main/library/{roundCache,service}.ts` |
 | **Map scene** (build)    | `assets:progress` of the `mapScene` job for the round's world (index job, queue position, build phases with counts), `data.loadMapScene` ensure state         | `data/loading.ts`, `data/index.ts`                                      |
 | **Map** (renderer load)  | `loadMapSceneGroup` `onProgress` (textures, merge), plus `compile` and the end / ghost / failure, through `mapLoadProgress`                                   | `features/engine/mapSystem.ts` (5 hook lines)                           |
-| **Operators**            | `characters` readiness flag once the engine has the round; `assets:progress` of `characters` jobs while models are extracted                                  | `features/loading/stages.ts`                                            |
+| **Operators**            | `assets:progress` of `characters` jobs while models are extracted, then every GLB file and the animation library ([unit 92](92-operator-readiness.md))        | `features/loading/stages.ts`, `features/characters/readiness.ts`        |
 | **Renderer** (last gate) | frame pacing (`requestAnimationFrame`) once every other gate is done: waits until there has been no frame over 250 ms for 500 ms (`SETTLE_MS`), capped at 8 s | `features/loading/session.ts`                                           |
 | **Sound**                | `audio` readiness flag and `sound` jobs. Runs in the **background**: weight 0, never blocks the round                                                         | same                                                                    |
 
@@ -196,7 +196,7 @@ Unit tests:
   - Measured: 4.1 s of a 5.4 s stall on a same-map round switch (`%TEMP%\r6-e2e\32\real-profile\switch.cpuprofile`), and 3.2 s right after the map appears on first open.
   - Precompiling with `renderer.compileAsync` (KHR_parallel_shader_compile) for the minimap's clip-plane variants and for new operator models would let the loading screen animate through it. The map system already does this for the main camera.
   - Until then, the loading screen's Renderer gate holds the overlay through the stall instead of fading into a frozen frame.
-- **Characters and audio systems:** they could report into `data/loading` (like `mapLoadProgress`) instead of the loading screen reading their readiness flags through `window.__r6test.isReady` (always installed). The GLB load inside the characters system is indeterminate today ("Loading 9 operator models").
+- **Characters and audio systems:** they could report into `data/loading` (like `mapLoadProgress`) instead of the loading screen reading their readiness flags through `window.__r6test.isReady` (always installed). Done for the characters by [unit 92](92-operator-readiness.md): a report the session reads (`characters/readiness.ts`), with files loaded / total and the animation library.
 - **Asset job runner (main/assets, not mine):** on a cold first run, the open round's map scene waits behind the menu-art (`ui`) and operator jobs. In the cold run the bar sat at 19 % for ~15 s ("Queued behind menu art (72%)"). Starting the open round's `mapScene` (and `characters`) first would cut the cold first open by that much.
 - **Conventions for other units' e2e:** `R6_MOCK_PARSE_MS` (mock round load time, mock mode only) and `mock://error/<anything>.rec` (a replay that fails to parse in mock mode).
 - **`main/library` + `main/workers` are shared with unit 36.** My changes: `parse.worker.ts` (one line), `index.ts` (deps), and `roundCache.ts` / `service.ts` (progress plumbing, no behaviour change without listeners).
@@ -207,7 +207,7 @@ None.
 
 ## Known gaps
 
-- **Operator models:** GLB load progress is indeterminate (no per-model progress from the characters system).
+- **Operator models:** ~~GLB load progress is indeterminate~~. [Unit 92](92-operator-readiness.md) made it determinate (files loaded / total, then the animation library), removed the 12 s forced ready, and fixed a race in which the stage latched done from the previous round's readiness flag on a first open. Failed models end the stage failed-soft with their names.
 - **Mock mode** always serves a cached map scene, so the build stage shows only in real runs. It is covered by the stage-model unit tests and the real cold run.
 - **Readiness for map, operators and sound** comes through the test API's readiness flags. They are always installed, and their meaning is unchanged.
 - **Map load (warm):** the first ~2.4 s after the map load starts has no counter (buffers download before the first texture completes). The stage says "Fetching map scene" at 0 % for that time.

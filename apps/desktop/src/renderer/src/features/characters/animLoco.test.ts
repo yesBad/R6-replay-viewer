@@ -303,6 +303,39 @@ describe('locomotion pose', () => {
 });
 
 describe('library fetch for locomotion', () => {
+  it('unit 92: no fetch while the round load waits for the library; bounded retries after it found none', async () => {
+    const real = { ...createMockRound(1), file: 'C:/replays/r.rec' };
+    let fetches = 0;
+    const store = new AnimLibraryStore(async () => {
+      fetches++;
+      return null;
+    });
+    const poll = new LocoLibraryPoll(3, 1000);
+    let resolve!: (ok: boolean) => void;
+    poll.waitFor(
+      real,
+      new Promise<boolean>((r) => {
+        resolve = r;
+      }),
+    );
+    poll.poll(store, real, true, 0);
+    expect(fetches).toBe(0);
+    resolve(false);
+    await new Promise((r) => setTimeout(r, 0));
+    // the retries start over, the first one retryMs after the wait ended
+    poll.poll(store, real, true, 2000);
+    poll.poll(store, real, true, 2500);
+    expect(fetches).toBe(0);
+    poll.poll(store, real, true, 3000);
+    expect(fetches).toBe(1);
+    await new Promise((r) => setTimeout(r, 0));
+    for (let now = 4000; now <= 20_000; now += 1000) {
+      poll.poll(store, real, true, now);
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    expect(fetches).toBe(3);
+  });
+
   it('real rounds only, once the characters are loaded, bounded, and re-reads a library without locomotion', async () => {
     const real = { ...createMockRound(1), file: 'C:/replays/r.rec' };
     const mock = createMockRound(1);

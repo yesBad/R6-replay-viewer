@@ -26,10 +26,19 @@ export function writeMockMapScene(cacheDir: string, force = false): void {
   });
 }
 
-export function writeMockCharacter(cacheDir: string, heroName: string): void {
+/**
+ * Mock character: a manifest without models. `broken` (e2e, R6_MOCK_CHARACTER_FAIL, unit 92) lists a body
+ * GLB whose bytes are not a GLB, so the renderer's model load fails like a damaged cache file.
+ */
+export function writeMockCharacter(cacheDir: string, heroName: string, broken = false): void {
   const dir = path.join(cacheDir, 'characters', heroName);
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(createMockCharacter(heroName)));
+  const asset = createMockCharacter(heroName);
+  if (broken) {
+    asset.body = { url: 'body.glb' };
+    fs.writeFileSync(path.join(dir, 'body.glb'), 'not a glb (R6_MOCK_CHARACTER_FAIL)');
+  }
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(asset));
   writeStamp(dir, {
     v: 1,
     kind: 'characters',

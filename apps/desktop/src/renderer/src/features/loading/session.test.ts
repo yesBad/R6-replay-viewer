@@ -2,6 +2,7 @@ import { createMockRound } from '@r6/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mapLoadProgress, useLoadSignals } from '../../data';
 import { applyRoundProgress, resetLoadSignals, trackMapScene } from '../../data/loading';
+import { type CharacterLoadSignal, roundToken } from '../characters/readiness';
 import { readTimings, recordTimings, setTimingStorage } from './history';
 import {
   appendSample,
@@ -39,6 +40,8 @@ beforeEach(() => {
     engine: () => true,
     engineRound: () => engineRound,
     featureReady: (f) => !!ready[f],
+    // the readiness flags alone (unit 92's report is tested on its own below)
+    charactersLoad: undefined,
     frames: () => ({ lastFrameAt: t, lastLongAt }),
     settleMs: 0,
   });
@@ -202,6 +205,48 @@ describe('loading session', () => {
     expect(useLoading.getState().key).toBe('mock:2');
     endLoading('mock:2');
     expect(useLoading.getState().key).toBeNull();
+  });
+});
+
+describe('unit 92: operators report', () => {
+  it("the previous round's readiness flag never finishes the operators stage; this round's report does", () => {
+    let report: CharacterLoadSignal | null = null;
+    setLoadingEnv({ charactersLoad: () => report });
+    ready.characters = true; // still set by the previous round (or the engine's first, empty one)
+    beginLoading(KEY);
+    const round = createMockRound(1);
+    feedLoading(KEY, { loaded: true, round, worldId: round.header.worldId, heroes: ['a'] });
+    attach(round);
+    update();
+    expect(stage('characters')?.state).toBe('running');
+    const base: CharacterLoadSignal = {
+      round: roundToken(createMockRound(2)),
+      state: 'done',
+      phase: 'done',
+      heroes: 1,
+      files: { done: 2, total: 2 },
+      progress: 1,
+      anim: 'ready',
+      failures: [],
+      startedAt: t0,
+      at: t0,
+    };
+    report = base; // another round's report
+    update();
+    expect(stage('characters')?.state).toBe('running');
+    report = {
+      ...base,
+      round: roundToken(round),
+      state: 'loading',
+      phase: 'models',
+      progress: 0.5,
+      files: { done: 1, total: 2 },
+    };
+    update();
+    expect(stage('characters')).toMatchObject({ state: 'running', detail: 'Loading operator models 1 / 2' });
+    report = { ...base, round: roundToken(round), state: 'failed', error: '1 operator model failed: A body' };
+    update();
+    expect(stage('characters')).toMatchObject({ state: 'failed', error: '1 operator model failed: A body' });
   });
 });
 
