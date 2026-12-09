@@ -7,6 +7,9 @@
  *    where each one is drawn: a follow3p shot, a front shot (the follow camera sits behind) and an fpv shot,
  *    with the shield frame and fold state logged; shield on / off A/B (draw calls, triangles, pixels);
  *    then close-ups of the deployable shields (devices and barricades whose uid or name is a shield).
+ *  - Unit 83b, Clash's CCE (a pawn-rooted shield, the hook's `carriers[].pawn` state spans): its shots are
+ *    taken at the middle of its first `equipped` spans (in her hands), then one `secondary` and one `world`
+ *    (deployed) time each, where no shield is on her.
  *
  *   R6_REAL=1 R6_SHOTS_ROUND=<.rec> R6_SHOTS_CACHE=%TEMP%\r6-e2e\83\assets [R6_SHOTS_OUT=…]
  *   [R6_SH83_TIMES=20,45,…] [R6_SH83_PLAYERS=8,…]
@@ -61,7 +64,16 @@ interface ShieldHook {
     slot?: number;
     primary: boolean;
     toSlot?: number[];
+    pawn?: Record<'equipped' | 'secondary' | 'world', [number, number][]>;
   }[];
+}
+
+/** Unit 83b: the middle of the first `n` spans at least `min` s long (rounded to 0.1 s). */
+function spanTimes(spans: [number, number][] | undefined, n: number, min = 2): number[] {
+  return (spans ?? [])
+    .filter(([a, b]) => b - a >= min)
+    .slice(0, n)
+    .map(([a, b]) => Math.round(((a + b) / 2) * 10) / 10);
 }
 
 const shieldHook = (
@@ -288,12 +300,20 @@ test('shields: carriers in 3P / FP and deployable shields (real data)', async ()
     const shots: string[] = [];
     for (const c of carriers) {
       const tag = `p${c.player}-${c.hero}`;
+      // unit 83b: a pawn-rooted shield is in her hands over its `equipped` spans only
+      if (c.pawn)
+        log(
+          `${tag} pawn shield spans: ${Object.entries(c.pawn)
+            .map(([k, v]) => `${k} ${v.map(([a, b]) => `${a.toFixed(1)}–${b.toFixed(1)}`).join(' ')}`)
+            .join(' | ')}`,
+        );
+      const ctimes = c.pawn ? spanTimes(c.pawn.equipped, 4) : times;
       // warm the shield model (bakes of the carried pose load on first use)
-      for (const t of times) await seek(t, c.player, 'follow3p', 2);
+      for (const t of ctimes) await seek(t, c.player, 'follow3p', 2);
       await page.waitForTimeout(8000);
       let n = 0;
       let firstT: number | undefined;
-      for (const t of times) {
+      for (const t of ctimes) {
         if (n >= 2) break;
         const before = (await shieldHook(page))?.missing ?? 0;
         const r = await seek(t, c.player, 'follow3p');
@@ -364,6 +384,21 @@ test('shields: carriers in 3P / FP and deployable shields (real data)', async ()
             );
           }
         }
+      }
+      // unit 83b: one time with her secondary in use and one with the CCE deployed: nothing on her
+      for (const [state, list] of Object.entries(c.pawn ?? {}).filter(([k]) => k !== 'equipped')) {
+        const t = spanTimes(list, 1, 1)[0];
+        if (t === undefined) continue;
+        const r = await seek(t, c.player, 'follow3p');
+        const f3 = path.join(out, `${tag}-t${t}-${state}-follow3p.png`);
+        await page.screenshot({ path: f3 });
+        await seek(t, c.player, 'fpv');
+        const fv = path.join(out, `${tag}-t${t}-${state}-fpv.png`);
+        await page.screenshot({ path: fv });
+        shots.push(f3, fv);
+        log(
+          `${tag} ${state} t ${t}: ${fmt(frameAt(r, String(c.player), t))} → ${path.basename(f3)}, ${path.basename(fv)}`,
+        );
       }
       // extended: shortly after each switch to the shield slot (the unfold clip lasts 1 s); a folding
       // shield whose round never switches to its slot (every Montagne round seen): forced at the first time

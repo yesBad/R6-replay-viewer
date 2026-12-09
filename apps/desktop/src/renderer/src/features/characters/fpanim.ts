@@ -205,6 +205,12 @@ export class FpAnimStore {
     return { item: it, clips, clips3p };
   }
 
+  /** Unit 83b: every held item that `match` accepts (empty until loaded). */
+  items(hero: string, match: (it: FpItemAnims) => boolean): FpItemAnims[] {
+    const e = this.heroes.get(hero);
+    return e?.state === 'ready' ? (e.asset?.items ?? []).filter(match) : [];
+  }
+
   private weaponEntry(e: HeroEntry | undefined, itemUid?: string, slot?: number): FpWeaponAnims | undefined {
     if (e?.state !== 'ready' || !e.asset) return undefined;
     return (

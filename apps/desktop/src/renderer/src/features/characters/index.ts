@@ -99,12 +99,16 @@ import { isBodyVisible, isSelfHidden, selectPoseKind, selectTier, stanceIndex, t
 import { type RigInput, type RigPose, solveRig, solveViewmodel, staticInput } from './rig';
 import {
   clearShieldCache,
+  type PawnShieldState,
+  pawnShieldSpans,
+  pawnShieldStateAt,
   resetShieldStats,
   type ShieldPose,
   shieldCacheSize,
   shieldFlags,
   shieldFrame3p,
   shieldFrameFp,
+  shieldFramePawn3p,
   shieldItem,
   shieldModel,
   shieldMount,
@@ -372,6 +376,8 @@ class CharacterSystem {
           fold?: boolean;
           /** Force the fold state (null: the replay's). */
           force?: 'carried' | 'extended' | null;
+          /** Unit 83b: force a pawn-rooted shield's state (null: the replay's). */
+          pawn?: PawnShieldState | null;
           reset?: boolean;
           clear?: boolean;
           /** Per held-model mount overrides (null: back to the shipped mount). */
@@ -381,6 +387,7 @@ class CharacterSystem {
           for (const [uid, q] of Object.entries(f?.mount ?? {})) shieldMountOverride[uid] = q ?? undefined;
           if (typeof f?.fold === 'boolean') shieldFlags.fold = f.fold;
           if (f && 'force' in f) shieldFlags.force = f.force ?? undefined;
+          if (f && 'pawn' in f) shieldFlags.pawn = f.pawn ?? undefined;
           if (f?.reset) resetShieldStats();
           if (f?.clear) clearShieldCache();
           return {
@@ -613,6 +620,8 @@ class CharacterSystem {
           const held3p = view.tier === 2 && p.alive && !p.dbno ? this.heldItem3p(p, t) : undefined;
           if (held3p)
             view.setWeapon(held3p.model ? 'rifle' : 'none', undefined, held3p.model?.itemUid, held3p.model);
+          // unit 83b: Clash's CCE in the hands: her secondary is put away
+          else if (this.shieldOf(p, t)?.pawn === 'equipped') view.setWeapon('none');
           else
             view.setWeapon(
               d.weapon.kind,
@@ -988,7 +997,10 @@ class CharacterSystem {
   private shieldOf(
     p: PlayerSnapshot,
     t: number,
-  ): { model: ReturnType<typeof shieldModel>; pose: ShieldPose } | undefined {
+    count = false,
+  ):
+    | { model: ReturnType<typeof shieldModel>; pose: ShieldPose; pawn?: PawnShieldState; hold?: number }
+    | undefined {
     const round = this.ctx.round;
     const hero = p.operator.heroName;
     if (!shieldFlags.on || !round || !hero || !p.alive || p.dbno || !this.loaded.has(hero)) return undefined;
@@ -998,6 +1010,22 @@ class CharacterSystem {
     const slot = shieldSlot(round, p.index, item.ui);
     if (slot === undefined && this.primaryOwners.has(p.index)) return undefined;
     const sh = item.shield;
+    // unit 83b: a pawn-rooted shield (Clash's CCE) is drawn only while it is in her hands
+    if (sh?.carry !== undefined) {
+      const pt = this.timeline?.players[p.index];
+      const pawn = pawnShieldStateAt(round, p.index, t, this.pawnShieldItems(hero), {
+        shots: pt?.shots,
+        reloads: pt?.reloads,
+      });
+      if (count) shieldStats.pawn[pawn]++;
+      if (pawn !== 'equipped') return undefined;
+      return {
+        model: shieldModel(hero, { state: 'carried', t: 0 }),
+        pose: { state: 'carried', t: 0 },
+        pawn,
+        hold: sh.hold,
+      };
+    }
     const unfold = sh?.unfold !== undefined ? (fpAnims.clipAt(hero, sh.unfold)?.data.duration ?? 0) : 0;
     const fold = sh?.fold !== undefined ? (fpAnims.clipAt(hero, sh.fold)?.data.duration ?? 0) : 0;
     // test hook: a forced fold state (the replay never logs a switch to Montagne's shield slot)
@@ -1007,7 +1035,14 @@ class CharacterSystem {
     return { model: shieldModel(hero, pose), pose };
   }
 
-  /** Unit 83: the 3P shield on the posed left hand. */
+  /** Unit 83b: the hero's pawn-rooted shield items (their uids name the deployed CCE's device). */
+  private pawnShieldItems(hero: string): string[] {
+    return fpAnims
+      .items(hero, (x) => x.kind === 'shield' && x.shield?.carry !== undefined)
+      .map((x) => x.itemUid);
+  }
+
+  /** Unit 83: the 3P shield on the posed left hand (unit 83b: a pawn-rooted one in the pawn frame). */
   private shield3p(
     view: CharacterView,
     p: PlayerSnapshot,
@@ -1017,13 +1052,17 @@ class CharacterSystem {
     otherItem: boolean,
   ) {
     if (view.tier === 0) return;
-    const s = otherItem ? undefined : this.shieldOf(p, t);
+    const s = otherItem ? undefined : this.shieldOf(p, t, true);
     if (!s) {
       view.setShield(undefined, null);
       return;
     }
     const t0 = performance.now();
-    const frame = s.model ? shieldFrame3p(view.skeleton, pose, shieldMount(s.model.itemUid)) : null;
+    const frame = !s.model
+      ? null
+      : s.pawn
+        ? shieldFramePawn3p(view.skeleton, pose)
+        : shieldFrame3p(view.skeleton, pose, shieldMount(s.model.itemUid));
     view.setShield(frame ? s.model : undefined, frame);
     if (frame && s.model) {
       shieldStats.tp++;
@@ -1046,7 +1085,7 @@ class CharacterSystem {
 
   /** Unit 83: the FP shield on the FP pose's left hand (the weapon clips; hidden with a gadget in hand). */
   private shieldFp(rig: FpRig, pose: FpPose, p: PlayerSnapshot, noWeapon: boolean) {
-    const s = noWeapon ? undefined : this.shieldOf(p, this.ctx.time);
+    const s = noWeapon ? undefined : this.shieldOf(p, this.ctx.time, true);
     if (!s) {
       this.viewmodel.setShield(undefined, null);
       return;
@@ -1062,7 +1101,7 @@ class CharacterSystem {
         p: r3(frame.p),
         q: r3(frame.q),
         uid: s.model.itemUid,
-        state: s.pose.state,
+        state: s.pawn ?? s.pose.state,
       };
     } else shieldStats.missing++;
     shieldStats.ms += performance.now() - t0;
@@ -1082,6 +1121,8 @@ class CharacterSystem {
       primary: boolean;
       /** Times of the switches to the shield slot (extend / unfold). */
       toSlot: number[];
+      /** Unit 83b: a pawn-rooted shield's state spans over the round. */
+      pawn?: ReturnType<typeof pawnShieldSpans>;
     }[] = [];
     for (const pl of round.players) {
       const hero = pl.operator?.heroName;
@@ -1095,6 +1136,19 @@ class CharacterSystem {
         slot: shieldSlot(round, pl.index, item.ui),
         primary: this.primaryOwners.has(pl.index),
         toSlot: shieldSwitchTimes(round, pl.index, shieldSlot(round, pl.index, item.ui)),
+        ...(item.shield?.carry !== undefined
+          ? {
+              pawn: pawnShieldSpans(
+                (t) =>
+                  pawnShieldStateAt(round, pl.index, t, this.pawnShieldItems(hero), {
+                    shots: this.timeline?.players[pl.index]?.shots,
+                    reloads: this.timeline?.players[pl.index]?.reloads,
+                  }),
+                0,
+                round.duration,
+              ),
+            }
+          : {}),
       });
     }
     return out;
@@ -1289,7 +1343,7 @@ class CharacterSystem {
    * Unit 54: pose the viewmodel from the game's FP clips; false → the procedural viewmodel. `noWeapon`: the
    * arms only (a held gadget, or a throw clip), with no weapon mesh, muzzle flash or draw.
    */
-  private fpClipFrame(hero: string | undefined, shots: Float64Array | undefined, noWeapon = false): boolean {
+  private fpClipFrame(hero: string | undefined, shots: Float64Array | undefined, bare = false): boolean {
     const fp = this.fp;
     const tl = this.timeline;
     const round = this.ctx.round;
@@ -1317,10 +1371,18 @@ class CharacterSystem {
           if (t - th[i] < 2) throwFor = t - th[i];
           break;
         }
+    // unit 83b: Clash's CCE in the hands: her arms play its hold loop, her secondary is put away
+    const pawnShield = bare || throwFor !== undefined ? undefined : this.shieldOf(fp.p, t);
+    const hold =
+      pawnShield?.pawn === 'equipped' && pawnShield.hold !== undefined
+        ? fpAnims.clipAt(hero, pawnShield.hold)
+        : undefined;
+    const noWeapon = bare || !!hold;
     // a held gadget has no weapon set: during a throw the arms start from the primary's base pose
-    const w =
-      fpAnims.weapon(hero, fp.d.weapon.itemUid, fp.d.weapon.slot) ??
-      (throwFor !== undefined ? fpAnims.weapon(hero, undefined, 2) : undefined);
+    const w: FpWeaponClips | undefined = hold
+      ? { hip: hold, ads: hold, oneHanded: true, loopBase: true }
+      : (fpAnims.weapon(hero, fp.d.weapon.itemUid, fp.d.weapon.slot) ??
+        (throwFor !== undefined ? fpAnims.weapon(hero, undefined, 2) : undefined));
     if (!w) return why(`weapon clips (${fpAnims.state(hero)})`);
     this.fpWeaponHipFrom = w.hipFrom ?? (w.oneHanded ? 'fire (one-handed)' : undefined);
     const t0 = performance.now();
@@ -1340,6 +1402,12 @@ class CharacterSystem {
       // undefined with the viewmodel's own near plane (no push)
       nearClear: this.viewmodel.nearClear(this.ctx.activeCamera),
     };
+    if (hold) {
+      // unit 83b: the hold loop runs on the round clock; no aim, no near-plane push
+      frame.ads = 0;
+      frame.baseT = t;
+      frame.nearClear = undefined;
+    }
     // no draw clip on a switch to a gadget, nor under a throw
     const sw = noWeapon ? undefined : pt?.switches;
     if (sw?.length)
@@ -1353,7 +1421,7 @@ class CharacterSystem {
     const pose = solveFp(rig, lib, animLibrary, w, frame);
     fpStats.solveMs += performance.now() - t0;
     this.knifeFp(rig, pose, fp.p, frame.melee);
-    this.shieldFp(rig, pose, fp.p, noWeapon);
+    this.shieldFp(rig, pose, fp.p, bare);
     fpStats.joints = this.viewmodel.updateJoints(
       this.ctx.activeCamera,
       { index: rig.index, q: pose.world.q, p: pose.world.p },
