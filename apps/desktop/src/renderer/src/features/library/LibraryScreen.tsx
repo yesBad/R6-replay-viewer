@@ -7,7 +7,7 @@
 import type { MatchDetail, MatchSummary } from '@r6/shared';
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { on } from '../../bridge';
-import { useLibrary, useMatch } from '../../data';
+import { useLibrary, useMatch, useNamesVersion } from '../../data';
 import { navigate } from '../../screens';
 import { markReady } from '../../test/r6test';
 import { Button, type ButtonProps, Spinner } from '../../ui';
@@ -215,6 +215,9 @@ export function LibraryScreen({ matchId }: LibraryScreenProps) {
   useEffect(() => {
     if (detail.data) useLibraryUi.setState({ lastDetail: detail.data });
   }, [detail.data]);
+  // relabelled in place when "Hide player names" toggles: re-merge so the detail shows the new labels
+  const names = useNamesVersion();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `names` is the trigger
   const current = useMemo<MatchDetail | undefined>(() => {
     if (!detailData) return undefined;
     const x = mergeParsed(detailData, live.updates[detailData.matchId]);
@@ -223,7 +226,7 @@ export function LibraryScreen({ matchId }: LibraryScreenProps) {
       !!live.archived[detailData.matchId] ||
       !!all.find((m) => m.matchId === detailData.matchId)?.archived;
     return archived === x.archived ? x : { ...x, archived };
-  }, [detailData, live, all]);
+  }, [detailData, live, all, names]);
   const shown = current?.matchId === selectedId ? current : undefined;
   // While the next match loads, the previous detail stays on screen (dimmed, inert) instead of flashing.
   const view = shown ?? (selectedId ? current : undefined);

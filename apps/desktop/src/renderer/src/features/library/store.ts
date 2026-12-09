@@ -9,7 +9,7 @@
 import type { MatchDetail, MatchSummary } from '@r6/shared';
 import { create } from 'zustand';
 import { invoke, on } from '../../bridge';
-import { invalidate } from '../../data';
+import { invalidate, trackPlayerNames } from '../../data';
 import { asMatchDetail, DEFAULT_FILTERS, type LibraryFilters, type SortKey } from './model';
 
 interface LibraryUi {
@@ -65,6 +65,8 @@ export function ensureMatchUpdates(): void {
     unsubscribe = (on as unknown as LooseOn)(MATCH_UPDATED_EVENT, (payload) => {
       const m = asMatchDetail(payload);
       if (!m) return;
+      // Same as every other loaded match: "Hide player names" applies (and follows later toggles).
+      trackPlayerNames(m);
       invalidate(`library:match:${m.matchId}`);
       useLibraryLive.setState((s) => ({ updates: { ...s.updates, [m.matchId]: m } }));
     });

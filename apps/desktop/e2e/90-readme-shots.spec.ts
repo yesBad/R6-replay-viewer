@@ -65,7 +65,32 @@ async function pose(page: Page, t: number, view: string, player: number): Promis
   await page.waitForTimeout(6000);
 }
 
+/** Real account names (from main, before the renderer relabels them); filled once the match is known. */
+const realNames: string[] = [];
+
+async function collectRealNames(page: Page, matchId: string): Promise<void> {
+  const names = await page.evaluate(async (id) => {
+    const r6 = (window as unknown as { r6: { invoke(c: string, ...a: unknown[]): Promise<unknown> } }).r6;
+    const m = (await r6.invoke('library:getMatch', id)) as {
+      players: { name: string }[];
+      recordingPlayer?: { name: string };
+      stats?: { players: { name: string }[] };
+    } | null;
+    if (!m) return [];
+    return [...m.players, ...(m.stats?.players ?? []), ...(m.recordingPlayer ? [m.recordingPlayer] : [])].map(
+      (p) => p.name,
+    );
+  }, matchId);
+  // short names would match ordinary words; real account names are at least 3 characters
+  realNames.push(...new Set(names.filter((n) => n && n.length >= 3 && !/^(Blue|Orange) \d+$/.test(n))));
+}
+
 async function save(page: Page, name: string): Promise<void> {
+  if (realNames.length) {
+    const text = (await page.evaluate(() => document.body.innerText)).toLowerCase();
+    const leaked = realNames.filter((n) => text.includes(n.toLowerCase()));
+    expect(leaked.length, `${name}: real player names on screen (Hide player names leaked)`).toBe(0);
+  }
   const file = path.join(OUT, name);
   await page.screenshot({ path: file, type: 'jpeg', quality: QUALITY, scale: 'css', timeout: 180_000 });
   console.log(`[90] ${name}: ${Math.round(fs.statSync(file).size / 1024)} KB`);
@@ -130,6 +155,13 @@ test('README screenshots', async () => {
       }),
       'player names hidden',
     ).toBe(true);
+    // every later shot is checked against the real names of this match (screen text, any view)
+    await collectRealNames(page, path.basename(path.dirname(ROUND)));
+    console.log(`[90] checking shots against ${realNames.length} real names`);
+    expect(
+      realNames.length,
+      'real names of the match (from main) to check the shots against',
+    ).toBeGreaterThan(0);
 
     const facts = await page.evaluate((): RoundFacts => {
       const c = window.__r6test?.call('playbackControl') as {
@@ -206,6 +238,9 @@ test('README screenshots', async () => {
     console.log(`[90] library: ${(await row.count()) ? 'this match' : 'default selection'}`);
     await page.locator('[data-testid="match-detail"]').waitFor({ timeout: 300_000 });
     await page.waitForTimeout(5000);
+    // the default selection may be another match: check its names too
+    const shownId = await page.locator('[data-testid="match-detail"]').getAttribute('data-match-id');
+    if (shownId && shownId !== matchId) await collectRealNames(page, shownId);
     await save(page, 'library.jpg');
 
     const season = /^Y\d+S\d+/.exec(facts.version)?.[0] ?? facts.version;
