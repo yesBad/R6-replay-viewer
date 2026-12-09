@@ -13,12 +13,43 @@
  *
  * A translucent "under-floor" sheet just below the viewed floor dims whatever is visible underneath
  * (lower floors through stairwells, the ground outside when viewing an upper floor).
+ *
+ * Ground caps. Terrain, rocks and snow banks are closed solids too, so a cut through a hillside was
+ * capped like a wall: on a basement the hillside above the cut showed as flat white islands over the
+ * clear colour. A plan (and the game's blueprints) draws walls in section and leaves the ground outside
+ * the buildings as plain earth, so caps outside the building footprint (`footprint.ts`, from the map's
+ * breakable walls, floors and windows) take a dim ground tone, picked per fragment from a small mask
+ * texture: chunks merge a material across the whole map, so one twin can hold both a basement wall and
+ * a hillside. Below ground (basement floors) an "exterior" sheet just under the cut also dims the
+ * outdoor ground below the cut, so the basement plan is not lost in a sunlit snow field.
  */
 import * as THREE from 'three';
+import { buildingFootprint, type Footprint, inFootprint } from './footprint';
 
 /** Cap colour (tone mapped like the map, so the overhead and the minimap match). */
 export const CAP_COLOR = '#EEF2F7';
+/** Cap colour outside the building footprint (cut terrain and rocks): a dim warm rock grey. */
+export const GROUND_CAP_COLOR = '#5A554E';
 const DIM_COLOR = '#05070C';
+/** Exterior sheet opacity on floors below ground. */
+export const EXTERIOR_DIM = 0.8;
+
+/** Cap look switches (test hook `tactical.capStyle`, for A/B shots). */
+export interface CapStyle {
+  /** Ground tone outside the building footprint (else every cap is the light wall tone). */
+  ground: boolean;
+  /** Exterior sheet opacity on basement floors (0 = off). */
+  exterior: number;
+  /** Ground cap colour (sRGB hex). */
+  groundColor: string;
+}
+export const DEFAULT_CAP_STYLE: Readonly<CapStyle> = {
+  ground: true,
+  exterior: EXTERIOR_DIM,
+  groundColor: GROUND_CAP_COLOR,
+};
+
+type Breakables = Parameters<typeof buildingFootprint>[0];
 /** Rescan the map tree every N syncs (~0.5 s at 60 fps). */
 export const SCAN_EVERY = 30;
 
@@ -116,10 +147,36 @@ export function twinZRange(twin: Drawable, out: ZRange = { lo: 0, hi: 0 }): ZRan
 /** Tolerance (m) around the cut for the straddle test. */
 const CUT_SLACK = 0.05;
 
-export class SectionCaps {
-  readonly group = new THREE.Group();
-  readonly dimmer: THREE.Mesh;
-  private material = new THREE.MeshBasicMaterial({
+/**
+ * Uniforms of the cap material: the footprint mask (R = building), its rect (x0, y0, 1 / width, 1 /
+ * height, metres) and the replay frame from three's world (the caps group's parent is ctx.world).
+ */
+interface CapUniforms {
+  r6Fp: { value: THREE.Texture | null };
+  r6FpRect: { value: THREE.Vector4 };
+  r6FpOn: { value: number };
+  r6Ground: { value: THREE.Color };
+  r6ReplayFromWorld: { value: THREE.Matrix4 };
+}
+
+/** GLSL added to the cap material (exported for the unit tests). */
+export const CAP_VERTEX = `#include <project_vertex>
+{
+  vec4 r6p = vec4( transformed, 1.0 );
+#ifdef USE_INSTANCING
+  r6p = instanceMatrix * r6p;
+#endif
+  vR6Xy = ( r6ReplayFromWorld * ( modelMatrix * r6p ) ).xy;
+}`;
+export const CAP_FRAGMENT = `#include <color_fragment>
+if ( r6FpOn > 0.5 ) {
+  float r6In = texture2D( r6Fp, ( vR6Xy - r6FpRect.xy ) * r6FpRect.zw ).r;
+  diffuseColor.rgb = mix( r6Ground, diffuseColor.rgb, smoothstep( 0.35, 0.65, r6In ) );
+}`;
+
+/** Back-face cap material: the wall tone inside the footprint, the ground tone outside. */
+function capMaterial(u: CapUniforms): THREE.MeshBasicMaterial {
+  const m = new THREE.MeshBasicMaterial({
     color: new THREE.Color(CAP_COLOR),
     side: THREE.BackSide,
     polygonOffset: true,
@@ -127,6 +184,71 @@ export class SectionCaps {
     polygonOffsetUnits: -4,
     fog: false,
   });
+  m.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, u);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform mat4 r6ReplayFromWorld;\nvarying vec2 vR6Xy;')
+      .replace('#include <project_vertex>', CAP_VERTEX);
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        '#include <common>\nuniform sampler2D r6Fp;\nuniform vec4 r6FpRect;\nuniform float r6FpOn;\nuniform vec3 r6Ground;\nvarying vec2 vR6Xy;',
+      )
+      .replace('#include <color_fragment>', CAP_FRAGMENT);
+  };
+  m.customProgramCacheKey = () => 'r6-section-cap';
+  return m;
+}
+
+/**
+ * RG mask texture of a footprint: R = building, G = outside and not walked (the exterior sheet's alphaMap
+ * reads G; `SectionCaps.setWalked` clears the walked cells).
+ */
+function footprintTexture(fp: Footprint): THREE.DataTexture {
+  const px = new Uint8Array(fp.w * fp.h * 2);
+  for (let i = 0; i < fp.data.length; i++) {
+    px[i * 2] = fp.data[i] ? 255 : 0;
+    px[i * 2 + 1] = fp.data[i] ? 0 : 255;
+  }
+  const t = new THREE.DataTexture(px, fp.w, fp.h, THREE.RGFormat, THREE.UnsignedByteType);
+  t.magFilter = THREE.LinearFilter;
+  t.minFilter = THREE.LinearFilter;
+  t.wrapS = THREE.ClampToEdgeWrapping;
+  t.wrapT = THREE.ClampToEdgeWrapping;
+  t.generateMipmaps = false;
+  t.needsUpdate = true;
+  t.name = 'tactical-footprint';
+  return t;
+}
+
+export class SectionCaps {
+  readonly group = new THREE.Group();
+  readonly dimmer: THREE.Mesh;
+  /** Basement floors: dims the outdoor ground below the cut (outside the footprint). */
+  readonly exterior: THREE.Mesh;
+  readonly style: CapStyle = { ...DEFAULT_CAP_STYLE };
+  /** The building footprint of the tracked map (null: none known, every cap is a wall cap). */
+  footprint: Footprint | null = null;
+  private uniforms: CapUniforms = {
+    r6Fp: { value: null },
+    r6FpRect: { value: new THREE.Vector4() },
+    r6FpOn: { value: 0 },
+    r6Ground: { value: new THREE.Color(GROUND_CAP_COLOR) },
+    r6ReplayFromWorld: { value: new THREE.Matrix4() },
+  };
+  private material = capMaterial(this.uniforms);
+  private exteriorMaterial = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(DIM_COLOR),
+    transparent: true,
+    opacity: EXTERIOR_DIM,
+    depthWrite: false,
+    toneMapped: false,
+    fog: false,
+  });
+  private footprintSrc: Breakables | null = null;
+  private footprintTex: THREE.DataTexture | null = null;
+  private groundColor = GROUND_CAP_COLOR;
+  private walkedKey = '';
   private twins = new Map<Drawable, Drawable>();
   /** Replay-z range per twin (meshes: at scan; instanced: per instanceMatrix version and count). */
   private zr = new Map<Drawable, ZRange>();
@@ -154,7 +276,55 @@ export class SectionCaps {
     this.dimmer.visible = false;
     this.dimmer.frustumCulled = false;
     this.dimmer.raycast = () => undefined;
-    this.group.add(this.dimmer);
+    this.exterior = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.exteriorMaterial);
+    this.exterior.name = 'tactical-exterior';
+    this.exterior.renderOrder = 6;
+    this.exterior.visible = false;
+    this.exterior.frustumCulled = false;
+    this.exterior.raycast = () => undefined;
+    this.group.add(this.dimmer, this.exterior);
+  }
+
+  /**
+   * Building footprint from the map's breakables (`MapSceneManifest.breakables`), rebuilt only when the
+   * list changes. Without one every cap keeps the wall tone and there is no exterior sheet.
+   */
+  setBreakables(breakables: Breakables | null): void {
+    if (breakables === this.footprintSrc) return;
+    this.footprintSrc = breakables;
+    this.footprintTex?.dispose();
+    this.footprintTex = null;
+    this.walkedKey = '';
+    this.footprint = buildingFootprint(breakables ?? undefined);
+    const fp = this.footprint;
+    if (fp) {
+      this.footprintTex = footprintTexture(fp);
+      this.uniforms.r6FpRect.value.set(fp.x0, fp.y0, 1 / (fp.w * fp.cell), 1 / (fp.h * fp.cell));
+    }
+    this.uniforms.r6Fp.value = this.footprintTex;
+    this.exteriorMaterial.alphaMap = this.footprintTex;
+    this.exteriorMaterial.needsUpdate = true;
+  }
+
+  /**
+   * Ground the round's players walked at the viewed level (`walkedMask`), which the exterior sheet keeps
+   * bright: a basement's tunnels and yards are playable even outside the buildings. `key` names the mask
+   * (round and cut); `make` runs only when it changes. A null mask dims all the ground outside.
+   */
+  setWalked(key: string, make: (fp: Footprint) => Uint8Array | null): void {
+    const fp = this.footprint;
+    const tex = this.footprintTex;
+    if (!fp || !tex || key === this.walkedKey) return;
+    this.walkedKey = key;
+    const walked = make(fp);
+    const px = tex.image.data as Uint8Array;
+    for (let i = 0; i < fp.data.length; i++) px[i * 2 + 1] = fp.data[i] || walked?.[i] ? 0 : 255;
+    tex.needsUpdate = true;
+  }
+
+  /** True when a cap at replay (x, y) takes the wall tone (inside the footprint, or no footprint known). */
+  isWallAt(x: number, y: number): boolean {
+    return !this.footprint || !this.style.ground || inFootprint(this.footprint, x, y);
   }
 
   get twinCount(): number {
@@ -164,13 +334,20 @@ export class SectionCaps {
   /**
    * Track the loaded map `root` (child of `world` = ctx.world). Switching roots drops all twins; the
    * tree is (re)scanned on the first sync and then every `SCAN_EVERY` syncs, or now with `force`.
+   * `breakables` (the manifest's list; undefined = keep) gives the building footprint for ground caps.
    */
-  sync(root: THREE.Object3D | null, world: THREE.Object3D, force = false): void {
+  sync(
+    root: THREE.Object3D | null,
+    world: THREE.Object3D,
+    force = false,
+    breakables?: Breakables | null,
+  ): void {
     if (root !== this.source) {
       this.clear();
       this.source = root;
       this.syncs = 0;
     }
+    if (breakables !== undefined) this.setBreakables(breakables);
     if (!root) return;
     if (!force && this.syncs++ % SCAN_EVERY !== 0) return;
     this.scan(root, world);
@@ -236,14 +413,26 @@ export class SectionCaps {
    * at `dimZ` (−∞ = none). Mirrors source state. A cap only shows where the cut opens its solid: twins
    * of meshes wholly below the cut sit behind their own front faces and those wholly above are clipped
    * away, so only the twins whose geometry straddles the cut are drawn (each twin is a draw call: on real
-   * Chalet R04 about half the overhead's draws were caps that could not show).
+   * Chalet R04 about half the overhead's draws were caps that could not show). `basement`: the viewed
+   * floor lies below ground, so the outdoor ground under the cut is dimmed (`exterior`).
    */
   show(
     dimZ: number,
     bounds: { min: [number, number, number]; max: [number, number, number] } | null,
     clipZ = Number.POSITIVE_INFINITY,
+    basement = false,
   ): void {
     this.group.visible = true;
+    const fpOn = !!this.footprint && this.style.ground;
+    this.uniforms.r6FpOn.value = fpOn ? 1 : 0;
+    if (this.style.groundColor !== this.groundColor) {
+      this.groundColor = this.style.groundColor;
+      this.uniforms.r6Ground.value.set(this.groundColor);
+    }
+    if (fpOn) {
+      this.group.updateWorldMatrix(true, false);
+      this.uniforms.r6ReplayFromWorld.value.copy(this.group.matrixWorld).invert();
+    }
     const root = this.source;
     const cut = Number.isFinite(clipZ);
     let shown = 0;
@@ -274,6 +463,33 @@ export class SectionCaps {
       this.dimmer.position.set((b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2, dimZ - 0.05);
       this.dimmer.scale.set(w, h, 1);
     }
+    this.placeExterior(basement && cut ? clipZ : Number.NaN, bounds);
+  }
+
+  /** The exterior sheet just under the cut `z` (NaN: hidden), its mask mapped onto the footprint grid. */
+  private placeExterior(
+    z: number,
+    bounds: { min: [number, number, number]; max: [number, number, number] } | null,
+  ): void {
+    const fp = this.footprint;
+    const tex = this.footprintTex;
+    const on = Number.isFinite(z) && !!fp && !!tex && this.style.exterior > 0;
+    this.exterior.visible = on;
+    if (!on || !fp || !tex) return;
+    const b = bounds ?? { min: [-500, -500, 0], max: [500, 500, 0] };
+    const w = Math.max(50, b.max[0] - b.min[0]) * 3;
+    const h = Math.max(50, b.max[1] - b.min[1]) * 3;
+    const cx = (b.min[0] + b.max[0]) / 2;
+    const cy = (b.min[1] + b.max[1]) / 2;
+    this.exterior.position.set(cx, cy, z - 0.1);
+    this.exterior.scale.set(w, h, 1);
+    this.exteriorMaterial.opacity = this.style.exterior;
+    // sheet uv (0..1 across the sheet) → footprint uv; the clamped border cells are outside
+    const fw = fp.w * fp.cell;
+    const fh = fp.h * fp.cell;
+    tex.repeat.set(w / fw, h / fh);
+    tex.offset.set((cx - w / 2 - fp.x0) / fw, (cy - h / 2 - fp.y0) / fh);
+    tex.updateMatrix();
   }
 
   /** True when the twin's replay-z range spans the cut (cached; instanced: per instance set). */
@@ -297,8 +513,11 @@ export class SectionCaps {
 
   dispose(): void {
     this.clear();
+    this.setBreakables(null);
     this.material.dispose();
     this.dimmer.geometry.dispose();
     (this.dimmer.material as THREE.Material).dispose();
+    this.exterior.geometry.dispose();
+    this.exteriorMaterial.dispose();
   }
 }

@@ -8,6 +8,7 @@ import {
   estimateSurfaces,
   floorAt,
   floorShortLabel,
+  isBelowGround,
   resolveFloors,
   selectFloor,
   stepFloor,
@@ -144,5 +145,14 @@ describe('clip / dim heights', () => {
     expect(dimZForFloor(MOCK_FLOORS, '1F')).toBe(-1.2);
     expect(dimZForFloor(MOCK_FLOORS, 'B')).toBe(Number.NEGATIVE_INFINITY);
     expect(dimZForFloor(MOCK_FLOORS, undefined)).toBe(Number.NEGATIVE_INFINITY);
+  });
+});
+
+describe('isBelowGround', () => {
+  it('marks basements (the exterior sheet dims the outdoor ground under their cut)', () => {
+    expect(isBelowGround('B')).toBe(true);
+    expect(isBelowGround('B2')).toBe(true);
+    for (const k of ['1F', '2F', '3F', 'R'] as FloorKey[]) expect(isBelowGround(k)).toBe(false);
+    expect(isBelowGround(undefined)).toBe(false);
   });
 });
