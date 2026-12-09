@@ -2,6 +2,9 @@
  * Scene snapshot = the state of a round at time t, derived from RoundData by the renderer's
  * `getSceneAt(round, t)` (apps/desktop/src/renderer/src/features/playback/scene.ts). Consumed by HUD,
  * engine systems (characters, tactical, camera) and the audio engine.
+ *
+ * `getSceneAt` returns new objects (the UI may keep them). The engine's `ctx.snapshot` comes from a
+ * `ScenePool` (unit 104): reused objects, valid until the next engine tick, so engine code copies what it keeps.
  */
 import type { FloorKey, Quat, TeamIndex, U64, Vec3 } from './common';
 import type { DeviceKind, KillEvent, OperatorRef } from './replay';

@@ -14,6 +14,9 @@
  *  - HOLD rule: the game sends values only when they change, so across a gap > 1 s the earlier sample
  *    is held and the change is blended over the last nominal frame (1/28.6 s): continuous, no slow glide
  *  - teleports (> 15 m/s implied between samples) step at the later sample
+ *
+ * Snapshots from `getSceneAt` are new objects (the UI keeps them). The engine samples every tick through a
+ * `ScenePool` (unit 104): the same values written into reused objects, valid until its next tick.
  */
 import { floorForZ, floorsFor, mapByKey, mapByWorldId, resolveOperator } from '@r6/game-data';
 import {
@@ -469,7 +472,7 @@ function sampleLinear(
   stride: number,
   t: number,
   i: number,
-  out: number[],
+  out: { [k: number]: number },
   offset = 0,
 ): void {
   const n = times.length;
@@ -624,13 +627,52 @@ function activeWeapon(p: PlayerIndex, t: number, bank: number): WeaponTrack | un
   return best;
 }
 
-function samplePlayer(p: PlayerIndex, t: number, bank: number): PlayerSnapshot {
+/**
+ * Scratch for the one-value linear samples (zoom, speed). A plain array, as before: a track shorter than its
+ * times samples `undefined` (the consumers' `?? 1` / `?? 0` fallback), where a typed array would give NaN.
+ */
+const ONE: number[] = [1];
+
+/** Reusable objects of one player in a pooled snapshot (ScenePool). */
+interface PlayerSlot {
+  snap: PlayerSnapshot;
+  pos: Vec3;
+  bodyQ: Quat;
+  viewQ: Quat;
+  ik: { lFoot: Vec3; rFoot: Vec3 };
+  lFoot: Vec3;
+  rFoot: Vec3;
+  weapon: NonNullable<PlayerSnapshot['weapon']>;
+}
+
+/**
+ * Player `p` at t into `out`. `slot` (pooled snapshots): its arrays and `ik` / `weapon` objects are written in
+ * place; without it (`getSceneAt`) `out`'s own arrays are written and `ik` / `weapon` are new objects.
+ */
+function samplePlayerInto(
+  p: PlayerIndex,
+  t: number,
+  bank: number,
+  out: PlayerSnapshot,
+  slot: PlayerSlot | null,
+): void {
   const hb = bank * H_COUNT;
   const info = p.info;
   const tr = p.track;
-  const pos: Vec3 = [0, 0, 0];
-  const bodyQ: Quat = [0, 0, 0, 1];
-  const viewQ: Quat = [0, 0, 0, 1];
+  const pos = slot ? slot.pos : out.pos;
+  const bodyQ = slot ? slot.bodyQ : out.bodyQ;
+  const viewQ = slot ? slot.viewQ : out.viewQ;
+  pos[0] = 0;
+  pos[1] = 0;
+  pos[2] = 0;
+  bodyQ[0] = 0;
+  bodyQ[1] = 0;
+  bodyQ[2] = 0;
+  bodyQ[3] = 1;
+  viewQ[0] = 0;
+  viewQ[1] = 0;
+  viewQ[2] = 0;
+  viewQ[3] = 1;
   const alive = !(t >= p.deathT);
   let present = false;
   let zoom = 1;
@@ -659,18 +701,18 @@ function samplePlayer(p: PlayerIndex, t: number, bank: number): PlayerSnapshot {
     if (view?.t.length) {
       const vi = cursorIndex(view.t, t, p.hints, hb + H_VIEW);
       sampleRotation(view.t, view.q, t, vi, viewQ);
-      const tmp = [1];
       if (view.zoom.length) {
-        sampleLinear(view.t, view.zoom, 1, t, vi, tmp);
-        zoom = tmp[0];
+        ONE[0] = 1;
+        sampleLinear(view.t, view.zoom, 1, t, vi, ONE);
+        zoom = ONE[0];
       }
       const si = Math.max(0, vi);
       stance = view.stance[si] ?? 0;
       lean = view.lean[si] ?? 0;
       if (view.speed.length) {
-        tmp[0] = 0;
-        sampleLinear(view.t, view.speed, 1, t, vi, tmp);
-        speed = tmp[0];
+        ONE[0] = 0;
+        sampleLinear(view.t, view.speed, 1, t, vi, ONE);
+        speed = ONE[0];
       } else speed = posSpeed;
       if (!hasBody) yawOnly(viewQ, bodyQ);
     } else {
@@ -682,11 +724,9 @@ function samplePlayer(p: PlayerIndex, t: number, bank: number): PlayerSnapshot {
     }
     if (tr.ik?.t.length) {
       const ki = cursorIndex(tr.ik.t, t, p.hints, hb + H_IK);
-      const lFoot: Vec3 = [0, 0, 0];
-      const rFoot: Vec3 = [0, 0, 0];
-      sampleLinear(tr.ik.t, tr.ik.lFoot, 3, t, ki, lFoot);
-      sampleLinear(tr.ik.t, tr.ik.rFoot, 3, t, ki, rFoot);
-      ik = { lFoot, rFoot };
+      ik = slot ? slot.ik : { lFoot: [0, 0, 0], rFoot: [0, 0, 0] };
+      sampleLinear(tr.ik.t, tr.ik.lFoot, 3, t, ki, ik.lFoot);
+      sampleLinear(tr.ik.t, tr.ik.rFoot, 3, t, ki, ik.rFoot);
     }
     if (tr.viewing?.length) {
       const vi = lowerIndex(p.viewStart, t);
@@ -698,8 +738,10 @@ function samplePlayer(p: PlayerIndex, t: number, bank: number): PlayerSnapshot {
 
   let dbno = false;
   if (alive) {
-    for (const [s, e] of p.dbno) {
-      if (t >= s && t < e) {
+    // indexed: `for (const [s, e] of …)` allocates an iterator result per span outside optimised code
+    for (let k = 0; k < p.dbno.length; k++) {
+      const span = p.dbno[k];
+      if (t >= span[0] && t < span[1]) {
         dbno = true;
         break;
       }
@@ -720,7 +762,13 @@ function samplePlayer(p: PlayerIndex, t: number, bank: number): PlayerSnapshot {
   if (w) {
     const k = p.weapons.indexOf(w);
     const wi = Math.max(0, cursorIndex(w.t, t, p.weaponHints, bank * p.weapons.length + k));
-    weapon = { entityId: w.entityId, name: w.name, magazine: w.magazine[wi], reserve: w.reserve[wi] };
+    if (slot) {
+      weapon = slot.weapon;
+      weapon.entityId = w.entityId;
+      weapon.name = w.name;
+      weapon.magazine = w.magazine[wi];
+      weapon.reserve = w.reserve[wi];
+    } else weapon = { entityId: w.entityId, name: w.name, magazine: w.magazine[wi], reserve: w.reserve[wi] };
   }
 
   let operator = p.ops[0];
@@ -731,42 +779,102 @@ function samplePlayer(p: PlayerIndex, t: number, bank: number): PlayerSnapshot {
     }
   }
 
+  out.index = info.index;
+  out.teamIndex = info.teamIndex;
+  out.name = info.name;
+  out.operator = operator;
+  out.present = present;
+  out.alive = alive;
+  out.dbno = dbno;
+  out.pos = pos;
+  out.bodyQ = bodyQ;
+  out.viewQ = viewQ;
+  out.zoom = zoom;
+  out.stance = stance;
+  out.lean = lean;
+  out.speed = speed;
+  out.floor = floor;
+  out.hp = hp;
+  out.weapon = weapon;
+  out.viewing = viewing;
+  out.ik = ik;
+  out.deadFor = alive ? undefined : t - p.deathT;
+}
+
+/** A player snapshot with every field present (one object shape for fresh and pooled snapshots). */
+function newPlayerSnapshot(info: PlayerInfo): PlayerSnapshot {
   return {
     index: info.index,
     teamIndex: info.teamIndex,
     name: info.name,
-    operator,
-    present,
-    alive,
-    dbno,
-    pos,
-    bodyQ,
-    viewQ,
-    zoom,
-    stance,
-    lean,
-    speed,
-    floor,
-    hp,
-    weapon,
-    viewing,
-    ik,
-    deadFor: alive ? undefined : t - p.deathT,
+    operator: info.operator,
+    present: false,
+    alive: true,
+    dbno: false,
+    pos: [0, 0, 0],
+    bodyQ: [0, 0, 0, 1],
+    viewQ: [0, 0, 0, 1],
+    zoom: 1,
+    stance: 0,
+    lean: 0,
+    speed: 0,
+    floor: undefined,
+    hp: undefined,
+    weapon: undefined,
+    viewing: undefined,
+    ik: undefined,
+    deadFor: undefined,
   };
 }
 
-function sampleDevice(x: DeviceIndex, t: number, bank: number): DeviceSnapshot | null {
+/** Device spawned and not yet gone at t. */
+function deviceLive(x: DeviceIndex, t: number): boolean {
   const d = x.d;
-  if (!d.t.length || t < d.spawn || (d.despawn !== undefined && t > d.despawn)) return null;
+  return !(!d.t.length || t < d.spawn || (d.despawn !== undefined && t > d.despawn));
+}
+
+function newDeviceSnapshot(d: DeviceTrack): DeviceSnapshot {
+  return {
+    entityId: d.entityId,
+    kind: d.kind,
+    owner: d.ownerPlayerIndex,
+    pos: [0, 0, 0],
+    q: undefined,
+    active: true,
+  };
+}
+
+/** Live device `x` at t into `out`; `q`: the pooled rotation (null: a new one). */
+function sampleDeviceInto(
+  x: DeviceIndex,
+  t: number,
+  bank: number,
+  out: DeviceSnapshot,
+  pos: Vec3,
+  q: Quat | null,
+): void {
+  const d = x.d;
   const i = cursorIndex(d.t, t, x.hint, bank);
-  const pos: Vec3 = [0, 0, 0];
   samplePosition(d.t, d.pos, t, i, pos);
-  let q: Quat | undefined;
+  let rot: Quat | undefined;
   if (d.q && d.q.length >= d.t.length * 4) {
-    q = [0, 0, 0, 1];
-    sampleRotation(d.t, d.q, t, i, q);
+    rot = q ?? [0, 0, 0, 1];
+    sampleRotation(d.t, d.q, t, i, rot);
   }
-  return { entityId: d.entityId, kind: d.kind, owner: d.ownerPlayerIndex, pos, q, active: true };
+  out.entityId = d.entityId;
+  out.kind = d.kind;
+  out.owner = d.ownerPlayerIndex;
+  out.pos = pos;
+  out.q = rot;
+  out.active = true;
+}
+
+/** Index range of the kill feed at t: kills (k0, ki] are within KILL_FEED_WINDOW. */
+/** The kill before the feed window that ends at kill `ki` (the last kill at or before `time`). */
+function killWindowStart(idx: RoundIndex, time: number, ki: number): number {
+  let k0 = ki;
+  while (k0 >= 0 && idx.killT[k0] > time - KILL_FEED_WINDOW) k0--;
+  return k0;
 }
 
 export function getSceneAt(round: RoundData, t: number): SceneSnapshot {
@@ -774,12 +882,18 @@ export function getSceneAt(round: RoundData, t: number): SceneSnapshot {
   const idx = indexOf(round);
 
   const bank = pickBank(idx, time);
-  const players = idx.players.map((p) => samplePlayer(p, time, bank));
+  const players = idx.players.map((p) => {
+    const out = newPlayerSnapshot(p.info);
+    samplePlayerInto(p, time, bank, out, null);
+    return out;
+  });
 
   const devices: DeviceSnapshot[] = [];
   for (const d of idx.devices) {
-    const s = sampleDevice(d, time, bank);
-    if (s) devices.push(s);
+    if (!deviceLive(d, time)) continue;
+    const s = newDeviceSnapshot(d.d);
+    sampleDeviceInto(d, time, bank, s, s.pos, null);
+    devices.push(s);
   }
 
   const di = lowerIndex(idx.defT, time);
@@ -787,8 +901,7 @@ export function getSceneAt(round: RoundData, t: number): SceneSnapshot {
 
   const recentKills: KillEvent[] = [];
   const ki = lowerIndex(idx.killT, time);
-  let k0 = ki;
-  while (k0 >= 0 && idx.killT[k0] > time - KILL_FEED_WINDOW) k0--;
+  const k0 = killWindowStart(idx, time, ki);
   for (let k = k0 + 1; k <= ki; k++) recentKills.push(idx.kills[k]);
 
   const scores: [number, number] =
@@ -804,4 +917,245 @@ export function getSceneAt(round: RoundData, t: number): SceneSnapshot {
     defuser,
     recentKills,
   };
+}
+
+// ─────────────────────────────── pooled snapshots (unit 104) ───────────────────────────────
+
+interface DeviceSlot {
+  snap: DeviceSnapshot;
+  pos: Vec3;
+  q: Quat;
+}
+
+/** One pooled snapshot and every object under it, held apart from the snapshot's (poisonable) fields. */
+interface SceneBuffer {
+  snap: SceneSnapshot;
+  players: PlayerSnapshot[];
+  slots: PlayerSlot[];
+  devices: DeviceSnapshot[];
+  /** Per device track (`RoundIndex.devices` order), made when the device first shows. */
+  deviceSlots: (DeviceSlot | undefined)[];
+  scores: [number, number];
+  defuser: Defuser;
+  kills: KillEvent[];
+  poisoned: boolean;
+}
+
+function newBuffer(idx: RoundIndex): SceneBuffer {
+  const slots = idx.players.map((p): PlayerSlot => {
+    const snap = newPlayerSnapshot(p.info);
+    const lFoot: Vec3 = [0, 0, 0];
+    const rFoot: Vec3 = [0, 0, 0];
+    return {
+      snap,
+      pos: snap.pos,
+      bodyQ: snap.bodyQ,
+      viewQ: snap.viewQ,
+      ik: { lFoot, rFoot },
+      lFoot,
+      rFoot,
+      weapon: { entityId: undefined, name: undefined, magazine: undefined, reserve: undefined },
+    };
+  });
+  const players = slots.map((s) => s.snap);
+  const devices: DeviceSnapshot[] = [];
+  const scores: [number, number] = [0, 0];
+  const defuser: Defuser = { state: 'none', pos: undefined, player: undefined, since: undefined };
+  const kills: KillEvent[] = [];
+  return {
+    snap: { t: 0, phase: 'prep', clock: undefined, scores, players, devices, defuser, recentKills: kills },
+    players,
+    slots,
+    devices,
+    deviceSlots: new Array(idx.devices.length).fill(undefined),
+    scores,
+    defuser,
+    kills,
+    poisoned: false,
+  };
+}
+
+const SCENE_KEYS = ['t', 'phase', 'clock', 'scores', 'players', 'devices', 'defuser', 'recentKills'] as const;
+const PLAYER_KEYS = Object.keys(newPlayerSnapshot({ index: 0 } as PlayerInfo));
+const DEVICE_KEYS = ['entityId', 'kind', 'owner', 'pos', 'q', 'active'] as const;
+const WEAPON_KEYS = ['entityId', 'name', 'magazine', 'reserve'] as const;
+const DEFUSER_KEYS = ['state', 'pos', 'player', 'since'] as const;
+const IK_KEYS = ['lFoot', 'rFoot'] as const;
+
+function staleRead(): never {
+  throw new Error(
+    '[scene] stale SceneSnapshot: a pooled engine snapshot (or an object under it) was kept past the engine tick it was sampled for; copy what must persist',
+  );
+}
+const STALE: PropertyDescriptor = { get: staleRead, set: staleRead, enumerable: true, configurable: true };
+const DATA: PropertyDescriptor = { value: undefined, writable: true, enumerable: true, configurable: true };
+
+function setKeys(o: object, keys: readonly string[], d: PropertyDescriptor): void {
+  for (const k of keys) Object.defineProperty(o, k, d);
+}
+
+/**
+ * Poison mode: a buffer that is no longer current throws on every read or write of the snapshot, its players,
+ * devices, weapons, IK and defuser, and its arrays (positions, rotations, scores) read NaN.
+ */
+function poisonBuffer(b: SceneBuffer): void {
+  if (b.poisoned) return;
+  b.poisoned = true;
+  b.scores.fill(Number.NaN);
+  b.kills.length = 0;
+  for (const s of b.slots) {
+    s.pos.fill(Number.NaN);
+    s.bodyQ.fill(Number.NaN);
+    s.viewQ.fill(Number.NaN);
+    s.lFoot.fill(Number.NaN);
+    s.rFoot.fill(Number.NaN);
+    setKeys(s.snap, PLAYER_KEYS, STALE);
+    setKeys(s.weapon, WEAPON_KEYS, STALE);
+    setKeys(s.ik, IK_KEYS, STALE);
+  }
+  for (const d of b.deviceSlots) {
+    if (!d) continue;
+    d.pos.fill(Number.NaN);
+    d.q.fill(Number.NaN);
+    setKeys(d.snap, DEVICE_KEYS, STALE);
+  }
+  setKeys(b.defuser, DEFUSER_KEYS, STALE);
+  setKeys(b.snap, SCENE_KEYS, STALE);
+}
+
+/** Back to plain data fields before a poisoned buffer is filled again (every field is then written). */
+function restoreBuffer(b: SceneBuffer): void {
+  if (!b.poisoned) return;
+  b.poisoned = false;
+  for (const s of b.slots) {
+    setKeys(s.snap, PLAYER_KEYS, DATA);
+    setKeys(s.weapon, WEAPON_KEYS, DATA);
+    setKeys(s.ik, IK_KEYS, DATA);
+    s.ik.lFoot = s.lFoot;
+    s.ik.rFoot = s.rFoot;
+  }
+  for (const d of b.deviceSlots) if (d) setKeys(d.snap, DEVICE_KEYS, DATA);
+  setKeys(b.defuser, DEFUSER_KEYS, DATA);
+  setKeys(b.snap, SCENE_KEYS, DATA);
+}
+
+const serials = new WeakMap<SceneSnapshot, number>();
+let serialNext = 0;
+
+/**
+ * Changes whenever `snap`'s contents are rewritten: a pooled snapshot is rewritten on every engine tick, so a
+ * cache derived from one snapshot keys on its identity and this serial. Fresh snapshots (`getSceneAt`) never
+ * change: −1.
+ */
+export function snapshotSerial(snap: SceneSnapshot): number {
+  return serials.get(snap) ?? -1;
+}
+
+/**
+ * Reused snapshots for the engine's per-tick sampling (unit 104). `pool.sample(round, t)` gives the same values
+ * as `getSceneAt(round, t)` but writes them into objects owned by the pool: after the first tick of a round it
+ * builds no new snapshot, player, device, array, IK, weapon or defuser objects.
+ *
+ * Lifetime: the snapshot and everything under it (players with their `pos` / `bodyQ` / `viewQ` / `ik` /
+ * `weapon`, devices with `pos` / `q`, `defuser`, `scores`, `recentKills`) are valid until the pool's next
+ * `sample` call, which for the engine is the next tick (`ctx.snapshot`). Copy what must outlive the tick.
+ * Object identity is stable per player and per device for a round, so identity is not a change signal: use
+ * `snapshotSerial` to key derived caches.
+ *
+ * `poison` (tests, `engine.experiment({ snapshotPoison: true })`): two buffers alternate and the one that is no
+ * longer current is poisoned (`poisonBuffer`), so a consumer that kept something from an earlier tick throws or
+ * reads NaN.
+ */
+export class ScenePool {
+  poison: boolean;
+  private idx: RoundIndex | null = null;
+  private bufs: SceneBuffer[] = [];
+  private cur = 0;
+
+  constructor(opts: { poison?: boolean } = {}) {
+    this.poison = !!opts.poison;
+  }
+
+  /** Forget the round's buffers (round closed); in poison mode they are poisoned first. */
+  clear(): void {
+    if (this.poison) for (const b of this.bufs) if (b) poisonBuffer(b);
+    this.bufs = [];
+    this.idx = null;
+    this.cur = 0;
+  }
+
+  sample(round: RoundData, t: number): SceneSnapshot {
+    const time = Number.isFinite(t) ? t : 0;
+    const idx = indexOf(round);
+    if (idx !== this.idx) {
+      this.clear();
+      this.idx = idx;
+    }
+    const k = this.poison ? 1 - this.cur : 0;
+    this.cur = k;
+    let b = this.bufs[k];
+    if (!b) {
+      b = newBuffer(idx);
+      this.bufs[k] = b;
+    }
+    if (this.poison) {
+      const other = this.bufs[1 - k];
+      if (other) poisonBuffer(other);
+    } else if (this.bufs.length > 1) this.bufs.length = 1;
+    restoreBuffer(b);
+
+    const bank = pickBank(idx, time);
+    const ps = idx.players;
+    for (let i = 0; i < ps.length; i++) {
+      const s = b.slots[i];
+      samplePlayerInto(ps[i], time, bank, s.snap, s);
+    }
+
+    const devices = b.devices;
+    let nd = 0;
+    for (let i = 0; i < idx.devices.length; i++) {
+      const x = idx.devices[i];
+      if (!deviceLive(x, time)) continue;
+      let ds = b.deviceSlots[i];
+      if (!ds) {
+        const snap = newDeviceSnapshot(x.d);
+        ds = { snap, pos: snap.pos, q: [0, 0, 0, 1] };
+        b.deviceSlots[i] = ds;
+      }
+      sampleDeviceInto(x, time, bank, ds.snap, ds.pos, ds.q);
+      devices[nd++] = ds.snap;
+    }
+    if (devices.length !== nd) devices.length = nd;
+
+    const def = b.defuser;
+    const di = lowerIndex(idx.defT, time);
+    const ds = di >= 0 ? idx.defStates[di] : undefined;
+    def.state = ds ? ds.state : 'none';
+    def.pos = ds?.pos;
+    def.player = ds?.player;
+    def.since = ds?.since;
+
+    const kills = b.kills;
+    const ki = lowerIndex(idx.killT, time);
+    const k0 = killWindowStart(idx, time, ki);
+    let nk = 0;
+    for (let j = k0 + 1; j <= ki; j++) kills[nk++] = idx.kills[j];
+    if (kills.length !== nk) kills.length = nk;
+
+    const sc = time >= idx.scoreT ? round.header.finalScores : round.header.startingScores;
+    b.scores[0] = sc[0];
+    b.scores[1] = sc[1];
+
+    const s = b.snap;
+    s.t = time;
+    s.phase = phaseAt(round, time);
+    s.clock = sampleClock(round, time, idx.clockHint, bank);
+    s.scores = b.scores;
+    s.players = b.players;
+    s.devices = devices;
+    s.defuser = def;
+    s.recentKills = kills;
+    serials.set(s, ++serialNext);
+    return s;
+  }
 }

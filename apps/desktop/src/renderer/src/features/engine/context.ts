@@ -20,6 +20,10 @@ import type {
 import * as THREE from 'three';
 import { cameraPoseFlags } from './matrixUpdates';
 
+/**
+ * `ctx.raycast`'s result. The engine reuses one hit object (unit 104): it is valid until the next raycast, so
+ * read it right away and copy what must persist (the point included).
+ */
 export interface RaycastHit {
   distance: number;
   /** Hit point (replay frame). */
@@ -81,6 +85,10 @@ export interface EngineContext {
   size: { width: number; height: number; dpr: number };
   round: RoundData | null;
   map: LoadedMap | null;
+  /**
+   * The replay at `time`. Valid until the next tick: the engine samples into reused objects (unit 104,
+   * `ScenePool`), so a system copies what it keeps across frames (positions, rotations, the snapshot itself).
+   */
   snapshot: SceneSnapshot | null;
   /** Playback time (s) and frame delta (wall seconds). */
   time: number;
@@ -94,10 +102,11 @@ export interface EngineContext {
   settings: Settings;
   teamColors: [string, string];
   cameraModes: CameraModeRegistry;
-  /** Raycast in the replay frame against registered targets (map by default). */
+  /** Raycast in the replay frame against registered targets (map by default). The hit is reused: see RaycastHit. */
   raycast(origin: Vec3, dir: Vec3, maxDist?: number): RaycastHit | null;
   addRaycastTarget(obj: THREE.Object3D): void;
   removeRaycastTarget(obj: THREE.Object3D): void;
+  /** The active camera as the audio listener; one reused object (unit 104), valid until the next call. */
   listenerPose(): ListenerPose;
   on<K extends keyof EngineEvents>(event: K, cb: (payload: EngineEvents[K]) => void): () => void;
   emit<K extends keyof EngineEvents>(event: K, payload: EngineEvents[K]): void;

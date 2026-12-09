@@ -11,6 +11,7 @@
  */
 import * as THREE from 'three';
 import { barricades } from '../characters/devices';
+import { allocFlags } from '../engine/allocFlags';
 import type { BarricadeModel, BarricadeModelProvider, BarricadeModelRequest } from './barricades';
 
 /** How long to wait for the devices layer to know the barricade (it binds the round in the same frames). */
@@ -101,6 +102,12 @@ export function planksFromModel(
   proxy.userData.realModel = true;
   // the devices layer draws the intact model; rays through the destruction layer still hit it
   proxy.raycast = (rc: THREE.Raycaster, out: THREE.Intersection[]) => {
+    // unit 104: every ray asks every barricade; `drawn` builds no state objects (frameScratch)
+    if (allocFlags.frameScratch) {
+      const o = barricades.drawn(req.entityId);
+      if (o) rc.intersectObject(o, true, out);
+      return;
+    }
     const b = barricades.get(req.entityId);
     if (b?.visible && b.object) rc.intersectObject(b.object, true, out);
   };

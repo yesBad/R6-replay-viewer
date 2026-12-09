@@ -174,6 +174,8 @@ In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<
 | `giLoop`, `occluderFirst`, `renderScale`, `dynres`                                        | off         | Pixel-identical without a clear gain (`giLoop`, `occluderFirst`); fixed or dynamic render scale (the **Target 60 fps** setting drives `dynres`).                                         |
 | `gameLodOrtho` (scale), `giBounds`                                                        | 0 / off     | LODs in ortho views, and the GI volume box test. Off: they change the look.                                                                                                              |
 | `raycastMemo`, `vmGate`, `vmWarm`, `programKeep`, `decalWarm`, `gadgetWarm`, `postNoClip` | on          | Hitch fixes: one matrix update per frame for raycasts, viewmodel gating and warm-up, program keep-alive, decal and gadget programs compiled at load, post passes without the clip plane. |
+| `snapshotPool`, `frameScratch`                                                            | on          | Per-frame allocations ([unit 104](units/104-frame-alloc.md)): `ctx.snapshot` in reused objects (valid until the next tick), one reused raycast hit, listener pose, fx scratch.           |
+| `snapshotPoison`                                                                          | off         | Tests: the previous tick's pooled snapshot throws on any read or write. `R6_EXPERIMENT='{"snapshotPoison":true}'` turns it on for a whole e2e run.                                       |
 
 Look switches (`engine.experiment({ look: {…} })`, `lightingLook.ts`; findings in [research/lighting.md](research/lighting.md#level-2026-12-the-registered-hub-frames-and-spec-86)): `diffuseEnergy` on, `meter` off, `hubKey` on (+0.93 EV on the exposure key, fitted to four registered in-game hub frames; `engine.tune({ expoKey })` sets the base key).
 
@@ -184,6 +186,7 @@ Real-data specs need `R6_REAL=1`, take their round from `R6_SHOTS_ROUND` or thei
 - `86-look-parity`: the viewer against the game's own frames. Frames are clean by default, without aim indicators, x-ray outlines or name tags (`R6_86_CLEAN=0` keeps them); `R6_86_PICK=1` records what covers each view's corner; an `R6_86_EXP` entry may carry a `tune` object for `engine.tune`. Findings: [research/lighting.md](research/lighting.md#contrast-2026-12-spec-86-and-the-registered-hub-frames). The registered hub frames of specs 67 and 70 are decoded at full range (`e2e/hubFrame.ts`).
 - `90-map-load`: time to ready and first-use shader stalls. `90-readme-shots`: the README images ([RELEASING.md](RELEASING.md#readme-screenshots)).
 - `91-overhead-floors`: every floor of a real round in the overhead (`R6_91_EXP`, with a `caps` key for `tactical.capStyle`).
+- `104-frame-alloc`: allocation rate (MB/s, KB per frame) with the top allocating functions, GC count and pause, dropped frames and tick p50 during 1× play, variants interleaved (`R6_104_EXP`, `R6_104_WINDOWS`, `R6_104_SECONDS`, `R6_104_VIEWS`, `R6_104_HEAP`). See [unit 104](units/104-frame-alloc.md).
 
 ## Packaging
 

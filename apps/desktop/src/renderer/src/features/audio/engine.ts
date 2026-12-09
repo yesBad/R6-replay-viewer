@@ -39,6 +39,7 @@ import {
   type Vec3,
 } from '@r6/shared';
 import type { AudioGraphStats } from '../../test/r6test';
+import { snapshotSerial } from '../playback/scene';
 import {
   BufferCache,
   type BufferCacheStats,
@@ -377,7 +378,13 @@ export class AudioEngine {
   };
   private plugInfos = new Map<number, PlugInfo | null | 'loading'>();
   private plugTables = new WeakMap<PlugSlice[], PlugTable>();
-  private deviceIdx = new WeakMap<SceneSnapshot, Map<string, DeviceSnapshot>>();
+  /**
+   * Devices by entity of one snapshot: the engine's snapshot is rewritten in place every tick (unit 104), so the
+   * map is keyed by the snapshot and its `snapshotSerial`, and rebuilt when either changes.
+   */
+  private deviceIdx = new Map<string, DeviceSnapshot>();
+  private deviceIdxOf: SceneSnapshot | null = null;
+  private deviceIdxSerial = -1;
   private warnedResume = false;
   private recent: RecentCue[] = [];
   lastCueT: number | undefined;
@@ -1378,10 +1385,13 @@ export class AudioEngine {
   }
 
   private devices(snap: SceneSnapshot): Map<string, DeviceSnapshot> {
-    let m = this.deviceIdx.get(snap);
-    if (!m) {
-      m = new Map(snap.devices.map((d) => [d.entityId, d]));
-      this.deviceIdx.set(snap, m);
+    const m = this.deviceIdx;
+    const serial = snapshotSerial(snap);
+    if (snap !== this.deviceIdxOf || serial !== this.deviceIdxSerial) {
+      m.clear();
+      for (const d of snap.devices) m.set(d.entityId, d);
+      this.deviceIdxOf = snap;
+      this.deviceIdxSerial = serial;
     }
     return m;
   }

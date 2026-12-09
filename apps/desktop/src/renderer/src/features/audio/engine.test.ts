@@ -17,7 +17,7 @@ import {
   type Vec3,
 } from '@r6/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getSceneAt } from '../playback/scene';
+import { getSceneAt, ScenePool } from '../playback/scene';
 import { MediaFetchError } from './bufferCache';
 import { AudioEngine, type AudioEngineOptions, type AudioFrame } from './engine';
 import { FakeAudioContext, type FakeBufferSource, type FakeGain, type FakePanner } from './fakeAudioContext';
@@ -557,6 +557,43 @@ describe('AudioEngine spatial', () => {
     const q6 = snapB.players[6].pos;
     expect(panners[0].positionX.value).toBeCloseTo(q6[0]);
     expect(panners[0].positionY.value).toBeCloseTo(q6[1]);
+  });
+
+  it('finds a device that shows up in a later tick of the same pooled snapshot (unit 104)', async () => {
+    const round = createMockRound(1);
+    const cam = round.devices.find((d) => d.kind === 'camera');
+    const frag = round.devices.find((d) => d.kind === 'projectile');
+    if (!cam || !frag) throw new Error('mock devices');
+    const fragAt = getSceneAt(round, 140.5).devices.find((d) => d.entityId === frag.entityId)?.pos;
+    if (!fragAt) throw new Error('mock frag position');
+    const cues: SoundCue[] = [
+      { t: 138.95, kind: 'shot', recipe: 'mock.shot.generic', followEntity: cam.entityId },
+      { t: 140.55, kind: 'shot', recipe: 'mock.shot.generic', followEntity: frag.entityId },
+    ];
+    const h = harness({ cues });
+    await h.warm();
+    const pose = {
+      position: [fragAt[0] + 2, fragAt[1], fragAt[2]] as Vec3,
+      forward: [0, 1, 0] as Vec3,
+      up: [0, 0, 1] as Vec3,
+    };
+    const pool = new ScenePool();
+    const s1 = pool.sample(round, 138.9);
+    expect(s1.devices.some((d) => d.entityId === frag.entityId)).toBe(false);
+    h.eng.updateSpatial({ ...h.frame, snapshot: s1, listener: pose });
+    h.seek(138.9);
+    h.pump({ time: 138.9, snapshot: s1 });
+    expect(h.ctx.created.filter((n) => n.kind === 'panner')).toHaveLength(1);
+    // the next tick rewrites the same object; the frag is in it now
+    const s2 = pool.sample(round, 140.5);
+    expect(s2).toBe(s1);
+    h.advance(1000); // a jump, not a scrub drag
+    h.seek(140.5);
+    h.pump({ time: 140.5, snapshot: s2 });
+    const panners = h.ctx.created.filter((n) => n.kind === 'panner') as FakePanner[];
+    expect(panners).toHaveLength(2);
+    expect(panners[1].positionX.value).toBeCloseTo(fragAt[0]);
+    expect(panners[1].positionY.value).toBeCloseTo(fragAt[1]);
   });
 
   it('flattens sources to the camera height in the overhead view (no occlusion)', async () => {
