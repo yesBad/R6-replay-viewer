@@ -23,6 +23,14 @@
  *  - Model: the held model's meshes, skinned on the CPU to the pose (once per pose; the carried and
  *    extended poses stay cached, the fold steps are quantized to 0.1 s), in the plate bone's frame. The
  *    window (the only texture-less material) is drawn as glass (`shieldGlass`).
+ *  - Unit 83b, Clash's CCE (data + judgement): a pawn-rooted shield (forge `shield.carry` / `shield.hold`).
+ *    The model is baked at its own machine's carry clip (Idle, extended at its end). In first person her
+ *    arms play the CCE hold clip (`shield.hold`) and the shield follows the left hand like the others, on
+ *    its own mount and anchor (`SHIELD_MOUNTS` / `SHIELD_ANCHORS`, solved from that clip: both of its grip
+ *    bones on her hands). In third person no clip holds it, so it stands in the pawn frame where her FP
+ *    hold puts it (`CCE_PAWN`), turned with her chest and lowered with her hips (`shieldFramePawn3p`). The
+ *    replay logs no switch to it: it is in the hands unless the CCE is deployed in the world (its device)
+ *    or her secondary is in use (shots, reloads; `pawnShieldStateAt`).
  */
 import type { AnimClipData, FpItemAnims, Quat, RoundData, Vec3, WeaponSwitchEvent } from '@r6/shared';
 import { crc32 } from '@r6/shared';
@@ -76,8 +84,14 @@ export const SHIELD_PLATE_NORMAL: Vec3 = [0.9832, -0.1824, -0.001];
  * frame), the two mounts are 22° apart; this is their midpoint (slerp ½), which leaves the plate rolled −7°
  * at the FP hip and +7° in the 3P ready pose, facing forward within 8° in both.
  */
+/** Unit 83b: Clash's CCE held prefab (item 415620825710, appearance prefab 1, entity 0x60C4EE7E36). */
+export const CCE_HELD = '415620824630';
+
 export const SHIELD_MOUNTS: Readonly<Record<string, Quat>> = {
   [MONTAGNE_HELD]: [0.2988, -0.3038, -0.5218, 0.739],
+  // unit 83b (data): the inverse of her socket's turn in the CCE FP hold 0x628B9F7F86 at 0 s (the shield's
+  // axes are the pawn's there: upright, facing forward)
+  [CCE_HELD]: [-0.2248, 0.1009, 0.6066, 0.7558],
 };
 
 /** Test-hook overrides of the per-shield mounts (A/B: `SHIELD_MOUNT` for Montagne = before the fix). */
@@ -95,11 +109,38 @@ export function shieldMount(uid: string | undefined): Quat {
  * the root frame (the handle bones in one place) hang the same way in the hand.
  */
 export const SHIELD_PLATE: Vec3 = [0.021369, 0.056473, 0.075376];
+
+/**
+ * Unit 83b: the CCE's root-frame point on the socket (data). In her FP hold 0x628B9F7F86 at 0 s the CCE's
+ * grip bones b_C84EB665 / b_F129073E (bind) sit on her LeftHand / RightHand with the shield's root at
+ * `CCE_PAWN` in the pawn frame and unturned (residual 6 mm per hand); this is the socket's position
+ * (LeftHand × `SHIELD_GRIP`) in that root frame.
+ */
+export const SHIELD_ANCHORS: Readonly<Record<string, Vec3>> = {
+  [CCE_HELD]: [-0.1171, -0.0507, 1.1046],
+};
+
+/** The model point a held shield model hangs from (its own anchor when listed, else Blitz's plate). */
+export function shieldAnchor(uid: string | undefined): Vec3 {
+  return (uid !== undefined ? SHIELD_ANCHORS[uid] : undefined) ?? SHIELD_PLATE;
+}
+
+/**
+ * Unit 83b: the CCE's root in the pawn frame in Clash's FP hold (data, the solve above): 0.37 m in front of
+ * the pawn, 4 cm down. Its bind stands the extended shield 0.31–1.77 m up there, the window at the eye.
+ */
+export const CCE_PAWN: Vec3 = [-0.0019, 0.3676, -0.0361];
 /** The held skeleton's root bone (crc32 "Root"). */
 const ROOT_HASH = 0xb6c65665;
 
 /** Unit 83 switches (e2e A/B): false = no shield drawn. */
-export const shieldFlags: { on: boolean; fold: boolean; force?: ShieldPose['state'] } = {
+export const shieldFlags: {
+  on: boolean;
+  fold: boolean;
+  force?: ShieldPose['state'];
+  /** Unit 83b: force a pawn-rooted shield's state (test hook). */
+  pawn?: PawnShieldState;
+} = {
   on: true,
   fold: true,
 };
@@ -114,6 +155,8 @@ export interface ShieldStats {
   carried: number;
   extended: number;
   moving: number;
+  /** Unit 83b: pawn-rooted shield (CCE) frames per state. */
+  pawn: Record<PawnShieldState, number>;
   /** CPU-skinned poses built and their time (ms). */
   bakes: number;
   bakeMs: number;
@@ -132,6 +175,7 @@ export const shieldStats: ShieldStats = {
   carried: 0,
   extended: 0,
   moving: 0,
+  pawn: { equipped: 0, secondary: 0, world: 0 },
   bakes: 0,
   bakeMs: 0,
   ms: 0,
@@ -145,6 +189,7 @@ export function resetShieldStats(): void {
     carried: 0,
     extended: 0,
     moving: 0,
+    pawn: { equipped: 0, secondary: 0, world: 0 },
     bakes: 0,
     bakeMs: 0,
     ms: 0,
@@ -211,6 +256,53 @@ export function shieldFrame3p(
     cs.bindP[3 * h + 2] - d.b[2],
   );
   return shieldFrameFrom(hq, [tv[0] + d.p[0], tv[1] + d.p[1], tv[2] + d.p[2]], mount);
+}
+
+/**
+ * Unit 83b: a pawn-rooted shield's frame (body frame) in third person: its root at `offset` in the pawn
+ * frame (`CCE_PAWN`), turned about the vertical with the chest (Spine2's delta yaw) and lowered with the
+ * hips (crouch; −0.45…+0.05 m). Returned as a holder frame about `anchor`. Null without a clip skeleton.
+ */
+export function shieldFramePawn3p(
+  sk: RigSkeleton,
+  pose: RigPose,
+  anchor: Vec3 = shieldAnchor(CCE_HELD),
+  offset: Vec3 = CCE_PAWN,
+): { q: Quat; p: Vec3 } | null {
+  const cs = clipSkeleton(sk);
+  const hi = cs?.canonBone[B.Hips] ?? -1;
+  const dh = pose.deltas[B.Hips];
+  const ds = pose.deltas[B.Spine2];
+  if (!cs || hi < 0 || !dh || !ds) return null;
+  qrotInto(
+    tv,
+    0,
+    dh.q,
+    0,
+    cs.bindP[3 * hi] - dh.b[0],
+    cs.bindP[3 * hi + 1] - dh.b[1],
+    cs.bindP[3 * hi + 2] - dh.b[2],
+  );
+  const dz = Math.min(0.05, Math.max(-0.45, tv[2] + dh.p[2] - cs.bindP[3 * hi + 2]));
+  qrotInto(tv, 0, ds.q, 0, 0, 1, 0);
+  return pawnShieldFrame(Math.atan2(-tv[0], tv[1]), dz, anchor, offset);
+}
+
+/** The holder frame of a pawn-rooted shield turned by `yaw` (about +z) and raised by `dz`. */
+export function pawnShieldFrame(
+  yaw: number,
+  dz: number,
+  anchor: Vec3 = shieldAnchor(CCE_HELD),
+  offset: Vec3 = CCE_PAWN,
+): { q: Quat; p: Vec3 } {
+  const c = Math.cos(yaw);
+  const s = Math.sin(yaw);
+  const x = anchor[0] + offset[0];
+  const y = anchor[1] + offset[1];
+  return {
+    q: [0, 0, Math.sin(yaw / 2), Math.cos(yaw / 2)],
+    p: [c * x - s * y, s * x + c * y, anchor[2] + offset[2] + dz],
+  };
 }
 
 // ── replay state ──
@@ -283,6 +375,59 @@ export function shieldPoseAt(
     if (fold && since < fold) return { state: 'folding', t: since };
   }
   return { state: 'carried', t: 0 };
+}
+
+/**
+ * Unit 83b: where a pawn-rooted shield (Clash's CCE) is at t. `world`: deployed (its device, the item's
+ * uid, from spawn to despawn: the replay's deploy, pickup and destroy); `secondary`: her secondary is in
+ * use (judgement: from `PAWN_SHIELD_SECONDARY.before` s before a shot or a reload start to `.after` s after
+ * the shot or the reload end; the replay logs no switch to the shield); else `equipped`.
+ */
+export type PawnShieldState = 'equipped' | 'secondary' | 'world';
+export const PAWN_SHIELD_SECONDARY = { before: 1, after: 3 } as const;
+
+export function pawnShieldStateAt(
+  round: RoundData,
+  i: number,
+  t: number,
+  items: readonly string[],
+  use: { shots?: ArrayLike<number>; reloads?: readonly { start: number; end: number }[] } = {},
+): PawnShieldState {
+  if (shieldFlags.pawn) return shieldFlags.pawn;
+  for (const d of round.devices) {
+    const uid = (d as { assetUid?: string }).assetUid;
+    if (d.ownerPlayerIndex !== i || !uid || !items.includes(uid)) continue;
+    if (d.spawn <= t && t < (d.despawn ?? Number.POSITIVE_INFINITY)) return 'world';
+  }
+  const { before, after } = PAWN_SHIELD_SECONDARY;
+  const shots = use.shots;
+  if (shots)
+    for (let k = 0; k < shots.length; k++)
+      if (shots[k] - before <= t && t <= shots[k] + after) return 'secondary';
+  for (const r of use.reloads ?? []) if (r.start - before <= t && t <= r.end + after) return 'secondary';
+  return 'equipped';
+}
+
+/** Unit 83b: the spans of each state over [from, to] (sampled every `step` s; test hook, e2e). */
+export function pawnShieldSpans(
+  state: (t: number) => PawnShieldState,
+  from: number,
+  to: number,
+  step = 0.25,
+): Record<PawnShieldState, [number, number][]> {
+  const out: Record<PawnShieldState, [number, number][]> = { equipped: [], secondary: [], world: [] };
+  let cur: PawnShieldState | undefined;
+  let start = from;
+  for (let t = from; t <= to + 1e-9; t += step) {
+    const s = state(t);
+    if (s !== cur) {
+      if (cur) out[cur].push([start, t]);
+      cur = s;
+      start = t;
+    }
+  }
+  if (cur) out[cur].push([start, to]);
+  return out;
 }
 
 // ── model ──
@@ -404,9 +549,9 @@ export function shieldGlass(m: THREE.Material): THREE.Material {
 }
 
 /**
- * The held model at a pose → a holder source in the skeleton root's frame about `SHIELD_PLATE` (a folding
- * shield's segments move, the root stays in the hand). Always CPU-skinned, so the bind pose and the clip
- * poses share one path.
+ * The held model at a pose → a holder source in the skeleton root's frame about its anchor (`SHIELD_PLATE`,
+ * the CCE's own; a folding shield's segments move, the root stays in the hand). Always CPU-skinned, so the
+ * bind pose and the clip poses share one path.
  */
 function bake(uid: string, clip: AnimClipData | undefined, t: number, key: string): Baked {
   const t0 = performance.now();
@@ -419,7 +564,8 @@ function bake(uid: string, clip: AnimClipData | undefined, t: number, key: strin
   root.traverse((o) => {
     if ((o.userData as { hash?: number }).hash === ROOT_HASH) skelRoot = o;
   });
-  const plate = new THREE.Matrix4().makeTranslation(SHIELD_PLATE[0], SHIELD_PLATE[1], SHIELD_PLATE[2]);
+  const a = shieldAnchor(uid);
+  const plate = new THREE.Matrix4().makeTranslation(a[0], a[1], a[2]);
   const inv = skelRoot.matrixWorld.clone().multiply(plate).invert();
   const rigid: RigidSource[] = [];
   const owned: THREE.BufferGeometry[] = [];
@@ -473,7 +619,11 @@ export function shieldModel(
   const unfoldIdx = shieldFlags.fold ? sh?.unfold : undefined;
   let idx: number | undefined;
   let t = 0;
-  if (foldIdx !== undefined || unfoldIdx !== undefined) {
+  if (sh?.carry !== undefined) {
+    // unit 83b: the CCE's own machine, extended (its carry clip's last frame)
+    idx = sh.carry;
+    t = Number.POSITIVE_INFINITY;
+  } else if (foldIdx !== undefined || unfoldIdx !== undefined) {
     if (pose.state === 'carried') {
       idx = foldIdx;
       t = Number.POSITIVE_INFINITY; // the fold clip's last frame

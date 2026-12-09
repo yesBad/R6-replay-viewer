@@ -316,6 +316,13 @@ export interface FpShieldInfo {
   fold?: number;
   /** Unfold clip (carried → extended), index into `FpAnimAsset.clips`. */
   unfold?: number;
+  /**
+   * Unit 83b (version 9): a pawn-rooted shield (Clash's CCE). Its own machine's carry clip (Idle: retracted
+   * → extended; its last frame is the carried shield), index into `FpAnimAsset.clips`.
+   */
+  carry?: number;
+  /** Unit 83b (version 9): the FP hold of the arms with that shield, index into `FpAnimAsset.clips`. */
+  hold?: number;
 }
 
 /** Unit 58: one held item of a character (gadget, drone or drone phone). */

@@ -8,7 +8,16 @@ import type { WorldSource } from '../world/source';
 import { boneHash } from './boneNames';
 import { compose, invert, type Mat4, multiply, type Q4, type V3 } from './math';
 import { KIND, parseSkeleton, SKELETON_NODE_TAG, SKELETON_XFORM_TAG } from './records';
-import { hasShieldHandle, SHIELD_FOLD_CLIPS, SHIELD_HANDLE_BONES, shieldOf } from './shields';
+import {
+  hasShieldHandle,
+  isPawnShield,
+  SHIELD_CARRY_CLIP,
+  SHIELD_FOLD_CLIPS,
+  SHIELD_HANDLE_BONES,
+  SHIELD_HOLD_PLACEHOLDER,
+  shieldHoldOf,
+  shieldOf,
+} from './shields';
 
 class W {
   private b: number[] = [];
@@ -72,6 +81,8 @@ const ROOT = boneHash('Root');
 const [HANDLE, STRAP] = SHIELD_HANDLE_BONES;
 const PLATE = 0x6a4404d0;
 const PAWN = 0x22e53c03;
+/** The CCE's body bone (child of the pawn). */
+const BODY = 0x6460dd67;
 // a plate turn about the root, as Blitz's held skeleton (normalised)
 const TURN: Q4 = ((q: Q4): Q4 => {
   const n = Math.hypot(...q);
@@ -136,6 +147,10 @@ describe('carried shields', () => {
     expect(hasShieldHandle(k(10n))).toBe(true);
     expect(hasShieldHandle(k(30n))).toBe(false);
     expect(hasShieldHandle(undefined)).toBe(false);
+    // unit 83b: rooted at the pawn, a pawn-rooted shield (Clash's CCE)
+    expect(isPawnShield(k(30n))).toBe(true);
+    expect(isPawnShield(k(10n))).toBe(false);
+    expect(isPawnShield(undefined)).toBe(false);
   });
 
   it('reads the held prefab, its rest (bind × inverse bind of the root) and only the fold clips that key it', () => {
@@ -163,9 +178,8 @@ describe('carried shields', () => {
     expect(s?.unfold).toBeUndefined();
   });
 
-  it('is undefined for an item without the handle bones, or rooted at the pawn', () => {
+  it('is undefined for an item without the handle bones', () => {
     const none = (k: bigint) => shieldOf(src, gadget([prefab(1n, [part(k, [])])]), () => undefined);
-    expect(none(30n)).toBeUndefined();
     expect(
       shieldOf(
         source({ 40: [{ uid: 1n, hash: ROOT, pos: [0, 0, 0] }] }),
@@ -175,5 +189,48 @@ describe('carried shields', () => {
     ).toBeUndefined();
     // a shield without a skinned held prefab: no held model
     expect(none(10n)).toEqual({});
+  });
+
+  it('unit 83b: a pawn-rooted shield takes its carry clip when it keys the shield bones, never the fold clips', () => {
+    const PAWNED: SkNode[] = [
+      { uid: 300n, hash: ROOT, pos: [0, 0, 0] },
+      { uid: 301n, hash: PAWN, parent: 300n, pos: [0, 0, 0] },
+      { uid: 302n, hash: BODY, parent: 301n, pos: [0, 0.031, 1.225] },
+      { uid: 303n, hash: HANDLE, parent: 302n, pos: [0.274, -0.039, 0.367] },
+      { uid: 304n, hash: STRAP, parent: 302n, pos: [0.036, -0.007, 0.156] },
+    ];
+    const s2 = source({ 50: PAWNED });
+    const held = (keys: Map<bigint, ReadonlySet<number>>) =>
+      shieldOf(
+        s2,
+        gadget([
+          prefab(1000n, [part(50n, [])]),
+          prefab(2000n, [part(50n, [{ hash: ROOT, inverseBind: compose([0, 0, 0], [0, 0, 0, 1]) }])]),
+        ]),
+        (u) => keys.get(u),
+      );
+    const s = held(
+      new Map<bigint, ReadonlySet<number>>([
+        [SHIELD_CARRY_CLIP, new Set([BODY, HANDLE])],
+        [SHIELD_FOLD_CLIPS.fold, new Set([BODY])],
+      ]),
+    );
+    expect(s?.held).toBe(2000n);
+    expect(s?.carry).toBe(SHIELD_CARRY_CLIP);
+    expect(s?.fold).toBeUndefined();
+    // a carry clip that keys only the root and the pawn is not its own
+    expect(held(new Map([[SHIELD_CARRY_CLIP, new Set([ROOT, PAWN])]]))?.carry).toBeUndefined();
+    expect(held(new Map())?.carry).toBeUndefined();
+  });
+
+  it("unit 83b: the FP hold is the set's substitute of the hold placeholder", () => {
+    expect(
+      shieldHoldOf([
+        [1n, 2n],
+        [SHIELD_HOLD_PLACEHOLDER, 0x628b9f7f86n],
+      ]),
+    ).toBe(0x628b9f7f86n);
+    expect(shieldHoldOf([[1n, 2n]])).toBeUndefined();
+    expect(shieldHoldOf(undefined)).toBeUndefined();
   });
 });

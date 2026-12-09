@@ -9,17 +9,26 @@ import { clipSkeleton, qmulInto, qrotInto } from './anim';
 import type { FpPose, FpRig } from './fpanim';
 import { defaultRigInput, solveRig } from './rig';
 import {
+  CCE_HELD,
+  CCE_PAWN,
   LEFT_HAND,
   MONTAGNE_HELD,
+  PAWN_SHIELD_SECONDARY,
+  pawnShieldFrame,
+  pawnShieldSpans,
+  pawnShieldStateAt,
   SHIELD_GRIP,
   SHIELD_MOUNT,
   SHIELD_MOUNTS,
   SHIELD_PLATE,
   SHIELD_PLATE_NORMAL,
   SHIELD_PLATE_UP,
+  shieldAnchor,
+  shieldFlags,
   shieldFrame3p,
   shieldFrameFp,
   shieldFrameFrom,
+  shieldFramePawn3p,
   shieldGlass,
   shieldMount,
   shieldPoseAt,
@@ -279,5 +288,136 @@ describe('shield window glass', () => {
     expect(shieldGlass(plate)).toBe(plate);
     const basic = new THREE.MeshBasicMaterial();
     expect(shieldGlass(basic)).toBe(basic);
+  });
+});
+
+/** A holder frame applied to a model point: q (x − anchor) + p. */
+function placePoint(
+  f: { q: readonly number[]; p: readonly number[] },
+  x: readonly number[],
+  a: readonly number[],
+) {
+  const v = rot(f.q, [x[0] - a[0], x[1] - a[1], x[2] - a[2]]);
+  return [v.x + f.p[0], v.y + f.p[1], v.z + f.p[2]];
+}
+
+describe("unit 83b: Clash's CCE", () => {
+  // Clash's FP hold 0x628B9F7F86 at 0 s (pawn frame, forge FK): LeftHand, RightHand, and the CCE's grip
+  // bones b_C84EB665 / b_F129073E at its bind (root frame)
+  const LH_Q: Quat = [0.9712, 0.0975, 0.2006, -0.0839];
+  const LH_P: [number, number, number] = [-0.1501, 0.32, 1.0535];
+  const RH_P = [-0.0416, 0.3521, 1.2491];
+  const GRIP_L = [-0.1423, -0.0471, 1.0896];
+  const GRIP_R = [-0.0456, -0.0159, 1.2851];
+
+  it('has its own mount and anchor; the other shields keep the plate point', () => {
+    expect(shieldMount(CCE_HELD)).toEqual(SHIELD_MOUNTS[CCE_HELD]);
+    expect(Math.hypot(...shieldMount(CCE_HELD))).toBeCloseTo(1, 3);
+    expect(shieldAnchor(MONTAGNE_HELD)).toEqual(SHIELD_PLATE);
+    expect(shieldAnchor(undefined)).toEqual(SHIELD_PLATE);
+    expect(shieldAnchor(CCE_HELD)).not.toEqual(SHIELD_PLATE);
+  });
+
+  it('in her FP hold, hand × grip × mount stands it unturned with both grips on her hands', () => {
+    const f = shieldFrameFrom(LH_Q, LH_P, shieldMount(CCE_HELD));
+    // the shield's axes are the pawn's: upright, facing forward
+    expect(qAbsDot(f.q, [0, 0, 0, 1])).toBeGreaterThan(0.9999);
+    const a = shieldAnchor(CCE_HELD);
+    const gl = placePoint(f, GRIP_L, a);
+    const gr = placePoint(f, GRIP_R, a);
+    expect(Math.hypot(gl[0] - LH_P[0], gl[1] - LH_P[1], gl[2] - LH_P[2])).toBeLessThan(0.01);
+    expect(Math.hypot(gr[0] - RH_P[0], gr[1] - RH_P[1], gr[2] - RH_P[2])).toBeLessThan(0.01);
+    // the root sits at CCE_PAWN
+    const root = placePoint(f, [0, 0, 0], a);
+    root.forEach((v, k) => {
+      expect(v).toBeCloseTo(CCE_PAWN[k], 3);
+    });
+  });
+
+  it('pawn frame: the root at CCE_PAWN turned about the vertical, raised by dz', () => {
+    const a = shieldAnchor(CCE_HELD);
+    const f0 = pawnShieldFrame(0, 0);
+    placePoint(f0, [0, 0, 0], a).forEach((v, k) => {
+      expect(v).toBeCloseTo(CCE_PAWN[k], 6);
+    });
+    const f = pawnShieldFrame(Math.PI / 2, -0.2);
+    // +y (forward) turns to −x at +90° about +z
+    const root = placePoint(f, [0, 0, 0], a);
+    expect(root[0]).toBeCloseTo(-CCE_PAWN[1], 6);
+    expect(root[1]).toBeCloseTo(CCE_PAWN[0], 6);
+    expect(root[2]).toBeCloseTo(CCE_PAWN[2] - 0.2, 6);
+    const fwd = rot(f.q, [0, 1, 0]);
+    expect(fwd.x).toBeCloseTo(-1, 6);
+  });
+
+  it('3P: in front of the body, turned with the chest', () => {
+    const sk = resolveSkeleton(mockBones(), 1.728);
+    const a = shieldAnchor(CCE_HELD);
+    const f = shieldFramePawn3p(sk, solveRig(sk, defaultRigInput()));
+    if (!f) throw new Error('no frame');
+    const root = placePoint(f, [0, 0, 0], a);
+    expect(root[1]).toBeGreaterThan(0.25);
+    expect(Math.abs(root[0])).toBeLessThan(0.15);
+    const g = shieldFramePawn3p(sk, solveRig(sk, { ...defaultRigInput(), aimYaw: 0.6 }));
+    if (!g) throw new Error('no frame');
+    expect(qAbsDot(f.q, g.q)).toBeLessThan(0.9999);
+  });
+
+  const devRound = (devices: { assetUid: string; owner: number; spawn: number; despawn?: number }[]) =>
+    ({
+      players: [{ index: 0 }, { index: 1 }],
+      events: [],
+      devices: devices.map((d) => ({
+        assetUid: d.assetUid,
+        ownerPlayerIndex: d.owner,
+        spawn: d.spawn,
+        despawn: d.despawn,
+        t: new Float32Array([d.spawn]),
+        pos: new Float32Array(3),
+      })),
+    }) as unknown as RoundData;
+
+  it('state: deployed in the world while its device lives, the secondary around its use, else in the hands', () => {
+    const r = devRound([
+      { assetUid: '415620825710', owner: 0, spawn: 30.7, despawn: 31.4 },
+      { assetUid: '415620825710', owner: 0, spawn: 48.9, despawn: 98 },
+      { assetUid: '415620825710', owner: 1, spawn: 5 },
+      { assetUid: '417911060940', owner: 0, spawn: 8.5 },
+    ]);
+    const items = ['415620825710'];
+    const use = { shots: new Float64Array([20.4, 22.4]), reloads: [{ start: 22.9, end: 24.3 }] };
+    const at = (t: number) => pawnShieldStateAt(r, 0, t, items, use);
+    expect(at(5)).toBe('equipped');
+    expect(at(10)).toBe('equipped');
+    expect(at(20.4 - PAWN_SHIELD_SECONDARY.before)).toBe('secondary');
+    expect(at(21)).toBe('secondary');
+    expect(at(24.3 + PAWN_SHIELD_SECONDARY.after)).toBe('secondary');
+    expect(at(24.3 + PAWN_SHIELD_SECONDARY.after + 0.1)).toBe('equipped');
+    expect(at(31)).toBe('world');
+    expect(at(31.5)).toBe('equipped');
+    expect(at(60)).toBe('world');
+    expect(at(98)).toBe('equipped');
+    // another player's CCE device, another device of hers: not hers / not the shield
+    expect(pawnShieldStateAt(r, 1, 6, items)).toBe('world');
+    expect(pawnShieldStateAt(r, 1, 4, items)).toBe('equipped');
+    expect(pawnShieldStateAt(r, 0, 9, ['1'])).toBe('equipped');
+  });
+
+  it('a forced state wins (test hook)', () => {
+    const r = devRound([]);
+    shieldFlags.pawn = 'world';
+    try {
+      expect(pawnShieldStateAt(r, 0, 1, ['x'])).toBe('world');
+    } finally {
+      shieldFlags.pawn = undefined;
+    }
+    expect(pawnShieldStateAt(r, 0, 1, ['x'])).toBe('equipped');
+  });
+
+  it('spans: consecutive samples of one state', () => {
+    const s = pawnShieldSpans((t) => (t < 2 ? 'equipped' : t < 3 ? 'secondary' : 'world'), 0, 4, 0.5);
+    expect(s.equipped).toEqual([[0, 2]]);
+    expect(s.secondary).toEqual([[2, 3]]);
+    expect(s.world).toEqual([[3, 4]]);
   });
 });
