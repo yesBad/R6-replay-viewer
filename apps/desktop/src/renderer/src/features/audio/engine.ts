@@ -57,16 +57,21 @@ import {
   FADE_PAUSE_S,
   FADE_SEEK_S,
   FADE_STEAL_S,
+  HOLD_HEAD_S,
   LOOKAHEAD_S,
   MIN_LEAD_S,
   PREFETCH_AHEAD_S,
   PREFETCH_PER_PUMP,
+  RESYNC_CAP_MS,
   SCRUB_GAP_MS,
   SCRUB_RELEASE_MS,
   type SpeedPolicy,
   STALE_S,
   SUSPEND_AFTER_MS,
   speedPolicy,
+  WARM_AHEAD_S,
+  WARM_MAX_MEDIA,
+  WARM_REST_MS,
 } from './policy';
 import {
   type DistanceModel,
@@ -89,6 +94,7 @@ import {
   type VoiceGroup,
   VoicePool,
 } from './voicePool';
+import { selectWarm } from './warmWindow';
 
 export const BUSES: readonly SoundBus[] = ['weapons', 'foley', 'gadgets', 'ui', 'ambience', 'voice', 'music'];
 
@@ -100,6 +106,8 @@ const RECENT_MAX = 48;
 const MAX_CUES_PER_PUMP = 256;
 const DEFAULT_RAYS_PER_FRAME = 12;
 const PERSPECTIVE_DEBOUNCE_MS = 300;
+/** A resume re-arms from the playhead where the clock started when that is at most this far back (s). */
+const RESUME_CATCHUP_S = 0.5;
 
 /** Everything the engine reads from the host per call (built from EngineContext in index.ts). */
 export interface AudioFrame {
@@ -115,6 +123,38 @@ export interface AudioFrame {
   listener?: ListenerPose;
   floors?: FloorInfo[];
   raycast?: (origin: Vec3, dir: Vec3, maxDist: number) => { distance: number } | null;
+  /**
+   * The loading overlay holds playback for this round (unit 95): the context stays running (no idle
+   * suspend) so the reveal starts in sync, and the hold's end counts as a resume (cues wait for the head).
+   */
+  hold?: boolean;
+}
+
+/** Progress of the warm window (unit 95). */
+export interface WarmStatus {
+  /** Playback time of the window (NaN until the first window was chosen). */
+  t: number;
+  total: number;
+  done: number;
+  complete: boolean;
+  /** Media of the window that failed to load (counted in `total`, not in `done`). */
+  failed: number;
+  /** Wall ms (engine clock) when the window was chosen / finished decoding. */
+  startedAt: number;
+  doneAt?: number;
+}
+
+export interface WarmStats extends WarmStatus {
+  /** Times cues waited for the head of the window after a seek / scrub release / reveal. */
+  holds: number;
+  /** Total wall ms cues waited. */
+  holdMs: number;
+  /** Holds that ended at RESYNC_CAP_MS with the head still decoding. */
+  holdTimeouts: number;
+  /** Cues passed over while holding (never scheduled late). */
+  heldCues: number;
+  /** Windows chosen so far. */
+  windows: number;
 }
 
 /** Decoded media + metadata kept in the cache. */
@@ -157,6 +197,8 @@ export interface AudioEngineStats extends AudioGraphStats {
   speed: number;
   rate: number;
   scrubbing: boolean;
+  /** The timeline is being dragged (playback store `scrubbing`, unit 95). */
+  scrubDrag?: boolean;
   lookaheadMs: number;
   driftMs: number;
   reanchors: number;
@@ -187,8 +229,29 @@ export interface AudioEngineStats extends AudioGraphStats {
   suspends: number;
   caps: VoiceCaps;
   buffers: BufferCacheStats;
+  /** Warm window and resume holds (unit 95). */
+  warm?: WarmStats;
   listener?: ListenerPose;
   recent: RecentCue[];
+}
+
+/** The decode job of one warm window (unit 95). */
+interface WarmJob {
+  t: number;
+  tl: CueTimeline;
+  urls: Set<string>;
+  head: string[];
+  /** URLs still decoding (requested by this job). */
+  pending: Set<string>;
+  /** PLUG slice tables still loading. */
+  plugs: Set<number>;
+  /** The PLUG slice tables the head needs (a subset of the window's). */
+  headPlugs: Set<number>;
+  /** Media that failed to load. */
+  failed: number;
+  total: number;
+  startedAt: number;
+  doneAt?: number;
 }
 
 interface Layer {
@@ -358,6 +421,16 @@ export class AudioEngine {
   private lastPerf = 0;
   private lastSeekPerf = Number.NEGATIVE_INFINITY;
   private scrubbing = false;
+  /** The playback store says the timeline is being dragged (unit 95). */
+  private scrubDrag = false;
+  /** Cues resume after a seek / scrub release / reveal once the window head is decoded (unit 95). */
+  private resyncArmed = false;
+  /** Wall ms of the first resume attempt (the hold's cap counts from here) and the playhead then. */
+  private holdStart = Number.NaN;
+  private resyncFromT = Number.NaN;
+  private held = false;
+  private warmJob: WarmJob | null = null;
+  private warmCounters = { holds: 0, holdMs: 0, holdTimeouts: 0, heldCues: 0, windows: 0 };
   private idleSince = 0;
   private resumePending = false;
   private suspendPending = false;
@@ -445,10 +518,32 @@ export class AudioEngine {
     this.rebuild();
   }
 
-  /** Playback discontinuity (seek event). Rapid seeks = scrubbing. */
+  /** Playback discontinuity (seek event). Rapid seeks = scrubbing (keyboard fallback, unit 95). */
   seek(t: number): void {
     if (this.disposed) return;
     this.discontinuity(t, this.now(), true);
+  }
+
+  /**
+   * Timeline drag (the playback store's `scrubbing`, unit 95). While dragging: quiet (the duck, unless
+   * settings.audio.muteWhenScrubbing is off; playback is paused anyway), no grains, and the window under
+   * the playhead is decoded once it rests (WARM_REST_MS). Release: cues resume at the final time once the
+   * head of that window is decoded (RESYNC_CAP_MS at most).
+   */
+  setScrubbing(on: boolean): void {
+    if (this.disposed || on === this.scrubDrag) return;
+    this.scrubDrag = on;
+    if (on) {
+      if (this.frame?.audio?.muteWhenScrubbing !== false) this.beginScrub();
+      this.releaseAll(FADE_SEEK_S);
+      this.loops.clear();
+      this.clock.invalidate();
+      this.wasPlaying = false;
+      return;
+    }
+    this.endScrub();
+    this.wasPlaying = false;
+    this.armResync();
   }
 
   /** Resume a suspended / interrupted context (call from a user gesture). */
@@ -465,15 +560,28 @@ export class AudioEngine {
     if (this.disposed) return;
     const perf = this.now();
     this.frame = f;
+    // the loading overlay let go: the reveal is a resume (cues wait for the head of the window)
+    const hold = !!f.hold;
+    if (this.held && !hold) this.armResync();
+    this.held = hold;
     this.applyMix(f.audio);
     this.updatePerspective(f, perf);
     this.prune();
-    if (this.scrubbing && perf - this.lastSeekPerf >= SCRUB_RELEASE_MS) this.endScrub();
+    if (this.scrubbing && !this.scrubDrag && perf - this.lastSeekPerf >= SCRUB_RELEASE_MS) this.endScrub();
     const policy = speedPolicy(f.speed);
     const tl = this.timeline;
     if (!f.playing || policy.silent || !tl) {
       if (this.wasPlaying) this.stopPlayback(perf);
-      this.maybeSuspend(perf, f.playing);
+      // a hold cut short by a pause starts over at the next resume
+      if (this.resyncArmed) this.armResync();
+      // paused (loading overlay, drag, pause): decode the window at the playhead once it rests
+      if (!f.playing && tl && perf - this.lastSeekPerf >= WARM_REST_MS) this.warmAt(f.time, f, perf, policy);
+      if (hold || this.scrubDrag) {
+        // the reveal / the drag's release start from a running context (a resume takes tens of ms: the
+        // first cues would be late)
+        this.idleSince = 0;
+        this.ensureRunning(perf);
+      } else this.maybeSuspend(perf, f.playing);
       this.lastT = f.time;
       this.lastPerf = perf;
       return;
@@ -491,22 +599,34 @@ export class AudioEngine {
       const expected = this.lastT + ((perf - this.lastPerf) / 1000) * f.speed;
       if (Math.abs(t - expected) > DISCONTINUITY_S) this.discontinuity(t, perf, false);
     }
+    // where the clock started when this pump (re)starts playback: the paused playhead / seek target
+    const prevT = this.lastT;
     this.lastT = t;
     this.lastPerf = perf;
     const ctxNow = this.audioNow(perf);
     const pkey = `${policy.rate}|${policy.minPriority}|${policy.keyOnly}`;
     if (!this.wasPlaying) {
+      // from where the clock started (unit 95): cues due between play() and this pump still start when at
+      // most STALE_S late (the stale rule drops the rest); never earlier than the paused playhead
+      const from = prevT <= t && t - prevT <= RESUME_CATCHUP_S * f.speed ? prevT : t;
+      // after a seek / scrub release / reveal: wait for the head of the window (not after a soft rebuild)
+      if (!this.scrubbing && this.resumeAfterT < t && this.holdForWarm(t, from, f, perf, policy)) return;
       this.wasPlaying = true;
       this.policyKey = pkey;
       this.clock.reset(t, ctxNow, f.speed);
+      let loopsAt = t;
       // after a soft rebuild, cues up to the previous horizon are already scheduled
       if (this.resumeAfterT >= t) {
         tl.rearm(this.resumeAfterT);
         while (tl.cursor < tl.length && tl.cues[tl.cursor].t <= this.resumeAfterT) tl.cursor++;
         tl.prefetchCursor = tl.cursor;
-      } else tl.rearm(t);
+      } else {
+        tl.rearm(from);
+        // the loops sounding at `from`: the cursor starts (and stops) the ones in [from, t) itself
+        loopsAt = from;
+      }
       this.resumeAfterT = Number.NEGATIVE_INFINITY;
-      if (!this.scrubbing) this.restoreLoops(t, perf, policy, f);
+      if (!this.scrubbing) this.restoreLoops(loopsAt, perf, policy, f);
     } else {
       this.clock.sync(t, ctxNow, f.speed);
       if (pkey !== this.policyKey) {
@@ -516,6 +636,7 @@ export class AudioEngine {
     }
     if (this.scrubbing) {
       tl.rearm(t);
+      if (perf - this.lastSeekPerf >= WARM_REST_MS) this.warmAt(t, f, perf, policy);
       return;
     }
     this.retryLoops(perf, policy, f);
@@ -617,8 +738,151 @@ export class AudioEngine {
     this.resumeAfterT = Number.NEGATIVE_INFINITY;
     this.lastT = t;
     this.lastPerf = perf;
-    // the next active pump re-anchors the clock at t and restores loops sounding at t
+    // the old position's window is not the one to wait for (the loading screen must not see it done);
+    // its queued loads go with the voices
+    this.dropWarm(true);
+    // the next active pump re-anchors the clock at t and restores loops sounding at t, once the head of
+    // the window at t is decoded
     this.wasPlaying = false;
+    this.armResync();
+  }
+
+  private armResync() {
+    this.resyncArmed = true;
+    this.holdStart = Number.NaN;
+    this.resyncFromT = Number.NaN;
+  }
+
+  /**
+   * Resume rule (unit 95): after a seek / scrub release / reveal, cue scheduling waits until the head of
+   * the window at t (loops sounding at t, cues within HOLD_HEAD_S) is decoded, at most RESYNC_CAP_MS.
+   * Cues the playhead passes meanwhile (before `from`, where the cursor restarts) are passed over
+   * (warm.heldCues), never started late. When the window was decoded while paused (or is cached) nothing
+   * waits. True = keep waiting.
+   */
+  private holdForWarm(t: number, from: number, f: AudioFrame, perf: number, policy: SpeedPolicy): boolean {
+    if (!this.resyncArmed) return false;
+    const job = this.warmAt(t, f, perf, policy);
+    if (Number.isNaN(this.holdStart)) {
+      this.holdStart = perf;
+      this.resyncFromT = t;
+    }
+    const ready = !job || this.headReady(job);
+    const waited = perf - this.holdStart;
+    if (!ready && waited < RESYNC_CAP_MS) return true;
+    this.resyncArmed = false;
+    const tl = this.timeline;
+    if (tl && t > this.resyncFromT) {
+      // only a wait that actually happened is a hold (a seek while paused rests long enough to warm)
+      const passed = Math.max(0, tl.lowerBound(from) - tl.lowerBound(this.resyncFromT));
+      this.warmCounters.holds++;
+      this.warmCounters.holdMs += waited;
+      this.warmCounters.heldCues += passed;
+      if (!ready) this.warmCounters.holdTimeouts++;
+    }
+    return false;
+  }
+
+  private headReady(job: WarmJob): boolean {
+    for (const id of job.headPlugs) if (job.plugs.has(id)) return false;
+    for (const u of job.head) if (job.pending.has(u)) return false;
+    return true;
+  }
+
+  /**
+   * The warm window at t (unit 95): keeps the current one while t stays inside it (playing) / at it (paused),
+   * else chooses a new one
+   * (selectWarm) and requests its media at urgent priority (needed before cues resume). The previous
+   * window's loads that have not started and are not needed any more are withdrawn (see dropWarm).
+   */
+  private warmAt(t: number, f: AudioFrame, perf: number, policy: SpeedPolicy): WarmJob | null {
+    const tl = this.timeline;
+    const map = this.map;
+    if (!tl || !map) {
+      this.dropWarm();
+      return null;
+    }
+    const speed = clamp(Number.isFinite(f.speed) ? f.speed : 1, 1, 4);
+    const ahead = WARM_AHEAD_S * speed;
+    const cur = this.warmJob;
+    // playing (a resume hold): the playhead runs on inside the window; paused: any move is a new rest point
+    const keep = f.playing ? ahead / 2 : 0.05;
+    if (cur && cur.tl === tl && t >= cur.t - 0.05 && t - cur.t <= keep) {
+      this.refreshWarm(cur, perf);
+      return cur;
+    }
+    const sel = policy.silent
+      ? { urls: [], head: [], plugs: [], headPlugs: [], cues: 0 }
+      : selectWarm(tl, map, t, {
+          ahead,
+          head: HOLD_HEAD_S * speed,
+          max: WARM_MAX_MEDIA,
+          allowed: (cue, r) =>
+            cueAllowed(policy, cue.kind, cue.priority ?? r.priority) && !this.busMuted(r.bus),
+        });
+    const job: WarmJob = {
+      t,
+      tl,
+      urls: new Set(sel.urls),
+      head: sel.head,
+      pending: new Set(),
+      plugs: new Set(),
+      headPlugs: new Set(sel.headPlugs),
+      failed: 0,
+      total: sel.urls.length + sel.plugs.length,
+      startedAt: perf,
+    };
+    this.dropWarm(false, job.urls);
+    for (const u of sel.urls) {
+      if (this.cache.has(u) || this.cache.isBlocked(u)) continue;
+      job.pending.add(u);
+      void this.cache.request(u, 'urgent').then((b) => {
+        if (job.pending.delete(u) && !b) job.failed++;
+      });
+    }
+    for (const id of sel.plugs) {
+      this.plugInfo(id);
+      if (this.plugInfos.get(id) === 'loading') job.plugs.add(id);
+    }
+    this.warmJob = job;
+    this.warmCounters.windows++;
+    this.refreshWarm(job, perf);
+    return job;
+  }
+
+  /**
+   * Forget the warm window and withdraw its loads that have not started (`keep`: still wanted by the next
+   * window). While cues play (not scrubbing) voices may wait on the same loads: those stay unless `force`.
+   */
+  private dropWarm(force = false, keep?: ReadonlySet<string>) {
+    const j = this.warmJob;
+    this.warmJob = null;
+    if (!j || (!force && this.wasPlaying && !this.scrubbing)) return;
+    for (const u of j.pending) if (!keep?.has(u)) this.cache.cancelQueued(u);
+  }
+
+  private refreshWarm(job: WarmJob, perf: number) {
+    for (const id of job.plugs) if (this.plugInfos.get(id) !== 'loading') job.plugs.delete(id);
+    if (job.doneAt === undefined && job.pending.size === 0 && job.plugs.size === 0) job.doneAt = perf;
+  }
+
+  /** The current warm window (unit 95); null without a cue timeline (no sound map / no cues). */
+  warmStatus(): WarmStatus | null {
+    const tl = this.timeline;
+    if (!tl) return null;
+    const j = this.warmJob;
+    if (!j || j.tl !== tl)
+      return { t: Number.NaN, total: 0, done: 0, complete: false, failed: 0, startedAt: Number.NaN };
+    this.refreshWarm(j, this.now());
+    return {
+      t: j.t,
+      total: j.total,
+      done: j.total - j.pending.size - j.plugs.size - j.failed,
+      complete: j.doneAt !== undefined,
+      failed: j.failed,
+      startedAt: j.startedAt,
+      doneAt: j.doneAt,
+    };
   }
 
   private stopPlayback(perf: number) {
@@ -641,6 +905,7 @@ export class AudioEngine {
     this.scrubbing = false;
     setParam(this.duck.gain, 1, this.ctx.currentTime, 0.03, false);
     this.wasPlaying = false;
+    this.armResync();
   }
 
   private maybeSuspend(perf: number, playing: boolean) {
@@ -1489,6 +1754,8 @@ export class AudioEngine {
     }
     this.timeline = this.map && cues.length ? new CueTimeline(cues, this.map) : null;
     this.counters.cuesTotal = this.timeline?.length ?? 0;
+    // a new timeline: the old window's queued loads go (a soft rebuild while playing keeps the voices')
+    this.dropWarm(!soft);
     this.wasPlaying = false;
   }
 
@@ -1526,6 +1793,7 @@ export class AudioEngine {
       speed: f?.speed ?? 1,
       rate: speedPolicy(f?.speed ?? 1).rate,
       scrubbing: this.scrubbing,
+      scrubDrag: this.scrubDrag,
       lookaheadMs: this.lookahead * 1000,
       driftMs: this.clock.driftMs,
       reanchors: this.clock.reanchors,
@@ -1555,6 +1823,17 @@ export class AudioEngine {
       suspends: this.counters.suspends,
       caps: this.pool.caps,
       buffers: this.cache.stats(),
+      warm: {
+        ...(this.warmStatus() ?? {
+          t: Number.NaN,
+          total: 0,
+          done: 0,
+          complete: false,
+          failed: 0,
+          startedAt: Number.NaN,
+        }),
+        ...this.warmCounters,
+      },
       listener: this.listener.pose,
       recent: [...this.recent],
     };

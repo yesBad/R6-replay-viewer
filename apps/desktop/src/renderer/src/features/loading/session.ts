@@ -16,6 +16,7 @@
  */
 import { create } from 'zustand';
 import { useLoadSignals } from '../../data';
+import { type AudioWarmSignal, getAudioWarm, setAudioHold } from '../audio/warm';
 import { getEngine } from '../engine/Viewport3D';
 import { computeStages, type Stage, type StageId, type StageInput, type StageResult } from './stages';
 
@@ -77,6 +78,10 @@ export interface LoadingEnv {
   compiling?(): number;
   /** The overlay covers the scene while the map loads: the engine may draw at a low rate. */
   holdRender?(on: boolean): void;
+  /** The audio system's warm window when it runs `round` (unit 95). */
+  audioWarm?(round: unknown): AudioWarmSignal | undefined;
+  /** The overlay holds playback of the attached round: audio keeps its context running (unit 95). */
+  holdAudio?(on: boolean): void;
   /** Smooth time needed after the other gates finished (0 in unit tests). */
   settleMs: number;
 }
@@ -143,6 +148,11 @@ const defaultEnv: LoadingEnv = {
   frames: () => (raf ? { lastFrameAt, lastLongAt } : undefined),
   compiling: () => getEngine()?.pendingPrograms() ?? 0,
   holdRender: (on) => getEngine()?.setLoadingHold(on),
+  audioWarm: (round) => {
+    const w = getAudioWarm();
+    return w.round === round ? w : undefined;
+  },
+  holdAudio: setAudioHold,
   settleMs: SETTLE_MS,
 };
 let env: LoadingEnv = defaultEnv;
@@ -239,6 +249,7 @@ export function dismissLoading(): void {
 /** The player closed (or switched away): stop tracking. */
 export function endLoading(key?: string): void {
   if (key !== undefined && useLoading.getState().key !== key) return;
+  env.holdAudio?.(false);
   stopTimer();
   useLoading.setState(idle());
 }
@@ -294,6 +305,7 @@ export function update(): void {
     jobs: sig.jobs,
     charactersReady: attached && env.featureReady('characters'),
     audioReady: attached && env.featureReady('audio'),
+    audioWarm: attached ? env.audioWarm?.(feed.round) : undefined,
     since: cur.startedAt,
     settle: settled ?? { state: 'waiting' },
     latched: latchedStages(cur.stages),
@@ -336,6 +348,7 @@ export function update(): void {
   // the map load gets the main thread and the GPU
   const mapStage = stages.find((st) => st.id === 'map');
   env.holdRender?.(active && !fatal && !!mapStage && !TERMINAL.has(mapStage.state));
+  env.holdAudio?.(active && !fatal && attached);
   const log = appendSample(cur.log, { t: Math.round(t - cur.startedAt), overall, phase: phaseText });
   const changed =
     active !== cur.active ||

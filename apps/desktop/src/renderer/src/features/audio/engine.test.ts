@@ -21,7 +21,7 @@ import { getSceneAt } from '../playback/scene';
 import { MediaFetchError } from './bufferCache';
 import { AudioEngine, type AudioEngineOptions, type AudioFrame } from './engine';
 import { FakeAudioContext, type FakeBufferSource, type FakeGain, type FakePanner } from './fakeAudioContext';
-import { LOOKAHEAD_S, STALE_S } from './policy';
+import { LOOKAHEAD_S, RESYNC_CAP_MS, STALE_S, WARM_REST_MS } from './policy';
 import { dbToGain, distanceDb, distanceModelFor } from './spatial';
 import type { VoiceCaps } from './voicePool';
 
@@ -35,6 +35,8 @@ interface HarnessOpts {
   map?: SoundMap;
   caps?: VoiceCaps;
   raycast?: AudioFrame['raycast'];
+  /** Awaited before a media fetch answers (slow / stuck decodes). */
+  gate?: (url: string) => Promise<void>;
 }
 
 function harness(o: HarnessOpts = {}) {
@@ -47,6 +49,7 @@ function harness(o: HarnessOpts = {}) {
     now: () => perf,
     fetchBytes: async (url) => {
       fetches.push(url);
+      if (o.gate) await o.gate(url);
       const id = Number(/(\d+)\.(?:wav|ogg)$/.exec(url)?.[1]);
       const w = mockMediaWav(id);
       if (!w) throw new MediaFetchError(url, 404);
@@ -94,7 +97,11 @@ function harness(o: HarnessOpts = {}) {
     frame.time = t;
     eng.seek(t);
   };
-  return { eng, ctx, frame, pump, advance, run, warm, fetches, seek };
+  /** Only the kill-confirm media (900005) decoded up front. */
+  const warmKill = async () => {
+    await eng.cache.request('r6snd://media/900005.wav');
+  };
+  return { eng, ctx, frame, pump, advance, run, warm, fetches, seek, warmKill };
 }
 
 const ui = (t: number, recipe = 'mock.kill.confirm', extra: Partial<SoundCue> = {}): SoundCue => ({
@@ -658,5 +665,236 @@ describe('AudioEngine · destruction (unit 40)', () => {
     await h.warm();
     h.pump({ time: 60 });
     expect(h.eng.stats().voicesActive).toBe(2); // perSource impact cap
+  });
+});
+
+describe('AudioEngine · warm window and resume (unit 95)', () => {
+  const KILL = 'r6snd://media/900005.wav';
+  const BEEP = 'r6snd://media/900004.wav';
+
+  it('decodes the window at a paused playhead, so play starts on time without waiting for a fetch', async () => {
+    const h = harness({ cues: [ui(10.1), ui(11), ui(14, 'mock.round.countdownBeep')] });
+    h.pump({ time: 10, playing: false });
+    let w = h.eng.warmStatus();
+    expect(w).toMatchObject({ t: 10, total: 1, done: 0, complete: false });
+    // only the window (3 s): the 14 s beep is not decoded yet
+    expect(h.fetches).toEqual([KILL]);
+    await flush();
+    h.pump();
+    w = h.eng.warmStatus();
+    expect(w).toMatchObject({ total: 1, done: 1, complete: true });
+    h.pump({ playing: true });
+    // the buffer was ready: the voice started in this pump, nothing waited
+    expect(started(h.ctx)).toHaveLength(1);
+    expect(h.eng.stats().warm).toMatchObject({ holds: 0, windows: 1 });
+  });
+
+  it('a resume re-arms from where the clock started: a cue due before the first pump still starts', async () => {
+    const h = harness({ cues: [ui(10.02), ui(10.04), ui(10.3)] });
+    await h.warm();
+    h.pump({ time: 10, playing: false });
+    // play() at 10.0; the first audio pump runs 60 ms later (busy main thread)
+    h.advance(60);
+    h.pump({ time: 10.06, playing: true });
+    const st = h.eng.stats();
+    // 10.04 is 20 ms late: starts now; 10.02 is 40 ms late: still within STALE_S
+    expect(st.recent.map((r) => r.t)).toEqual([10.02, 10.04]);
+    expect(st.cuesDropped).toBe(0);
+    // a resume long after the pause point (a seek without an event) does not replay what lies behind
+    const h2 = harness({ cues: [ui(10.02), ui(12.02)] });
+    await h2.warm();
+    h2.pump({ time: 10, playing: false });
+    h2.advance(16);
+    h2.pump({ time: 12, playing: true });
+    expect(h2.eng.stats().recent.map((r) => r.t)).toEqual([12.02]);
+  });
+
+  it('a loop that began between play() and the first pump starts once (no doubled loop)', async () => {
+    const cues: SoundCue[] = [
+      { t: 10.01, kind: 'loopStart', recipe: 'mock.drone.engine', loopKey: 'drone' },
+      { t: 20, kind: 'loopStop', recipe: 'mock.drone.engine', loopKey: 'drone' },
+    ];
+    const h = harness({ cues });
+    await h.warm();
+    h.pump({ time: 10, playing: false });
+    h.advance(30);
+    h.pump({ time: 10.03, playing: true });
+    const loops = started(h.ctx).filter((v) => v.loop);
+    expect(loops).toHaveLength(1);
+    expect(loops[0].stopAt).toBeUndefined();
+    expect(h.eng.stats()).toMatchObject({ loopsActive: 1, cuesScheduled: 1 });
+  });
+
+  it('a seek drops the old window: the loading screen never sees the old position as decoded', async () => {
+    const h = harness({ cues: [ui(10.1), ui(20.1, 'mock.round.countdownBeep')] });
+    h.pump({ time: 10, playing: false });
+    await flush();
+    h.pump();
+    expect(h.eng.warmStatus()).toMatchObject({ t: 10, complete: true });
+    h.seek(20);
+    h.pump();
+    // resting: no window yet, and nothing reported complete
+    expect(h.eng.warmStatus()?.complete).toBe(false);
+    h.advance(WARM_REST_MS);
+    h.pump();
+    expect(h.eng.warmStatus()).toMatchObject({ t: 20, complete: false });
+  });
+
+  it('keyboard seeks while playing withdraw the queued loads of the windows they leave', async () => {
+    let release = () => {};
+    const stuck = new Promise<void>((r) => {
+      release = r;
+    });
+    // 40 cues 0.25 s apart, each its own media: a 3 s window holds 13 of them
+    const recipes = Array.from({ length: 40 }, (_, i) => ({
+      id: `k${i}`,
+      variants: [
+        [
+          {
+            mediaId: 800_000 + i,
+            kind: 'pcm' as MediaKind,
+            gainDb: 0,
+            pitchCents: 0,
+            delayMs: 0,
+            loop: false,
+          },
+        ],
+      ],
+    }));
+    const cues = recipes.map((r, i) => ui(10 + i * 0.25, r.id));
+    const h = harness({ cues, map: customMap(recipes), gate: () => stuck });
+    h.pump({ time: 0 });
+    for (const t of [10, 13.5, 17]) {
+      // a tap every ~200 ms (keyboard scrub heuristic), each resting long enough to warm
+      h.seek(t);
+      h.pump();
+      h.advance(WARM_REST_MS + 10);
+      h.pump();
+      h.advance(60);
+    }
+    expect(h.eng.stats().scrubbing).toBe(true);
+    expect(h.eng.warmStatus()?.t).toBeCloseTo(17.13, 1);
+    // the loader is stuck on the first window: only the current window waits behind it, no backlog
+    expect(h.eng.cache.stats().queued).toBeLessThanOrEqual(13);
+    release();
+    await flush();
+  });
+
+  it('waits for the playhead to rest before choosing a window (no work per drag step)', async () => {
+    const h = harness({ cues: [ui(10.1), ui(20.1, 'mock.round.countdownBeep')] });
+    h.pump({ time: 0, playing: false });
+    h.seek(10);
+    h.pump();
+    h.advance(50);
+    h.seek(20);
+    h.pump();
+    expect(h.fetches).toEqual([]);
+    h.advance(WARM_REST_MS);
+    h.pump();
+    expect(h.fetches).toEqual([BEEP]);
+    expect(h.eng.warmStatus()?.t).toBe(20);
+  });
+
+  it('after a seek while playing, cues resume once the head is decoded: on time, nothing dropped', async () => {
+    const h = harness({ cues: [ui(20.05), ui(20.15), ui(20.6)] });
+    h.pump({ time: 10 });
+    h.seek(20);
+    h.pump();
+    // the head (20.05 / 20.15) is still decoding: nothing scheduled yet
+    expect(h.eng.stats().cuesScheduled).toBe(0);
+    await flush();
+    await h.run(800);
+    const st = h.eng.stats();
+    expect(st.cuesScheduled).toBe(3);
+    expect(st.cuesLate).toBe(0);
+    expect(st.cuesDropped).toBe(0);
+    for (const r of st.recent) expect(r.leadMs).toBeGreaterThan(0);
+    expect(st.warm).toMatchObject({ holds: 1, heldCues: 0, holdTimeouts: 0 });
+  });
+
+  it('holds at most RESYNC_CAP_MS; cues passed meanwhile are skipped, never started late', async () => {
+    let release = () => {};
+    const stuck = new Promise<void>((r) => {
+      release = r;
+    });
+    const cues = Array.from({ length: 10 }, (_, i) => ui(20.05 + i * 0.05));
+    const h = harness({ cues, gate: (u) => (u === KILL ? stuck : Promise.resolve()) });
+    h.pump({ time: 10 });
+    h.seek(20);
+    await h.run(RESYNC_CAP_MS - 20);
+    expect(h.eng.stats().cuesScheduled).toBe(0);
+    await h.run(60);
+    let st = h.eng.stats();
+    expect(st.warm?.holdTimeouts).toBe(1);
+    expect(st.warm?.heldCues).toBeGreaterThan(0);
+    // released: the scheduler runs again from the playhead (the voices wait for the buffer as before)
+    release();
+    await h.run(300);
+    st = h.eng.stats();
+    for (const r of st.recent) expect(r.t).toBeGreaterThanOrEqual(20.05 + 0.05 * 4 - 1e-6);
+    expect(st.cuesDropped).toBe(0);
+  });
+
+  it('timeline drag (store flag): quiet while dragging, the rest position decodes, clean resume at the final time', async () => {
+    const cues = [
+      ...Array.from({ length: 30 }, (_, i) => ui(10 + i * 0.1)),
+      ...Array.from({ length: 10 }, (_, i) => ui(30.05 + i * 0.1, 'mock.round.countdownBeep')),
+    ];
+    const h = harness({ cues });
+    await h.warmKill();
+    h.pump({ time: 10 });
+    expect(h.eng.stats().voicesActive).toBeGreaterThan(0);
+    const n0 = h.eng.stats().cuesScheduled;
+    // drag start: the store pauses, then flags scrubbing
+    h.pump({ playing: false });
+    h.eng.setScrubbing(true);
+    let st = h.eng.stats();
+    expect(st).toMatchObject({ scrubbing: true, scrubDrag: true, masterGain: 0, voicesActive: 0 });
+    for (const t of [12, 18, 25, 30]) {
+      h.seek(t);
+      h.pump();
+      h.advance(40);
+    }
+    // the drag rests at 30 for a while (the keyboard heuristic must not end the drag, the context stays up)
+    await h.run(2400);
+    st = h.eng.stats();
+    expect(st.scrubbing).toBe(true);
+    expect(h.ctx.state).toBe('running');
+    expect(st.suspends).toBe(0);
+    expect(st.cuesScheduled).toBe(n0);
+    expect(h.fetches).toContain(BEEP);
+    expect(h.eng.warmStatus()).toMatchObject({ t: 30, complete: true });
+    // release: the store clears the flag, then resumes playback
+    h.eng.setScrubbing(false);
+    h.pump({ playing: true });
+    await h.run(500);
+    st = h.eng.stats();
+    expect(st.scrubbing).toBe(false);
+    expect(st.masterGain).toBeCloseTo(0.8);
+    const fresh = st.recent.slice(n0);
+    expect(fresh.length).toBeGreaterThan(0);
+    for (const r of fresh) {
+      expect(r.t).toBeGreaterThanOrEqual(30);
+      expect(r.leadMs).toBeGreaterThan(0);
+    }
+    expect(st.cuesDropped + st.cuesLate).toBe(0);
+    expect(st.warm?.holds).toBe(0); // decoded during the drag: nothing waited
+  });
+
+  it('the loading hold keeps the context running; its end is a resume', async () => {
+    const h = harness({ cues: [ui(10.05)] });
+    h.pump({ time: 10, playing: false, hold: true });
+    await h.run(2600);
+    expect(h.ctx.state).toBe('running');
+    expect(h.eng.stats().suspends).toBe(0);
+    h.pump({ hold: false, playing: true });
+    await h.run(200);
+    const st = h.eng.stats();
+    expect(st.cuesScheduled).toBe(1);
+    expect(st.recent[0].leadMs).toBeGreaterThan(0);
+    // not held: paused idles into a suspended context as before
+    h.pump({ playing: false });
+    await h.run(2600);
+    expect(h.ctx.state).toBe('suspended');
   });
 });

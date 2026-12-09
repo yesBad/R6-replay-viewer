@@ -32,10 +32,11 @@
   - `media/<id>.ogg` and `media/<id>.wav`: playable audio. The Content-Type gives the real format, and the extension does not matter.
   - `plug/<id>.json`: `PlugInfo`.
   - Mock ids (`mockMediaWav` / `mockPlugInfo`, ≥ 900000) are served in every mode.
-  - Converted bytes live in a 256 MiB byte LRU, and Range requests (206) are answered from it with `bytesResponse`. Concurrent requests share one conversion. A PLUG conversion also fills the `plug/<id>.json` cache.
+  - Converted bytes live in a byte LRU (64 / 128 / 256 MiB by system RAM, `budget.ts`, unit 95), and Range requests (206) are answered from it with `bytesResponse`. Concurrent requests share one conversion. A PLUG conversion also fills the `plug/<id>.json` cache.
+  - Below the LRU, conversions persist on disk in `<cacheDir>/sound/decoded/<install fingerprint>-d<decoder version>/` (`diskCache.ts`, 768 MiB cap, LRU eviction; see [unit 95](95-audio-warm.md)). A later app start serves them without the sound worker.
   - Status codes: 404 for an unknown id or path, 503 (`Retry-After: 5`) when the backend is not available (no install, no Oodle).
 - **`media.worker.ts` + `backend.ts`.** The sound worker (`?nodeWorker`) keeps koffi/Oodle off the main thread.
-  - It opens its own `Forge` with a 96 MiB LRU.
+  - It opens its own `Forge` with a payload LRU of 48 MiB (≤ 8 GB RAM) or 96 MiB.
   - It loads or builds `<cacheDir>/sound/media-index.json`.
   - Paths come from `paths.ts` (`resolveSoundOptions`), read per call:
     - When unit 19's `assetService` is registered: its `cacheDir()`, `indexPath()` and `resolveOodle()` (the validated DLL).
