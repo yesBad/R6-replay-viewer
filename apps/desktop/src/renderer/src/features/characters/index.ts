@@ -69,6 +69,7 @@ import {
   weaponIndex,
 } from './drive';
 import { type AimEntry, AimIndicators, KILL_LINE_S, type KillLine, KillLines, NameTag } from './effects';
+import { EquipmentPrefetch } from './equipment';
 import {
   animFpHook,
   type FpFrame,
@@ -317,6 +318,10 @@ class CharacterSystem {
   private flinches = 0;
   /** Unit 55: the replay weapons with their real attachments. */
   private readonly optics = new OpticsLibrary();
+  /** Unit 93: the round's equipment prefetched and compiled under the loading screen (./equipment.ts). */
+  private readonly equipment: EquipmentPrefetch;
+  /** Unit 93: the round's operator models have loaded (or are known missing). */
+  private heroesSettled = true;
   /** Unit 56: how the last first-person frame was drawn (`characters.vmSight`). */
   private vmLast: {
     path: 'clip' | 'procedural' | 'hidden' | 'item';
@@ -354,6 +359,12 @@ class CharacterSystem {
     this.colours = ctx.teamColors.join();
     this.quality = ctx.settings.render.quality;
     this.overlay.add(this.kills.group, this.devices.group);
+    this.equipment = new EquipmentPrefetch(ctx, {
+      optics: this.optics,
+      rim: () => this.team[0].rim,
+      character: (hero) => this.loaded.get(hero),
+      charactersSettled: () => this.heroesSettled,
+    });
     this.devices.warm = (template) =>
       void ctx
         .compilePrograms?.(template, ctx.activeCamera ?? ctx.camera, { clipped: 'later' })
@@ -553,6 +564,7 @@ class CharacterSystem {
       ),
     );
     this.optics.setRound(round);
+    this.equipment.setRound(round);
     this.vmWarm.reset();
     this.drive = (round?.players ?? []).map(() => newDriveState());
     this.fp = null;
@@ -581,12 +593,14 @@ class CharacterSystem {
     // memory unit: free the GLBs of operators neither this round nor the previous one uses
     for (const h of evictStaleCharacters(this.loaded, heroes)) this.failed.delete(h);
     if (!round) {
+      this.heroesSettled = true;
       setCharacterLoad(null);
       markReady('characters');
       return;
     }
     // only heroes not loaded (or known missing) yet; the views above already use the cached ones
     const missing = heroes.filter((h) => !this.loaded.has(h) && !this.unavailable.has(h));
+    this.heroesSettled = !missing.length;
     // unit 92: ready once every operator's models and the animation library are in, or failed with a
     // reason the loading screen shows (./roundLoad.ts); never a silent stand-in after a timeout
     markReady('characters', false);
@@ -609,7 +623,10 @@ class CharacterSystem {
           if (f.length) this.failed.set(h, f);
           else this.failed.delete(h);
         }
-        if (gen === this.gen && map.size) this.rebuildViews();
+        if (gen === this.gen) {
+          this.heroesSettled = true;
+          if (map.size) this.rebuildViews();
+        }
       },
     });
     this.locoPoll.waitFor(round, load.anim);
@@ -619,7 +636,10 @@ class CharacterSystem {
       else this.animMissing = load.tracker.animUnavailable ?? this.animMissing;
     });
     void load.done.then(() => {
-      if (gen === this.gen) markReady('characters');
+      if (gen !== this.gen) return;
+      // unit 93: the equipment prefetch derives held items once the operators settled (or were capped)
+      this.heroesSettled = true;
+      markReady('characters');
     });
   }
 
@@ -670,6 +690,7 @@ class CharacterSystem {
 
   update() {
     const ctx = this.ctx;
+    this.equipment.step();
     const snap = ctx.snapshot;
     const round = ctx.round;
     const tl = this.timeline;
@@ -1888,6 +1909,7 @@ class CharacterSystem {
     this.aim?.dispose();
     this.kills.dispose();
     this.devices.dispose();
+    this.equipment.dispose();
     this.viewmodel.dispose();
     this.optics.dispose();
     this.ctx.world.remove(this.group, this.overlay);

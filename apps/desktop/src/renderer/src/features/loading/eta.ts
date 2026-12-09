@@ -10,7 +10,8 @@
  *  - Running stage with real progress: remaining = (1 - p) / rate, the rate measured since the stage's
  *    progress first moved, blended in as more progress is seen; before that, expected × (1 - p).
  *  - Overall: replay data, then the map scene build + map load alongside the operators (whichever takes
- *    longer), then the renderer gate. Background stages (sound) never count.
+ *    longer), then the equipment warm-up (unit 93: it compiles once the map is in), then the renderer gate.
+ *    Background stages (sound) never count.
  *  - Confidence: at least CONFIDENT_SHARE of the time left comes from measured rates or history. The time
  *    is shown after CONFIDENT_FOR_MS of confidence and hidden after HIDE_AFTER_MS without.
  *  - Smoothing: once shown, the value counts down in real time and eases toward the estimate (quickly when
@@ -28,6 +29,8 @@ export const PRIOR_MS: Partial<Record<StageId, number>> & { other: number } = {
   build: 1_000,
   map: 12_000,
   characters: 5_000,
+  /** Unit 93: the equipment items and their shader groups after the map (8-24 s measured on Chalet R04). */
+  equipment: 10_000,
   scene: 1_500,
   other: 3_000,
 };
@@ -36,7 +39,7 @@ const SHORT_MS = 300;
 /** A cold map scene build without history (27-56 s measured, docs/units/96-loading-eta.md). */
 export const PRIOR_BUILT_MS = 40_000;
 /** Stages whose duration depends on the map (history kept per world id). */
-const PER_MAP: ReadonlySet<string> = new Set(['build', 'map', 'scene']);
+const PER_MAP: ReadonlySet<string> = new Set(['build', 'map', 'equipment', 'scene']);
 const TERMINAL: ReadonlySet<string> = new Set(['done', 'failed', 'skipped']);
 
 export const CONFIDENT_SHARE = 0.6;
@@ -78,6 +81,10 @@ export function stageVariant(st: Stage, hints: VariantHints = {}): string | unde
     case 'characters':
       if (st.state === 'pending') return undefined;
       return st.weight === WEIGHTS.charactersExtract ? 'extract' : 'load';
+    case 'equipment':
+      // a same-map switch reuses the compiled groups (characters/equipment.ts)
+      if (st.state === 'pending') return undefined;
+      return hints.sameMap ? 'switch' : 'load';
     case 'scene':
       return 'settle';
     default:
@@ -188,7 +195,7 @@ export interface OverallEstimate {
 
 /**
  * Time left until the loading screen goes: replay data → (map scene build + map) alongside the other gate
- * stages (operators) → renderer gate. Undefined when nothing is left to estimate.
+ * stages (operators) → equipment warm-up → renderer gate. Undefined when nothing is left to estimate.
  */
 export function estimateOverall(
   stages: readonly Stage[],
@@ -205,11 +212,12 @@ export function estimateOverall(
   });
   let branch = add(part('build'), part('map'));
   for (const st of stages) {
-    if (!st.gate || st.background || ['round', 'build', 'map', 'scene'].includes(st.id)) continue;
+    if (!st.gate || st.background || ['round', 'build', 'map', 'equipment', 'scene'].includes(st.id))
+      continue;
     const p = part(st.id);
     if (p.ms > branch.ms) branch = p;
   }
-  const total = add(add(part('round'), branch), part('scene'));
+  const total = add(add(add(part('round'), branch), part('equipment')), part('scene'));
   if (!stages.some((s) => s.gate && !TERMINAL.has(s.state))) return undefined;
   const known = total.ms > 0 ? total.known / total.ms : 1;
   return { remainingMs: total.ms, known, confident: known >= CONFIDENT_SHARE };

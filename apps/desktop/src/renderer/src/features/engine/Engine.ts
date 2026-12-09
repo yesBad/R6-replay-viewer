@@ -123,7 +123,7 @@ import { PostPipeline, type PostStats, postFlags } from './post/PostPipeline';
 import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
 import { registerAllSystems } from './systems';
-import { warmFlags } from './warmFlags';
+import { equipmentCaps, setEquipmentCaps, warmFlags } from './warmFlags';
 
 type Listener = (payload: never) => void;
 
@@ -1402,6 +1402,9 @@ export class Engine {
       postFlags.noClip = true;
       warmFlags.decals = true;
       warmFlags.gadgets = true;
+      warmFlags.equipment = true;
+      warmFlags.equipmentClip = true;
+      setEquipmentCaps(null);
       if (this.savedShader) setLightingShaderConfig(this.savedShader);
       this.savedShader = null;
       vmPass.ownNear = true;
@@ -1473,6 +1476,9 @@ export class Engine {
     if (typeof o.postNoClip === 'boolean') postFlags.noClip = o.postNoClip;
     if (typeof o.decalWarm === 'boolean') warmFlags.decals = o.decalWarm;
     if (typeof o.gadgetWarm === 'boolean') warmFlags.gadgets = o.gadgetWarm;
+    if (typeof o.equipmentWarm === 'boolean') warmFlags.equipment = o.equipmentWarm;
+    if (typeof o.equipmentClip === 'boolean') warmFlags.equipmentClip = o.equipmentClip;
+    if (o.equipmentCaps !== undefined) setEquipmentCaps(o.equipmentCaps);
     if (typeof o.env === 'boolean') {
       const sc = this.ctx.scene;
       if (!o.env && this.savedEnv === undefined) {
@@ -1523,6 +1529,9 @@ export class Engine {
       postNoClip: postFlags.noClip,
       decalWarm: warmFlags.decals,
       gadgetWarm: warmFlags.gadgets,
+      equipmentWarm: warmFlags.equipment,
+      equipmentClip: warmFlags.equipmentClip,
+      equipmentCaps: { ...equipmentCaps },
       env: !!this.ctx.scene.environment,
       lighting: lightingShaderConfig(),
       shadows: this.ctx.renderer.shadowMap.enabled,

@@ -17,6 +17,7 @@ fades out when the map is on screen.
 | **Map scene** (build)    | `assets:progress` of the `mapScene` job for the round's world (index job, queue position, build phases with counts), `data.loadMapScene` ensure state         | `data/loading.ts`, `data/index.ts`                                      |
 | **Map** (renderer load)  | `loadMapSceneGroup` `onProgress` (textures, merge), plus `compile` and the end / ghost / failure, through `mapLoadProgress`                                   | `features/engine/mapSystem.ts` (5 hook lines)                           |
 | **Operators**            | `assets:progress` of `characters` jobs while models are extracted, then every GLB file and the animation library ([unit 92](92-operator-readiness.md))        | `features/loading/stages.ts`, `features/characters/readiness.ts`        |
+| **Equipment** (unit 93)  | the equipment prefetch (`equipment/progress.ts`): models settled / total, then shaders compiled; `gadgets` and `attachments` jobs                             | `characters/equipment.ts`                                               |
 | **Renderer** (last gate) | frame pacing (`requestAnimationFrame`) once every other gate is done: waits until there has been no frame over 250 ms for 500 ms (`SETTLE_MS`), capped at 8 s | `features/loading/session.ts`                                           |
 | **Sound**                | `audio` readiness flag and `sound` jobs. Runs in the **background**: weight 0, never blocks the round                                                         | same                                                                    |
 
@@ -57,7 +58,7 @@ fades out when the map is on screen.
 `overall`, `ready`, `fatal` and `degraded`, and a phase line.
 
 - **Weights.**
-  - Replay data 6. Map scene 45 when it builds, collapsing to 3 when it comes from the cache. Map 40. Operators 6, or 20 when models are being extracted. Renderer 2.
+  - Replay data 6. Map scene 45 when it builds, collapsing to 3 when it comes from the cache. Map 40. Operators 6, or 20 when models are being extracted. Equipment 4, or 15 while gadget or attachment models are extracted ([unit 93](93-equipment-prefetch.md)). Renderer 2.
   - Cached stages collapse their weight **only once done**, so the bar jumps forward, never back.
   - `overall` stays below 99.5 % until ready. The session keeps it monotonic with a running max.
 - **Phase shares inside a stage** (calibrated on Outback, see the findings; the build shares were re-derived by unit 96):
@@ -67,6 +68,7 @@ fades out when the map is on screen.
 - **Failure handling.**
   - **Fatal:** the replay cannot be read. The loading screen stays with the message, **Retry** and **Back to library**.
   - **Degraded:** the map build or map load failed, or no scene exists. The loading screen ends on the ghost map with the reason ("Ghost map — …"). If the build or load _failed_, a panel offers "Watch without map" plus Back, and continues by itself after 10 s.
+  - **Degraded equipment** (unit 93): the extraction of the round's own gadget or attachment models failed. The panel says "Equipment unavailable" with the reason and offers "Watch with stand-ins" (proxy shapes for the missing models), and continues by itself after 10 s.
   - **Sound** never blocks. Before ready it shows in the list. After ready a small chip ("Sound: extracting sound bank 491 / 654") stays until it finishes.
 
 ### Session (`features/loading/session.ts`)

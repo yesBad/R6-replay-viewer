@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mapLoadProgress, useLoadSignals } from '../../data';
 import { applyRoundProgress, resetLoadSignals, trackMapScene } from '../../data/loading';
 import { type CharacterLoadSignal, roundToken } from '../characters/readiness';
+import type { EquipmentSignal } from '../equipment/progress';
 import { readTimings, recordTimings, setTimingStorage } from './history';
 import {
   appendSample,
@@ -44,6 +45,8 @@ beforeEach(() => {
     charactersLoad: undefined,
     frames: () => ({ lastFrameAt: t, lastLongAt }),
     settleMs: 0,
+    // unit 93: not tracked by default (its own tests below feed a signal)
+    equipment: undefined,
   });
 });
 afterEach(() => {
@@ -119,6 +122,7 @@ describe('loading session', () => {
       ['build', 'done'],
       ['map', 'done'],
       ['characters', 'done'],
+      ['equipment', 'skipped'],
       ['scene', 'done'],
       ['sound', 'running'],
     ]);
@@ -512,5 +516,77 @@ describe('shown progress and time left (unit 96)', () => {
     mapLoadProgress.end(true);
     expect(useLoading.getState().ready).toBe(true);
     expect(readTimings()).toEqual({});
+  });
+});
+
+describe('equipment (unit 93)', () => {
+  const signal = (o: Partial<EquipmentSignal> = {}): EquipmentSignal => ({
+    total: 10,
+    done: 4,
+    missing: 0,
+    warmTotal: 0,
+    warmDone: 0,
+    complete: false,
+    startedAt: t0,
+    ...o,
+  });
+
+  it('holds the reveal until the round’s equipment is loaded and compiled', () => {
+    let eq: EquipmentSignal | null = null;
+    let asked: unknown;
+    setLoadingEnv({
+      equipment: (r) => {
+        asked = r;
+        return eq;
+      },
+    });
+    beginLoading(KEY);
+    const round = createMockRound(1);
+    feedLoading(KEY, { loaded: true, round, worldId: round.header.worldId, heroes: [] });
+    expect(stage('equipment')?.state).toBe('pending'); // not attached yet
+    attach(round);
+    ready.characters = true;
+    trackMapScene(round.header.worldId, 'ready');
+    mapLoadProgress.end(false);
+    update();
+    expect(asked).toBe(round);
+    expect(stage('equipment')).toMatchObject({ state: 'running', detail: 'Preparing equipment' });
+    expect(useLoading.getState()).toMatchObject({ ready: false, phaseText: 'Preparing equipment' });
+    eq = signal({ detail: 'Gadget models 4 / 10' });
+    t = t0 + 200;
+    update();
+    expect(stage('equipment')).toMatchObject({
+      state: 'running',
+      progress: 0.4,
+      detail: 'Gadget models 4 / 10',
+    });
+    expect(stage('scene')?.state).toBe('pending');
+    eq = signal({ done: 10, warmTotal: 6, warmDone: 3, detail: 'Compiling equipment shaders 3 / 6' });
+    update();
+    expect(stage('equipment')?.progress).toBeCloseTo(13 / 16);
+    eq = signal({ done: 10, missing: 2, warmTotal: 6, warmDone: 6, complete: true });
+    t = t0 + 900;
+    update();
+    expect(stage('equipment')).toMatchObject({
+      state: 'done',
+      note: '10 items, 2 without a model',
+      startedAt: t0,
+      endedAt: t0 + 900,
+    });
+    expect(useLoading.getState()).toMatchObject({ ready: true, active: false });
+  });
+
+  it('a capped prefetch continues and says so', () => {
+    setLoadingEnv({ equipment: () => signal({ complete: true, timedOut: 3 }) });
+    beginLoading(KEY);
+    const round = createMockRound(1);
+    feedLoading(KEY, { loaded: true, round, worldId: round.header.worldId, heroes: [] });
+    attach(round);
+    ready.characters = true;
+    trackMapScene(round.header.worldId, 'ready');
+    mapLoadProgress.end(false);
+    update();
+    expect(stage('equipment')).toMatchObject({ state: 'done', note: 'Continuing, 3 still loading' });
+    expect(useLoading.getState().ready).toBe(true);
   });
 });

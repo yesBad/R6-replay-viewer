@@ -2,6 +2,7 @@ import { type ExtractionProgress, MAP_SCENE_BUILD_PHASES } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
 import type { JobSignal, MapLoadSignal, MapSceneSignal, RoundSignal } from '../../data';
 import type { CharacterLoadSignal } from '../characters/readiness';
+import type { EquipmentSignal } from '../equipment/progress';
 import {
   BUILD_PHASES,
   computeStages,
@@ -522,6 +523,122 @@ describe('computeStages', () => {
     );
     expect(byId(r).build).toMatchObject({ state: 'skipped', note: 'No map id in this replay' });
     expect(byId(r).map.note).toBe('Ghost map — No map id in this replay');
+    expect(r.ready).toBe(true);
+  });
+});
+
+describe('equipment stage (unit 93)', () => {
+  const base = {
+    roundLoaded: true,
+    attached: true,
+    charactersReady: true,
+    mapScene: scene('ready'),
+    map: map({ state: 'done' }),
+  };
+  const eq = (p: Partial<EquipmentSignal> = {}): EquipmentSignal => ({
+    total: 8,
+    done: 2,
+    missing: 0,
+    warmTotal: 0,
+    warmDone: 0,
+    complete: false,
+    startedAt: SINCE + 20,
+    ...p,
+  });
+
+  it('is skipped when not tracked and pending until the round is attached', () => {
+    expect(byId(computeStages(input(base))).equipment).toMatchObject({ state: 'skipped', weight: 0 });
+    const r = computeStages(input({ roundLoaded: true, equipment: null }));
+    expect(byId(r).equipment).toMatchObject({ state: 'pending', weight: WEIGHTS.equipment });
+  });
+
+  it('gates the reveal: the scene waits until the equipment is in', () => {
+    const before = computeStages(input({ ...base, equipment: null }));
+    expect(byId(before).equipment).toMatchObject({ state: 'running', detail: 'Preparing equipment' });
+    expect(byId(before).scene.state).toBe('pending');
+    expect(before.ready).toBe(false);
+    expect(before.phaseText).toBe('Preparing equipment');
+    const running = computeStages(input({ ...base, equipment: eq({ detail: 'Gadget models 2 / 8' }) }));
+    expect(byId(running).equipment).toMatchObject({ progress: 0.25, detail: 'Gadget models 2 / 8' });
+    const warming = computeStages(input({ ...base, equipment: eq({ done: 8, warmTotal: 8, warmDone: 8 }) }));
+    expect(byId(warming).equipment.progress).toBe(0.99); // never full before it is complete
+    const done = computeStages(input({ ...base, equipment: eq({ done: 8, complete: true }) }));
+    expect(byId(done).equipment).toMatchObject({ state: 'done', progress: 1, note: '8 items' });
+    expect(byId(done).scene.state).toBe('done');
+    expect(done.ready).toBe(true);
+  });
+
+  it('notes missing models, an empty round and a capped wait', () => {
+    const note = (p: Partial<EquipmentSignal>) =>
+      byId(computeStages(input({ ...base, equipment: eq({ complete: true, ...p }) }))).equipment.note;
+    expect(note({ total: 1, done: 1 })).toBe('1 item');
+    expect(note({ done: 8, missing: 3 })).toBe('8 items, 3 without a model');
+    expect(note({ total: 0, done: 0 })).toBe('Nothing to load');
+    expect(note({ timedOut: 4 })).toBe('Continuing, 4 still loading');
+  });
+
+  it('shows the gadget and attachment extraction jobs with the extraction weight', () => {
+    const extracting = computeStages(
+      input({
+        ...base,
+        equipment: eq(),
+        jobs: { 'gadgets:a': job({ kind: 'gadgets', key: 'a', phase: 'meshes', done: 3, total: 9 }) },
+      }),
+    );
+    expect(byId(extracting).equipment).toMatchObject({
+      detail: 'Extracting gadget models 3 / 9',
+      weight: WEIGHTS.equipmentExtract,
+    });
+    const queued = computeStages(
+      input({
+        ...base,
+        equipment: eq(),
+        jobs: { 'attachments:b': job({ kind: 'attachments', key: 'b', state: 'queued', phase: 'queued' }) },
+      }),
+    );
+    expect(byId(queued).equipment.detail).toBe('Weapon attachments queued');
+  });
+
+  it('a failed equipment build is shown (degraded) but the round can still be watched', () => {
+    const r = computeStages(
+      input({ ...base, equipment: eq({ complete: true, missing: 8, error: 'oodle failed' }) }),
+    );
+    expect(byId(r).equipment).toMatchObject({
+      state: 'failed',
+      error: 'Equipment build failed: oodle failed',
+    });
+    expect(r.degraded).toEqual({ stage: 'equipment', message: 'Equipment build failed: oodle failed' });
+    expect(r.ready).toBe(true);
+    // another lookup's failed job is not this round's equipment (the prefetch matches the uids)
+    const other = computeStages(
+      input({
+        ...base,
+        equipment: eq({ complete: true }),
+        jobs: {
+          'gadgets:a': job({
+            kind: 'gadgets',
+            key: 'a',
+            state: 'error',
+            phase: 'meshes',
+            message: 'oodle failed',
+          }),
+        },
+      }),
+    );
+    expect(byId(other).equipment.state).toBe('done');
+    expect(other.degraded).toBeUndefined();
+  });
+
+  it('uses the prefetch’s own bar when it gives one', () => {
+    const r = computeStages(
+      input({ ...base, equipment: eq({ done: 8, warmTotal: 40, warmDone: 1, progress: 0.62 }) }),
+    );
+    expect(byId(r).equipment.progress).toBe(0.62);
+  });
+
+  it('without a 3D engine it is skipped', () => {
+    const r = computeStages(input({ engine: false, roundLoaded: true, equipment: null }));
+    expect(byId(r).equipment).toMatchObject({ state: 'skipped', weight: 0 });
     expect(r.ready).toBe(true);
   });
 });

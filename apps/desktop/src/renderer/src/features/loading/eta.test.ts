@@ -172,6 +172,22 @@ describe('estimateOverall', () => {
     expect(slowOps?.remainingMs).toBe(9000);
   });
 
+  it('adds the equipment warm-up after the map and operators (unit 93)', () => {
+    const stages = [st('round'), st('build'), st('map'), st('characters'), st('equipment'), st('scene')];
+    const r = estimateOverall(stages, {
+      round: e(1000),
+      build: e(2000),
+      map: e(10_000),
+      characters: e(5000),
+      equipment: e(4000),
+      scene: e(1000),
+    });
+    expect(r?.remainingMs).toBe(18_000);
+    expect(stageVariant(st('equipment'), { worldId: W, sameMap: true })).toBe('switch');
+    expect(stageVariant(st('equipment'), { worldId: W })).toBe('load');
+    expect(stageVariant(st('equipment', { state: 'pending' }))).toBeUndefined();
+  });
+
   it('is not confident when most of the time left is guessed', () => {
     const stages = [st('round'), st('build'), st('map'), st('scene')];
     const r = estimateOverall(stages, {

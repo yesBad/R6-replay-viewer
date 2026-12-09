@@ -110,6 +110,29 @@ export class OpticsLibrary {
     return this.state === 'ready' || this.state === 'none';
   }
 
+  /**
+   * Unit 93: the round's weapon parts settled so far (the loading screen's Equipment stage): one per part key
+   * of the round's loadouts; `missing` = parts without a model (the operator export stands in). Done once the
+   * weapons are composed.
+   */
+  progress(): { done: number; total: number; missing: number } {
+    if (!this.enabled || this.state === 'none' || this.state === 'idle')
+      return { done: 0, total: 0, missing: 0 };
+    const keys = loadoutUids(this.loadouts.values(), this.skins);
+    let done = 0;
+    let missing = 0;
+    for (const k of keys) {
+      if (!this.assets.has(k)) continue;
+      done++;
+      // a skinned build that failed falls back to the default-skin build of the part (unit 85)
+      const base = k.split('-')[0];
+      if (this.assets.get(k) === null && !this.assets.get(base)) missing++;
+    }
+    // composing (reticle textures) is the last step
+    if (this.state !== 'ready') done = Math.min(done, keys.length - 1);
+    return { done: Math.max(0, done), total: keys.length, missing };
+  }
+
   /** A weapon part's loaded asset: its skinned build, else the default-skin build. */
   private part(w: WeaponLoadout, uid: string): LoadedAttachment | null | undefined {
     const a = this.assets.get(partKey(w, uid, this.skins));

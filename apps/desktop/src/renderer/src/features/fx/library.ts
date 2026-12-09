@@ -7,6 +7,7 @@
 // TODO(coordinator): import from '@r6/shared' once contracts/index.ts exports contracts/fx
 import type { FxLibrary } from '@r6/shared';
 import { cacheUrl } from '@r6/shared';
+import { reportLibrary } from '../equipment/progress';
 
 export type FetchBytes = (url: string, signal?: AbortSignal) => Promise<ArrayBuffer | null>;
 
@@ -58,10 +59,17 @@ export interface LoadedFxLibrary {
   atlas: Uint8Array;
 }
 
+/** Fetch the library (unit 93: each outcome is reported to the loading screen's Equipment stage). */
 export async function loadFxLibrary(
   fetchBytes: FetchBytes = defaultFetchBytes,
   signal?: AbortSignal,
 ): Promise<LoadedFxLibrary | null> {
+  const l = await fetchFxLibrary(fetchBytes, signal);
+  if (!signal?.aborted) reportLibrary('fx', l ? 'loaded' : 'missing');
+  return l;
+}
+
+async function fetchFxLibrary(fetchBytes: FetchBytes, signal?: AbortSignal): Promise<LoadedFxLibrary | null> {
   const buf = await fetchBytes(fxUrl(), signal);
   if (!buf) return null;
   let lib: FxLibrary | null;
