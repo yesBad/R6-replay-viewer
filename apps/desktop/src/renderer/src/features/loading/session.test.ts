@@ -86,13 +86,13 @@ describe('loading session', () => {
     // last gate: smooth frames. A 600 ms stall (shader linking) at 1300 → ready 500 ms after it
     expect(stage('scene')).toMatchObject({
       state: 'running',
-      detail: 'Compiling shaders',
+      detail: 'Waiting for smooth frames',
       startedAt: t0 + 1100,
     });
     expect(useLoading.getState()).toMatchObject({
       ready: false,
       active: true,
-      phaseText: 'Compiling shaders',
+      phaseText: 'Waiting for smooth frames',
     });
     lastLongAt = t0 + 1300;
     t = t0 + 1700;
@@ -265,6 +265,126 @@ describe('scene gate', () => {
     setLoadingEnv({ settleMs: 500, frames: () => undefined });
     toScene();
     expect(useLoading.getState().ready).toBe(true);
+  });
+});
+
+describe('scene gate: lighting and warm-ups (unit 94)', () => {
+  function toScene() {
+    beginLoading(KEY);
+    const round = createMockRound(1);
+    feedLoading(KEY, { loaded: true, round, worldId: round.header.worldId, heroes: [] });
+    attach(round);
+    ready.characters = true;
+    trackMapScene(round.header.worldId, 'ready');
+    mapLoadProgress.end(false);
+  }
+
+  it('waits for the lighting, then sweeps once and waits for every warm-up, with counts', () => {
+    let lighting: { ready: boolean; error?: string } = { ready: false };
+    let warm: Record<string, number> = { viewmodels: 6 };
+    let programs = 2;
+    let sweeps = 0;
+    const loadingFlags: boolean[] = [];
+    setLoadingEnv({
+      lighting: () => lighting,
+      warmups: () => warm,
+      compiling: () => programs,
+      warmScene: () => {
+        sweeps++;
+        warm = { ...warm, scene: 1 };
+      },
+      setWarmLoading: (on) => loadingFlags.push(on),
+    });
+    toScene();
+    expect(stage('scene')).toMatchObject({ state: 'running', detail: 'Loading map lighting', progress: 0 });
+    expect(sweeps).toBe(0); // no sweep before the lighting: a lighting change can rebuild programs
+    t = t0 + 500;
+    lighting = { ready: true };
+    update();
+    expect(sweeps).toBe(1);
+    expect(stage('scene')).toMatchObject({ state: 'running', detail: 'Compiling shaders (9 left)' });
+    t = t0 + 900;
+    warm = { viewmodels: 2, scene: 1 };
+    programs = 0;
+    update();
+    expect(stage('scene')?.detail).toBe('Compiling shaders (3 left)');
+    expect(stage('scene')?.progress).toBeCloseTo(1 - 3 / 9);
+    expect(useLoading.getState().ready).toBe(false);
+    t = t0 + 1200;
+    warm = {};
+    update();
+    expect(sweeps).toBe(1);
+    expect(useLoading.getState()).toMatchObject({ ready: true, active: false });
+    expect(loadingFlags[0]).toBe(true);
+    expect(loadingFlags.at(-1)).toBe(false);
+  });
+
+  it('a lighting failure continues with the default sun and sky and says so', () => {
+    setLoadingEnv({ lighting: () => ({ ready: true, error: 'GI bake missing' }), warmups: () => ({}) });
+    toScene();
+    expect(useLoading.getState().ready).toBe(true);
+    expect(stage('scene')).toMatchObject({ state: 'done', note: 'Default lighting (GI bake missing)' });
+  });
+
+  it('counts the frame pacing and its cap from when the warm-ups were done, not from the stage start', () => {
+    let warm: Record<string, number> = { scene: 1 };
+    setLoadingEnv({ settleMs: 500, lighting: () => ({ ready: true }), warmups: () => warm });
+    toScene();
+    // a 12 s sweep (past the 8 s frame-pacing cap), its last compile frame 100 ms before it finished
+    t = t0 + 12_000;
+    lastLongAt = t - 100;
+    warm = {};
+    update();
+    expect(useLoading.getState().ready).toBe(false);
+    expect(stage('scene')?.detail).toBe('Waiting for smooth frames');
+    t = t0 + 12_300;
+    update();
+    expect(useLoading.getState().ready).toBe(false);
+    t = t0 + 12_500; // 600 ms without a long frame
+    update();
+    expect(useLoading.getState().ready).toBe(true);
+    expect(stage('scene')?.state).toBe('done');
+    expect(stage('scene')?.note ?? '').not.toMatch(/Still busy/);
+  });
+
+  it('gives the warm-ups their full cap after a lighting that came in late', () => {
+    let lighting = { ready: false };
+    setLoadingEnv({ lighting: () => lighting, warmups: () => ({ scene: 1 }) });
+    toScene();
+    // the lighting's first frame held the main thread: the gate sees it only 40 s in
+    t = t0 + 40_000;
+    lighting = { ready: true };
+    update();
+    expect(useLoading.getState().ready).toBe(false);
+    expect(stage('scene')?.detail).toBe('Compiling shaders (1 left)');
+    t = t0 + 69_000;
+    update();
+    expect(useLoading.getState().ready).toBe(false);
+    t = t0 + 70_100;
+    update();
+    expect(useLoading.getState().ready).toBe(true);
+    expect(stage('scene')?.note).toMatch(/^Still busy after 70\.\d s, continuing$/);
+  });
+
+  it('gives up on a lighting that never comes after the compile cap', () => {
+    setLoadingEnv({ lighting: () => ({ ready: false }), warmups: () => ({}) });
+    toScene();
+    t = t0 + 30_100;
+    update();
+    expect(useLoading.getState().ready).toBe(true);
+    expect(stage('scene')?.note).toMatch(/^Still busy after 30\.\d s, continuing$/);
+  });
+
+  it('gives up on warm-ups that never finish after the compile cap', () => {
+    setLoadingEnv({ lighting: () => ({ ready: true }), warmups: () => ({ decals: 1 }) });
+    toScene();
+    t = t0 + 29_000;
+    update();
+    expect(useLoading.getState().ready).toBe(false);
+    t = t0 + 30_100;
+    update();
+    expect(useLoading.getState().ready).toBe(true);
+    expect(stage('scene')?.note).toMatch(/^Still busy after 30\.\d s, continuing$/);
   });
 });
 

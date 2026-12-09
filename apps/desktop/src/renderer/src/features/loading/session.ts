@@ -12,11 +12,18 @@
  * The last gate (`scene`) watches frame pacing (requestAnimationFrame) once everything else is done and
  * waits for SETTLE_MS without a frame longer than LONG_FRAME_MS (at most SETTLE_CAP_MS): the first frames
  * with a fresh map or new operators link shader programs synchronously (seconds on Outback).
+ * Unit 94: before the frame pacing, the scene gate waits for the map's lighting (GI bake, environment; a
+ * failure continues with the default sun and sky and says so in the stage note), then asks the engine to
+ * compile everything the scene can draw (`warmScene`), and waits until no warm-up (engine/warmups.ts:
+ * viewmodels, decals, gadgets, the map's clipped programs, the sweep) and no gated program is pending, with
+ * the counts in the stage detail. While the overlay is up, warm-ups may use the GPU harder (`setWarmLoading`).
  * Test hook: `__r6test.call('loading')` → `loadingTestState()`.
  */
 import { create } from 'zustand';
 import { useLoadSignals } from '../../data';
 import { getEngine } from '../engine/Viewport3D';
+import { warmFlags } from '../engine/warmFlags';
+import { noteReveal, setWarmupLoading, warmupsByName } from '../engine/warmups';
 import { computeStages, type Stage, type StageId, type StageInput, type StageResult } from './stages';
 
 export interface StageView extends Stage {
@@ -77,6 +84,17 @@ export interface LoadingEnv {
   compiling?(): number;
   /** The overlay covers the scene while the map loads: the engine may draw at a low rate. */
   holdRender?(on: boolean): void;
+  /**
+   * Unit 94: the map's lighting (GI bake + environment) is in; `error`: it failed (default sun and sky).
+   * Undefined = nothing to wait for (no engine, switch off).
+   */
+  lighting?(): { ready: boolean; error?: string } | undefined;
+  /** Unit 94: warm-up items still pending, by name (engine/warmups.ts). */
+  warmups?(): Record<string, number>;
+  /** Unit 94: compile everything the scene can draw (asked once per session, when the lighting is in). */
+  warmScene?(): void;
+  /** Unit 94: the overlay covers the scene: warm-ups may use the GPU harder. */
+  setWarmLoading?(on: boolean): void;
   /** Smooth time needed after the other gates finished (0 in unit tests). */
   settleMs: number;
 }
@@ -143,6 +161,14 @@ const defaultEnv: LoadingEnv = {
   frames: () => (raf ? { lastFrameAt, lastLongAt } : undefined),
   compiling: () => getEngine()?.pendingPrograms() ?? 0,
   holdRender: (on) => getEngine()?.setLoadingHold(on),
+  // a ghost map (no map scene) has no map lighting to wait for
+  lighting: () => {
+    const e = getEngine();
+    return warmFlags.scene && e?.ctx.map ? e.lighting.loadState() : undefined;
+  },
+  warmups: () => (warmFlags.scene ? warmupsByName() : {}),
+  warmScene: () => void getEngine()?.warmScene(),
+  setWarmLoading: setWarmupLoading,
   settleMs: SETTLE_MS,
 };
 let env: LoadingEnv = defaultEnv;
@@ -174,10 +200,46 @@ let unsubSignals: (() => void) | undefined;
 let dismissed = false;
 /** The scene gate's result once reached (kept for the session). */
 let settled: StageInput['settle'];
+/** The scene sweep was asked for in this session (unit 94). */
+let swept = false;
+/** Most work items the scene gate has seen pending, and its progress so far (monotonic). */
+let sceneMax = 0;
+let sceneProgress = 0;
+/** The scene gate waited for the lighting or warm-ups (unit 94); when it saw the lighting in; when all was done. */
+let sceneWaited = false;
+let lightingAt: number | undefined;
+let workDoneAt: number | undefined;
+
+/** Scene-gate work left (unit 94): the lighting, then programs and warm-up items. */
+export interface SceneWork {
+  lighting: boolean;
+  lightingError?: string;
+  programs: number;
+  warmups: Record<string, number>;
+  items: number;
+}
+
+function sceneWork(): SceneWork {
+  const light = env.lighting?.();
+  const warmups = env.warmups?.() ?? {};
+  const programs = env.compiling?.() ?? 0;
+  let items = programs;
+  for (const n of Object.values(warmups)) items += n;
+  return { lighting: !light || light.ready, lightingError: light?.error, programs, warmups, items };
+}
+
+/** The stage line while the scene gate waits: what for, with counts. */
+export function sceneDetail(w: SceneWork): string {
+  if (!w.lighting) return 'Loading map lighting';
+  return w.items > 0 ? `Compiling shaders (${w.items} left)` : 'Compiling shaders';
+}
 
 /**
  * Frame pacing for the scene gate, which started running at `since`: settled after env.settleMs without a
- * long frame (a frame overdue right now counts as one: the main thread just came out of a stall).
+ * long frame (a frame overdue right now counts as one: the main thread just came out of a stall). Unit 94:
+ * first the lighting (COMPILE_CAP_MS from `since`), then the warm-ups (COMPILE_CAP_MS from when the lighting
+ * was seen in: the first frames with the map's lighting can take long, and the sweep only starts after them);
+ * the frame pacing and its SETTLE_CAP_MS then count from when they were done.
  */
 function settleState(t: number, since: number): NonNullable<StageInput['settle']> {
   if (settled) return settled;
@@ -186,14 +248,31 @@ function settleState(t: number, since: number): NonNullable<StageInput['settle']
     ? Math.max(fr.lastLongAt, t - fr.lastFrameAt > LONG_FRAME_MS ? t : Number.NEGATIVE_INFINITY)
     : Number.NEGATIVE_INFINITY;
   const ms = Math.round(t - since);
-  // programs still linking: what they draw is not on screen yet (frames stay smooth meanwhile)
-  if ((env.compiling?.() ?? 0) > 0) {
-    if (t - since >= COMPILE_CAP_MS) settled = { state: 'timeout', ms };
-    return settled ?? { state: 'waiting' };
+  let w = sceneWork();
+  // the lighting first: a lighting change can rebuild programs, so the sweep comes after it (its own warm-up
+  // item counts from the call on)
+  if (w.lighting) lightingAt ??= t;
+  if (w.lighting && !swept) {
+    swept = true;
+    env.warmScene?.();
+    w = sceneWork();
   }
-  if (!fr || t - Math.max(since, lastLong) >= env.settleMs) settled = { state: 'settled', ms };
-  else if (t - since >= SETTLE_CAP_MS) settled = { state: 'timeout', ms };
-  return settled ?? { state: 'waiting' };
+  const note = w.lightingError ? `Default lighting (${w.lightingError})` : undefined;
+  // programs still linking, warm-ups still running: what they are for is not ready yet (frames stay smooth
+  // meanwhile)
+  if (!w.lighting || w.items > 0) {
+    sceneWaited = true;
+    sceneMax = Math.max(sceneMax, w.items);
+    if (w.lighting && sceneMax > 0) sceneProgress = Math.max(sceneProgress, 1 - w.items / sceneMax);
+    if (t - (lightingAt ?? since) >= COMPILE_CAP_MS) settled = { state: 'timeout', ms, note };
+    return settled ?? { state: 'waiting', detail: sceneDetail(w), progress: sceneProgress };
+  }
+  sceneProgress = 1;
+  if (sceneWaited) workDoneAt ??= t;
+  const from = workDoneAt ?? since;
+  if (!fr || t - Math.max(from, lastLong) >= env.settleMs) settled = { state: 'settled', ms, note };
+  else if (t - from >= SETTLE_CAP_MS) settled = { state: 'timeout', ms, note };
+  return settled ?? { state: 'waiting', detail: 'Waiting for smooth frames', progress: 1 };
 }
 
 function stopTimer(): void {
@@ -217,6 +296,12 @@ export function beginLoading(key: string): void {
   feed = { loaded: false };
   dismissed = false;
   settled = undefined;
+  swept = false;
+  sceneMax = 0;
+  sceneProgress = 0;
+  sceneWaited = false;
+  lightingAt = undefined;
+  workDoneAt = undefined;
   const t = env.now();
   useLoading.setState({ ...idle(), key, startedAt: t, active: true });
   startTimer();
@@ -239,6 +324,7 @@ export function dismissLoading(): void {
 /** The player closed (or switched away): stop tracking. */
 export function endLoading(key?: string): void {
   if (key !== undefined && useLoading.getState().key !== key) return;
+  env.setWarmLoading?.(false);
   stopTimer();
   useLoading.setState(idle());
 }
@@ -299,12 +385,12 @@ export function update(): void {
     latched: latchedStages(cur.stages),
   };
   let res = computeStages(input);
-  // the scene gate: once it runs, decide from the frame pacing since it started (this update included)
+  // the scene gate: once it runs, decide from the lighting, the warm-ups and the frame pacing since it started
+  // (this update included)
   const sceneRunning = res.stages.find((s) => s.id === 'scene')?.state === 'running';
   if (sceneRunning) {
     const since = cur.stages.find((s) => s.id === 'scene')?.startedAt ?? t;
-    const st = settleState(t, since);
-    if (st.state !== 'waiting') res = computeStages({ ...input, settle: st });
+    res = computeStages({ ...input, settle: settleState(t, since) });
   }
   // A completed session (ready, loading screen gone) stays complete: later engine work (a map reload after
   // a quality change or a restored GL context, test hooks) never brings the loading screen back. Its gate
@@ -332,6 +418,12 @@ export function update(): void {
   const holdForDegraded =
     !completed && !!degraded && !dismissed && (continueAt === undefined || t < continueAt);
   const active = !completed && (!!fatal || !ready || holdForDegraded);
+  env.setWarmLoading?.(active && !fatal);
+  // unit 94: what the scene gate saw when it let the round through (engine.warmups, e2e)
+  if (ready && !cur.ready && !completed) {
+    const w = sceneWork();
+    noteReveal({ at: t, pending: w.items - w.programs, programs: w.programs, lighting: w.lighting });
+  }
   // the overlay hides the scene until the map is in: the engine draws a few frames a second meanwhile, and
   // the map load gets the main thread and the GPU
   const mapStage = stages.find((st) => st.id === 'map');

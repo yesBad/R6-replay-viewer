@@ -510,6 +510,10 @@ export class LightingRig {
   /** Radiance multiplier of the panorama on the dome (0 = analytic sky). */
   private panoIntensity = 0;
   private loadError?: string;
+  /** The map's lighting (GI bake, environment) is applied, or failed (unit 94: the scene gate waits for it). */
+  private lightingReady = true;
+  /** performance.now() when it last became ready. */
+  private lightingReadyAt = 0;
   private cam: { inside: boolean; up?: number } | undefined;
   private unsubs: (() => void)[] = [];
   private world: THREE.Object3D | null = null;
@@ -612,7 +616,21 @@ export class LightingRig {
       ctx.on('cameraMode', () => this.cut()),
     );
     if (ctx.map) void this.onMap(ctx.map);
-    else markReady('lighting');
+    else this.setReady(true);
+  }
+
+  private setReady(on: boolean): void {
+    this.lightingReady = on;
+    if (on) this.lightingReadyAt = performance.now();
+    markReady('lighting', on);
+  }
+
+  /**
+   * Unit 94: is the map's lighting in (GI bake and environment applied; until then a default sun and sky)?
+   * `error`: it failed and the default sun and sky stay.
+   */
+  loadState(): { ready: boolean; error?: string; readyAt?: number } {
+    return { ready: this.lightingReady, error: this.loadError, readyAt: this.lightingReadyAt };
   }
 
   /** Apply a quality preset (shader configuration, light pool, GI resolution). */
@@ -636,10 +654,10 @@ export class LightingRig {
     if (map?.root) hookTree(map.root);
     if (!map?.manifest.lighting) {
       this.applySunSky(DEFAULT_SUNSKY);
-      markReady('lighting');
+      this.setReady(true);
       return;
     }
-    markReady('lighting', false);
+    this.setReady(false);
     const ac = new AbortController();
     this.abort = ac;
     const q = this.quality;
@@ -662,7 +680,7 @@ export class LightingRig {
       console.warn('[lighting] map lighting unavailable', e);
       this.applySunSky(DEFAULT_SUNSKY);
     }
-    if (!ac.signal.aborted) markReady('lighting');
+    if (!ac.signal.aborted) this.setReady(true);
   }
 
   private applyState(st: MapLightingState) {

@@ -107,13 +107,15 @@ export interface EngineContext {
    * Compile `root`'s programs before its first draw (renderer.compileAsync: main-view and clipped keys, linked
    * in parallel). `clipped: 'later'` resolves once the main-view programs are linked and compiles the clipped
    * ones (overhead view only) in the background, a few at a time while nothing on screen waits for a program.
+   * `clipped: 'load'` (unit 94) also resolves once the main-view programs are linked; under the loading screen
+   * the clipped ones compile with the scene gate's sweep, before the reveal (EngineSceneWarm.ts), else `later`.
    * Optional (test contexts).
    */
   compilePrograms?(
     root: THREE.Object3D,
     camera: THREE.Camera,
     /** `never`: the main view's key only (objects no clipped view draws: the first-person viewmodel). */
-    opts?: { clipped?: 'now' | 'later' | 'never' },
+    opts?: { clipped?: 'now' | 'later' | 'load' | 'never' },
   ): Promise<unknown>;
 }
 

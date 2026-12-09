@@ -15,11 +15,16 @@
  * round (their materials hold the programs) and are disposed with it. `litNow` hooks the real viewmodel's
  * materials as soon as they exist, so its first draw already uses the lit (warmed) program.
  *
+ * Unit 94: the loading screen waits for this warm-up (`pending`, registered with engine/warmups.ts by the
+ * characters system). While it is up (`warmupState.loading`) groups go LOADING_PARALLEL at a time without the
+ * gap: there is no frame rate to protect, and the reveal comes sooner.
+ *
  * Switch: `vmWarmFlags.on` (`engine.experiment({ vmWarm: false })`).
  */
 import type * as THREE from 'three';
 import type { EngineContext } from '../engine/context';
 import { applyLightingHook } from '../engine/lightingShader';
+import { warmupState } from '../engine/warmups';
 import type { LoadedCharacter, LoadedWeapon } from './assets';
 import { SkinnedRig, WeaponHolder } from './character';
 import { asViewmodelMaterial, RENDER_ORDER } from './materials';
@@ -29,6 +34,8 @@ export const vmWarmFlags = { on: true };
 
 /** Wall ms between two warm-up groups (each holds the GPU process while its shaders translate). */
 const GAP_MS = 150;
+/** Groups compiling at once while the loading screen covers the scene (one at a time in play). */
+const LOADING_PARALLEL = 4;
 
 /**
  * The lighting rig's object scan (engine/lighting.ts `scanObjects`), now: hook lit materials and let their
@@ -58,7 +65,7 @@ export class ViewmodelWarm {
   private seen = new Set<string>();
   private queue: { key: string; build: () => { group: THREE.Object3D; dispose: () => void } }[] = [];
   private live: { dispose: () => void }[] = [];
-  private busy = false;
+  private inFlight = 0;
   private nextAt = 0;
   private gen = 0;
   readonly stats: WarmStats = { compiled: 0, queued: 0, failed: 0, lastMs: 0 };
@@ -100,28 +107,43 @@ export class ViewmodelWarm {
     this.stats.queued = this.queue.length;
   }
 
-  /** Compile the next queued group when the previous one is done (call once per frame). */
+  /** Groups queued or compiling (the loading screen waits for 0). */
+  get pending(): number {
+    return this.queue.length + this.inFlight;
+  }
+
+  /** Compile the next queued group(s) when the previous one is done (call once per frame). */
   step(ctx: EngineContext): void {
-    if (this.busy || !this.queue.length || !ctx.compilePrograms || performance.now() < this.nextAt) return;
+    const loading = warmupState.loading;
+    const max = loading ? LOADING_PARALLEL : 1;
+    while (this.inFlight < max && this.next(ctx, loading)) {
+      // a group that failed to build starts the next one
+    }
+  }
+
+  /** Start the next queued group; false when none could start. */
+  private next(ctx: EngineContext, loading: boolean): boolean {
+    if (!this.queue.length || !ctx.compilePrograms || (!loading && performance.now() < this.nextAt))
+      return false;
     const job = this.queue.shift();
     this.stats.queued = this.queue.length;
-    if (!job) return;
+    if (!job) return false;
     let built: { group: THREE.Object3D; dispose: () => void };
     try {
       built = job.build();
     } catch (e) {
       this.stats.failed++;
       console.warn(`[characters] viewmodel warm-up ${job.key}`, e);
-      return;
+      return true;
     }
     litNow(built.group);
     this.live.push(built);
-    this.busy = true;
+    this.inFlight++;
     const gen = this.gen;
     const t0 = performance.now();
     const done = (ok: boolean) => {
       if (gen !== this.gen) return;
-      this.busy = false;
+      this.inFlight--;
       this.nextAt = performance.now() + GAP_MS;
       this.stats.lastMs = Math.round(performance.now() - t0);
       if (ok) this.stats.compiled++;
@@ -131,6 +153,7 @@ export class ViewmodelWarm {
       () => done(true),
       () => done(false),
     );
+    return true;
   }
 
   /** New round: drop the groups (their programs stay while the viewmodel uses them) and the queue. */
@@ -140,7 +163,7 @@ export class ViewmodelWarm {
     this.live = [];
     this.queue = [];
     this.seen.clear();
-    this.busy = false;
+    this.inFlight = 0;
     this.nextAt = 0;
     Object.assign(this.stats, { compiled: 0, queued: 0, failed: 0, lastMs: 0 });
   }

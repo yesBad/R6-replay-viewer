@@ -73,6 +73,7 @@ import {
   whenLinked,
 } from './EngineProgramGate';
 import { ProgramKeep } from './EngineProgramKeep';
+import { SceneWarm } from './EngineSceneWarm';
 import { programSort, programSortFlags } from './EngineSort';
 import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineVariants';
 import { frameReadbackFlags } from './frameReadback';
@@ -105,6 +106,7 @@ import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
 import { registerAllSystems } from './systems';
 import { warmFlags } from './warmFlags';
+import { onWarmupLoading, registerWarmup, trackWarmup, warmupState, warmupStats } from './warmups';
 
 type Listener = (payload: never) => void;
 
@@ -219,6 +221,8 @@ export class Engine {
   /** Programs outlive their materials (weapon / gadget swaps rebuilt them): EngineProgramKeep.ts. */
   private readonly programKeep: ProgramKeep;
   private readonly gate: ProgramGate;
+  /** Unit 94: compiles everything the scene can draw before the loading screen reveals it (EngineSceneWarm.ts). */
+  private readonly sceneWarm: SceneWarm;
   private loadingHold = false;
   private lastTickAt = Number.NEGATIVE_INFINITY;
   /** Which materials the minimap has drawn clipped; when to draw it clipped again (EngineClipWarm.ts). */
@@ -467,6 +471,21 @@ export class Engine {
         return false;
       },
     );
+    this.sceneWarm = new SceneWarm(
+      renderer,
+      scene,
+      world,
+      () => this.ctx.map?.root,
+      (root, which) => Promise.all(compileKeys(root, this.ctx.activeCamera, scene, which)),
+      (objs) => this.gate.enqueue(objs, GATE_CLIP, mapLoadTuning.clipDelayMs),
+    );
+    // unit 94: the clipped programs compiled under the loading screen are a warm-up it waits for; when the
+    // loading screen comes or goes, a running sweep stops and the clipped programs still queued for it go to
+    // the program gate's low-priority queue (as `clipped: 'later'`)
+    this.unsubs.push(
+      registerWarmup('clip', () => (warmFlags.scene ? this.sceneWarm.clipPending : 0)),
+      onWarmupLoading(() => this.sceneWarm.close()),
+    );
     {
       const lists = renderer.renderLists;
       const get = lists.get.bind(lists);
@@ -539,7 +558,16 @@ export class Engine {
         hookTree(root);
         if (opts?.clipped === 'never')
           return Promise.all(compileKeys(reps, cam, scene, 'plain')).then(() => root);
-        if (opts?.clipped !== 'later' || !this.gate.enabled)
+        // unit 94: under the loading screen, the clipped programs wait for the scene gate's sweep (after the
+        // map's first frames, which need the GPU process) and compile before the reveal; otherwise as `later`
+        const clipped =
+          opts?.clipped === 'load' && !(warmupState.loading && warmFlags.scene) ? 'later' : opts?.clipped;
+        if (clipped === 'load' && this.gate.enabled)
+          return Promise.all(compileKeys(reps, cam, scene, 'plain')).then(() => {
+            this.sceneWarm.queueClip(representatives(root));
+            return root;
+          });
+        if (clipped !== 'later' || !this.gate.enabled)
           return Promise.all(compileKeys(reps, cam, scene, 'both')).then(() => root);
         return Promise.all(compileKeys(reps, cam, scene, 'plain')).then(() => {
           // after the first seconds of play: building programs also holds the GPU process (frame hitches)
@@ -613,6 +641,14 @@ export class Engine {
         this.traceHook(o)) as unknown as () => unknown),
       registerTestHook('engine.experiment', ((o: Record<string, unknown>) =>
         this.experiment(o)) as unknown as () => unknown),
+      // unit 94: the scene gate's warm-ups (./warmups.ts), the lighting it waits for and the last scene sweep
+      registerTestHook('engine.warmups', () => ({
+        ...warmupStats(),
+        lighting: this.lighting.loadState(),
+        clipQueue: this.sceneWarm.clipPending,
+        programGate: { ...this.gate.stats },
+        sweep: { ...this.sceneWarm.stats },
+      })),
       registerTestHook('engine.compileLog', ((o?: { since?: number }) => ({
         created: this.compileLog.created,
         rebuilt: this.compileLog.rebuilt,
@@ -1265,6 +1301,7 @@ export class Engine {
       postFlags.noClip = true;
       warmFlags.decals = true;
       warmFlags.gadgets = true;
+      warmFlags.scene = true;
       if (this.savedShader) setLightingShaderConfig(this.savedShader);
       this.savedShader = null;
       vmPass.ownNear = true;
@@ -1330,6 +1367,7 @@ export class Engine {
     if (typeof o.postNoClip === 'boolean') postFlags.noClip = o.postNoClip;
     if (typeof o.decalWarm === 'boolean') warmFlags.decals = o.decalWarm;
     if (typeof o.gadgetWarm === 'boolean') warmFlags.gadgets = o.gadgetWarm;
+    if (typeof o.sceneWarm === 'boolean') warmFlags.scene = o.sceneWarm;
     if (typeof o.env === 'boolean') {
       const sc = this.ctx.scene;
       if (!o.env && this.savedEnv === undefined) {
@@ -1376,6 +1414,7 @@ export class Engine {
       postNoClip: postFlags.noClip,
       decalWarm: warmFlags.decals,
       gadgetWarm: warmFlags.gadgets,
+      sceneWarm: warmFlags.scene,
       env: !!this.ctx.scene.environment,
       lighting: lightingShaderConfig(),
       shadows: this.ctx.renderer.shadowMap.enabled,
@@ -1445,6 +1484,20 @@ export class Engine {
     return this.gate.pending;
   }
 
+  /**
+   * Unit 94: compile every program the scene can draw and upload its textures (EngineSceneWarm.ts), counted
+   * as the `scene` warm-up (./warmups.ts) the loading screen waits for. Asked by the scene gate once the map,
+   * its lighting and the operators are in; a call while a sweep runs sweeps once more after it.
+   */
+  warmScene(): Promise<void> {
+    if (!warmFlags.scene || !this.gate.enabled || this.contextLost) {
+      // no sweep this load: the clipped programs queued for it go as `later`
+      this.sceneWarm.release();
+      return Promise.resolve();
+    }
+    return trackWarmup('scene', this.sceneWarm.sweep());
+  }
+
   /** Reset the fps window (e2e measures a clean interval). */
   resetFps(): void {
     const now = performance.now();
@@ -1457,6 +1510,7 @@ export class Engine {
     this.resizeObs.disconnect();
     this.unwatchDpr();
     for (const u of this.unsubs) u();
+    this.sceneWarm.dispose();
     this.activeController?.deactivate?.(this.ctx);
     for (const a of this.activeSystems) this.teardown(a);
     this.activeSystems = [];

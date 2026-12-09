@@ -18,6 +18,12 @@ export interface MapLoadTuning {
   /** How long after the map is ready the background compile of its clipped programs starts (ms). */
   clipDelayMs: number;
   /**
+   * Unit 94: with `clipLater`, compile the clipped programs with the scene gate's sweep, while the loading
+   * screen is still up (a warm-up it waits for), instead of `clipDelayMs` after the map shows. Only while
+   * `engine.experiment({ sceneWarm })` is on (false: `clipDelayMs` later, as before).
+   */
+  clipDuringLoad: boolean;
+  /**
    * While the loading screen covers the scene and the map is loading, the engine ticks every this many ms
    * instead of every frame (0: every frame, as before).
    */
@@ -35,6 +41,7 @@ export const MAP_LOAD_TUNING: Readonly<MapLoadTuning> = {
   clipLaterAll: true,
   finishLinked: true,
   clipDelayMs: 15_000,
+  clipDuringLoad: true,
   holdMs: 250,
   chunkItemLods: true,
 };
