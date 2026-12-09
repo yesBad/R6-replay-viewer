@@ -789,7 +789,7 @@ Screenshots stay in `%TEMP%/r6-e2e/46` (`chalet2-*`, `club-*`; they show player 
   0.02–0.05 M of the main view, so they still draw LOD0.
 - **The game's own switch distances** were not found. The thresholds come from the screenshots above.
 
-## The game's own LOD distances, GI volume bounds, the overhead's near cut (follow-up 2)
+## The game's own LOD distances, the overhead's near cut, GI volume bounds (follow-up 2)
 
 Goal as above: less GPU time on real replays without visible change. Measured with spec 46 "real round",
 `R6_46_DRAWS=1 R6_46_SHOTS=1`, 1600×900, high preset, on a MapScene build at version 10 in a separate cache.
@@ -839,14 +839,18 @@ them.
     - some props change colour with their LOD's vertex paint.
   - The overhead therefore keeps the builder's distances and every chunk's LOD0. Factor 4: mean difference
     0.36, −0.47 M triangles. Factor 8: 0.2, −0.23 M.
-- **GI volume bounds** (`lightingShader.ts`, `lightingClusters.ts`, switch `giBounds`, on):
+- **GI volume bounds** (`lightingShader.ts`, `lightingClusters.ts`, switch `giBounds`, **off**):
   - Every DDGI volume's world AABB of its blend region is packed into the light texture (texels 192–255).
-  - `r6SampleGI` skips a volume when the fragment is outside that box, before the 5 row fetches of its
-    transform.
-  - It is exact: screenshots are pixel-identical (max difference ≤ 2) wherever the run has no animation
-    noise.
+  - With the switch on, `r6SampleGI` skips a volume when the fragment is outside that box, before the 5 row
+    fetches of its transform.
+  - Spec 46 shots are pixel-identical with it on (max difference ≤ 2), as are 6 of spec 86's 8 views.
+  - Two Chalet exterior views of spec 86 (`chalet-ext1`, `chalet-int2`) come out different over the whole
+    frame, sky included (mean 10–16). A repeat of the shipped state in the same run is identical (max 1),
+    so the difference is real, not noise.
+  - The box matches the sampler's blend region on paper, so the cause is still open. A likely chain is a
+    small GI change that moves the exposure meter, which then shifts every pixel.
   - The GPU saving is within noise (±1 ms): fragments that reach the probe sampling are the cost, and this
-    only trims the volume loop.
+    only trims the volume loop. Not worth shipping until the difference is explained.
 - **Overhead floor cut by the near plane** (`tactical/index.ts`, `MINIMAP_TUNING.overheadNearCut`, on):
   - The overhead cut the floor with `renderer.clippingPlanes`, a fragment `discard` that disables early-z
     and draws everything above the cut. It now moves the ortho camera's near plane to the cut, like the
@@ -855,6 +859,13 @@ them.
   - On Clubhouse, GPU p10 drops 7–8 ms at 60 s and 90 s.
   - The image differs slightly along foliage and rock edges: mean 0.13–0.29 on Chalet, 0.04–0.06 on
     Clubhouse. This is likely the different depth range (precision in SSAO), not geometry.
+  - Per floor (spec 91 with `R6_91_EXP`, synced ms, best of 3, interleaved; near cut → clip plane → all
+    off). The roof (R) has no cut.
+
+    | Map       | B                  | 1F                 | 2F                 | R                   |
+    | --------- | ------------------ | ------------------ | ------------------ | ------------------- |
+    | Chalet    | 44.3 / 44.7 / 50.1 | 80.1 / 89.3 / 92.2 | 97.7 / 97.4 / 99.0 | 85.5 / 87.9 / 101.1 |
+    | Clubhouse | 24.9 / 32.7 / 32.9 | 41.1 / 51.5 / 51.1 | 53.1 / 57.0 / 58.5 | 56.2 / 55.6 / 56.1  |
 
 ### Before and after
 
@@ -862,6 +873,8 @@ Each map in one session, interleaved: `R6_46_EXP={"old":{"gameLod":0,"giBounds":
 "lod0":{"gameLod":0},"nogib":{"giBounds":false},"clip":{"overheadNearCut":false}}`.
 
 - "Before" is `old` (all off).
+- `giBounds` was still on in these runs (it was turned off afterwards, see above). Its own A/B, `nogib`, was
+  within ±1 ms, so the tables stand.
 - "After" is the shipped state. For the overhead that is the `lod0` variant, since `gameLodOrtho` is 0 there.
 
 Main view only. Chalet's GPU numbers swing with other load on the shared GPU (for example, follow3p at 60 s);
@@ -909,7 +922,8 @@ them). Mean absolute difference, 0–255:
 
 - **`gameLod` in perspective:** 0.01–0.15 against a noise floor of 0.00–0.07 between identical renders.
   The differences are faint edges of props switching LOD. No popping or holes are visible at normal size.
-- **`giBounds`:** pixel-identical (max ≤ 2) where nothing animates.
+- **`giBounds`:** pixel-identical (max ≤ 2) in every spec 46 shot where nothing animates, but not in two
+  spec 86 views (above), so it ships off.
 - **`overheadNearCut`:** see above.
 
 ### Tests and switches

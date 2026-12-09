@@ -96,10 +96,12 @@ export const lightingUniforms = {
   /**
    * 1: before testing a volume, the fragment is checked against the volume's world box (the light texture's
    * volume bounds, lightingClusters.ts `GI_BOUNDS_BASE`): 1–2 fetches instead of the 5 rows the blend test
-   * reads. The box holds every point the volume blends into, so the result is the same (`engine.experiment(
-   * { giBounds })`; 0: every volume's rows are read, as before).
+   * reads. The box is meant to hold every point the volume blends into (`engine.experiment({ giBounds })`).
+   * Off by default: on two Chalet exterior views (spec 86 `chalet-ext1` / `-int2`) the frame came out
+   * brighter with it on, sky included, reproducibly, which the box alone does not explain yet; the GPU
+   * saving was within noise (±1 ms). 0: every volume's rows are read, as before.
    */
-  r6GiBounds: { value: 1 },
+  r6GiBounds: { value: 0 },
   /**
    * Unit 70: surfaces rougher than this read the probes along the normal instead of the reflection vector
    * (unit 38: 0.6, half the fetches). The game reflects along R at every roughness; above 1 every surface does.

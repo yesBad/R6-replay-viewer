@@ -1116,7 +1116,7 @@ export class Engine {
       this.gate.enabled = true;
       Object.assign(mapLoadTuning, MAP_LOAD_TUNING);
       Object.assign(lodTuning, LOD_TUNING);
-      lightingUniforms.r6GiBounds.value = 1;
+      lightingUniforms.r6GiBounds.value = 0;
       this.clipUseOn = true;
       this.auxOn = true;
       this.auxViewOn = true;
