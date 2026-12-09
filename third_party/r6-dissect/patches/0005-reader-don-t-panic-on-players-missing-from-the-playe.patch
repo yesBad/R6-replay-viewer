@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:35:31 +0200
+Subject: [PATCH 05/17] reader: don't panic on players missing from the player
+ list
+
+Two index panics stop whole rounds (seen on 4 of 335 Y10S4/Y11S3 rounds):
+
+- roundEnd indexes Header.Players with PlayerIndexByUsername(...) without
+  checking for -1, so a kill-feed name that is not in the player list (a
+  player who left, a hidden name) panics with "index out of range [-1]".
+- PlayerStats indexes Scoreboard.Players, which deriveTeamRoles fills only
+  once readPlayer has seen 10 players. Rounds with a missing player or a
+  cut-off file never get there: "index out of range [0] with length 0".
+
+Read now derives the team roles after the scan when readPlayer did not
+(deriveTeamRoles runs once), roundEnd skips feed entries for unknown
+players, and PlayerStats tolerates a short scoreboard, unknown names (they
+were silently credited to player 0) and kills without a headshot flag.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dissect/header.go     |  4 ++++
+ dissect/match.go      |  2 +-
+ dissect/reader.go     |  6 ++++++
+ dissect/stats.go      | 38 ++++++++++++++++++++++++++------------
+ dissect/stats_test.go | 42 ++++++++++++++++++++++++++++++++++++++++++
+ dissect/time.go       | 18 +++++++++++++++---
+ 6 files changed, 94 insertions(+), 16 deletions(-)
+ create mode 100644 dissect/stats_test.go
+
+diff --git a/dissect/header.go b/dissect/header.go
+index 53ebe8b..508a6e8 100644
+--- a/dissect/header.go
++++ b/dissect/header.go
+@@ -560,6 +560,10 @@ func (r *Reader) readHeader() (Header, error) {
+ // deriveTeamRoles uses the operators chosen by the players to
+ // determine the team roles
+ func (r *Reader) deriveTeamRoles() {
++	if r.rolesDerived {
++		return
++	}
++	r.rolesDerived = true
+ 	log.Debug().Int("players", len(r.Header.Players)).Msg("deriving team roles")
+ 	if len(r.Header.Players) > 10 {
+ 		log.Warn().Msg("tracked players greater than 10")
+diff --git a/dissect/match.go b/dissect/match.go
+index b9cb6bb..34ca863 100644
+--- a/dissect/match.go
++++ b/dissect/match.go
+@@ -223,7 +223,7 @@ func (m *MatchReader) WriteExcel(out io.Writer) error {
+ 			}
+ 			c.Right(1).Str(a.Time)
+ 			headshot := false
+-			if a.Type == Kill && *a.Headshot {
++			if a.Type == Kill && a.Headshot != nil && *a.Headshot {
+ 				headshot = true
+ 			}
+ 			c.Right(1).Bool(headshot)
+diff --git a/dissect/reader.go b/dissect/reader.go
+index ce3ee4c..5e851c3 100644
+--- a/dissect/reader.go
++++ b/dissect/reader.go
+@@ -28,6 +28,7 @@ type Reader struct {
+ 	planted                  bool
+ 	readPartial              bool // reads up to the player info packets
+ 	playersRead              int
++	rolesDerived             bool // deriveTeamRoles ran (also builds Scoreboard.Players)
+ 	lastKillerFromScoreboard string
+ 	Header                   Header        `json:"header"`
+ 	MatchFeedback            []MatchUpdate `json:"matchFeedback"`
+@@ -225,6 +226,11 @@ func (r *Reader) Read() (err error) {
+ 			}
+ 		}
+ 	}
++	// fewer than 10 players (a missing player, a cut-off file): readPlayer never
++	// reached the 10th player, so derive the team roles from what was read
++	if !r.rolesDerived {
++		r.deriveTeamRoles()
++	}
+ 	if !r.readPartial {
+ 		r.roundEnd()
+ 	}
+diff --git a/dissect/stats.go b/dissect/stats.go
+index 1ea83bb..6e9e1f5 100644
+--- a/dissect/stats.go
++++ b/dissect/stats.go
+@@ -87,7 +87,10 @@ func (r *Reader) PlayerStats() []PlayerRoundStats {
+ 		winningTeamIndex = 1
+ 	}
+ 	for i, p := range r.Header.Players {
+-		scorePlayer := r.Scoreboard.Players[i]
++		var scorePlayer ScoreboardPlayer
++		if i < len(r.Scoreboard.Players) {
++			scorePlayer = r.Scoreboard.Players[i]
++		}
+ 		stats = append(stats, PlayerRoundStats{
+ 			Username:  p.Username,
+ 			TeamIndex: p.TeamIndex,
+@@ -99,16 +102,21 @@ func (r *Reader) PlayerStats() []PlayerRoundStats {
+ 	}
+ 	lastDeath := -1
+ 	for _, a := range r.MatchFeedback {
+-		i := index[a.Username]
++		i, ok := index[a.Username]
+ 		if a.Type == Kill {
+-			stats[i].Kills += 1
+-			if *a.Headshot {
+-				stats[i].Headshots += 1
++			// a missing index would credit player 0
++			if ok {
++				stats[i].Kills += 1
++				if a.Headshot != nil && *a.Headshot {
++					stats[i].Headshots += 1
++				}
++				stats[i].HeadshotPercentage = headshotPercentage(stats[i].Headshots, stats[i].Kills)
+ 			}
+-			stats[i].HeadshotPercentage = headshotPercentage(stats[i].Headshots, stats[i].Kills)
+-			stats[index[a.Target]].Died = true
+-			lastDeath = index[a.Target]
+-		} else if a.Type == Death {
++			if t, ok := index[a.Target]; ok {
++				stats[t].Died = true
++				lastDeath = t
++			}
++		} else if a.Type == Death && ok {
+ 			stats[i].Died = true
+ 			lastDeath = i
+ 		}
+@@ -138,12 +146,18 @@ func (r *Reader) PlayerStats() []PlayerRoundStats {
+ 		username := stats[lastWinnerStanding].Username
+ 		teamLeft := r.NumPlayers(winningTeamIndex)
+ 		oneVx := 0
++		teamOf := func(name string) int {
++			if i, ok := index[name]; ok {
++				return stats[i].TeamIndex
++			}
++			return -1
++		}
+ 		for _, a := range r.MatchFeedback {
+-			if a.Type == Kill && stats[index[a.Target]].TeamIndex == winningTeamIndex {
++			if a.Type == Kill && teamOf(a.Target) == winningTeamIndex {
+ 				teamLeft--
+-			} else if a.Type == Death && stats[index[a.Username]].TeamIndex == winningTeamIndex {
++			} else if a.Type == Death && teamOf(a.Username) == winningTeamIndex {
+ 				teamLeft--
+-			} else if a.Type == PlayerLeave && stats[index[a.Username]].TeamIndex == winningTeamIndex {
++			} else if a.Type == PlayerLeave && teamOf(a.Username) == winningTeamIndex {
+ 				teamLeft--
+ 			}
+ 			if a.Username != username {
+diff --git a/dissect/stats_test.go b/dissect/stats_test.go
+new file mode 100644
+index 0000000..c30d768
+--- /dev/null
++++ b/dissect/stats_test.go
+@@ -0,0 +1,42 @@
++package dissect
++
++import "testing"
++
++func TestRoundEndAndStatsWithUnknownPlayers(t *testing.T) {
++	hs := true
++	r := &Reader{}
++	r.Header.CodeVersion = Y10S3
++	r.Header.Teams[0].Score, r.Header.Teams[1].Score = 1, 0
++	r.Header.Players = []Player{
++		{Username: "a", TeamIndex: 0, Operator: Thermite},
++		{Username: "b", TeamIndex: 1, Operator: Mute},
++	}
++	r.MatchFeedback = []MatchUpdate{
++		{Type: Kill, Username: "a", Target: "left-the-match", Headshot: &hs},
++		{Type: Kill, Username: "not-a-player", Target: "b", Headshot: &hs},
++		{Type: Kill, Username: "a", Target: "b"}, // no headshot flag
++		{Type: Death, Username: "gone"},
++		{Type: DefuserDisableComplete, Username: "gone"},
++	}
++	// 2 players read, Scoreboard.Players empty: Read derives the roles itself
++	r.deriveTeamRoles()
++	r.roundEnd()
++	stats := r.PlayerStats()
++	if len(stats) != 2 {
++		t.Fatalf("got %d stat rows", len(stats))
++	}
++	if stats[0].Kills != 2 || stats[0].Headshots != 1 {
++		t.Errorf("player a: kills %d headshots %d, want 2 and 1", stats[0].Kills, stats[0].Headshots)
++	}
++	if stats[1].Kills != 0 || !stats[1].Died {
++		t.Errorf("player b: kills %d died %v, want 0 and true", stats[1].Kills, stats[1].Died)
++	}
++}
++
++func TestPlayerStatsWithoutScoreboard(t *testing.T) {
++	r := &Reader{}
++	r.Header.Players = []Player{{Username: "a"}, {Username: "b", TeamIndex: 1}}
++	if got := len(r.PlayerStats()); got != 2 { // Scoreboard.Players is empty: must not panic
++		t.Fatalf("got %d rows", got)
++	}
++}
+diff --git a/dissect/time.go b/dissect/time.go
+index b182c48..8224ac5 100644
+--- a/dissect/time.go
++++ b/dissect/time.go
+@@ -65,7 +65,11 @@ func (r *Reader) roundEnd() {
+ 	for _, u := range r.MatchFeedback {
+ 		switch u.Type {
+ 		case Kill:
+-			i := r.Header.Players[r.PlayerIndexByUsername(u.Target)].TeamIndex
++			t := r.PlayerIndexByUsername(u.Target)
++			if t < 0 { // e.g. a player who left before the round ended
++				break
++			}
++			i := r.Header.Players[t].TeamIndex
+ 			deaths[i] = deaths[i] + 1
+ 			// fix killer username
+ 			if len(u.usernameFromScoreboard) > 0 {
+@@ -73,14 +77,22 @@ func (r *Reader) roundEnd() {
+ 			}
+ 			break
+ 		case Death:
+-			i := r.Header.Players[r.PlayerIndexByUsername(u.Username)].TeamIndex
++			p := r.PlayerIndexByUsername(u.Username)
++			if p < 0 {
++				break
++			}
++			i := r.Header.Players[p].TeamIndex
+ 			deaths[i] = deaths[i] + 1
+ 			break
+ 		case DefuserPlantComplete:
+ 			planter = r.PlayerIndexByUsername(u.Username)
+ 			break
+ 		case DefuserDisableComplete:
+-			i := r.Header.Players[r.PlayerIndexByUsername(u.Username)].TeamIndex
++			p := r.PlayerIndexByUsername(u.Username)
++			if p < 0 {
++				break
++			}
++			i := r.Header.Players[p].TeamIndex
+ 			r.Header.Teams[i].Won = true
+ 			r.Header.Teams[i].WinCondition = DisabledDefuser
+ 			return

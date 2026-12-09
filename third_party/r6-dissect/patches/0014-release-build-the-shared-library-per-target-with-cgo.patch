@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:11:31 +0200
+Subject: [PATCH 14/17] release: build the shared library per target with cgo
+ (#67)
+
+The release workflow built libr6dissect in go-release-action's pre_command,
+inside its Linux container and without a C compiler for the target, so every
+"libr6dissect.dll" and ".dylib" in the releases was a Linux ELF library
+(#67: "not a valid Win32 application").
+
+Build the library in its own job instead, with cgo and a compiler for each
+target: natively on Linux (amd64, arm64) and macOS (arm64; amd64 with
+clang -arch x86_64), and with MinGW-w64 on Linux for Windows amd64. Each
+target is uploaded as libr6dissect-<os>-<arch>.tar.gz (library, header,
+LICENSE, README). Windows arm64 is not built: it needs an LLVM MinGW
+toolchain, and the old asset never worked either.
+
+The Windows amd64 build was checked locally with an LLVM MinGW cross
+compiler: a PE file that exports dissect_read and dissect_free and loads
+and reads a replay through bun:ffi. The workflow itself has not run.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .github/workflows/release.yaml | 50 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 47 insertions(+), 3 deletions(-)
+
+diff --git a/.github/workflows/release.yaml b/.github/workflows/release.yaml
+index 98265b0..d421c29 100644
+--- a/.github/workflows/release.yaml
++++ b/.github/workflows/release.yaml
+@@ -18,13 +18,57 @@ jobs:
+         name: Set env variables
+         run: |
+           c=$(git rev-parse --short HEAD); b=$(git name-rev --name-only "$c"); echo "version=$c ($b branch)" >> $GITHUB_ENV
+-          echo "ext=$( if [ '${{ matrix.goos }}' = 'windows' ]; then echo 'dll'; elif [ '${{ matrix.goos }}' = 'darwin' ]; then echo 'dylib'; elif [ '${{ matrix.goos }}' = 'linux' ]; then echo 'so'; fi )" >> $GITHUB_ENV
+       - uses: wangyoucao577/go-release-action@v1.52
+         with:
+           github_token: ${{ secrets.GITHUB_TOKEN }}
+           goos: ${{ matrix.goos }}
+           goarch: ${{ matrix.goarch }}
+           goversion: "1.23.3"
+-          pre_command: "go build -o libr6dissect.${{ env.ext }} -buildmode=c-shared exports/exports.go"
+-          extra_files: "LICENSE README.md libr6dissect.h libr6dissect.${{ env.ext }}"
++          extra_files: "LICENSE README.md"
+           ldflags: "-X 'main.Version=${{ env.version }}'"
++
++  # The shared library needs cgo and a C compiler for the target. Built in the
++  # go-release-action container above, it came out as a Linux library for
++  # every target, so the Windows DLL was an ELF file (#67). Build it natively
++  # or with a cross compiler per target instead, as its own release asset.
++  shared-library:
++    strategy:
++      matrix:
++        include:
++          - { goos: linux, goarch: amd64, runner: ubuntu-latest, ext: so }
++          - { goos: linux, goarch: arm64, runner: ubuntu-24.04-arm, ext: so }
++          - { goos: windows, goarch: amd64, runner: ubuntu-latest, ext: dll, cc: x86_64-w64-mingw32-gcc, apt: gcc-mingw-w64-x86-64 }
++          - { goos: darwin, goarch: amd64, runner: macos-latest, ext: dylib, cc: "clang -arch x86_64" }
++          - { goos: darwin, goarch: arm64, runner: macos-latest, ext: dylib }
++    runs-on: ${{ matrix.runner }}
++    permissions:
++      contents: write
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-go@v5
++        with:
++          go-version: "1.23.3"
++      - if: matrix.apt
++        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
++      - name: Build
++        shell: bash
++        env:
++          CGO_ENABLED: "1"
++          GOOS: ${{ matrix.goos }}
++          GOARCH: ${{ matrix.goarch }}
++          CC: ${{ matrix.cc }}
++        run: |
++          [ -n "$CC" ] || unset CC
++          go build -trimpath -buildmode=c-shared -o libr6dissect.${{ matrix.ext }} ./exports
++          name=libr6dissect-${{ matrix.goos }}-${{ matrix.goarch }}
++          tar -czf "$name.tar.gz" libr6dissect.${{ matrix.ext }} libr6dissect.h LICENSE README.md
++          echo "asset=$name.tar.gz" >> "$GITHUB_ENV"
++      - if: github.event_name == 'release'
++        env:
++          GH_TOKEN: ${{ github.token }}
++        run: gh release upload "${{ github.event.release.tag_name }}" "${{ env.asset }}" --clobber
++      - if: github.event_name != 'release'
++        uses: actions/upload-artifact@v4
++        with:
++          name: ${{ env.asset }}
++          path: ${{ env.asset }}

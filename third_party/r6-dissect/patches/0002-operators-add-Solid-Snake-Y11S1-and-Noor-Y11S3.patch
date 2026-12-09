@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:31:10 +0200
+Subject: [PATCH 02/17] operators: add Solid Snake (Y11S1) and Noor (Y11S3)
+
+Y11 replays panic with "role unknown for operator ID 444310693746" (#130)
+because the operator table stops at Denari (Y10S3). Add the two operators
+released since then:
+
+- SolidSnake 444310693746, attacker (Y11S1)
+- Noor       456757346397, defender (Y11S3)
+
+The ids are the property-tree operator ids (`22 A9 26 0B E4 08 <u64>`), the
+same values the header `rolename` SOLID SNAKE / NOOR rounds carry. Verified
+on 75 Solid Snake and 10 Noor rounds from Y11S1, Y11S3 and Y11S4 replays.
+operator_string.go is regenerated with stringer; operator_roles.go is edited
+in place because genops needs the (currently broken) ubisoft.com scrape.
+
+Refs: redraskal/r6-dissect#130
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dissect/header.go          | 2 ++
+ dissect/operator_roles.go  | 2 ++
+ dissect/operator_string.go | 6 +++++-
+ 3 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/dissect/header.go b/dissect/header.go
+index 199b9c4..090c3f6 100644
+--- a/dissect/header.go
++++ b/dissect/header.go
+@@ -210,6 +210,8 @@ const (
+ 	Skopos      Operator = 386098331713
+ 	Rauora      Operator = 386098331923
+ 	Denari      Operator = 374667787937
++	SolidSnake  Operator = 444310693746 // Y11S1
++	Noor        Operator = 456757346397 // Y11S3
+ )
+ 
+ // duplicated code here could be avoided by defining a generic function accepting any Number type.
+diff --git a/dissect/operator_roles.go b/dissect/operator_roles.go
+index 2d2f78f..df8c482 100644
+--- a/dissect/operator_roles.go
++++ b/dissect/operator_roles.go
+@@ -45,6 +45,8 @@ var _operatorRoles = map[Operator]TeamRole{
+ 	395943091136: Attack,
+ 	409899350403: Defense,
+ 	409899350463: Attack,
++	444310693746: Attack,
++	456757346397: Defense,
+ 	92270641980:  Defense,
+ 	92270642032:  Attack,
+ 	92270642084:  Attack,
+diff --git a/dissect/operator_string.go b/dissect/operator_string.go
+index 94a3125..c814d3c 100644
+--- a/dissect/operator_string.go
++++ b/dissect/operator_string.go
+@@ -85,9 +85,11 @@ func _() {
+ 	_ = x[Skopos-386098331713]
+ 	_ = x[Rauora-386098331923]
+ 	_ = x[Denari-374667787937]
++	_ = x[SolidSnake-444310693746]
++	_ = x[Noor-456757346397]
+ }
+ 
+-const _Operator_name = "KapkanFuzeGlazBlackbeardValkyrieEchoHibanaLesionYingMuteSledgeSmokeThatcherBuckFrostBanditBlitzIQJagerAshCastlePulseThermiteDocMontagneRookTwitchElaZofiaCapitaoCaveiraDokkaebiVigilMiraJackalLionFinkaAlibiMaestroClashMaverickWardenNokkAmaruGoyoWamaiKaliIanaOryxMelusiAceAruniKaidNomadGridlockMozzieBravaFenrirThunderbirdOsaTubaraoZeroTachankaFloresRecruitThornDeimosDenariGrimAzamiSensSkoposRauoraSolisRamSentryStriker"
++const _Operator_name = "KapkanFuzeGlazBlackbeardValkyrieEchoHibanaLesionYingMuteSledgeSmokeThatcherBuckFrostBanditBlitzIQJagerAshCastlePulseThermiteDocMontagneRookTwitchElaZofiaCapitaoCaveiraDokkaebiVigilMiraJackalLionFinkaAlibiMaestroClashMaverickWardenNokkAmaruGoyoWamaiKaliIanaOryxMelusiAceAruniKaidNomadGridlockMozzieBravaFenrirThunderbirdOsaTubaraoZeroTachankaFloresRecruitThornDeimosDenariGrimAzamiSensSkoposRauoraSolisRamSentryStrikerSolidSnakeNoor"
+ 
+ var _Operator_map = map[Operator]string{
+ 	92270641980:  _Operator_name[0:6],
+@@ -167,6 +169,8 @@ var _Operator_map = map[Operator]string{
+ 	395943091136: _Operator_name[401:404],
+ 	409899350403: _Operator_name[404:410],
+ 	409899350463: _Operator_name[410:417],
++	444310693746: _Operator_name[417:427],
++	456757346397: _Operator_name[427:431],
+ }
+ 
+ func (i Operator) String() string {

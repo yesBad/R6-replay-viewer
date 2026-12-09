@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:48:30 +0200
+Subject: [PATCH 07/17] players: keep the 10th header player, read Siege X
+ player ids
+
+- readHeader appended a player block only when the next one started or when
+  `playlistcategory`/`id` followed it. Since Siege X the last block runs
+  straight into the team scores, so the 10th player was dropped from the
+  header and readPlayer appended it later without its header fields
+  (team, role name, portrait).
+- readPlayer read the player id at a fixed offset after the profile id.
+  Since Siege X the playerid property (EE D4 45 C8 08 <u64>) sits on the
+  player entity a few hundred bytes later, so players appended by
+  readPlayer got a garbage id. Look for the property in a short window from
+  Y9S2 on. Older versions keep the fixed read: the upstream test fixtures
+  (Y8S1 to Y9S1) were generated with it, although it is off by four bytes
+  in Y8S2 too.
+
+Correct player ids matter for the property-tree lookups in the next patches,
+which map entities to players through this id.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dissect/header.go      |  3 ++
+ dissect/player.go      | 38 +++++++++++++++++--
+ dissect/player_test.go | 83 ++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 120 insertions(+), 4 deletions(-)
+ create mode 100644 dissect/player_test.go
+
+diff --git a/dissect/header.go b/dissect/header.go
+index 508a6e8..054188b 100644
+--- a/dissect/header.go
++++ b/dissect/header.go
+@@ -446,6 +446,9 @@ func (r *Reader) readHeader() (Header, error) {
+ 		}
+ 		_, lastProp = props["teamscore1"]
+ 	}
++	if playerData { // the last player block runs straight into the team scores
++		players = append(players, currentPlayer)
++	}
+ 	h := Header{
+ 		Teams:      [2]Team{},
+ 		Players:    players,
+diff --git a/dissect/player.go b/dissect/player.go
+index f91dee9..a210ac6 100644
+--- a/dissect/player.go
++++ b/dissect/player.go
+@@ -2,11 +2,15 @@ package dissect
+ 
+ import (
+ 	"bytes"
++	"encoding/binary"
+ 	"strings"
+ 
+ 	"github.com/rs/zerolog/log"
+ )
+ 
++// playerIDMarker is the playerid property (0xC845D4EE, 8 bytes): the header playerid.
++var playerIDMarker = []byte{0xEE, 0xD4, 0x45, 0xC8, 0x08}
++
+ func readPlayer(r *Reader) error {
+ 	idIndicator := []byte{0x33, 0xD8, 0x3D, 0x4F, 0x23}
+ 	if r.Header.CodeVersion <= Y7S2 {
+@@ -117,10 +121,7 @@ func readPlayer(r *Reader) error {
+ 		if err != nil {
+ 			return err
+ 		}
+-		if err = r.Skip(5); err != nil { // 22eed445c8
+-			return err
+-		}
+-		unknownId, err = r.Uint64()
++		unknownId, err = r.playerIDAfterProfile()
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -227,3 +228,32 @@ func readAtkOpSwap(r *Reader) error {
+ 	}
+ 	return nil
+ }
++
++// playerIDAfterProfile reads the playerid property (EE D4 45 C8 08 <u64>)
++// that follows the profile id. It is not at a fixed offset: Y8S2 puts four
++// bytes in between, and since Siege X it sits on the player entity a few
++// hundred bytes later (23 <entity> EE D4 45 C8 08 <u64>), so look for it in
++// a short window. Before Y9S2 the old fixed-offset read stays, because the
++// upstream test fixtures (Y8S1 to Y9S1) were generated with it.
++func (r *Reader) playerIDAfterProfile() (uint64, error) {
++	const window = 512
++	if r.Header.CodeVersion < Y9S2 {
++		if err := r.Skip(5); err != nil { // 22eed445c8
++			return 0, err
++		}
++		return r.Uint64()
++	}
++	end := r.offset + window
++	if end > len(r.b) {
++		end = len(r.b)
++	}
++	if i := bytes.Index(r.b[r.offset:end], playerIDMarker); i >= 0 {
++		r.offset += i + len(playerIDMarker)
++		b, err := r.Bytes(8)
++		if err != nil {
++			return 0, err
++		}
++		return binary.LittleEndian.Uint64(b), nil
++	}
++	return 0, nil
++}
+diff --git a/dissect/player_test.go b/dissect/player_test.go
+new file mode 100644
+index 0000000..c697d99
+--- /dev/null
++++ b/dissect/player_test.go
+@@ -0,0 +1,83 @@
++package dissect
++
++import (
++	"encoding/binary"
++	"fmt"
++	"testing"
++)
++
++// headerProp encodes one header key or value: length, seven zero bytes, text.
++func headerProp(s string) []byte {
++	b := append([]byte{byte(len(s))}, strSep...)
++	return append(b, s...)
++}
++
++func TestReadHeaderKeepsTheLastPlayer(t *testing.T) {
++	var b []byte
++	add := func(k, v string) { b = append(append(b, headerProp(k)...), headerProp(v)...) }
++	for _, kv := range [][2]string{
++		{"version", "Y11S3_Alpha04"}, {"code", "10030685"}, {"datetime", "2026-01-02-03-04-05"},
++		{"matchtype", "1"}, {"worldid", "454245490351"}, {"recordingplayerid", "1"},
++		{"gamemodeid", "1"}, {"roundspermatch", "9"}, {"roundspermatchovertime", "4"},
++		{"roundnumber", "0"}, {"overtimeroundnumber", "0"},
++		{"startingteamscore0", "0"}, {"startingteamscore1", "0"},
++	} {
++		add(kv[0], kv[1])
++	}
++	for i := 0; i < 10; i++ {
++		add("playerid", fmt.Sprint(1000+i))
++		add("playername", fmt.Sprintf("player%d", i))
++		add("team", fmt.Sprint(i/5))
++		add("rolename", "ROLE")
++	}
++	// Siege X: the last player block runs straight into the team scores
++	add("teamscore0", "0")
++	add("teamscore1", "0")
++	r := &Reader{b: append(b, 0)} // Bytes() wants data past the last read
++	h, err := r.readHeader()
++	if err != nil {
++		t.Fatalf("readHeader: %v", err)
++	}
++	if len(h.Players) != 10 {
++		t.Fatalf("got %d players, want 10", len(h.Players))
++	}
++	last := h.Players[9]
++	if last.ID != 1009 || last.TeamIndex != 1 || last.RoleName != "ROLE" {
++		t.Errorf("last player = %+v, want id 1009, team 1, role name ROLE", last)
++	}
++}
++
++func TestPlayerIDAfterProfile(t *testing.T) {
++	id := make([]byte, 8)
++	binary.LittleEndian.PutUint64(id, 0x0102030405060708)
++	ent := []byte{0xAD, 0x17, 0x05, 0xF0, 0, 0, 0, 0}
++	// Siege X: other properties first, then 23 <entity> EE D4 45 C8 08 <u64>
++	siegeX := append([]byte{0x22, 0xC7, 0xA4, 0x35, 0x5B, 0x04, 0, 0, 0, 0, 0x23}, ent...)
++	siegeX = append(append(siegeX, playerIDMarker...), id...)
++	// Y8: 22 EE D4 45 C8 08 <u64> right after the profile id
++	y8 := append(append([]byte{0x22}, playerIDMarker...), id...)
++	tests := []struct {
++		name    string
++		version int
++		b       []byte
++		want    uint64
++	}{
++		{"siege x", 10030685, siegeX, 0x0102030405060708},
++		{"right after", Y9S2, y8, 0x0102030405060708},
++		{"old fixed read", Y8S2, y8, 0x0102030405060708},
++		{"missing", Y9S2, make([]byte, 64), 0},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			r := &Reader{b: append(tt.b, make([]byte, 16)...)}
++			r.Header.CodeVersion = tt.version
++			got, err := r.playerIDAfterProfile()
++			if err != nil {
++				t.Fatalf("playerIDAfterProfile: %v", err)
++			}
++			if got != tt.want {
++				t.Errorf("got %#x, want %#x", got, tt.want)
++			}
++		})
++	}
++}

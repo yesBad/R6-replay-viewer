@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:09:48 +0200
+Subject: [PATCH 13/17] exports: free returned strings, never panic, read whole
+ matches (#67)
+
+The c-shared library (exports/exports.go):
+
+- dissect_read returned a C string allocated with C.CString that the caller
+  could never free. Add dissect_free(char*) to release it.
+- a panic in the parser (unknown operator ids did this, #130) took down the
+  host process. dissect_read now recovers and returns {"error": "panic: ..."}.
+- reading a match folder treated an EOF at the end of a round as a failure,
+  unlike the CLI and the single-round path. MatchReader.Read also stopped at
+  that round; it now goes on with the next one.
+
+The release workflow fix for #67 (the Windows DLL was a Linux ELF file)
+follows in the next patch.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dissect/match.go   |  3 ++-
+ exports/exports.go | 58 +++++++++++++++++++++++++++-------------------
+ 2 files changed, 36 insertions(+), 25 deletions(-)
+
+diff --git a/dissect/match.go b/dissect/match.go
+index 34ca863..ee124e9 100644
+--- a/dissect/match.go
++++ b/dissect/match.go
+@@ -77,7 +77,8 @@ func (m *MatchReader) read(i int) error {
+ 
+ func (m *MatchReader) Read() error {
+ 	for i := range m.paths {
+-		if err := m.read(i); err != nil {
++		// a round that ends in EOF is read; go on with the next one
++		if err := m.read(i); !Ok(err) {
+ 			return err
+ 		}
+ 	}
+diff --git a/exports/exports.go b/exports/exports.go
+index b791d22..2032464 100644
+--- a/exports/exports.go
++++ b/exports/exports.go
+@@ -4,9 +4,12 @@ package main
+ import "C"
+ import (
+ 	"encoding/json"
++	"fmt"
++	"os"
++	"unsafe"
++
+ 	"github.com/redraskal/r6-dissect/dissect"
+ 	"github.com/rs/zerolog"
+-	"os"
+ )
+ 
+ func marshalToString(v any) string {
+@@ -35,59 +38,66 @@ func convertErrorForExport(err error) string {
+ 	})
+ }
+ 
++// dissect_read reads a round (.rec file) or a match (folder of .rec files)
++// and returns {"data": ...} or {"error": "..."} as JSON. The caller owns the
++// returned string and must release it with dissect_free.
++//
+ //export dissect_read
+ func dissect_read(input *C.char) *C.char {
++	return C.CString(read(C.GoString(input)))
++}
++
++// dissect_free releases a string returned by dissect_read.
++//
++//export dissect_free
++func dissect_free(s *C.char) {
++	C.free(unsafe.Pointer(s))
++}
++
++// read never panics: a panic in the parser would take down the host process.
++func read(path string) (res string) {
++	defer func() {
++		if p := recover(); p != nil {
++			res = convertErrorForExport(fmt.Errorf("panic: %v", p))
++		}
++	}()
+ 	zerolog.SetGlobalLevel(zerolog.Disabled)
+-	path := C.GoString(input)
+ 	f, err := os.Open(path)
+ 	if err != nil {
+-		res := convertErrorForExport(err)
+-		return C.CString(res)
++		return convertErrorForExport(err)
+ 	}
+ 	defer f.Close()
+ 	s, err := f.Stat()
+ 	if err != nil {
+-		res := convertErrorForExport(err)
+-		return C.CString(res)
++		return convertErrorForExport(err)
+ 	}
+ 	if s.IsDir() {
+ 		m, err := dissect.NewMatchReader(f)
+ 		if err != nil {
+-			res := convertErrorForExport(err)
+-			return C.CString(res)
++			return convertErrorForExport(err)
+ 		}
+-		if err := m.Read(); err != nil {
+-			res := convertErrorForExport(err)
+-			return C.CString(res)
+-		}
+-		j := m.Data()
+-		if err != nil {
+-			res := convertErrorForExport(err)
+-			return C.CString(res)
++		if err := m.Read(); !dissect.Ok(err) {
++			return convertErrorForExport(err)
+ 		}
+-		res := convertForExport(j)
+-		return C.CString(res)
++		return convertForExport(m.Data())
+ 	} else {
+ 		r, err := dissect.NewReader(f)
+ 		if err != nil {
+-			res := convertErrorForExport(err)
+-			return C.CString(res)
++			return convertErrorForExport(err)
+ 		}
+ 		if err := r.Read(); !dissect.Ok(err) {
+-			res := convertErrorForExport(err)
+-			return C.CString(res)
++			return convertErrorForExport(err)
+ 		}
+ 		type round struct {
+ 			dissect.Header
+ 			MatchFeedback []dissect.MatchUpdate      `json:"matchFeedback"`
+ 			PlayerStats   []dissect.PlayerRoundStats `json:"stats"`
+ 		}
+-		res := convertForExport(round{
++		return convertForExport(round{
+ 			r.Header,
+ 			r.MatchFeedback,
+ 			r.PlayerStats(),
+ 		})
+-		return C.CString(res)
+ 	}
+ }
+ 

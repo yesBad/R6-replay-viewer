@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:16:41 +0200
+Subject: [PATCH 15/17] operators: read swaps from the player entity
+
+After Y9S3 the operator swap reader skipped 402 bytes past the operator
+property and matched the 8 bytes there against an id read from the player
+data. In Siege X replays that misses most attacker swaps made during the
+preparation phase: 284 of 3286 players ended the round on a stale operator
+in the test replays.
+
+The operator property (0xE40B26A9) sits on the player entity, so in Siege X
+replays take the player from it (see usesPropertyTree) and report a swap
+when the operator changes. Older replays keep the old reader: on Y9S3 it
+gets every swap right in the test replays, and the entity lookup does not.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dissect/player.go      | 20 ++++++++++++++++++++
+ dissect/player_test.go | 29 +++++++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+)
+
+diff --git a/dissect/player.go b/dissect/player.go
+index a210ac6..f59d5f5 100644
+--- a/dissect/player.go
++++ b/dissect/player.go
+@@ -172,11 +172,31 @@ func readPlayer(r *Reader) error {
+ }
+ 
+ func readAtkOpSwap(r *Reader) error {
++	h := r.offset - 4
+ 	op, err := r.Uint64()
+ 	if err != nil {
+ 		return err
+ 	}
+ 	o := Operator(op)
++	// the operator property sits on the player entity: no need to guess
++	// the player from bytes further on
++	if r.usesPropertyTree() {
++		if i := r.playerIndexOfProperty(h); i >= 0 {
++			if p := r.Header.Players[i]; p.Operator != 0 && o != 0 && p.Operator != o {
++				r.Header.Players[i].Operator = o
++				u := MatchUpdate{
++					Type:          OperatorSwap,
++					Username:      p.Username,
++					Time:          r.timeRaw,
++					TimeInSeconds: r.time,
++					Operator:      o,
++				}
++				r.MatchFeedback = append(r.MatchFeedback, u)
++				log.Debug().Interface("match_update", u).Send()
++			}
++			return nil
++		}
++	}
+ 	// before Y9S3 caster view overhaul
+ 	if r.Header.CodeVersion < Y9S3 {
+ 		if err = r.Skip(5); err != nil {
+diff --git a/dissect/player_test.go b/dissect/player_test.go
+index c697d99..9ac9098 100644
+--- a/dissect/player_test.go
++++ b/dissect/player_test.go
+@@ -81,3 +81,32 @@ func TestPlayerIDAfterProfile(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestOperatorSwapOnThePlayerEntity(t *testing.T) {
++	const hashOperator uint32 = 0xE40B26A9
++	op := func(o Operator) []byte {
++		b := make([]byte, 8)
++		binary.LittleEndian.PutUint64(b, uint64(o))
++		return b
++	}
++	s := &tokens{}
++	s.block(testPlayerEnt, testHashA).
++		prop(hashOperator, op(Ash)...). // before the playerid: not resolvable yet
++		raw(tokProp).raw(playerIDMarker...).raw(entBytes(1001)...).
++		block(testPlayerEnt, testHashA).
++		prop(hashOperator, op(Ash)...). // same operator: no swap
++		entProp(testPlayerEnt, testHashA, 1).
++		prop(hashOperator, op(Thermite)...)
++	r := &Reader{b: append(s.b, make([]byte, 16)...)}
++	r.Header.CodeVersion = testSiegeXVer
++	r.Header.Players = []Player{{ID: 1001, Username: "atk", Operator: Ash}}
++	r.listenEntities()
++	r.Listen([]byte{0x22, 0xA9, 0x26, 0x0B, 0xE4}, readAtkOpSwap)
++	runListeners(r)
++	if got := r.Header.Players[0].Operator; got != Thermite {
++		t.Errorf("operator = %v, want Thermite", got)
++	}
++	if len(r.MatchFeedback) != 1 || r.MatchFeedback[0].Type != OperatorSwap || r.MatchFeedback[0].Operator != Thermite {
++		t.Errorf("feedback = %+v, want one swap to Thermite", r.MatchFeedback)
++	}
++}

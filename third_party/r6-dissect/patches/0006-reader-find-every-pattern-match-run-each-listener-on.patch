@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:46:51 +0200
+Subject: [PATCH 06/17] reader: find every pattern match, run each listener
+ once
+
+Two bugs in the listener plumbing:
+
+- Listen() appended the callback to an existing pattern's listener list and
+  then also registered the pattern again, so registering a second listener
+  for the same bytes ran it twice per match.
+- The worker's byte-by-byte matcher reset a partial match on a mismatch
+  without testing the current byte again, so a pattern right after a byte
+  that half-matched it (22 22 A9 ...) was missed, and a pattern straddling
+  two worker blocks was never seen.
+
+The workers now use bytes.Index per pattern, report matches that start in
+their block even when they end past it, and equal offsets sort by listener
+index so listeners run in a stable order.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dissect/reader.go            | 39 +++++++++++++++++-----------
+ dissect/reader_match_test.go | 49 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 74 insertions(+), 14 deletions(-)
+ create mode 100644 dissect/reader_match_test.go
+
+diff --git a/dissect/reader.go b/dissect/reader.go
+index 5e851c3..a7811b3 100644
+--- a/dissect/reader.go
++++ b/dissect/reader.go
+@@ -164,20 +164,28 @@ type match struct {
+ 
+ func (r *Reader) worker(start int, end int, wg *sync.WaitGroup, matches chan<- match) {
+ 	defer wg.Done()
+-	indexes := make([]int, len(r.queries))
+ 	log.Debug().Int("start", start).Int("end", end).Msg("worker")
+-	for i := start; i <= end; i++ {
+-		for j, query := range r.queries {
+-			if r.b[i] == query[indexes[j]] {
+-				indexes[j]++
+-				if indexes[j] == len(query) {
+-					indexes[j] = 0
+-					matches <- match{i, j}
+-				}
+-			} else {
+-				indexes[j] = 0
+-			}
++	for j, query := range r.queries {
++		findMatches(r.b, query, start, end, func(last int) {
++			matches <- match{last, j}
++		})
++	}
++}
++
++// findMatches calls found with the offset of the last byte of every occurrence
++// of query that starts in b[start:end+1], including occurrences that run past
++// end (workers split the replay into blocks, and a pattern can straddle two).
++func findMatches(b, query []byte, start, end int, found func(last int)) {
++	if len(query) == 0 {
++		return
++	}
++	for p := start; p <= end && p < len(b); {
++		i := bytes.Index(b[p:], query)
++		if i < 0 || p+i > end {
++			return
+ 		}
++		found(p + i + len(query) - 1)
++		p += i + 1
+ 	}
+ }
+ 
+@@ -215,7 +223,10 @@ func (r *Reader) Read() (err error) {
+ 		matches = append(matches, match)
+ 	}
+ 	sort.Slice(matches, func(i, j int) bool {
+-		return matches[i].offset < matches[j].offset
++		if matches[i].offset != matches[j].offset {
++			return matches[i].offset < matches[j].offset
++		}
++		return matches[i].listenerIndex < matches[j].listenerIndex
+ 	})
+ 	log.Debug().Int("matches", len(matches)).Msg("calling listeners")
+ 	for _, entry := range matches {
+@@ -256,7 +267,7 @@ func (r *Reader) Listen(pattern []byte, callback func(r *Reader) error) {
+ 	for i = 0; i < len(r.queries); i++ {
+ 		if bytes.Equal(r.queries[i], pattern) {
+ 			r.listeners[i] = append(r.listeners[i], callback)
+-			break
++			return
+ 		}
+ 	}
+ 	r.queries = append(r.queries, pattern)
+diff --git a/dissect/reader_match_test.go b/dissect/reader_match_test.go
+new file mode 100644
+index 0000000..ac1e04a
+--- /dev/null
++++ b/dissect/reader_match_test.go
+@@ -0,0 +1,49 @@
++package dissect
++
++import (
++	"reflect"
++	"testing"
++)
++
++func TestFindMatches(t *testing.T) {
++	b := []byte{0x22, 0x22, 0xA9, 0x01, 0x22, 0xA9, 0x22, 0xA9}
++	q := []byte{0x22, 0xA9}
++	tests := []struct {
++		name       string
++		start, end int
++		want       []int
++	}{
++		// a byte that half-matches right before a real match must not hide it
++		{"whole", 0, len(b) - 1, []int{2, 5, 7}},
++		// a match that starts in the block but ends past it still counts
++		{"straddles end", 0, 1, []int{2}},
++		// a match that starts before the block belongs to the previous block
++		{"starts before", 2, len(b) - 1, []int{5, 7}},
++		{"empty", 3, 3, nil},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			var got []int
++			findMatches(b, q, tt.start, tt.end, func(last int) { got = append(got, last) })
++			if !reflect.DeepEqual(got, tt.want) {
++				t.Errorf("findMatches(%d, %d) = %v, want %v", tt.start, tt.end, got, tt.want)
++			}
++		})
++	}
++}
++
++func TestListenSamePatternRunsEachCallbackOnce(t *testing.T) {
++	r := &Reader{}
++	calls := []string{}
++	r.Listen([]byte{0x01}, func(*Reader) error { calls = append(calls, "a"); return nil })
++	r.Listen([]byte{0x01}, func(*Reader) error { calls = append(calls, "b"); return nil })
++	if len(r.queries) != 1 || len(r.listeners) != 1 {
++		t.Fatalf("queries %d, listener lists %d; want 1 and 1", len(r.queries), len(r.listeners))
++	}
++	for _, l := range r.listeners[0] {
++		_ = l(r)
++	}
++	if !reflect.DeepEqual(calls, []string{"a", "b"}) {
++		t.Errorf("calls = %v, want [a b]", calls)
++	}
++}

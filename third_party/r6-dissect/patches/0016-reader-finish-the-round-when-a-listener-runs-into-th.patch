@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:43:58 +0200
+Subject: [PATCH 16/17] reader: finish the round when a listener runs into the
+ end of the data
+
+A listener that read past the end of the data (io.EOF, which Ok accepts)
+made Read return at once, before roundEnd and the other end-of-round
+steps: callers that accept the error got a round with no winner, no
+credited kills and no finished defuser action. Now the scan stops there
+and the round is finished from what was read; any other error still
+returns at once.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dissect/reader.go            |  8 +++++++-
+ dissect/reader_match_test.go | 22 ++++++++++++++++++++++
+ 2 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/dissect/reader.go b/dissect/reader.go
+index 3bea682..9d039b5 100644
+--- a/dissect/reader.go
++++ b/dissect/reader.go
+@@ -242,14 +242,20 @@ func (r *Reader) Read() (err error) {
+ 		return matches[i].listenerIndex < matches[j].listenerIndex
+ 	})
+ 	log.Debug().Int("matches", len(matches)).Msg("calling listeners")
++scan:
+ 	for _, entry := range matches {
+ 		for _, listener := range r.listeners[entry.listenerIndex] {
+ 			r.offset = entry.offset + 1
+ 			if err = listener(r); err != nil {
+-				return
++				break scan
+ 			}
+ 		}
+ 	}
++	// a listener that ran into the end of the data (io.EOF, see Ok) ends the
++	// scan, but what was read still makes a round
++	if !Ok(err) {
++		return err
++	}
+ 	// fewer than 10 players (a missing player, a cut-off file): readPlayer never
+ 	// reached the 10th player, so derive the team roles from what was read
+ 	if !r.rolesDerived {
+diff --git a/dissect/reader_match_test.go b/dissect/reader_match_test.go
+index ac1e04a..ebbba8f 100644
+--- a/dissect/reader_match_test.go
++++ b/dissect/reader_match_test.go
+@@ -1,6 +1,8 @@
+ package dissect
+ 
+ import (
++	"errors"
++	"io"
+ 	"reflect"
+ 	"testing"
+ )
+@@ -47,3 +49,23 @@ func TestListenSamePatternRunsEachCallbackOnce(t *testing.T) {
+ 		t.Errorf("calls = %v, want [a b]", calls)
+ 	}
+ }
++
++// A listener that reads past the end stops the scan with io.EOF; the round
++// is still finished (here: the winner is set from the scores).
++func TestReadFinishesTheRoundAtEOF(t *testing.T) {
++	r := &Reader{b: append(make([]byte, 30), 0xAB, 0x01)}
++	r.Header.CodeVersion = Y10S3
++	r.Header.Teams[0].Score = 1
++	r.rolesDerived = true
++	r.Listen([]byte{0xAB}, func(r *Reader) error {
++		_, err := r.Bytes(8)
++		return err
++	})
++	err := r.Read()
++	if !errors.Is(err, io.EOF) {
++		t.Fatalf("Read() = %v, want io.EOF", err)
++	}
++	if !r.Header.Teams[0].Won || r.Header.Teams[1].Won {
++		t.Errorf("won = %v, %v; want true, false", r.Header.Teams[0].Won, r.Header.Teams[1].Won)
++	}
++}
