@@ -3,8 +3,8 @@
  * seeks, view or player switches, a round change) it keeps, for every rAF frame, the wall gap since the
  * previous frame, the engine tick's CPU ms split by profiler section (EngineProfile.ts, no GPU queries),
  * and the time spent inside the GL calls that stall a frame: shader compile / link and their first-use
- * queries, texture and buffer uploads, synchronous read-backs, and single draws over 2 ms (a draw that
- * waits for its program's link). Frames whose gap or tick passes `longMs` are returned in full; the rest
+ * queries (three's first-use check waits there for a program still linking), texture and buffer uploads,
+ * and synchronous read-backs. Draw calls are not wrapped (their per-call cost would skew the ticks). Frames whose gap or tick passes `longMs` are returned in full; the rest
  * only count towards the percentiles. Off unless a trace runs: the GL wrappers are installed on `start`
  * and removed on `stop`.
  */
@@ -40,11 +40,7 @@ const GL_CATEGORIES: Record<string, string[]> = {
   ],
   buffer: ['bufferData', 'bufferSubData'],
   readback: ['readPixels', 'getBufferSubData', 'clientWaitSync', 'finish'],
-  draw: ['drawElements', 'drawArrays', 'drawElementsInstanced', 'drawArraysInstanced'],
 };
-
-/** A single draw slower than this counts as a stall (first use of a program still linking). */
-const DRAW_STALL_MS = 2;
 
 export interface TraceFrame {
   /** performance.now() of the rAF callback. */
@@ -55,7 +51,7 @@ export interface TraceFrame {
   tick: number;
   /** CPU ms per profiler section (≥ 0.5 ms only). */
   sections: Record<string, number>;
-  /** ms inside GL calls by category (≥ 0.5 ms only); `draw` counts only draws over 2 ms. */
+  /** ms inside GL calls by category (≥ 0.5 ms only). */
   gl: Record<string, number>;
   /** Programs three created during the frame. */
   programs: number;
@@ -136,14 +132,13 @@ export class FrameTrace {
         if (typeof fn !== 'function' || Object.hasOwn(gl, name)) continue;
         const self = this;
         const upload = cat === 'texture' || cat === 'buffer';
-        const draw = cat === 'draw';
         gl[name] = function (this: unknown, ...args: unknown[]) {
           const t = performance.now();
           try {
             return fn.apply(this, args);
           } finally {
             const ms = performance.now() - t;
-            if (!draw || ms > DRAW_STALL_MS) self.gl[cat] = (self.gl[cat] ?? 0) + ms;
+            self.gl[cat] = (self.gl[cat] ?? 0) + ms;
             if (upload) self.upload += bytesOf(args);
           }
         };

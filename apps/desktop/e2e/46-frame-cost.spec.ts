@@ -439,13 +439,16 @@ interface ProfileNodeFull extends CpuProfileNode {
 }
 
 /**
- * Long tasks in a sampled CPU profile: runs of non-idle samples (idle gaps under 1 ms joined) longer than
- * `minMs`, each with ms per category (CATEGORY_RULES) and its top self functions.
+ * Where a flow's main-thread time went, from a sampled CPU profile: ms per category (CATEGORY_RULES; `idle`
+ * excluded) and the top self functions. On a GPU-bound real map the main thread rarely goes idle (it waits
+ * inside GL calls), so the profile is summed over the flow, not split into tasks.
  */
-function profileTasks(
-  profile: { nodes: CpuProfileNode[]; startTime: number; samples: number[]; timeDeltas: number[] },
-  minMs = 50,
-) {
+function profileSummary(profile: {
+  nodes: CpuProfileNode[];
+  startTime: number;
+  samples: number[];
+  timeDeltas: number[];
+}) {
   const byId = new Map<number, ProfileNodeFull>(profile.nodes.map((n) => [n.id, { ...n }]));
   for (const n of byId.values())
     for (const c of n.children ?? []) {
@@ -459,6 +462,10 @@ function profileTasks(
     let cat = 'other';
     for (let n = byId.get(id); n; n = n.parent !== undefined ? byId.get(n.parent) : undefined) {
       const name = n.callFrame.functionName;
+      if (name === '(idle)' || name === '(root)') {
+        cat = 'idle';
+        break;
+      }
       const rule = CATEGORY_RULES.find(([, re]) => re.test(name));
       if (rule) {
         cat = rule[0];
@@ -468,52 +475,25 @@ function profileTasks(
     catOf.set(id, cat);
     return cat;
   };
-  const name = (id: number) => {
-    const n = byId.get(id);
-    return n ? `${n.callFrame.functionName || '(anon)'}:${n.callFrame.lineNumber + 1}` : '?';
-  };
-  const idle = (id: number) => {
-    const f = byId.get(id)?.callFrame.functionName;
-    return f === '(idle)' || f === '(root)';
-  };
-  type Task = { start: number; end: number; cats: Map<string, number>; self: Map<string, number> };
-  const tasks: Task[] = [];
-  let cur: Task | null = null;
-  let t = profile.startTime;
+  const cats = new Map<string, number>();
+  const self = new Map<string, number>();
   for (let i = 0; i < profile.samples.length; i++) {
-    const dt = profile.timeDeltas[i] ?? 0;
-    t += dt;
     const id = profile.samples[i];
-    if (idle(id)) {
-      if (cur && t - cur.end > 1000) {
-        tasks.push(cur);
-        cur = null;
-      }
-      continue;
-    }
-    const w = profile.timeDeltas[i + 1] ?? dt;
-    cur ??= { start: t, end: t, cats: new Map(), self: new Map() };
-    cur.end = t + w;
+    const w = profile.timeDeltas[i + 1] ?? 0;
     const c = category(id);
-    cur.cats.set(c, (cur.cats.get(c) ?? 0) + w);
-    const nm = name(id);
-    cur.self.set(nm, (cur.self.get(nm) ?? 0) + w);
+    cats.set(c, (cats.get(c) ?? 0) + w);
+    const n = byId.get(id);
+    const nm = n ? `${n.callFrame.functionName || '(anon)'}:${n.callFrame.lineNumber + 1}` : '?';
+    self.set(nm, (self.get(nm) ?? 0) + w);
   }
-  if (cur) tasks.push(cur);
-  const ms = (us: number) => Math.round(us / 100) / 10;
-  return tasks
-    .filter((k) => k.end - k.start > minMs * 1000)
-    .map((k) => ({
-      atMs: ms(k.start - profile.startTime),
-      ms: ms(k.end - k.start),
-      cats: Object.fromEntries(
-        [...k.cats.entries()].sort((a, b) => b[1] - a[1]).map(([c, v]) => [c, ms(v)] as const),
-      ),
-      top: [...k.self.entries()]
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 6)
-        .map(([f, v]) => `${ms(v)} ${f}`),
-    }));
+  const ms = (us: number) => Math.round(us / 1000);
+  return {
+    cats: Object.fromEntries([...cats.entries()].sort((a, b) => b[1] - a[1]).map(([c, v]) => [c, ms(v)])),
+    top: [...self.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 15)
+      .map(([f, v]) => `${ms(v)} ${f}`),
+  };
 }
 
 interface TraceFrame {
@@ -614,9 +594,11 @@ interface FlowResult {
   sections?: Record<string, number>;
   gl?: Record<string, number>;
   longFrames?: (TraceFrame & { cause: string })[];
-  /** CPU-profile tasks over 50 ms and their categories. */
-  tasks: ReturnType<typeof profileTasks>;
-  taskCats: Record<string, number>;
+  /** R6_46_HPROF=1: main-thread ms by category over the flow (sampled CPU profile). */
+  profile?: ReturnType<typeof profileSummary>;
+  /** Programs created during the flow (per frame; ms -1 = between frames) and slow first uses. */
+  compiles: { at: number; ms: number; programs: string[] }[];
+  firstUses: { at: number; ms: number; program: string; linked: boolean }[];
   loaf: unknown[];
 }
 
@@ -633,19 +615,23 @@ async function flow(page: Page, name: string, fn: () => Promise<void>): Promise<
     () => true,
     () => false,
   );
-  const cdp = await page.context().newCDPSession(page);
-  await cdp.send('Profiler.enable');
-  await cdp.send('Profiler.setSamplingInterval', { interval: 250 });
-  await cdp.send('Profiler.start');
-  try {
-    await fn();
-  } finally {
-    // nothing
+  const cdp = process.env.R6_46_HPROF === '1' ? await page.context().newCDPSession(page) : null;
+  if (cdp) {
+    await cdp.send('Profiler.enable');
+    await cdp.send('Profiler.setSamplingInterval', { interval: 500 });
+    await cdp.send('Profiler.start');
   }
-  const { profile } = (await cdp.send('Profiler.stop')) as unknown as {
-    profile: { nodes: CpuProfileNode[]; startTime: number; samples: number[]; timeDeltas: number[] };
-  };
-  await cdp.detach();
+  await fn();
+  const prof = cdp
+    ? ((await cdp.send('Profiler.stop')) as unknown as {
+        profile: { nodes: CpuProfileNode[]; startTime: number; samples: number[]; timeDeltas: number[] };
+      })
+    : null;
+  await cdp?.detach();
+  const clog = await hook<{
+    entries: FlowResult['compiles'];
+    firstUses: FlowResult['firstUses'];
+  }>(page, 'engine.compileLog', { since: t0 }).catch(() => ({ entries: [], firstUses: [] }));
   const trace = traced ? await hook<TraceResult>(page, 'engine.trace', { stop: true }) : null;
   const { raf, loaf, t1 } = await page.evaluate((a) => {
     const w = window as unknown as { __r6raf: number[]; __r6loaf: { start: number }[] };
@@ -657,12 +643,6 @@ async function flow(page: Page, name: string, fn: () => Promise<void>): Promise<
   }, t0);
   const gaps: number[] = [];
   for (let i = 1; i < raf.length; i++) gaps.push(raf[i] - raf[i - 1]);
-  const tasks = profileTasks(profile, 50);
-  const taskCats: Record<string, number> = {};
-  for (const k of tasks) {
-    const top = Object.entries(k.cats)[0]?.[0] ?? 'other';
-    taskCats[top] = (taskCats[top] ?? 0) + 1;
-  }
   const res: FlowResult = {
     name,
     wallMs: Math.round(t1 - t0),
@@ -679,12 +659,13 @@ async function flow(page: Page, name: string, fn: () => Promise<void>): Promise<
           longFrames: trace.long.map((f) => ({ ...f, cause: frameCause(f) })),
         }
       : {}),
-    tasks,
-    taskCats,
+    ...(prof ? { profile: profileSummary(prof.profile) } : {}),
+    compiles: clog.entries,
+    firstUses: clog.firstUses,
     loaf,
   };
   console.log(
-    `[46] hitches ${name}: frames ${res.frames}, gap p50 ${res.gap.p50} p90 ${res.gap.p90} p99 ${res.gap.p99} max ${res.gap.max}, >50 ${res.over50} >100 ${res.over100} >250 ${res.over250}, tick ${JSON.stringify(res.tick)}, tasks>50 ${tasks.length} ${JSON.stringify(taskCats)}`,
+    `[46] hitches ${name}: frames ${res.frames}, gap p50 ${res.gap.p50} p90 ${res.gap.p90} p99 ${res.gap.p99} max ${res.gap.max}, >50 ${res.over50} >100 ${res.over100} >250 ${res.over250}, tick ${JSON.stringify(res.tick)}, programs ${clog.entries.reduce((a, e) => a + e.programs.length, 0)}, slow first uses ${clog.firstUses.length}${res.profile ? `, profile ${JSON.stringify(res.profile.cats)}` : ''}`,
   );
   return res;
 }
@@ -716,8 +697,8 @@ const pbState = (page: Page) =>
  * Hitches: frame-time spikes (rAF gaps over 50 ms) while playing a real round from start to end at 1×,
  * seeking backwards and forwards, switching camera modes and the followed player, and changing rounds.
  * Each spike is attributed from the engine trace (sections, GL time in shader / texture / buffer / read-back
- * calls, programs created) and from a sampled CPU profile (long tasks by category: gc, shader, texture,
- * geometry, json, gltf, react, render). R6_46_PLAY_S caps the played seconds (default: the whole round),
+ * calls, programs created), the compile log (programs created, slow first uses) and, with R6_46_HPROF=1, a
+ * sampled CPU profile (ms by category: gc, shader, texture, geometry, json, gltf, react, render). R6_46_PLAY_S caps the played seconds (default: the whole round),
  * R6_46_FLOWS picks flows (play,seek,camera,follow,round). Output: <tag>-hitches.json.
  */
 test('real round: hitches', async () => {
@@ -885,8 +866,9 @@ test('real round: hitches', async () => {
       over250: f.over250,
       tickP50: f.tick?.p50,
       tickP90: f.tick?.p90,
-      tasks50: f.tasks.length,
-      taskCats: f.taskCats,
+      programs: f.compiles.reduce((a, e) => a + e.programs.length, 0),
+      firstUses: f.firstUses.length,
+      firstUseMs: f.firstUses.reduce((a, e) => a + e.ms, 0),
       causes: (f.longFrames ?? []).reduce<Record<string, number>>((a, x) => {
         if (x.gap > 50) a[x.cause] = (a[x.cause] ?? 0) + 1;
         return a;
