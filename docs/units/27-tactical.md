@@ -11,7 +11,9 @@ Branch: `worktree-agent-a11d1afcfbe4f49bd`. Owned code: `apps/desktop/src/render
 - **Section caps** (`caps.ts`). Every opaque map mesh gets a twin that shares its geometry and `instanceMatrix`. Twins draw back faces only, in a flat light colour with polygonOffset, so every cut wall reads as a solid plan wall. Only twins whose z range straddles the cut are drawn (see Real maps below).
   - Twins live in the unit's own group; map objects are never modified. Twins never raycast and mirror their source's visibility, count and instances each frame.
   - The map tree is rescanned incrementally every 30 frames, which picks up streamed-in, moved and removed meshes at any depth.
+  - **Ground caps.** Caps outside the building footprint (`footprint.ts`) are drawn in a dim warm rock grey (`GROUND_CAP_COLOR` `#5A554E`) instead of the light wall tone, so cut terrain and rocks read as ground, not as walls. See Ground caps below.
 - **Under-floor dimmer.** A translucent sheet just below the viewed floor darkens whatever shows through underneath.
+- **Exterior sheet (basements only).** On `B` / `B2` a second sheet just under the cut dims the outdoor ground (opacity 0.8), except inside the building footprint and where the round's players walked at that level.
 - **Floor selection.**
   - Auto mode picks the floor from the followed player's feet z, with hysteresis, through game-data's `floorForZ(mapKey, …)`. `ctx.map.manifest.floors` is used instead when present.
   - Manual control: `[` and `]` step floors and `\` returns to auto. This goes through `playback.setFloor`, so it persists in `usePlayback.floor`.
@@ -56,7 +58,8 @@ Branch: `worktree-agent-a11d1afcfbe4f49bd`. Owned code: `apps/desktop/src/render
 - `register()`, `Minimap` and `MinimapProps` are unchanged.
 - `overhead` gained additive fields: `targetHalfHeight`, `follow` and `clipZ`.
 - `markReady('tactical')` is called once the system is initialised.
-- Test hook `tactical`: `{active, floor, selection, clipZ, halfHeight, centre, follow, capTwins, minimapFrames, markers}`.
+- Test hook `tactical`: `{active, floor, selection, clipZ, halfHeight, centre, follow, capTwins, minimapFrames, markers, footprint, capStyle}`.
+- Test hook `tactical.capStyle({ground?, exterior?, groundColor?, reset?})` switches the cap look for A/B shots and returns it. Specs 46 and 91 take it as a `caps` key inside an `R6_46_EXP` / `R6_91_EXP` variant.
 
 ## Key findings and numbers
 
@@ -72,6 +75,7 @@ Branch: `worktree-agent-a11d1afcfbe4f49bd`. Owned code: `apps/desktop/src/render
   - framing, zoom anchor, drag, minimap projection including the mirror, FOV, fans, trails, ribbons, deaths, device teams, marker z and dim, labels;
   - marker placement, dimming, cones (including the in-place FOV update), trails, deaths and defuser, devices;
   - caps twins and incremental rescan, clip plane and top-down camera orientation;
+  - (ground caps follow-up) the building footprint, the walked-ground mask, the cap shader hooks, the exterior sheet and basements: 24 more tests in `footprint.test.ts`, `caps.test.ts` and `floors.test.ts`;
   - minimap sinks and host, `<Minimap/>` modes, tone-map function mapping, the floor overlay.
 - **Gates.** The full suite has 82 tests passing and 4 skipped.
 
@@ -112,7 +116,58 @@ The README's `overhead.jpg` (Chalet R04 at 1:18, floor B) showed a blurred textu
 
 Every floor that drew a plan before now draws fewer calls: −4 to −41 %, from the caps that no longer draw and the hidden backdrop. Chalet's B and R now draw more, because before they drew only the backdrop lid. Spec 46 (`R6_46_VIEWS=overhead`, Chalet R04) follows player 0 on auto floor B: 1,077 / 1,299 / 1,306 draws at t30 / 60 / 90 before (the lid), and 1,744 / 1,915 / 1,918 after (the basement plan). Frame time on software GL is mostly noise on this machine: two interleaved before / after pairs on Chalet gave 1F 88 / 163 ms before against 122 / 112 ms after, and 2F 102 / 196 against 159 / 161. Running the same after build twice spread 1F over 112–251 ms. Fewer draws and triangles (1F −6 % / −4 %, 2F −12 % / −9 %) do not show as a measured gain through that noise. B and R cost more (B 33–50 ms → 82–88 ms, 1.3 M → 7.0 M triangles), because they now draw the map.
 
-Remaining look: on B, terrain cut at the basement's ceiling shows as white cap islands over the clear colour, where the hillside sits above the cut. The cap colour is still one flat tone.
+Remaining look at that point: on B, terrain cut at the basement's ceiling showed as white cap islands over the clear colour, where the hillside sits above the cut. The ground caps below fix it.
+
+## Ground caps and the basement exterior (follow-up)
+
+**Problem.** Terrain, rocks and snow banks are closed solids, so every cut through them got a white wall cap. On Chalet B (cut −2.10) the hillside above the cut showed as big flat white islands all around the house (picks: caps of `chunk:424` and `inst:p4633`, the snow-rock material 107). The snow below the cut also read as a large white sheet. Villa B had white cap slabs beside the house, and Clubhouse B showed a large lit ground field under the basement.
+
+**What the game draws.** The game's blueprint plans draw a floor's walls in section and the ground outside the buildings as plain earth. A basement plan shows the basement rooms and its tunnels, not the hillside above them or the yards around them.
+
+**Rule.** A cut wall is light only inside a building. Ground outside the buildings is drawn dim:
+
+- **Building footprint** (`footprint.ts`). The map has no terrain flag. Static meshes cover terrain, rocks and building shells alike, and layered materials cover floors and hillsides alike. But buildings are full of breakable walls, floors, hatches, windows and glass, and the outdoors has almost none. The footprint rasterises those elements' bounds from `MapSceneManifest.breakables` on a 1 m grid. It then closes gaps up to 8 m (dilate by 4 m), fills the enclosed rooms, and erodes back to a 2 m margin past the outer elements. Props are left out, because furniture and crates stand outdoors too. Building it costs a few ms, once per map.
+- **Ground caps.** The cap material is the same back-face `MeshBasicMaterial` with an `onBeforeCompile` hook: a varying with the replay xy and one texture fetch from an RG mask (R = building, linear filtered). Outside the footprint the cap takes `GROUND_CAP_COLOR` `#5A554E`, a dim warm rock grey. The test is per fragment because chunks merge one material across the whole map, so one twin can hold both a basement wall and a hillside. There are no new draws, and the twin set is unchanged.
+- **Exterior sheet (B / B2 only).** One more translucent quad, 0.1 m under the cut, dims the outdoor ground at opacity 0.8. Its `alphaMap` is the mask's G channel: outside the footprint, and not walked. Ground that the round's players walked at that level (feet within 3.2 m under the cut, 5 m around each sample: `walkedMask`) stays bright, so a basement's tunnels and the yards at its level stay readable. Without the walked exemption, Clubhouse's sewer tunnel was dimmed to half its brightness. With a 3 m radius, Chalet's walked snow yard came out patchy; 5 m keeps it whole.
+- **Choosing the tone.** Spec 91 compared four looks interleaved on Chalet (`R6_91_EXP` with a `caps` key, through the new `tactical.capStyle` hook):
+  - `#2B2F38` (near the clear colour) with the sheet at 0.55. The sheet barely shows after tone mapping (snow 211 → 181), and on 1F the rock cuts read as holes.
+  - `#5A554E` with the sheet at 0.8. Snow 211 → 142, and the rock cuts read as rock. This one was chosen.
+  - `#5A554E` with the sheet at 0.65, and `#44474E` with the sheet at 0.8.
+- **Options not taken.**
+  - Not capping terrain at all: open terrain would show the map's dark underside sheets and the clear colour through the hillside. On B that leaves holes; on 1F, rocks with no section.
+  - Hiding terrain: it is chunked with other geometry, and the map's meshes are never modified.
+  - Per-material cap colours: the snow material is white, so that brings back the same white islands.
+
+**Screenshots** (spec 91, 1600 × 900, player names hidden, under `%TEMP%\r6-e2e\caps\`, never committed):
+
+- `before\chalet\overhead-{B,1F,2F,R}.png`: the master build.
+- `final\<map>\overhead-<floor>-{old,new}.png` for Chalet R04, Clubhouse R02 (`Match-2026-11-22_17-54-36-21624`), Villa R04 (`Match-2026-11-26_21-21-48-3440`) and Outback R02 (`Match-2026-11-26_20-04-49-3440`). `old` is the `{ground: false, exterior: 0}` variant in the same session. Its Chalet shots are pixel-identical to the master build.
+- `tune\chalet\` holds the four tone candidates.
+
+| Floor         | Mean change in old → new (max channel, 0–255) | Pixels that changed by more than 24 |
+| ------------- | --------------------------------------------- | ----------------------------------- |
+| Chalet B      | 16                                            | 13 %                                |
+| Clubhouse B   | 21                                            | 33 %                                |
+| Villa B       | 9                                             | 14 %                                |
+| 1F / 2F (all) | 0.4–3                                         | 0.7–3.8 %                           |
+| R (all)       | 0                                             | 0 %                                 |
+
+Above ground, only cut rocks and exterior walls without breakables change: they turn from white to the rock grey. Roofs are not cut, so they do not change.
+
+**Cost.**
+
+- **Draws.** Spec 91 (`engine.bench`) shows the same draw and triangle counts on every floor of all four maps, plus 1 draw and 2 triangles on basements (the exterior sheet).
+- **GPU.** Spec 46 (`R6_46_VIEWS=overhead R6_46_DRAWS=1`, Chalet R04, auto floor B) measured the `tactical-caps` subtree, interleaved new / old / new:
+
+| Time | Caps draws (new / old) | Caps GPU p10, ms (new / old / new) |
+| ---- | ---------------------- | ---------------------------------- |
+| t30  | 238 / 237              | 0.635 / 0.567 / 0.632              |
+| t60  | 228 / 227              | 0.687 / 0.627 / 0.694              |
+| t90  | 226 / 225              | 0.690 / 0.618 / 0.688              |
+
+So basements cost about 0.06–0.07 ms more GPU, from the blended sheet. Other floors pay only the per-fragment mask fetch. Whole-frame times on the shared GPU are noise at this scale (spec 91 rows `old` vs `new` swing ±10 % both ways).
+
+**Checked maps.** Chalet (B, 1F, 2F, R), Clubhouse (B, 1F, 2F, R), Villa (B, 1F, 2F, R) and Outback (1F, 2F, R; no basement). Oregon has no MapScene in the shared asset cache, so it was not checked.
 
 ## Contract changes
 
@@ -144,8 +199,10 @@ None.
 
 ## Known gaps
 
-- **Data validation.** Floor cuts are checked on Chalet R04 and Clubhouse R02 (B, 1F, 2F, R; spec 91). Other maps are not checked yet. Stairwells and split-level rooms may still need per-map tweaks of `CUT_HEIGHT`.
+- **Data validation.** Floor cuts and caps are checked on Chalet R04, Clubhouse R02, Villa R04 and Outback R02 (every floor; spec 91). Other maps, Oregon included, are not checked yet. Stairwells and split-level rooms may still need per-map tweaks of `CUT_HEIGHT`.
 - **Missing manifest icons.** Without manifest icons, operators show initials discs; no operator-to-icon mapping exists offline.
-- **Cap colour.** The cap colour is a single flat tone. It does not use per-material colours, so very bright map floors can look close to the caps.
+- **Cap colour.** Wall caps are one flat light tone and ground caps one dim tone. Neither uses per-material colours, so very bright map floors can look close to the wall caps.
+- **Footprint edges.** The footprint is a union of breakable bounds on a 1 m grid, closed by 4 m and grown by 2 m. Ground that hugs a building (within about 2 m of its outer walls) and outdoor terraces enclosed by breakable walls count as building: their caps keep the wall tone and the exterior sheet leaves them bright. A building without any breakable wall, floor or window has no footprint, so its cut walls take the ground tone.
+- **Walked ground.** The exterior sheet exempts ground where this round's players walked at the basement level. A tunnel or yard that nobody used in the round is dimmed.
 - **Minimap and floor changes.** The minimap auto floor follows the followed player only and ignores the overhead's manual selection, by design.
 - **Mirrored worlds.** Mirror support (`sx`) is implemented and unit-tested, but unexercised because `MIRROR_X` is false.

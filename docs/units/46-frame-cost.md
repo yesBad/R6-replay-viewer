@@ -942,3 +942,19 @@ them). Mean absolute difference, 0–255:
 - `R6_46_DRAWS` also logs the 12 costliest instanced groups (`engine.lodTop`: per-LOD counts and triangles).
 - Spec 91 takes `R6_91_EXP` for a per-floor A/B. Spec 86 takes `R6_86_EXP` to shoot other switches against
   the shipped look.
+
+## Overhead ground caps (follow-up 3)
+
+Unit 27's ground caps (`docs/units/27-tactical.md`, "Ground caps and the basement exterior") change only the
+overhead's `tactical-caps` subtree:
+
+- **Wall vs ground tone.** The cap material picks the tone per fragment from a building-footprint mask: one
+  varying and one texture fetch. The twin set and the draw count are unchanged.
+- **Basement sheet.** On basement floors one translucent quad dims the outdoor ground under the cut.
+- **Cost.** Chalet R04 overhead (auto floor B), `R6_46_VIEWS=overhead R6_46_DRAWS=1`, interleaved
+  new / old / new:
+  - caps draws 238 / 237 at t30;
+  - caps triangles +2;
+  - caps GPU p10 0.63–0.69 ms against 0.57–0.63 ms, about +0.06 ms.
+- **The 46 knob.** Spec 46's `R6_46_EXP` variants take a `caps` key (`{ground, exterior, groundColor}`), sent to
+  the `tactical.capStyle` hook, so the cap look can be A/B'd against the engine switches.

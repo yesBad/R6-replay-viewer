@@ -26,17 +26,19 @@ import { programGateEpoch } from '../engine/EngineProgramGate';
 import { getLightingRig } from '../engine/lighting';
 import { registerSystem } from '../engine/registry';
 import { playback, usePlayback } from '../playback/store';
-import { SectionCaps } from './caps';
+import { type CapStyle, DEFAULT_CAP_STYLE, SectionCaps } from './caps';
 import {
   autoFloor,
   clipZForFloor,
   dimZForFloor,
   estimateSurfaces,
   type FloorSource,
+  isBelowGround,
   resolveFloors,
   selectFloor,
   stepFloor,
 } from './floors';
+import { walkedMask } from './footprint';
 import { MarkerLayer, type MarkerView } from './markers';
 import {
   activeMinimapSink,
@@ -85,6 +87,8 @@ interface MarkerStyle {
 }
 const OVERHEAD_STYLE: MarkerStyle = { iconPx: 30, conePx: 72, coneAlpha: 0.75 };
 const MINIMAP_STYLE: MarkerStyle = { iconPx: 17, conePx: 30, coneAlpha: 0.45 };
+/** Feet this far (m) under a basement's cut count as walking at its level (the cut is 1.6 m up). */
+const WALK_BELOW_CUT = 3.2;
 
 type Bounds = MapSceneManifest['bounds'];
 
@@ -145,6 +149,9 @@ export function register(): void {
   let overheadAuto: FloorKey | undefined;
   let minimapAuto: FloorKey | undefined;
   let colorsKey = '';
+  /** The round whose walked ground the caps' exterior sheet holds (`walkSeq` keys it). */
+  let walkRound: RoundData | null = null;
+  let walkSeq = 0;
   let srcCache: {
     manifest?: MapSceneManifest;
     mapKey?: string;
@@ -165,6 +172,27 @@ export function register(): void {
       return src;
     }
     return c.src;
+  };
+
+  /**
+   * Section caps for viewing `floor` cut at `clipZ`. Below ground the exterior sheet dims the outdoor
+   * ground, except where this round's players walked at that level (feet between `WALK_BELOW_CUT` under
+   * the cut and the cut: tunnels, sunken yards).
+   */
+  const showCaps = (ctx: EngineContext, src: FloorSource, floor: FloorKey | undefined, clipZ: number) => {
+    if (!caps) return;
+    const basement = isBelowGround(floor) && Number.isFinite(clipZ);
+    const round = ctx.round;
+    if (basement && round) {
+      if (round !== walkRound) {
+        walkRound = round;
+        walkSeq++;
+      }
+      caps.setWalked(`${walkSeq}|${clipZ.toFixed(2)}`, (fp) =>
+        walkedMask(fp, round.tracks, clipZ - WALK_BELOW_CUT, clipZ),
+      );
+    }
+    caps.show(dimZForFloor(src.floors, floor, src.surfaces), boundsOf(ctx), clipZ, basement);
   };
 
   const followedFeet = (ctx: EngineContext): [number, number, number] | null => {
@@ -261,7 +289,7 @@ export function register(): void {
       // markers, caps, overlay
       const mpp = metresPerPixel(overhead.halfHeight, ctx.size.height);
       markers?.update(ctx, markerView(ctx, src, overhead.floor, clipZ, mpp, OVERHEAD_STYLE));
-      caps?.show(dimZForFloor(src.floors, overhead.floor, src.surfaces), boundsOf(ctx), clipZ);
+      showCaps(ctx, src, overhead.floor, clipZ);
       overlay?.update({ floors: src.floors, floor: overhead.floor, selection, follow: overhead.follow });
       snapNext = false;
       return v;
@@ -434,7 +462,7 @@ export function register(): void {
     setClipPlane(miniClip, ctx.world, clipZ);
     const mpp = (2 * half) / Math.max(1, sink.size);
     markers.update(ctx, markerView(ctx, src, minimapAuto, clipZ, mpp, MINIMAP_STYLE));
-    caps.show(dimZForFloor(src.floors, minimapAuto, src.surfaces), boundsOf(ctx), clipZ);
+    showCaps(ctx, src, minimapAuto, clipZ);
     try {
       minimap.render(
         {
@@ -641,7 +669,20 @@ export function register(): void {
             dynamicNames: minimap.dynamicNames,
           },
           markers: markers?.debug,
+          footprint: caps?.footprint
+            ? { w: caps.footprint.w, h: caps.footprint.h, x0: caps.footprint.x0, y0: caps.footprint.y0 }
+            : null,
+          capStyle: caps ? { ...caps.style } : null,
         })),
+        // A/B of the cap look (spec 91 R6_91_EXP `caps`): {ground?, exterior?, groundColor?}, reset first
+        registerTestHook('tactical.capStyle', (o?: Partial<CapStyle> & { reset?: boolean }) => {
+          if (!caps) return null;
+          if (o?.reset) Object.assign(caps.style, DEFAULT_CAP_STYLE);
+          if (typeof o?.ground === 'boolean') caps.style.ground = o.ground;
+          if (typeof o?.exterior === 'number') caps.style.exterior = o.exterior;
+          if (typeof o?.groundColor === 'string') caps.style.groundColor = o.groundColor;
+          return { ...caps.style };
+        }),
       ];
       // register the camera mode last: the engine activates it right away when it is the current mode
       offs.push(ctx.cameraModes.register(controller));
@@ -677,7 +718,7 @@ export function register(): void {
         markers.setColors(ctx.teamColors);
       }
       // the map loads / streams in after init: incremental rescan every SCAN_EVERY frames
-      caps.sync(ctx.map?.root ?? null, ctx.world);
+      caps.sync(ctx.map?.root ?? null, ctx.world, false, ctx.map?.manifest.breakables ?? null);
       const sink = activeMinimapSink();
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
       if (sink && ctx.snapshot && minimap.due(now)) renderMinimap(ctx, sink, now);
