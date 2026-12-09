@@ -1,7 +1,12 @@
-/** App root (coordinator-owned): launch options → initial screen; screen switch; theme hooks. */
+/**
+ * App root (coordinator-owned): launch options → initial screen; screen switch; theme hooks. The 3D engine
+ * lives for the app session, outside React (unit 99, features/engine/appEngine.ts): the player's viewport
+ * borrows it, the library leaves it stopped (or released, by the keep policy).
+ */
 import { useEffect, useRef } from 'react';
 import { on } from './bridge';
 import { useAssetManifest, useLaunchOptions, useTeamColors } from './data';
+import { installEngineHost } from './features/engine/appEngine';
 import { FirstRunScreen } from './features/firstRun';
 import { LibraryScreen } from './features/library';
 import { PlayerScreen } from './features/player';
@@ -19,6 +24,8 @@ export function App() {
   const { data: manifest } = useAssetManifest();
   const started = useRef(false);
   const opened = useRef(false);
+
+  useEffect(() => installEngineHost(), []);
 
   // A replay opened from the OS while running (main also makes it the launch round for a renderer
   // that has not loaded its launch options yet). Subscribed in the same effect pass that requests them;

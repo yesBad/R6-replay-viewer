@@ -66,6 +66,13 @@ export interface EngineSystem {
   init?(ctx: EngineContext): void | (() => void);
   update?(ctx: EngineContext): void;
   dispose?(ctx: EngineContext): void;
+  /**
+   * Unit 99: the player closed and the engine is kept for the next open (no frames until `resume`). The
+   * `round` event with null came first; stop timers of your own, drop per-session test state.
+   */
+  suspend?(ctx: EngineContext): void;
+  /** Unit 99: the engine shows a viewport again (before the next round's `round` event). */
+  resume?(ctx: EngineContext): void;
 }
 
 export interface EngineContext {

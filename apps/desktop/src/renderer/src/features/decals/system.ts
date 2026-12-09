@@ -203,6 +203,8 @@ export class DecalSystem {
     this.dirtyModel = true;
     // a library rebuilt since (new install build) is picked up on the next round
     if (this.libState === 'loaded') void this.loadLibrary(1);
+    // unit 99: a kept map sends no `map` event, so a library that was missing is tried again here
+    else if (this.libState === 'missing' && this.ctx.map && this.ctx.round) void this.loadLibrary();
   }
 
   onMap(): void {

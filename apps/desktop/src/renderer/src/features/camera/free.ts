@@ -165,6 +165,8 @@ function attachInput(ctx: EngineContext, s: FreeCamState): () => void {
     }
   };
   const move = (e: PointerEvent) => {
+    // no button held: the drag ended where this canvas could not see it (unit 99: it left the page)
+    if (dragging && (e.buttons & 3) === 0 && !locked()) dragging = false;
     if (!dragging || ctx.cameraMode !== 'free') return;
     const dx = locked() ? e.movementX : e.clientX - lastX;
     const dy = locked() ? e.movementY : e.clientY - lastY;

@@ -46,6 +46,7 @@ import {
   type LoadedCharacter,
   type LoadedWeapon,
   loadRoundCharacters,
+  releaseCharacter,
 } from './assets';
 import { CharacterView, disposeCapsuleGeometry, disposeSharedWeaponResources, showFlash } from './character';
 import { DeviceProxies } from './devices';
@@ -462,6 +463,8 @@ class CharacterSystem {
     const gen = ++this.gen;
     const build = assetBuildKey();
     if (build !== this.loadedBuild) {
+      // unit 99: the engine outlives the open, so the other build's operators are released, not just dropped
+      for (const c of this.loaded.values()) releaseCharacter(c);
       this.loaded.clear();
       this.unavailable.clear();
       this.loadedBuild = build;
@@ -1664,6 +1667,11 @@ class CharacterSystem {
     };
   }
 
+  /** Unit 99: the next open of a kept engine tries operators that failed to load again (setup may be fixed). */
+  retryUnavailable() {
+    this.unavailable.clear();
+  }
+
   dispose() {
     this.gen++;
     for (const o of this.offs) o();
@@ -1705,6 +1713,9 @@ export function register(): void {
   registerSystem({
     id: 'characters',
     order: 50,
+    resume() {
+      sys?.retryUnavailable();
+    },
     init(ctx) {
       sys = new CharacterSystem(ctx);
       return () => {

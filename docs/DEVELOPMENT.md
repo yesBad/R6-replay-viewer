@@ -161,6 +161,7 @@ In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<
 | `engine.profile`, `engine.drawStats`, `engine.lodTop` | CPU sections per pass; draws, triangles and GPU time per render target and subtree; the costliest instanced groups.                                      |
 | `engine.pick(x, y)`                                   | Names the object that drew a pixel.                                                                                                                      |
 | `tactical.capStyle`                                   | The overhead's ground-cap look (`ground`, `exterior`, `groundColor`).                                                                                    |
+| `engineHost`                                          | The session's one engine ([unit 99](units/99-engine-reuse.md)): opens, reuses, releases; `{ mode }`, `{ simulate }`, `{ check }`, `{ release }`.         |
 
 `engine.experiment` switches (details and measurements in [unit 46](units/46-frame-cost.md)):
 
@@ -184,6 +185,7 @@ Real-data specs need `R6_REAL=1`, take their round from `R6_SHOTS_ROUND` or thei
 - `86-look-parity`: the viewer against the game's own frames. Frames are clean by default, without aim indicators, x-ray outlines or name tags (`R6_86_CLEAN=0` keeps them); `R6_86_PICK=1` records what covers each view's corner; an `R6_86_EXP` entry may carry a `tune` object for `engine.tune`. Findings: [research/lighting.md](research/lighting.md#contrast-2026-12-spec-86-and-the-registered-hub-frames). The registered hub frames of specs 67 and 70 are decoded at full range (`e2e/hubFrame.ts`).
 - `90-map-load`: time to ready and first-use shader stalls. `90-readme-shots`: the README images ([RELEASING.md](RELEASING.md#readme-screenshots)).
 - `91-overhead-floors`: every floor of a real round in the overhead (`R6_91_EXP`, with a `caps` key for `tactical.capStyle`).
+- `99-engine-reuse`: re-open times with the engine kept and disposed (`R6_99_ROUND`, `R6_99_SAME_MAP`, `R6_99_OTHER_MAP`, `R6_99_CACHE`, `R6_99_VARIANTS`). See [unit 99](units/99-engine-reuse.md).
 
 ## Packaging
 

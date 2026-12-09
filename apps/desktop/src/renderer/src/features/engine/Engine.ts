@@ -147,6 +147,8 @@ export interface EngineStatsExt extends EngineStats {
   clipWarm?: ClipWarmStats;
   programGate?: ProgramGateStats;
   programKeep?: ProgramKeep['stats'] & { enabled: boolean };
+  /** Unit 99: listeners per engine event (stable across opens of a kept engine). */
+  listeners?: Record<string, number>;
 }
 
 export interface BenchResult {
@@ -226,6 +228,8 @@ export class Engine {
   private clipUseOn = true;
   private raf = 0;
   private disposed = false;
+  /** Unit 99: kept for the next open while no viewport shows it (./EngineHost.ts): no frames, no resize. */
+  private suspended = false;
   private lastWall = 0;
   private activeSystems: { sys: EngineSystem; cleanup?: () => void }[] = [];
   private controllers = new Map<CameraMode, CameraModeController>();
@@ -758,6 +762,11 @@ export class Engine {
   }
 
   private setCameraMode(mode: CameraMode, force = false) {
+    // suspended: the controller activates in the next viewport (resume)
+    if (this.suspended) {
+      this.ctx.cameraMode = mode;
+      return;
+    }
     if (!force && mode === this.ctx.cameraMode && this.activeController?.mode === mode) return;
     const prevView = this.ctx.view;
     this.activeController?.deactivate?.(this.ctx);
@@ -807,6 +816,8 @@ export class Engine {
   }
 
   private resize() {
+    // suspended: the canvas is out of the page (its size is 0)
+    if (this.suspended) return;
     const el = this.ctx.canvas.parentElement ?? this.ctx.canvas;
     const w = Math.max(1, el.clientWidth);
     const h = Math.max(1, el.clientHeight);
@@ -1017,7 +1028,7 @@ export class Engine {
 
   // ── loop ──
   private frame = (now: number) => {
-    if (this.disposed) return;
+    if (this.disposed || this.suspended) return;
     this.raf = requestAnimationFrame(this.frame);
     if (this.loadingHold && now - this.lastTickAt < mapLoadTuning.holdMs) return;
     this.lastTickAt = now;
@@ -1125,7 +1136,7 @@ export class Engine {
       drawCalls: info.calls,
       triangles: info.triangles,
     };
-    if (!this.disposed) {
+    if (!this.disposed && !this.suspended) {
       this.lastWall = performance.now();
       this.resetFps(); // the uncapped bench frames must not count towards fps / fpsAvg
       this.raf = requestAnimationFrame(this.frame);
@@ -1164,7 +1175,8 @@ export class Engine {
       return changed;
     };
     try {
-      while (p.frames < n && !this.disposed) await new Promise((r) => requestAnimationFrame(r));
+      while (p.frames < n && !this.disposed && !this.suspended)
+        await new Promise((r) => requestAnimationFrame(r));
     } finally {
       this.prof = null;
       state.useProgram = useProgram;
@@ -1437,6 +1449,7 @@ export class Engine {
       clipWarm: { ...this.clipWarm.stats },
       programGate: { ...this.gate.stats, enabled: this.gate.enabled, pending: this.gate.pending },
       programKeep: { ...this.programKeep.stats, enabled: this.programKeep.enabled },
+      listeners: this.listenerCounts(),
     };
   }
 
@@ -1449,6 +1462,71 @@ export class Engine {
   resetFps(): void {
     const now = performance.now();
     Object.assign(this.fpsAcc, { frames: 0, since: now, total: 0, start: now });
+  }
+
+  /** The GL context is lost and not restored (a kept engine in this state is rebuilt: ./EngineHost.ts). */
+  isContextLost(): boolean {
+    return this.contextLost;
+  }
+
+  /** Listeners per engine event (e2e: nothing leaks across opens). */
+  listenerCounts(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [k, set] of this.listeners) out[k] = set.size;
+    return out;
+  }
+
+  /**
+   * Unit 99: no viewport shows the engine (the player closed; ./EngineHost.ts keeps it for the next open). The
+   * loop stops (no rAF), the resize observer lets go of the old container, the camera controller deactivates
+   * (it re-activates in the next container: the overhead's floor list mounts there), the test camera and the
+   * loading hold are cleared, and systems with a `suspend` hook stop their own timers (audio). The scene, the
+   * map, the programs and the loaded operators stay.
+   */
+  suspend(): void {
+    if (this.disposed || this.suspended) return;
+    cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    this.resizeObs.disconnect();
+    this.override = null;
+    this.loadingHold = false;
+    try {
+      this.activeController?.deactivate?.(this.ctx);
+    } catch (e) {
+      console.error('[engine] camera deactivate', e);
+    }
+    this.activeController = null;
+    for (const a of this.activeSystems) {
+      try {
+        a.sys.suspend?.(this.ctx);
+      } catch (e) {
+        console.error(`[engine] suspend ${a.sys.id}`, e);
+      }
+    }
+    this.suspended = true;
+    readyMarked = false;
+    markReady('engine', false);
+  }
+
+  /** Unit 99: show the kept engine again, in the container its canvas was moved to. */
+  resume(): void {
+    if (this.disposed || !this.suspended) return;
+    this.suspended = false;
+    const c = this.ctx.canvas;
+    this.resizeObs.observe(c.parentElement ?? c);
+    this.resize();
+    this.watchDpr();
+    for (const a of this.activeSystems) {
+      try {
+        a.sys.resume?.(this.ctx);
+      } catch (e) {
+        console.error(`[engine] resume ${a.sys.id}`, e);
+      }
+    }
+    this.setCameraMode(this.ctx.cameraMode, true);
+    this.lastWall = performance.now();
+    this.resetFps();
+    this.raf = requestAnimationFrame(this.frame);
   }
 
   dispose(): void {

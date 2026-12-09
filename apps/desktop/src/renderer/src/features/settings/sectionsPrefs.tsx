@@ -373,6 +373,12 @@ export function AudioSection({ settings, update }: SectionProps) {
 
 // ─────────────── Graphics ───────────────
 
+const KEEP_LOADED_OPTIONS: { value: 'auto' | 'on' | 'off'; label: string }[] = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'on', label: 'On' },
+  { value: 'off', label: 'Off' },
+];
+
 export function GraphicsSection({ settings, update }: SectionProps) {
   const r = settings.render;
   return (
@@ -417,6 +423,18 @@ export function GraphicsSection({ settings, update }: SectionProps) {
             checked={r.dynamicResolution}
             onChange={(v) => void update({ render: { dynamicResolution: v } })}
             testId="setting-render-dynres"
+          />
+        </SettingRow>
+        <SettingRow
+          label="Keep 3D view loaded"
+          description="Keeps the last map, its operators and compiled shaders loaded while the library is shown, so the next round of the same map opens in seconds. Auto: not on PCs with 8 GB of RAM or less, or when memory runs low."
+        >
+          <Segmented
+            value={r.keepLoaded ?? 'auto'}
+            options={KEEP_LOADED_OPTIONS}
+            onChange={(v) => void update({ render: { keepLoaded: v } })}
+            testId="setting-render-keep-loaded"
+            aria-label="Keep 3D view loaded"
           />
         </SettingRow>
         <SettingRow label="Draw distance" description="Maximum distance at which map geometry is drawn.">

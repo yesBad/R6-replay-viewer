@@ -51,6 +51,8 @@ The same section turns single HUD elements on and off: top bar, kill feed, playe
 
 **Settings › Graphics › Target 60 fps** (off by default) lowers the 3D view's resolution, down to two thirds, while the graphics card is what holds the frame rate back; the HUD stays sharp and the image is sharpened after upscaling. It cannot help when the processor is the limit.
 
+**Settings › Graphics › Keep 3D view loaded** (Auto by default) keeps the 3D view's shaders, the last map and the last round's operators while you are back in the library, so the next round skips most of the loading: the shaders are compiled already, and on the same map the map is already there. Auto gives that memory back on computers with 8 GB of RAM or less and whenever memory runs low; On always keeps it, Off frees it every time you leave a round.
+
 ### Keys
 
 Keys follow the in-game Match Replay, with a few additions.
