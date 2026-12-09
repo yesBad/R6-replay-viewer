@@ -1,7 +1,7 @@
 import { WORLD_ROOT_ROTATION_X } from '@r6/shared';
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { SCAN_EVERY, SectionCaps, twinZRange } from './caps';
+import { EXTERIOR_DIM, GROUND_CAP_COLOR, SCAN_EVERY, SectionCaps, twinZRange } from './caps';
 import { placeTopDown, setClipPlane, setOrthoFrustum } from './view';
 
 function world(): THREE.Group {
@@ -130,6 +130,134 @@ describe('SectionCaps', () => {
   });
 });
 
+describe('ground caps', () => {
+  /** One 10 × 10 m house (four breakable walls) at the origin, plus a scene with one wall mesh. */
+  function setup() {
+    const w = world();
+    const root = new THREE.Group();
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+    root.add(wall);
+    w.add(root);
+    const caps = new SectionCaps();
+    w.add(caps.group);
+    const b = (x0: number, y0: number, x1: number, y1: number) => ({
+      kind: 'wall' as const,
+      bounds: { min: [x0, y0, 0] as [number, number, number], max: [x1, y1, 3] as [number, number, number] },
+    });
+    const breakables = [b(0, 0, 10, 0.3), b(0, 9.7, 10, 10), b(0, 0, 0.3, 10), b(9.7, 0, 10, 10)];
+    caps.sync(root, w, false, breakables);
+    return { w, root, caps, breakables };
+  }
+
+  /** The cap material's compiled shader source and uniforms (three's basic shader through onBeforeCompile). */
+  function compiled(caps: SectionCaps) {
+    const twin = caps.group.children.find((o) => o.name === 'cap') as THREE.Mesh;
+    const mat = twin.material as THREE.MeshBasicMaterial;
+    const shader = {
+      uniforms: THREE.UniformsUtils.clone(THREE.ShaderLib.basic.uniforms),
+      vertexShader: THREE.ShaderLib.basic.vertexShader,
+      fragmentShader: THREE.ShaderLib.basic.fragmentShader,
+    } as unknown as THREE.WebGLProgramParametersWithUniforms;
+    mat.onBeforeCompile(shader, undefined as unknown as THREE.WebGLRenderer);
+    return { mat, shader, u: shader.uniforms as Record<string, THREE.IUniform> };
+  }
+
+  it('tints caps outside the building footprint in the ground tone, per fragment', () => {
+    const { caps } = setup();
+    expect(caps.footprint).not.toBeNull();
+    // inside the house: a wall cap; the hillside 30 m away: ground
+    expect(caps.isWallAt(5, 5)).toBe(true);
+    expect(caps.isWallAt(30, 5)).toBe(false);
+    caps.show(Number.NEGATIVE_INFINITY, null, 0.5);
+    const { mat, shader, u } = compiled(caps);
+    expect(mat.customProgramCacheKey()).toBe('r6-section-cap');
+    expect(shader.vertexShader).toContain('vR6Xy = ( r6ReplayFromWorld * ( modelMatrix * r6p ) ).xy;');
+    expect(shader.vertexShader).toContain('r6p = instanceMatrix * r6p;');
+    expect(shader.fragmentShader).toContain('mix( r6Ground, diffuseColor.rgb');
+    expect(u.r6FpOn.value).toBe(1);
+    expect(u.r6Fp.value).toBeInstanceOf(THREE.DataTexture);
+    expect((u.r6Ground.value as THREE.Color).getHexString()).toBe(
+      new THREE.Color(GROUND_CAP_COLOR).getHexString(),
+    );
+    // r6ReplayFromWorld undoes the world root (z-up replay frame → three's y-up)
+    const replay = new THREE.Vector3(3, -4, 1.5);
+    const back = replay
+      .clone()
+      .applyMatrix4(caps.group.matrixWorld)
+      .applyMatrix4(u.r6ReplayFromWorld.value as THREE.Matrix4);
+    expect(back.x).toBeCloseTo(3, 5);
+    expect(back.y).toBeCloseTo(-4, 5);
+    // the rect maps replay xy onto the mask: the house centre lands on a building texel
+    const fp = caps.footprint;
+    if (!fp) throw new Error('no footprint');
+    const r = u.r6FpRect.value as THREE.Vector4;
+    const uv = [(5 - r.x) * r.z, (5 - r.y) * r.w];
+    const tex = u.r6Fp.value as THREE.DataTexture;
+    const texel = (Math.floor(uv[1] * fp.h) * fp.w + Math.floor(uv[0] * fp.w)) * 2;
+    expect((tex.image.data as Uint8Array)[texel]).toBe(255);
+    expect((tex.image.data as Uint8Array)[texel + 1]).toBe(0);
+
+    // style switch (A/B): every cap in the wall tone again
+    caps.style.ground = false;
+    caps.show(Number.NEGATIVE_INFINITY, null, 0.5);
+    expect(u.r6FpOn.value).toBe(0);
+    expect(caps.isWallAt(30, 5)).toBe(true);
+    caps.dispose();
+  });
+
+  it('without breakables every cap keeps the wall tone and there is no exterior sheet', () => {
+    const { caps, root, w } = setup();
+    caps.sync(root, w, false, null);
+    expect(caps.footprint).toBeNull();
+    caps.show(Number.NEGATIVE_INFINITY, null, 0.5, true);
+    expect(caps.isWallAt(30, 5)).toBe(true);
+    expect(caps.exterior.visible).toBe(false);
+    // undefined keeps the current footprint (the overhead passes the manifest's list every frame)
+    const { caps: c2, root: r2, w: w2 } = setup();
+    c2.sync(r2, w2);
+    expect(c2.footprint).not.toBeNull();
+    caps.dispose();
+    c2.dispose();
+  });
+
+  it('dims the outdoor ground under the cut on basement floors only', () => {
+    const { caps } = setup();
+    const bounds = { min: [-40, -40, -10], max: [60, 60, 20] } as {
+      min: [number, number, number];
+      max: [number, number, number];
+    };
+    caps.show(-5, bounds, -2.1, false);
+    expect(caps.exterior.visible).toBe(false);
+    caps.show(-5, bounds, Number.POSITIVE_INFINITY, true);
+    expect(caps.exterior.visible).toBe(false);
+    caps.show(-5, bounds, -2.1, true);
+    expect(caps.exterior.visible).toBe(true);
+    expect(caps.exterior.position.z).toBeCloseTo(-2.2, 6);
+    // below the markers (renderOrder 20+), above the under-floor dimmer
+    expect(caps.exterior.renderOrder).toBeGreaterThan(caps.dimmer.renderOrder);
+    const mat = caps.exterior.material as THREE.MeshBasicMaterial;
+    expect(mat.opacity).toBeCloseTo(EXTERIOR_DIM, 6);
+    expect(mat.alphaMap).toBeInstanceOf(THREE.DataTexture);
+    // the sheet's uv maps through the texture transform onto the footprint grid
+    const fp = caps.footprint;
+    const tex = mat.alphaMap;
+    if (!fp || !tex) throw new Error('no footprint');
+    const sheetUv = (x: number, y: number) => {
+      const s = caps.exterior.scale;
+      const p = caps.exterior.position;
+      return new THREE.Vector2((x - p.x) / s.x + 0.5, (y - p.y) / s.y + 0.5).applyMatrix3(tex.matrix);
+    };
+    const inside = sheetUv(5, 5);
+    expect(inside.x * fp.w * fp.cell + fp.x0).toBeCloseTo(5, 4);
+    expect(inside.y * fp.h * fp.cell + fp.y0).toBeCloseTo(5, 4);
+    // the style can switch it off
+    caps.style.exterior = 0;
+    caps.show(-5, bounds, -2.1, true);
+    expect(caps.exterior.visible).toBe(false);
+    caps.dispose();
+  });
+});
+
 describe('top-down view helpers', () => {
   it('clips everything above the replay-frame clip height', () => {
     const w = world();
@@ -182,5 +310,53 @@ describe('twinZRange', () => {
     const r = twinZRange(im);
     expect(r.lo).toBeCloseTo(-1.5, 6);
     expect(r.hi).toBeCloseTo(4.5, 6);
+  });
+});
+
+describe('exterior sheet: walked ground', () => {
+  it('keeps the ground the round walked at the viewed level bright', () => {
+    const w = world();
+    const root = new THREE.Group();
+    root.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial()));
+    w.add(root);
+    const caps = new SectionCaps();
+    w.add(caps.group);
+    const wall = (x0: number, y0: number, x1: number, y1: number) => ({
+      kind: 'wall' as const,
+      bounds: { min: [x0, y0, 0] as [number, number, number], max: [x1, y1, 3] as [number, number, number] },
+    });
+    caps.sync(root, w, false, [
+      wall(0, 0, 10, 0.3),
+      wall(0, 9.7, 10, 10),
+      wall(0, 0, 0.3, 10),
+      wall(9.7, 0, 10, 10),
+    ]);
+    const fp = caps.footprint;
+    if (!fp) throw new Error('no footprint');
+    const tex = (caps.exterior.material as THREE.MeshBasicMaterial).alphaMap as THREE.DataTexture;
+    const g = (x: number, y: number) =>
+      (tex.image.data as Uint8Array)[
+        (Math.floor((y - fp.y0) / fp.cell) * fp.w + Math.floor((x - fp.x0) / fp.cell)) * 2 + 1
+      ];
+    // before: all the ground outside is dimmed, the house is not
+    expect(g(5, 5)).toBe(0);
+    expect(g(-8, 5)).toBe(255);
+    let made = 0;
+    const walked = (f: typeof fp) => {
+      made++;
+      const m = new Uint8Array(f.w * f.h);
+      m[Math.floor((5 - f.y0) / f.cell) * f.w + Math.floor((-8 - f.x0) / f.cell)] = 1;
+      return m;
+    };
+    caps.setWalked('r1|-2.10', walked);
+    expect(g(-8, 5)).toBe(0);
+    expect(g(-12, 5)).toBe(255);
+    expect(g(5, 5)).toBe(0);
+    // same key: not rebuilt; a new key (round or cut) rebuilds, a null mask dims all the ground again
+    caps.setWalked('r1|-2.10', walked);
+    expect(made).toBe(1);
+    caps.setWalked('r2|-2.10', () => null);
+    expect(g(-8, 5)).toBe(255);
+    caps.dispose();
   });
 });

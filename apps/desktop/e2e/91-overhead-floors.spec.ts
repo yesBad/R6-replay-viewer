@@ -8,7 +8,8 @@
  *   [R6_OVH_AT=<t>@<player>]   default: the README overhead pick (2 s before the third kill, its killer)
  *   [R6_OVH_PICKS=0]           skip the pick grid
  *   [R6_91_EXP={"<name>":{<engine.experiment opts>},…}]  A/B per floor: each variant measured in turn
- *                              (3 rounds, interleaved; the row keeps the fastest), plus one screenshot each
+ *                              (3 rounds, interleaved; the row keeps the fastest), plus one screenshot each;
+ *                              a variant's `caps` key goes to the `tactical.capStyle` hook ({ground, exterior})
  *   bun run --cwd apps/desktop e2e 91-overhead-floors.spec.ts --retries=0
  *
  * Player names are hidden (Settings › Hide player names); shots stay under %TEMP% unless R6_SHOTS_OUT.
@@ -150,8 +151,10 @@ test('overhead floors (real data)', async () => {
       for (let rep = 0; rep < (EXP ? 3 : 1); rep++)
         for (const [name, opts] of Object.entries(EXP ?? { '': {} })) {
           if (EXP) {
+            const { caps: capStyle, ...engineOpts } = opts as { caps?: Record<string, unknown> };
             await hook(page, 'engine.experiment', { reset: true });
-            await hook(page, 'engine.experiment', opts);
+            await hook(page, 'engine.experiment', engineOpts);
+            await hook(page, 'tactical.capStyle', { reset: true, ...(capStyle ?? {}) });
             await page.waitForTimeout(1500);
           }
           const b = await hook<Bench | undefined>(page, 'engine.bench', { frames: 20 });
@@ -160,7 +163,10 @@ test('overhead floors (real data)', async () => {
           if (rep === 0)
             await page.screenshot({ path: path.join(out, `overhead-${key}${name ? `-${name}` : ''}.png`) });
         }
-      if (EXP) await hook(page, 'engine.experiment', { reset: true });
+      if (EXP) {
+        await hook(page, 'engine.experiment', { reset: true });
+        await hook(page, 'tactical.capStyle', { reset: true });
+      }
       for (const [name, b] of Object.entries(best)) {
         const row = `${key}${name ? ` ${name}` : ''}: clip ${tac.clipZ?.toFixed(2) ?? '∞'} draws ${b?.drawCalls} tris ${b?.triangles} ${b?.msPerFrameSynced.toFixed(1)} ms (${(1000 / (b?.msPerFrameSynced ?? 1)).toFixed(1)} fps) caps ${tac.capTwins}`;
         rows.push(row);

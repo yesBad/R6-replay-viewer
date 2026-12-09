@@ -188,3 +188,11 @@ export function dimZForFloor(
 export function floorShortLabel(key: FloorKey): string {
   return key === 'R' ? 'Roof' : key;
 }
+
+/**
+ * True for floors below ground (basements): their plan is drawn without the outdoor ground, which is
+ * dimmed under the cut (`SectionCaps.exterior`).
+ */
+export function isBelowGround(key: FloorKey | undefined): boolean {
+  return key === 'B' || key === 'B2';
+}

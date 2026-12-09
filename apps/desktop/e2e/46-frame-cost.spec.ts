@@ -5,7 +5,8 @@
  *   2. a real round (R6_REAL=1, R6_SHOTS_ROUND=<.rec>, R6_SHOTS_CACHE=<copy of an asset cache>): the
  *      replay views at R6_46_TIMES (default 30.04,60,90) and free-camera poses around the map.
  * Optional R6_46_EXP='{"name": {experiment}, …}' repeats every measurement after `engine.experiment(x)`
- * (A/B switches: post preset fields, minimap interval, env map, lighting shader config). R6_46_CPUPROF=1 adds a
+ * (A/B switches: post preset fields, minimap interval, env map, lighting shader config; a `caps` key sets the
+ * overhead's section-cap look through `tactical.capStyle`). R6_46_CPUPROF=1 adds a
  * sampled JS CPU profile (top self / total functions) per real view.
  * R6_46_DRAWS=1 adds per-subtree draw attribution (`engine.drawStats`), R6_46_SHOTS=1 a screenshot per measurement.
  * Output: %TEMP%\r6-e2e\46\<R6_46_TAG|run>-{stress,real}.json.
@@ -159,11 +160,15 @@ async function measureAll(page: Page, label: string, results: Record<string, unk
   results[label] = await measure(page, label);
   await shots(page, label);
   for (const [name, x] of Object.entries(EXP)) {
-    const state = await hook(page, 'engine.experiment', x);
+    // a `caps` key goes to the overhead's cap look (tactical.capStyle), the rest to engine.experiment
+    const { caps, ...engineX } = x as { caps?: Record<string, unknown> };
+    if (caps) await hook(page, 'tactical.capStyle', { reset: true, ...caps });
+    const state = await hook(page, 'engine.experiment', engineX);
     await page.waitForTimeout(1500); // recompiles / reallocations
     results[`${label}+${name}`] = { experiment: state, ...(await measure(page, `${label}+${name}`)) };
     await shots(page, `${label}+${name}`);
     await hook(page, 'engine.experiment', { reset: true });
+    if (caps) await hook(page, 'tactical.capStyle', { reset: true });
     await page.waitForTimeout(1500);
   }
 }
