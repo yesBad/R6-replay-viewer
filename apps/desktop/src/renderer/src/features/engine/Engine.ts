@@ -71,6 +71,7 @@ import {
   setFinishLinked,
   whenLinked,
 } from './EngineProgramGate';
+import { ProgramKeep } from './EngineProgramKeep';
 import { programSort, programSortFlags } from './EngineSort';
 import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineVariants';
 import { frameReadbackFlags } from './frameReadback';
@@ -87,10 +88,11 @@ import { MAP_LOAD_TUNING, mapLoadTuning } from './mapTuning';
 import { cameraPoseFlags, changeOnlyMatricesInstalled, installChangeOnlyMatrices } from './matrixUpdates';
 import { memoryFlags, setMemoryFlags } from './memoryFlags';
 import { installMemoryHooks } from './memoryStats';
-import { PostPipeline, type PostStats } from './post/PostPipeline';
+import { PostPipeline, type PostStats, postFlags } from './post/PostPipeline';
 import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
 import { registerAllSystems } from './systems';
+import { warmFlags } from './warmFlags';
 
 type Listener = (payload: never) => void;
 
@@ -132,6 +134,7 @@ export interface EngineStatsExt extends EngineStats {
   /** Clip-plane programs compiled ahead for objects outside the map (EngineClipWarm.ts). */
   clipWarm?: ClipWarmStats;
   programGate?: ProgramGateStats;
+  programKeep?: ProgramKeep['stats'] & { enabled: boolean };
 }
 
 export interface BenchResult {
@@ -199,6 +202,8 @@ export class Engine {
   /** Compiles the clip-plane programs of objects outside the map ahead of the overhead view (EngineClipWarm.ts). */
   private readonly clipWarm: ClipWarm;
   private readonly compileLog: CompileLog;
+  /** Programs outlive their materials (weapon / gadget swaps rebuilt them): EngineProgramKeep.ts. */
+  private readonly programKeep: ProgramKeep;
   private readonly gate: ProgramGate;
   private loadingHold = false;
   private lastTickAt = Number.NEGATIVE_INFINITY;
@@ -293,6 +298,7 @@ export class Engine {
       return true;
     });
     this.compileLog = new CompileLog(renderer);
+    this.programKeep = new ProgramKeep(renderer);
     this.clipUse = new ClipUse();
     const render = renderer.render.bind(renderer);
     renderer.render = (obj, cam) => {
@@ -590,6 +596,7 @@ export class Engine {
         this.experiment(o)) as unknown as () => unknown),
       registerTestHook('engine.compileLog', ((o?: { since?: number }) => ({
         created: this.compileLog.created,
+        rebuilt: this.compileLog.rebuilt,
         entries: this.compileLog.since(o?.since),
         firstUses: this.compileLog.firstUses.filter((e) => e.at >= (o?.since ?? Number.NEGATIVE_INFINITY)),
       })) as unknown as () => unknown),
@@ -1034,6 +1041,7 @@ export class Engine {
     this.frameMs = performance.now() - t0;
     trace?.endFrame(this.frameMs);
     this.compileLog.frame(performance.now(), this.frameMs);
+    this.programKeep.tick();
     const f = this.fpsAcc;
     f.frames++;
     f.total++;
@@ -1199,6 +1207,10 @@ export class Engine {
       this.auxViewOn = true;
       this.raycastMemoOn = true;
       this.vmGateOn = true;
+      this.programKeep.setEnabled(true);
+      postFlags.noClip = true;
+      warmFlags.decals = true;
+      warmFlags.gadgets = true;
       if (this.savedShader) setLightingShaderConfig(this.savedShader);
       this.savedShader = null;
       vmPass.ownNear = true;
@@ -1249,6 +1261,10 @@ export class Engine {
     if (typeof o.auxView === 'boolean') this.auxViewOn = o.auxView;
     if (typeof o.raycastMemo === 'boolean') this.raycastMemoOn = o.raycastMemo;
     if (typeof o.vmGate === 'boolean') this.vmGateOn = o.vmGate;
+    if (typeof o.programKeep === 'boolean') this.programKeep.setEnabled(o.programKeep);
+    if (typeof o.postNoClip === 'boolean') postFlags.noClip = o.postNoClip;
+    if (typeof o.decalWarm === 'boolean') warmFlags.decals = o.decalWarm;
+    if (typeof o.gadgetWarm === 'boolean') warmFlags.gadgets = o.gadgetWarm;
     if (typeof o.env === 'boolean') {
       const sc = this.ctx.scene;
       if (!o.env && this.savedEnv === undefined) {
@@ -1285,6 +1301,10 @@ export class Engine {
       auxView: this.auxViewOn,
       raycastMemo: this.raycastMemoOn,
       vmGate: this.vmGateOn,
+      programKeep: this.programKeep.enabled,
+      postNoClip: postFlags.noClip,
+      decalWarm: warmFlags.decals,
+      gadgetWarm: warmFlags.gadgets,
       env: !!this.ctx.scene.environment,
       lighting: lightingShaderConfig(),
       shadows: this.ctx.renderer.shadowMap.enabled,
@@ -1344,6 +1364,7 @@ export class Engine {
       aux: { ...this.aux.stats },
       clipWarm: { ...this.clipWarm.stats },
       programGate: { ...this.gate.stats, enabled: this.gate.enabled, pending: this.gate.pending },
+      programKeep: { ...this.programKeep.stats, enabled: this.programKeep.enabled },
     };
   }
 
@@ -1372,6 +1393,7 @@ export class Engine {
     this.aux.dispose();
     this.lighting.dispose();
     this.post.dispose();
+    this.programKeep.dispose();
     this.linearKey?.dispose();
     setLightingRig(this.ctx.scene, null);
     this.ctx.renderer.dispose();

@@ -280,6 +280,10 @@ class CharacterSystem {
     this.colours = ctx.teamColors.join();
     this.quality = ctx.settings.render.quality;
     this.overlay.add(this.kills.group, this.devices.group);
+    this.devices.warm = (template) =>
+      void ctx
+        .compilePrograms?.(template, ctx.activeCamera ?? ctx.camera, { clipped: 'later' })
+        .catch(() => undefined);
     ctx.world.add(this.group, this.overlay);
     ctx.scene.add(this.viewmodel.root, this.viewmodel.light);
     // unit 59: fx asks for the third-person flash sprites through this provider (not a scan by name); while

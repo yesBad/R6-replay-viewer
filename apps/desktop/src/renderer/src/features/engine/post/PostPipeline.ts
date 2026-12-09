@@ -100,6 +100,10 @@ export function meterRange(tag: number, scaleLog2 = GAME_EXPO_SCALE_LOG2): [numb
   return [EV_MIN + o, EV_MAX + o];
 }
 
+/** Unit 46 switch (`engine.experiment({ postNoClip })`): full-screen passes draw without the scene's clip planes. */
+export const postFlags = { noClip: true };
+const NO_PLANES: THREE.Plane[] = [];
+
 function pass(frag: string, uniforms: Record<string, THREE.IUniform>): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     vertexShader: FS_VERT,
@@ -424,9 +428,19 @@ export class PostPipeline {
   }
 
   private draw(mat: THREE.ShaderMaterial, target: THREE.WebGLRenderTarget | null) {
+    const r = this.renderer;
     this.quad.material = mat;
-    this.renderer.setRenderTarget(target);
-    this.renderer.render(this.quad, this.cam);
+    r.setRenderTarget(target);
+    // the overhead view's floor clip (renderer.clippingPlanes) is the scene's, not the full-screen passes':
+    // drawn with it, every pass built a second, clipped program on the first overhead frame (spec 46
+    // hitches: 6 programs, a 510 ms frame)
+    const clip = r.clippingPlanes;
+    if (postFlags.noClip && clip.length) r.clippingPlanes = NO_PLANES;
+    try {
+      r.render(this.quad, this.cam);
+    } finally {
+      r.clippingPlanes = clip;
+    }
   }
 
   /** Latest exposure-meter reading (null on the direct path or before the first read-back). */

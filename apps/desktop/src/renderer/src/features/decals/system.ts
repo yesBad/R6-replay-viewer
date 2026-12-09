@@ -8,6 +8,7 @@ import * as THREE from 'three';
 import type { EngineContext } from '../engine/context';
 import { detectTextureCaps } from '../engine/map/textures';
 import { qualityOf } from '../engine/quality';
+import { warmFlags } from '../engine/warmFlags';
 import { CONFORM_MIN_EXTENT, type ConformedGeometry, ConformJob, type RaycastFn } from './conform';
 import { atlasCell, type DecalFrame, decalFrame, frameMatrix, SURFACE_LIFT } from './frame';
 import {
@@ -93,6 +94,8 @@ export interface DecalSystemStats {
   mapLoaded: boolean;
   /** Library loaded, textures settled, conform queue empty. */
   settled: boolean;
+  /** Unit 46: definitions compiled ahead / waiting for their textures. */
+  warm?: { compiled: number; waiting: number };
 }
 
 export interface DecalSystemOptions {
@@ -131,6 +134,11 @@ export class DecalSystem {
   private alive = true;
   private polling = false;
   private readonly planeGeo = new THREE.PlaneGeometry(1, 1);
+  /** Definitions of this round whose programs are not compiled yet (unit 46: compiled at load, ../engine/warmFlags.ts). */
+  private warmDefs: string[] = [];
+  private readonly warmed = new Set<string>();
+  private warmGeo: THREE.BufferGeometry | null = null;
+  private warmStats = { compiled: 0, waiting: 0 };
   private readonly fetchBytes: FetchBytes;
   readonly cap: number;
 
@@ -245,6 +253,8 @@ export class DecalSystem {
       return p;
     });
     this.timeline = new DecalTimeline(this.model.decals, this.cap);
+    if (warmFlags.decals)
+      this.warmDefs = [...new Set(this.model.decals.map((r) => r.def))].filter((d) => !this.warmed.has(d));
     this.requeueConform();
     this.dirty = true;
   }
@@ -324,6 +334,7 @@ export class DecalSystem {
 
   update(): void {
     if (this.dirtyModel) this.rebuildModel();
+    if (this.warmDefs.length) this.warmStep();
     const ctx = this.ctx;
     this.group.visible = !!ctx.map && !!this.timeline;
     if (!this.group.visible || !this.timeline) return;
@@ -415,6 +426,48 @@ export class DecalSystem {
       }
       b.alpha.needsUpdate = true;
     }
+  }
+
+  /**
+   * Compile the programs of the round's decal definitions as soon as their textures are in (the flat batch's
+   * InstancedMesh and the conformed Mesh), so the first decal of a kind does not build its lit program mid-play.
+   */
+  private warmStep(): void {
+    const ctx = this.ctx;
+    if (!ctx.map || !ctx.compilePrograms || !this.catalog) return;
+    if (!warmFlags.decals) {
+      this.warmDefs = [];
+      return;
+    }
+    const root = new THREE.Group();
+    const rest: string[] = [];
+    for (const def of this.warmDefs) {
+      const m = this.materialFor(def);
+      if (m === undefined) {
+        rest.push(def); // textures loading
+        continue;
+      }
+      this.warmed.add(def);
+      if (!m) continue;
+      if (!this.warmGeo) {
+        const g = this.planeGeo.clone();
+        g.setAttribute('aDecalAtlas', new THREE.InstancedBufferAttribute(new Float32Array(4), 4));
+        g.setAttribute('aDecalAlpha', new THREE.InstancedBufferAttribute(new Float32Array(1), 1));
+        this.warmGeo = g;
+      }
+      const inst = new THREE.InstancedMesh(this.warmGeo, m, 1);
+      inst.receiveShadow = true;
+      const flat = new THREE.Mesh(this.warmGeo, m);
+      flat.receiveShadow = true;
+      root.add(inst, flat);
+    }
+    this.warmDefs = rest;
+    this.warmStats.waiting = rest.length;
+    if (!root.children.length) return;
+    this.warmStats.compiled += root.children.length / 2;
+    void ctx
+      .compilePrograms(root, ctx.activeCamera ?? ctx.camera, { clipped: 'later' })
+      .catch(() => undefined);
   }
 
   // ── conform ──
@@ -574,6 +627,7 @@ export class DecalSystem {
       conformed,
       conformQueue: this.conformQueue.length + (this.job ? 1 : 0),
       conformRays: this.conformRays,
+      warm: { ...this.warmStats },
       conformMs: Math.round(this.conformMs * 10) / 10,
       refreshes: this.refreshes,
       cap: this.cap,
@@ -647,6 +701,7 @@ export class DecalSystem {
     this.batches.clear();
     for (const m of this.materials.values()) m?.dispose();
     this.materials.clear();
+    this.warmed.clear();
     this.dirty = true;
   }
 

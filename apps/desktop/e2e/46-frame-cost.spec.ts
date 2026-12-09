@@ -597,7 +597,7 @@ interface FlowResult {
   /** R6_46_HPROF=1: main-thread ms by category over the flow (sampled CPU profile). */
   profile?: ReturnType<typeof profileSummary>;
   /** Programs created during the flow (per frame; ms -1 = between frames) and slow first uses. */
-  compiles: { at: number; ms: number; programs: string[] }[];
+  compiles: { at: number; ms: number; programs: string[]; again?: number }[];
   firstUses: { at: number; ms: number; program: string; linked: boolean }[];
   loaf: unknown[];
 }
@@ -867,6 +867,7 @@ test('real round: hitches', async () => {
       tickP50: f.tick?.p50,
       tickP90: f.tick?.p90,
       programs: f.compiles.reduce((a, e) => a + e.programs.length, 0),
+      rebuilt: f.compiles.reduce((a, e) => a + (e.again ?? 0), 0),
       firstUses: f.firstUses.length,
       firstUseMs: f.firstUses.reduce((a, e) => a + e.ms, 0),
       causes: (f.longFrames ?? []).reduce<Record<string, number>>((a, x) => {

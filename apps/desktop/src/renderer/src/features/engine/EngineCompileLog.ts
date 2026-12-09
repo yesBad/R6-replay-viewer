@@ -13,6 +13,8 @@ export interface CompileLogEntry {
   ms: number;
   /** New programs: name, tagged `depth` / `distance` (shadow passes) and `lit` (lighting hook). */
   programs: string[];
+  /** How many of them had been built before (same cache key: destroyed with their last material, rebuilt). */
+  again?: number;
 }
 
 const MAX = 400;
@@ -23,6 +25,14 @@ interface ProgramLike {
   cacheKey: string;
   isReady?(): boolean;
   getUniforms?(): unknown;
+  fragmentShader?: WebGLShader;
+}
+
+/** An unnamed program's fragment `main` (first characters): which shader it is. */
+function mainOf(gl: WebGL2RenderingContext | null, p: ProgramLike): string {
+  const src = gl && p.fragmentShader ? (gl.getShaderSource(p.fragmentShader) ?? '') : '';
+  const i = src.lastIndexOf('void main');
+  return i < 0 ? '' : `:${src.slice(i + 9, i + 70).replace(/\s+/g, ' ')}`;
 }
 
 /** A first use of a program that blocked (three links / checks a program on its first draw). */
@@ -38,13 +48,16 @@ export interface FirstUseEntry {
 const FIRST_USE_MS = 50;
 
 /** Short label of a program for the log. */
-export function programLabel(p: ProgramLike): string {
+export function programLabel(p: ProgramLike, gl: WebGL2RenderingContext | null = null): string {
   const k = p.cacheKey;
   const tags: string[] = [];
   if (/MeshDepthMaterial|depth/i.test(p.name)) tags.push('depth');
   if (/MeshDistanceMaterial/i.test(p.name)) tags.push('distance');
   if (/r6lit/.test(k)) tags.push('lit');
-  return `${p.name || '?'}${tags.length ? `[${tags.join(',')}]` : ''}`;
+  // unnamed material: its shader id (built-in type, or a custom shader's id) and its own cache key part
+  const parts = k.split(',');
+  const name = p.name || `?:${parts[0]}${mainOf(gl, p)}`;
+  return `${name}${tags.length ? `[${tags.join(',')}]` : ''}`;
 }
 
 export class CompileLog {
@@ -53,8 +66,15 @@ export class CompileLog {
   readonly firstUses: FirstUseEntry[] = [];
   /** Programs seen created since the log began (all frames, also outside renders). */
   created = 0;
+  /** Of those, rebuilt with a cache key built before. */
+  rebuilt = 0;
+  private readonly keys = new Set<string>();
 
   constructor(private readonly renderer: THREE.WebGLRenderer) {}
+
+  private gl(): WebGL2RenderingContext | null {
+    return (this.renderer.getContext?.() as WebGL2RenderingContext | undefined) ?? null;
+  }
 
   /**
    * Record the programs created since the last call: after a frame (`ms` its wall time; frames over
@@ -74,7 +94,19 @@ export class CompileLog {
     this.lastId = max;
     if (!fresh.length && !(ms > longMs)) return;
     this.created += fresh.length;
-    this.entries.push({ at: Math.round(at), ms: Math.round(ms), programs: fresh.map(programLabel) });
+    let again = 0;
+    for (const p of fresh) {
+      if (this.keys.has(p.cacheKey)) again++;
+      else this.keys.add(p.cacheKey);
+    }
+    this.rebuilt += again;
+    const e: CompileLogEntry = {
+      at: Math.round(at),
+      ms: Math.round(ms),
+      programs: fresh.map((p) => programLabel(p, this.gl())),
+    };
+    if (again) e.again = again;
+    this.entries.push(e);
     if (this.entries.length > MAX) this.entries.splice(0, this.entries.length - MAX);
   }
 
@@ -83,6 +115,7 @@ export class CompileLog {
     const get = p.getUniforms;
     if (typeof get !== 'function' || typeof p.isReady !== 'function') return;
     const log = this.firstUses;
+    const gl = this.gl();
     p.getUniforms = function (this: ProgramLike) {
       p.getUniforms = get; // once
       const t0 = performance.now();
@@ -90,7 +123,7 @@ export class CompileLog {
       const out = get.call(this);
       const ms = performance.now() - t0;
       if (ms > FIRST_USE_MS) {
-        log.push({ at: Math.round(t0), ms: Math.round(ms), program: programLabel(p), linked });
+        log.push({ at: Math.round(t0), ms: Math.round(ms), program: programLabel(p, gl), linked });
         if (log.length > MAX) log.splice(0, log.length - MAX);
       }
       return out;
