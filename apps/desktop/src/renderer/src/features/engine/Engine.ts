@@ -49,6 +49,7 @@ import {
 import { AuxCull, type AuxCullStats } from './EngineAuxCull';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
+import { drawStats } from './EngineDrawStats';
 import {
   experimentEpoch,
   FrameProfiler,
@@ -56,7 +57,6 @@ import {
   minimapTuning,
   type ProfileResult,
 } from './EngineProfile';
-import { drawStats } from './EngineDrawStats';
 import {
   batchRoot,
   GATE_CANVAS,
