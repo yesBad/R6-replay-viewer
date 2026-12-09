@@ -52,8 +52,10 @@ import { type FpItemSource, fpItemSources } from './fpitems';
  *   phone is the operator's phone object (slot 16, else the pawn's), not the slot-10 rappel.
  * 8 (unit 83): carried shields among the held items (`items[].kind` 'shield', `items[].shield`: the held
  *   model, its rest frame and Montagne's fold clips).
+ * 9 (unit 83b): Clash's CCE, a pawn-rooted shield (`items[].shield.carry`: the CCE machine's carry clip,
+ *   `.hold`: her FP hold with it); every other character's items are unchanged.
  */
-export const FP_ANIM_VERSION = 8;
+export const FP_ANIM_VERSION = 9;
 export const FP_ANIM_BIN = 'fpanim.bin';
 
 export interface FpAnimBuild {
@@ -150,6 +152,11 @@ export function buildFpAnims(
       const unfold = g.shield.unfold !== undefined ? add(g.shield.unfold, 'shield.unfold') : undefined;
       if (fold !== undefined) sh.fold = fold;
       if (unfold !== undefined) sh.unfold = unfold;
+      // unit 83b: a pawn-rooted shield's carry pose and the FP hold with it
+      const carry = g.shield.carry !== undefined ? add(g.shield.carry, 'shield.carry') : undefined;
+      const hold = g.shield.hold !== undefined ? add(g.shield.hold, 'shield.hold') : undefined;
+      if (carry !== undefined) sh.carry = carry;
+      if (hold !== undefined) sh.hold = hold;
       it.shield = sh;
     }
     held.push(it);

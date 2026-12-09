@@ -39,7 +39,7 @@ import { scanUids } from '../world/scan';
 import { forgeWorldSource, type WorldSource } from '../world/source';
 import { parseOperator } from './records';
 import { findOperatorRecords } from './resolve';
-import { forgeClipBones, SHIELD_SLOTS, type ShieldSource, shieldOf } from './shields';
+import { forgeClipBones, SHIELD_SLOTS, type ShieldSource, shieldHoldOf, shieldOf } from './shields';
 
 const KIND = {
   ui: 0x87ce3d94,
@@ -187,6 +187,11 @@ export function fpItemSources(forge: Forge, heroUid: bigint, log?: (m: string) =
         continue;
       }
       const set = itemAnimSet(forge, itemUid);
+      // unit 83b: a pawn-rooted shield's FP hold (its set's substitute; Clash's CCE)
+      if (shield?.carry !== undefined) {
+        const hold = shieldHoldOf(set?.pairs);
+        if (hold !== undefined) shield.hold = hold;
+      }
       const roles = set ? itemRoles(set.pairs) : {};
       const kind: FpItemKind = shield
         ? 'shield'
