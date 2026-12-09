@@ -234,6 +234,8 @@ Units are the bake's own linear units: open-sky irradiance looking up is about 0
 
 ### Interiors against a registered game frame (unit 62)
 
+> The game frames of units 62–70 were decoded as limited range. § Contrast has the full-range values.
+
 One hub-video frame is registered to a viewer pose: the Clubhouse garage of `y10s2_hub_core_playgo.webm`
 at 5.0 s (12.9 px RMS tile residual at 2560 × 1440). Exposed values come from the inverse of the game's
 SDR chain on both displays. In log2(game / viewer):
@@ -495,6 +497,12 @@ occluded ones darker in the game. It is not a display transform: the log slope d
 1.2, 1.4), and the videos are full-range VP8 (BT.601, codes 0 … 255). The candidates the shaders show are
 screen-space and local reflections (§ Reflection probes), the AO (CPU strength and power) and the probe
 contents after the game's run-time update. None of them is in the data.
+
+> **Corrected (§ Contrast).** The game frames of units 62–70 were decoded as limited range, although the
+> videos are full range: codes 16 … 235 were stretched to 0 … 255. Decoded full range, the three frames
+> spread 4.3 / 6.0 / 3.4 EV (not 6.4 / 10.8 / 4.2), they are +0.9 / +1.3 / +1.0 EV brighter than the viewer
+> over the whole frame (not +0.14 / +0.11 / +0.82), and the garage ceiling is −0.1 EV (not −2.1). The region
+> tables of units 62, 65, 66, 67 and 70 above carry the old decode.
 
 ## Environment: sun, sky, haze, tone curve, grading (unit 47)
 
@@ -858,7 +866,9 @@ the game's SDR chain). Shipped look:
   signs) are brighter and their shadows darker, as unit 70 found on the registered hub frames (6.4 / 10.8 /
   4.2 EV against 3.0 / 7.3 / 2.9). No light, GI or exposure scale closes a contrast gap, so none was changed.
   The candidates stay the screen-space and local reflections, the SSAO strengths and power (CPU constants)
-  and the probe contents the game builds at run time.
+  and the probe contents the game builds at run time. **Revised in § Contrast**: the low viewer spreads came
+  from an aim indicator covering the free camera's view, and the hub-frame spreads from a limited-range
+  decode; neither gap holds on clean, correctly decoded frames.
 - **Exteriors** sit 2–3 EV under the published aerial art (Chalet −4.2 against −2.3; Clubhouse −4.3 against
   −0.6; Outback −1.8 against 0.0). Exteriors inside Chalet's wide range (−0.5 … 8 EV) display at the key's
   level. Marketing stills need not run the in-game exposure (unit 57), so the key is not refitted on them.
@@ -866,6 +876,128 @@ the game's SDR chain). Shipped look:
   mean linear −5.8 … +4.3 % (lit interiors +0.03 … +0.09 EV; inside a map's EV range the exposure takes most
   of it back). `meter` (off) moves the metered EV by −0.02 … +1.45 and the display by 0 … −0.42 EV, only where
   the view sits inside the map's range (Chalet's snow, a Clubhouse room with a window).
+
+## Contrast (2026-12, spec 86 and the registered hub frames)
+
+The question was where the interiors lose their contrast (§ Look parity: 1.4–4.8 EV against the published
+6.7–6.9). Both instruments that showed the gap were measuring something else.
+
+**Spec 86's views were covered by an aim indicator.** The free camera stands 0.9 m ahead of the followed
+player's eye, on the player's aim ray, inside the aim indicator. That draws a translucent team-coloured veil
+over the whole frame, with a dark disc at its end (Clubhouse `int2`, Outback `int2`, Chalet `int2` / `int3`
+of the earlier runs). A veil adds a constant, which squeezes the log spread: Outback `int2` read 0.8 EV,
+Clubhouse `int2` 1.35 EV. Spec 86 now renders clean frames by default (aim indicators, x-ray outlines and
+name tags off, neutral labels; `R6_86_CLEAN=0` restores them). On the same rounds, shipped look:
+
+| View (clean, 960 × 540) | Exposed log-mean | Spread p5 … p95 (EV) | Note                            |
+| ----------------------- | ---------------- | -------------------- | ------------------------------- |
+| Chalet int1             | −6.55            | 2.79                 | basement store                  |
+| Chalet int2             | −3.89            | 7.34                 | outdoors under a tree (ray hit) |
+| Chalet int3             | −6.95            | 2.74                 |                                 |
+| Clubhouse int1          | −5.31            | 3.48                 | corridor                        |
+| Clubhouse int2          | −3.69            | 6.61                 | window in view                  |
+| Clubhouse int3          | −5.23            | 2.45                 |                                 |
+| Outback int1            | −5.14            | 3.83                 |                                 |
+| Outback int2            | −6.42            | 3.25                 |                                 |
+| Outback int3            | −4.43            | 6.49                 | opening in view                 |
+| Chalet ext1             | −4.23            | 8.36                 | published exterior still: 8.40  |
+| Clubhouse ext1          | −4.86            | 4.42                 | published exterior still: 6.68  |
+
+The views differ from the earlier runs: the replay picks are timing-dependent. Medians: −5.23 and 3.5 EV.
+Views with an opening reach 6.5–7.3 EV, and Chalet's exterior matches its still. Closed rooms stay at
+2.5–3.8 EV against the stills' 6.7–6.9. The stills are lit showpiece halls, and they are not registered
+to a pose. Chalet's exposure on its `int2` view lands in one of two states, 3.5 EV apart, from shot to
+shot. Spec 86's settle test can stop while the spring is still moving. So views at the edge of Chalet's
+wide EV range are noise.
+
+**The registered hub frames were decoded as limited range.** WebCodecs reports the hub videos as
+`fullRange: true, matrix: bt470bg` (NV12, 2560 × 1440). The luma codes run from 2 (Kanal) to 246 (garage),
+with smooth tails and no pile-up at 16 or 235. Units 62–70 decoded them as limited range (codes 16 … 235 →
+0 … 255). That stretch reproduces their numbers to within 0.05–0.25 EV: garage frame +0.14, wallL 1.02,
+brickMid 1.31, ceilR −1.85, Kanal frame +0.11, spreads 6.4 / 10.3 / 4.2. Specs 67 and 70 now decode a
+missing frame themselves from the install's video: the raw planes go through the full-range BT.601 matrix
+(`e2e/hubFrame.ts`). Full range, at the registered poses (1600 × 900 render, exposed values at 640 × 360):
+
+| Frame     | Spread game (full range) | Spread game (old decode) | Spread viewer | log2(game / viewer), frame | Block slope |
+| --------- | ------------------------ | ------------------------ | ------------- | -------------------------- | ----------- |
+| Clubhouse | 4.31                     | 6.38                     | 3.05          | +0.92                      | −0.24       |
+| Kanal     | 5.98                     | 10.26                    | 7.37          | +1.25                      | −0.66       |
+| Fortress  | 3.40                     | 4.19                     | 3.07          | +0.96                      | −0.51       |
+
+The block slope is the regression of log2(game / viewer) on log2(viewer) over 4 × 4-pixel blocks
+(blocks with either side below 1e-3 or above 30 exposed are left out). It is negative on every frame: across
+the frame the game is flatter than the viewer, not steeper. The garage's 1.3 EV of extra spread is detail
+finer than a block. Kanal's viewer spreads 1.4 EV more than the game.
+
+Region table at full range, log2(game / viewer) of exposed values (shipped look; unit 62 / 67 regions):
+
+| Frame     | Regions                                                                                                                          |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Clubhouse | window −0.39, wallL 1.57, brickMid 1.63, stairWall 2.56, ceilR −0.12, tube −1.02, floorFront 1.41, floorRight 1.03               |
+| Kanal     | ceilLights 4.20, ceiling 1.58, screens 2.83, windows 0.41, deskFront 1.85, partition 1.39, floorMid 0.54, wallL 1.54, wallR 1.79 |
+| Fortress  | wallL 0.65, wallC 1.28, wallR 1.14, ceilL 0.74, dome 1.23, fountain 2.06, floorL 0.46, floorR 0.95, stairs 0.70                  |
+
+- **The in-game gap is level, not contrast.** Every frame is about 1 EV brighter in the game, and almost
+  every region is too. Units 62 and 67 found the garage and Kanal exposures right, and that no longer
+  holds. Both sit at their map's minimum EV in the viewer, so the gap is in the clamped exposure or in the
+  radiance. The published stills disagree: the clean median interior (−5.2) sits at the Chalet / Clubhouse
+  stills (−5.1 / −5.6). Hub scenes can be lit and exposed differently from the maps (unit 70, Fortress).
+  So no exposure constant was refitted here; that is the next unit's question.
+- **The garage ceiling is not 4× too bright** (unit 65): it is −0.12 EV at full range. Its "−2.1" came
+  from the stretched darks.
+
+**Where the candidates leave the image.** Each candidate was measured in two ways:
+
+- spec 86 A/B on the clean views (`R6_86_EXP` entries; an entry's `tune` now goes to `engine.tune`), as Δ spread against the shipped
+  look over the 8 interior views (Chalet's `int2` left out);
+- the residual SD, log2(game / viewer) over 4 × 4 blocks, on the three registered frames (shipped: 1.139 /
+  1.937 / 0.969).
+
+| Candidate                               | Spec 86 interior spread (Δ EV)                | Registered residual SD |
+| --------------------------------------- | --------------------------------------------- | ---------------------- |
+| SSAO strength 1 (`ao: 1`, shipped 0.55) | −0.02 … +0.22 (one +6.0 outlier, a transient) | AO fit below           |
+| No SSAO (`ao: 0`)                       | −0.18 … +0.08                                 | —                      |
+| Lamps ×4                                | −0.24 … +0.60                                 | —                      |
+| No lamps                                | −0.28 … +0.15                                 | 1.183 / 1.945 / 0.955  |
+| R at every roughness (`specRough` 1.01) | −0.16 … +0.07                                 | 1.130 / 1.941 / 0.965  |
+| No fog                                  | −0.02 … +0.10                                 | 1.144 / 1.950 / 0.991  |
+| No bloom                                | −0.09 … 0                                     | 1.122 / 1.939 / 0.944  |
+| No emissive                             | 0 … −0.01                                     | —                      |
+| No sky env map (`env: false`)           | 0                                             | —                      |
+
+- **SSAO.** The game composes AO as lerp(1, ssao^p, s), with s = `SSAOProvider[4].x` / `.y` and
+  p = `[4].z` / `.w` (§ Look parity). The 164 shaders that bind `SSAOProvider` are all resolve pixel
+  shaders, reading rows 3–5 (uv scale, s / p, a depth blend of p). No shader in the bank reads its 16-entry
+  kernel, so the AO generator's own pass is not identifiable there, and s and p stay CPU constants. The
+  post-settings resource (`0x06D0D040`, 2,648 B) holds about 30 unnamed components, most of them identical
+  on 7 maps; none can be tied to s or p (CRC-32 / FNV-1a of about 50 class-name guesses match no class id).
+  Fitting the viewer's own AO term (from `ao: 0` / `ao: 1` renders: the meter reads the HDR before the AO,
+  so exposure is equal) against the residual gives:
+  - garage: s 0.55, p 4 (residual SD 1.139 → 1.122);
+  - Kanal: s 1, p 0.75 (1.937 → 1.936);
+  - Fortress: s 0.1, p 0.5 (0.969 → 0.966).
+
+  Occluded blocks come out darker in the game on the garage, brighter on Fortress, and mixed on Kanal. The
+  data fits no strength or power, so the shipped 0.55 / 1 stays. The composite now takes the game's form,
+  lerp(1, ao^p, s), with `engine.tune({ aoPower })` (1 = as before) for a later fit.
+- **Specular.** R at every roughness changes the frames by at most 0.01 in residual SD (unit 70: ≤ 0.05 EV
+  per region). Kanal's glossy ceiling panels (+4.2 EV ceilLights, +1.6 ceiling) remain the one large
+  specular region. They need the game's SSLR / run-time probe captures (§ Reflection probes), and neither
+  is in the data.
+- **Shadows and leaks.** Without the sky env map the interiors do not move, and without fog they move
+  ≤ 0.10 EV. The ambient floor is zero outside the overhead views. Neither sky leak nor fog flattens the
+  interiors.
+- **Lamp pools.** ×4 lamps widens lamp-lit rooms by up to 0.6 EV but leaves them brighter than they should
+  be. The registered frames do not ask for it: without lamps the residual SD falls on Fortress and rises on
+  the garage and Kanal.
+
+**What changed.** No look switch was added or turned on: no candidate moves the registered frames, and the
+spec 86 gap that remains is against unregistered marketing stills. Measurement fixes:
+
+- spec 86: clean frames by default, `tune` in `R6_86_EXP` entries, and `R6_86_PICK=1` (the object at each
+  view's corner);
+- specs 67 / 70: full-range hub frames, via `e2e/hubFrame.ts`;
+- the post chain: `aoPower` (research).
 
 ## How the viewer renders it (units 38, 47, 53, 57, 60, 62, 65)
 
@@ -976,6 +1108,8 @@ the game's SDR chain). Shipped look:
 - **SSAO in first person** (unit 60): the viewmodel clears the depth buffer mid-frame; the chain keeps
   the world's depth just before that clear and runs the SSAO over two layers, the arms and weapon with
   their own projection and a 0.08 m radius, the world with the camera's.
+- **SSAO composite**: the HDR frame × lerp(1, ao^p, 0.55), the game's world-resolve form with p = 1
+  (`engine.tune({ ao, aoPower })`; the game's strength and power are CPU constants, § Contrast).
 - **Look switches** (spec 86, `lightingLook.ts`, `engine.experiment({ look })`): `diffuseEnergy` (on) draws the
   diffuse without three's Fresnel / multiple-scattering loss, as the game's world resolve does; `meter` (off
   until the key is refitted) meters every pixel the same within the game's EV100 −10 … 21 (§ Look parity).
