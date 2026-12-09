@@ -25,6 +25,7 @@ import { experimentEpoch, minimapTuning } from '../engine/EngineProfile';
 import { programGateEpoch } from '../engine/EngineProgramGate';
 import { getLightingRig } from '../engine/lighting';
 import { registerSystem } from '../engine/registry';
+import { dragging, HeldValue, SCRUB_MINIMAP_MS } from '../engine/scrubSystems';
 import { playback, usePlayback } from '../playback/store';
 import { type CapStyle, DEFAULT_CAP_STYLE, SectionCaps } from './caps';
 import {
@@ -145,6 +146,14 @@ export function register(): void {
 
   let active = false;
   let snapNext = true;
+  /**
+   * The scene epoch the minimap tiles key on (destruction, streamed content, adaptation): during a timeline
+   * drag it moves at most once a second, and catches up on the first refresh after the drag; the tiles drawn
+   * during the drag are drawn again after it (unit 101, ../engine/scrubSystems.ts `HeldValue`).
+   */
+  const tileEpoch = new HeldValue();
+  /** Wall ms of the last minimap render (drag rate limit). */
+  let lastDragRender = Number.NEGATIVE_INFINITY;
   let lastFollowed = -1;
   let overheadAuto: FloorKey | undefined;
   let minimapAuto: FloorKey | undefined;
@@ -417,12 +426,15 @@ export function register(): void {
     return {
       key: `${ctx.map?.root.uuid ?? 'none'}|${rid}|${floor ?? '-'}|${clipZ}|${px}|${mirrorSign(ctx)}`,
       // programGateEpoch: content the program gate held back while its programs linked is drawable now
-      epoch:
+      epoch: tileEpoch.get(
         destructionEpoch.value * 1_000_003 +
-        content +
-        programGateEpoch.value * 7_919 +
-        experimentEpoch.value * 104_729 +
-        adaptEpoch(ctx),
+          content +
+          programGateEpoch.value * 7_919 +
+          experimentEpoch.value * 104_729 +
+          adaptEpoch(ctx),
+        performance.now() / 1000,
+        dragging(),
+      ),
       tileEpoch: fixtureEpochs(ctx),
       px,
       eyeZ,
@@ -721,7 +733,12 @@ export function register(): void {
       caps.sync(ctx.map?.root ?? null, ctx.world, false, ctx.map?.manifest.breakables ?? null);
       const sink = activeMinimapSink();
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      if (sink && ctx.snapshot && minimap.due(now)) renderMinimap(ctx, sink, now);
+      // a timeline drag renders the minimap at a lower rate (unit 101); the first render after it is exact
+      const held = dragging() && now - lastDragRender < SCRUB_MINIMAP_MS;
+      if (sink && ctx.snapshot && minimap.due(now) && !held) {
+        renderMinimap(ctx, sink, now);
+        lastDragRender = now;
+      }
     },
   });
 }

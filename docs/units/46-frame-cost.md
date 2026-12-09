@@ -1085,7 +1085,7 @@ How to read it:
   and 2 in seek.
 
 - **Round change still builds the next round's destruction variants** in one 0.9–1.0 s frame. See
-  "Not done".
+  "Not done" (addressed in [unit 101](101-scrub-systems.md)).
 
 ### CPU per frame
 
@@ -1185,7 +1185,9 @@ stay in `%TEMP%/r6-e2e/46` (`abchalet-*`, `abclub-*`): they show player names.
 - **Round change.** The next round's destruction variants (11–14 lit programs) are built when it
   starts, in one 0.9–1.0 s frame. Compiling every round's variants at map load would cost hundreds of
   programs; building them through the gate in batches would show unbroken walls for a few frames.
-  Neither was tried.
+  Neither was tried. [Unit 101](101-scrub-systems.md) compiles the next round's variants during the
+  current round instead (`nextRoundWarm`, a couple at a time with `compileAsync`); the round change
+  builds only what that warm-up has not reached.
 - **Gadget programs not covered by the warm-up.** A few gadget programs are still built mid-round,
   0.06–0.25 s each. Some have no `[lit]` tag (for example `g382651791603_1_m0_…`, also built lit).
   Their source was not traced; likely candidates are held items (first-person `fpItems`, third-person

@@ -261,3 +261,108 @@ describe('DestructionRuntime (mock scene + mock round)', () => {
     rt.bindRound(round);
   });
 });
+
+describe('DestructionRuntime: upload budget and round plans (unit 101)', () => {
+  const mock = createMockMapScene();
+  const round = createMockRound(1);
+  let h: MapSceneHandle;
+  let rt: DestructionRuntime;
+
+  beforeAll(async () => {
+    h = await loadMapSceneGroup(mock.manifest, {
+      baseUrl: 'mem://',
+      renderer: stubRenderer(),
+      fetchBytes: async (uri) => {
+        const f = mock.files[uri];
+        return f.buffer.slice(f.byteOffset, f.byteOffset + f.byteLength) as ArrayBuffer;
+      },
+    });
+    while (!h.raycaster.prebuild(50));
+    rt = new DestructionRuntime(h.destruction);
+  });
+
+  /** FNV-1a over an array's bytes (deep-comparing the big state textures is slow). */
+  const hash = (a: ArrayBufferView | null) => {
+    if (!a) return 'none';
+    const u = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    let x = 0x811c9dc5;
+    for (let i = 0; i < u.length; i++) x = Math.imul(x ^ u[i], 0x01000193);
+    return `${u.length}:${(x >>> 0).toString(16)}`;
+  };
+  /** Everything the renderer reads from the runtime. */
+  const snapshot = () => {
+    const d = h.destruction;
+    const gpu = d.gpu as unknown as { elems: { data: Float32Array }; objs: { data: Float32Array } };
+    return {
+      visible: hash(d.visible),
+      elems: hash(gpu.elems.data),
+      objs: hash(gpu.objs.data),
+      atlas: hash(rt.atlas.data),
+      hidden: d.chunks.map((c) => (c.rt.stateHidden ? 1 : 0)).join(''),
+      materials: d.chunks.map((c) => (c.rt.mesh.material as { id: number }).id).join(','),
+    };
+  };
+  /** The state a plain seek to `t` gives (fresh bind, no budget). */
+  const fresh = (t: number) => {
+    rt.bindRound(round);
+    rt.update(t);
+    expect(rt.pendingCount).toBe(0);
+    return snapshot();
+  };
+
+  it('a long forward jump with a budget writes over several updates and ends exactly where a seek does', () => {
+    const want = fresh(200);
+    rt.bindRound(round);
+    rt.update(0);
+    // budget 0: one map object per update
+    const first = rt.update(200, undefined, 0);
+    expect(first).toBeGreaterThan(0);
+    expect(rt.pendingCount).toBeGreaterThan(0);
+    let steps = 1;
+    while (rt.pendingCount > 0 && steps < 100) {
+      expect(rt.update(200, undefined, 0)).toBeGreaterThan(0);
+      steps++;
+    }
+    expect(steps).toBeGreaterThan(2);
+    expect(rt.pendingCount).toBe(0);
+    expect(rt.update(200, undefined, 0)).toBe(0); // nothing left
+    expect(snapshot()).toEqual(want);
+  }, 60_000);
+
+  it('a drag back and forth with a budget, then one update without: exactly the seek state', () => {
+    for (const end of [143.2, 66]) {
+      const want = fresh(end);
+      rt.bindRound(round);
+      rt.update(0);
+      for (const t of [150, 30, 90, 60, 145, 20, 200, 64.1, 91, 143.1]) rt.update(t, undefined, 0);
+      expect(rt.pendingCount).toBeGreaterThan(0);
+      rt.update(end); // the first frame after the drag
+      expect(rt.pendingCount).toBe(0);
+      expect(snapshot(), `drag ending at ${end}`).toEqual(want);
+    }
+  }, 60_000);
+
+  it('planRound leaves the bound state alone; bindRound reuses the plan of the same round', () => {
+    rt.bindRound(round);
+    rt.update(100);
+    const before = snapshot();
+    const barricades = rt.barricades;
+    const next = createMockRound(2);
+    const plan = rt.planRound(next);
+    expect(plan.events.length).toBeGreaterThan(0);
+    expect(snapshot()).toEqual(before);
+    expect(rt.barricades).toBe(barricades);
+    // the variants the planned round will draw are the ones its bind assigns
+    const variants = rt.plannedVariants(plan);
+    expect(variants.length).toBeGreaterThan(0);
+    rt.bindRound(next);
+    expect(rt.stats).toBe(plan.stats);
+    for (const v of variants) expect(v.mesh.material).toBe(v.material);
+    expect(rt.variantMeshes().length).toBe(variants.length);
+    // a plan of another round object is not reused
+    const other = rt.planRound(createMockRound(2));
+    rt.bindRound(round);
+    expect(rt.stats).not.toBe(other.stats);
+    expect(rt.stats.unresolved).toBe(0);
+  }, 60_000);
+});
