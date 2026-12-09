@@ -67,7 +67,24 @@ No `engine.experiment` switch: nothing here changes the image. The warm gate is 
 
 ## Measurements
 
-MEASUREMENTS
+**Mock** (`95-audio-warm.spec.ts`, reveal at 69.9 s after a 2.5 s mock parse, `%TEMP%\r6-e2e\95\mock.json`):
+
+- The sound stage gated the reveal for 3.2 s ("5 sounds ready in 1.5 s"). At the reveal frame the context was running and the window at 69.9 s was complete (5 / 5); nothing had been scheduled under the overlay.
+- The first cue (the 69.92 s shot) was scheduled on the reveal frame and sounded 20 ms later, lead −19 ms (inside the 40 ms output latency of `play()`). On master this cue was lost: the first pump ran after it and re-armed past it.
+- Drag 100 s → 124.3 s: duck 0, no voices, nothing scheduled; the 124.3 s window was decoded during the rest. After the release, nothing from before 124.3 s, no late or dropped cue, the 125 s kill on time; no resume hold (`warm.holds` 0).
+
+**Real, Villa R04** (`Match-2026-11-26_21-21-48-3440-R04`, seek 60 s, autoplay; `R6_95_*`, private cache under `%TEMP%`). These ran while 15 other workers loaded the machine (CPU 76–97 %, ~80 Electron processes): the map took 8.7–20.7 min to load and the renderer ran at 0.4–0.9 fps after the reveal, so lateness counts after the first frames are the stale rule at work, not a result. What the runs do show:
+
+| at the reveal   | master (before)                                                  | branch (after, 2nd start)                                                                                          |
+| --------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| AudioContext    | `suspended` (idle under overlay)                                 | `running` (audio hold)                                                                                             |
+| decoded buffers | 0                                                                | 48 (the warm window at 60 s, complete)                                                                             |
+| first cue       | none (playhead already at 154.7 s at the reveal; not comparable) | the 60.10 s M762 shot, scheduled on the reveal frame, lead +54 ms                                                  |
+| sound stage     | background, never waited                                         | gated, capped at 11.2 s ("Continuing (0 / 48 decoded)"); the window finished in the background long before the map |
+
+- **Disk cache.** The first branch start converted and wrote 50 files (0.98 MB) for the window at 60 s. The second start found them (same `<fingerprint>-d1` folder) and served the window from disk: 48 of the 50 files were touched (hit) during that run, none rewritten. After the second run's playback the folder held 107 files (3.56 MB).
+- Under this load even disk hits trickled in over four minutes (renderer and main process saturated), which is why the 6 s cap let the reveal go on at "0 / 48": the cap is what keeps sound from ever holding the reveal on a slow machine.
+- First-cue latency on an idle machine is the mock result above (scheduled on the reveal frame); a quiet-machine real rerun is listed under known gaps.
 
 ## Known gaps
 
@@ -75,3 +92,4 @@ MEASUREMENTS
 - The warm window covers 3 s at the start time; a cue later than that, whose conversion is cold, can still be late on its first play (the 8 s prefetch usually covers it).
 - The disk cache is keyed on the live install only (the sound path reads the live install); a per-build key is needed if sound for other builds is added.
 - The renderer budget uses `navigator.deviceMemory` (capped at 8 GB by Chromium).
+- The real Villa R04 before / after was measured on a saturated machine (see Measurements); rerun `95-audio-warm.spec.ts -g "real round"` (`R6_REAL=1`, `R6_95_ROUND`, `R6_95_SEEK=60`, `R6_95_CACHE=<%TEMP% copy>`, `R6_95_WAIT_MS`) on a quiet machine for first-cue latency numbers.
