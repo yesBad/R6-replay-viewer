@@ -4,8 +4,15 @@
  */
 import * as THREE from 'three';
 import { afterEach, describe, expect, it } from 'vitest';
-import { EV_MAX, EV_MIN, EV_SCALE, GAME_EXPO_SCALE_LOG2 } from './lightingExposure';
-import { LOOK_DEFAULTS, lookFlags, setLookFlags } from './lightingLook';
+import {
+  EV_MAX,
+  EV_MIN,
+  EV_SCALE,
+  GAME_EXPO_KEY_LOG2,
+  GAME_EXPO_SCALE_LOG2,
+  gameExposure,
+} from './lightingExposure';
+import { HUB_KEY_EV, LOOK_DEFAULTS, lookFlags, lookKeyLog2, setLookFlags } from './lightingLook';
 import {
   DIFFUSE_LOSS_DIRECT,
   DIFFUSE_LOSS_INDIRECT,
@@ -21,8 +28,8 @@ afterEach(() => {
 });
 
 describe('look switches', () => {
-  it('ships diffuseEnergy on and the meter off; set by known boolean keys only, reset by null', () => {
-    expect(LOOK_DEFAULTS).toEqual({ meter: false, diffuseEnergy: true });
+  it('ships diffuseEnergy and hubKey on and the meter off; set by known boolean keys only, reset by null', () => {
+    expect(LOOK_DEFAULTS).toEqual({ meter: false, diffuseEnergy: true, hubKey: true });
     expect(setLookFlags({})).toEqual(LOOK_DEFAULTS);
     const off = setLookFlags({ meter: true, diffuseEnergy: 0 as unknown as boolean, bogus: true } as never);
     expect(off.meter).toBe(true);
@@ -34,6 +41,28 @@ describe('look switches', () => {
     expect(lookFlags.diffuseEnergy).toBe(true);
     expect(lightingUniforms.r6DiffuseLoss.value).toBe(1); // three's split until the rig's first update
     expect(setLookFlags(null)).toEqual(LOOK_DEFAULTS);
+  });
+});
+
+describe('hub key', () => {
+  it('raises the key factor by HUB_KEY_EV while on, and only the key', () => {
+    expect(HUB_KEY_EV).toBeGreaterThan(0.5);
+    expect(HUB_KEY_EV).toBeLessThan(1.3);
+    expect(lookKeyLog2(GAME_EXPO_KEY_LOG2)).toBeCloseTo(GAME_EXPO_KEY_LOG2 + HUB_KEY_EV, 12);
+    setLookFlags({ hubKey: false });
+    expect(lookKeyLog2(GAME_EXPO_KEY_LOG2)).toBe(GAME_EXPO_KEY_LOG2);
+  });
+
+  it('moves the exposure by HUB_KEY_EV inside the EV range and at both ends of it', () => {
+    const x = { compensation: new Array(32).fill(0), minEv: 1, maxEv: 4, key: 0.75 };
+    for (const L of [1e-9, 2 ** -10.5, 1]) {
+      const on = gameExposure(x, L, GAME_EXPO_SCALE_LOG2, lookKeyLog2(GAME_EXPO_KEY_LOG2));
+      setLookFlags({ hubKey: false });
+      const off = gameExposure(x, L, GAME_EXPO_SCALE_LOG2, lookKeyLog2(GAME_EXPO_KEY_LOG2));
+      setLookFlags(null);
+      expect(on.log2E - off.log2E).toBeCloseTo(HUB_KEY_EV, 12);
+      expect(on.evAdapted).toBe(off.evAdapted);
+    }
   });
 });
 

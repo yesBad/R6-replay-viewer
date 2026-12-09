@@ -942,7 +942,8 @@ Region table at full range, log2(game / viewer) of exposed values (shipped look;
   holds. Both sit at their map's minimum EV in the viewer, so the gap is in the clamped exposure or in the
   radiance. The published stills disagree: the clean median interior (−5.2) sits at the Chalet / Clubhouse
   stills (−5.1 / −5.6). Hub scenes can be lit and exposed differently from the maps (unit 70, Fortress).
-  So no exposure constant was refitted here; that is the next unit's question.
+  So no exposure constant was refitted here; that is the next unit's question. **Answered in § Level**: it is
+  the exposure key (look switch `hubKey`, +0.93 EV).
 - **The garage ceiling is not 4× too bright** (unit 65): it is −0.12 EV at full range. Its "−2.1" came
   from the stretched darks.
 
@@ -998,6 +999,126 @@ spec 86 gap that remains is against unregistered marketing stills. Measurement f
   view's corner);
 - specs 67 / 70: full-range hub frames, via `e2e/hubFrame.ts`;
 - the post chain: `aoPower` (research).
+
+## Level (2026-12, the registered hub frames and spec 86)
+
+The question: decoded full range, the registered hub frames are 0.5–1.25 EV brighter than the viewer over the
+whole frame (§ Contrast). The published interior stills are not brighter, and the exteriors sit 2–3 EV under
+the published aerial art (§ Look parity). Is the gap in the exposure, the tone curve, the radiance, or the
+hub video?
+
+**A fourth registered frame.** Unit 53's Calypso hub frame (`y11s2_hub_core_playgo.webm`, 5 s) is registered
+in spec 67 as `calypso-court`:
+
+- eye (49.45, −8.86, 32.66), fov 44.4°;
+- engine yaw 67.7°: unit 53's 157.7° is measured from +X, and a yaw sweep in its workbench placed it.
+
+Its regions leave out a signpost at x 480 … 560, a hub prop that is not in the map; `frameL` is the frame
+without it. The other hub videos give no further interior: the y10s3 and y11s1 hub scenes were not located
+in a map. The intro videos are cinematics, the tutorial video plays on a non-PvP map, and the invitational
+broadcast is pre-Siege X.
+
+**How the candidates separate.** Under the decoded model (§ Auto-exposure), a clamped exposure depends on
+scale + key, and an in-range one on the key alone. A radiance scale (every light and the GI × 2) is the
+scale's twin: it also moves the meter. Spec 67 renders tune variants on identical poses (`R6_67_EXP`).
+log2(game / viewer), whole frame:
+
+| Frame    | Metered / min EV | Shipped (unit 60) | Key +1 EV (`expoKey` −2.70) | Scale +1 EV (`expoScale` 2.35) |
+| -------- | ---------------- | ----------------- | --------------------------- | ------------------------------ |
+| Garage   | 0.25 / 1         | +0.92             | −0.02                       | +0.45                          |
+| Kanal    | −0.54 / 0.5      | +1.25             | +0.37                       | +0.31                          |
+| Fortress | 1.91 / 2         | +0.96             | −0.14                       | +0.86 (metered 2.91: in range) |
+| Calypso  | 1.66 / 1.9       | +0.49             | −0.48                       | +0.23 (metered 2.64: in range) |
+
+- **Not the radiance.** One step of scale lifts the meter of Fortress and Calypso into their range, and the
+  key then takes the level back: Fortress gains 0.10 EV. No light, GI or unit scale brightens a frame that
+  meters near its minimum EV by more than the step to that minimum. Fortress needs 0.96.
+- **Not a display transform.** Quantile-quantile offsets, game minus viewer, p5 … p95 of the exposed log2
+  luminance:
+  - garage 0.40 → 1.54;
+  - Kanal 1.79 → 0.35;
+  - Fortress 0.85 → 1.23;
+  - Calypso 0.67 → 0.10.
+
+  They are not ordered by level the same way on any two frames, so no gamma, power or black offset fits.
+  Means: 0.92 / 1.24 / 0.96 / 0.60.
+- **A trap.** Block regressions of log2(game) on log2(viewer) favour a flattening power (§ Contrast's block
+  slope). That is regression dilution: misregistration puts noise into the regressor, which biases the slope
+  towards zero. A brightness-stage fit on blocks looked good, and the quantile comparison refuted it.
+- **The brightness stage.** The final post pass (s02188) computes c' = max(c − k, 0) · s, then
+  c' · Y'^(p − 1) with BT.601 luma, then saturates. Its k, s and p are the player's brightness setting, a
+  CPU constant. RainbowSix.exe is packed (no readable strings), so the defaults are not in the data, and
+  quantile-fitted (k, s, p) differ per frame.
+- **Not the decode.** Limited range raises the residual SD on every frame (§ Contrast).
+- **Not the menu world's settings.**
+  - The menu world (`datapc64_r6_menuworld_playgo.forge`) names its own post settings: EV 3 … 4 with a LUT,
+    10 … 10.25, 15 … 18, and one with no exposure block.
+  - Like every map, it also names the shared defaults (EV 0 … 5, key 0.75).
+  - Each hub frame sits at its own map's minimum-EV level (min EV 1 / 0.5 / 2 / 1.9). A single fixed
+    exposure would scatter the needed log2 E by −1.5 … 0 across the four.
+- **The key is.** One key offset brings all four within −0.5 … +0.4 EV (the rest is the frames' own
+  structure, § Contrast). The quantile mean of the four is 0.93 EV.
+- **A lead, not shipped: the per-map key.** Kanal's key is 0.6 and Calypso's 1 (the others 0.75). Corrected
+  by log2(key / 0.75), the gaps become 0.92 / 0.92 / 0.96 / 1.01. The hub frames read as if every map ran
+  key 0.75. That rests on four frames and two maps whose key is not 0.75. If it holds, the exposure block's
+  last float is not the key the game applies, or the hub scenes override it.
+
+**What changed.** Look switch `hubKey` (**on**; `lightingLook.ts` `HUB_KEY_EV` = 0.93, the mean above). It adds
+0.93 EV to the key factor: 2^(−3.70 + 0.93) instead of unit 60's 2^−3.70 (`engine.tune({ expoKey })` still
+sets the base). The room fills' reference exposure follows the key in use, so a fill keeps its exposed
+level (§ Room fills). Switching the key relights the probes.
+
+- Clamped frames brighten by 0.93 EV, and frames inside their map's range by the same amount.
+- **Casualty: unit 60's fit.** Villa's map art (in range, key only) is now exposed 0.93 EV brighter than
+  the fit; Outback's art (held at max EV) by the same amount. Unit 57 / 60 left open whether the map art
+  runs the in-game chain. The hub frames are in-engine captures at a pose, so they outrank it here.
+
+**Before → after on the final build.** Specs 67, 70 and 86 render `key60` (`look: { hubKey: false }`, unit 60's
+key) beside the shipped look on identical poses. Spec 67, log2(game / viewer) of exposed values (640 × 360):
+
+| Frame    | Whole frame                            | Regions, after                                                                                                                     |
+| -------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Garage   | +0.92 → +0.05                          | window −0.98, wallL 0.68, brickMid 0.70, stairWall 1.67, ceilR −1.01, tube −1.28, floorFront 0.49, floorRight 0.17                 |
+| Kanal    | +1.25 → +0.44                          | ceilLights 3.35, ceiling 0.77, screens 2.22, windows −0.50, deskFront 0.95, partition 0.49, floorMid −0.39, wallL 0.72, wallR 0.93 |
+| Fortress | +0.96 → −0.06                          | wallL −0.39, wallC 0.22, wallR 0.08, ceilL −0.28, dome 0.18, fountain 1.07, floorL −0.59, floorR −0.09, stairs −0.25               |
+| Calypso  | +0.49 → −0.41 (no sign: +0.58 → −0.30) | facade −0.26, wallL −0.55, wallR 0.73, medallion 1.81, stairsL −0.19, floorL −0.57, floorR −0.65, pool −1.72, sky −2.60            |
+
+The `key60` columns reproduce the pre-change runs to 0.01 EV. What remains is each frame's own structure (§
+Contrast): Kanal's glossy ceiling and screens, the garage's stair wall, and Calypso's pool and night sky,
+which the viewer draws brighter than the hub does. Spec 70's `cur` and `legacy` match spec 67 (≤ 0.1 EV per
+region). One variant per run can land in a different state: Kanal's `specR` read +0.46 EV over `cur` on the
+final build, and on the base commit the garage's `legacy` read +1.12, with the same metered EV both times.
+Each is a uniform shift of the whole frame, so it is a capture transient after a tune switch, not the
+setting. It predates this change.
+
+Spec 86 (exposed log2 mean of the clean views, 960 × 540; switch off → on):
+
+| View           | Metered / adapted EV | Off   | On    | Δ     |
+| -------------- | -------------------- | ----- | ----- | ----- |
+| Chalet int2    | −2.84 / −0.5         | −7.07 | −6.12 | +0.96 |
+| Chalet int3    | −2.08 / −0.5         | −6.27 | −5.23 | +1.05 |
+| Clubhouse int1 | −0.04 / 1            | −5.36 | −4.44 | +0.93 |
+| Clubhouse int2 | −0.53 / 1            | −5.83 | −4.90 | +0.93 |
+| Clubhouse int3 | 5.1 / 4              | −3.69 | −2.74 | +0.95 |
+| Outback int1   | 0.5 / 1              | −5.15 | −4.20 | +0.95 |
+| Outback int2   | −0.92 / 1            | −6.48 | −5.51 | +0.97 |
+| Outback int3   | 4.27 / 4             | −4.43 | −3.43 | +1.00 |
+| Chalet ext1    | 4.9 / 4.9            | −4.23 | −3.16 | +1.07 |
+| Clubhouse ext1 | 2.8 / 3.4            | −4.86 | −3.93 | +0.93 |
+| Outback ext1   | 6.43 / 4             | −1.98 | −0.93 | +1.05 |
+
+Chalet's view under a tree (metered 4.08, inside its range; § Contrast) is left out. In the full run its
+"on" shot caught the dark one of its two states (−6.44 against −3.89 off). A Chalet-only re-run gave
+−3.89 → −2.79 (+1.10) on the same view, and +0.96 … +1.09 on the others.
+
+- **Interiors.** The median of the eight moves from −5.60 to −4.67 (range −6.12 … −2.74). The published
+  stills: Chalet −5.12, Clubhouse −5.64, Kafe −3.8, Border −2.3, Bank −2.6. The viewer now sits inside their
+  spread, above the two showpiece halls of these maps and below the three lit ones. The stills are
+  unregistered marketing frames, so they bound the level; they do not fit it.
+- **Exteriors** close about 1 EV of their 2–3 EV gap to the aerial art: Chalet −3.16 against −2.33,
+  Clubhouse −3.93 against −0.57, Outback −0.93 against 0.04. Marketing art need not run the in-game chain
+  (unit 57), so the rest is not chased.
+- **Spread** changes by 0.45 EV at most (the tone curve's toe and shoulder).
 
 ## How the viewer renders it (units 38, 47, 53, 57, 60, 62, 65)
 
@@ -1058,7 +1179,8 @@ spec 86 gap that remains is against unregistered marketing stills. Measurement f
   - **data model** (unit 57, default where the map has exposure data and the post chain runs): the
     game's auto-exposure (§ The game's display chain and auto-exposure) with the map's compensation,
     EV range, adaptation times and key. The scale (log2 s = 1.35) and the key factor (log2 = −3.70; unit 60) are
-    fitted (`engine.tune` `expoScale`, `expoKey`); `dataExpo: 0` uses the law below on every map.
+    fitted (`engine.tune` `expoScale`, `expoKey`). Look switch `hubKey` (on) adds 0.93 EV to the key factor,
+    fitted on the registered hub frames (§ Level). `dataExpo: 0` uses the law below on every map.
   - **law** (unit 57, maps without exposure data): log2 E = 1.24 − 0.541 · log2 L, unit 53's form refitted
     through the game's display chain.
   - **unit 53** (`dataTone: 2`, for A/B):
@@ -1112,4 +1234,5 @@ spec 86 gap that remains is against unregistered marketing stills. Measurement f
   (`engine.tune({ ao, aoPower })`; the game's strength and power are CPU constants, § Contrast).
 - **Look switches** (spec 86, `lightingLook.ts`, `engine.experiment({ look })`): `diffuseEnergy` (on) draws the
   diffuse without three's Fresnel / multiple-scattering loss, as the game's world resolve does; `meter` (off
-  until the key is refitted) meters every pixel the same within the game's EV100 −10 … 21 (§ Look parity).
+  until the key is refitted) meters every pixel the same within the game's EV100 −10 … 21 (§ Look parity);
+  `hubKey` (on) raises the exposure key factor by 0.93 EV to the registered hub frames' level (§ Level).

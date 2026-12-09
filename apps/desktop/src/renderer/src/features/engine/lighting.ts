@@ -53,7 +53,7 @@ import {
   type SpringState,
   springStep,
 } from './lightingExposure';
-import { lookFlags } from './lightingLook';
+import { lookFlags, lookKeyLog2 } from './lightingLook';
 import { LightPool, type PoolStats } from './lightingPool';
 import {
   applyLightingHook,
@@ -449,6 +449,8 @@ export class LightingRig {
   shadowPending = true;
   /** The probes need relighting with the sun (done in the next shadow-map frame; unit 60). */
   private bounceDirty = false;
+  /** The key (log2) the room fills were last made with: a `hubKey` switch relights them (§ Level). */
+  private fillKey = Number.NaN;
   private bounce: SunBounce | null = null;
   private bounceOn = false;
   /** Exposure the post chain applies on top of `adapt` (≈ 1: adaptation lives in the lights). */
@@ -757,9 +759,11 @@ export class LightingRig {
     const st = this.state;
     const x = this.expoData ?? st?.environment?.exposure ?? null;
     const t = this.tune;
+    // the key in use (look switch `hubKey`): a fill is a fixed exposed level, so it follows the key
+    this.fillKey = lookKeyLog2(t.expoKey);
     if (!st || !x || t.lampData === 0 || t.dataExpo === 0) return [];
     // a vanishing luminance clamps to the map's minimum EV
-    const eMin = gameExposure(x, 1e-12, t.expoScale, t.expoKey).log2E;
+    const eMin = gameExposure(x, 1e-12, t.expoScale, this.fillKey).log2E;
     return roomFills(st.data.lights, LAMP_GI_PER_LUX, eMin, t.expoScale, FILL_GAIN * t.fill);
   }
 
@@ -939,6 +943,10 @@ export class LightingRig {
     }
     // sun bounce: in the frame the map system renders the shadow map (every map instance visible); at once
     // when it is off (no sun shadow or post chain: back to the bake)
+    if (this.bounceOn && this.fillKey !== lookKeyLog2(this.tune.expoKey)) {
+      this.bounceDirty = true;
+      this.shadowPending = true; // the relight runs in the map system's next full shadow-map frame
+    }
     if (
       this.bounceDirty &&
       (this.renderer.shadowMap.needsUpdate || !this.sun.castShadow || !(this.quality?.post.enabled ?? true))
@@ -1184,7 +1192,7 @@ export class LightingRig {
       else if (this.expoData && t.dataExpo !== 0 && !ortho) {
         // the game's auto-exposure with the map's settings (unit 57); overhead views are not game
         // cameras (the map's range would hold their exterior level at max EV) and keep the law
-        const g = gameExposure(this.expoData, L, t.expoScale, t.expoKey);
+        const g = gameExposure(this.expoData, L, t.expoScale, lookKeyLog2(t.expoKey));
         this.evStat = { metered: Math.round(g.ev * 100) / 100, adapted: Math.round(g.evAdapted * 100) / 100 };
         e = 2 ** g.log2E;
       } else e = 2 ** (t.expoA - t.expoSlope * l2); // refitted law (no exposure data)
