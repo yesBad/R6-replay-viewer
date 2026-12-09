@@ -281,10 +281,13 @@ variant from the same time); with `R6_46_CPUPROF=1` and `R6_46_EXP` it takes one
   is seen by the next full walk, at most 2 s later, where the timers saw it within 100 / 500 ms. The lighting
   hook never re-hooks an object it marked, with or without events, so this only matters for the variant
   rescan (programs, not the image).
-- **Per-switch attribution and an idle machine.** The A/B turns all four switches off together. The `scene` /
-  `minimap` drop follows the uniform counts on Chalet (fpv, overhead) and Clubhouse (follow3p). Clubhouse's
-  overhead removes as many calls and shows no drop. It was not measured per switch, and fps on an idle machine
-  was not measured at all: the machine was saturated for the whole unit.
+- **Per-switch attribution.** The A/B turns all four switches off together. The `scene` / `minimap` drop follows
+  the uniform counts on Chalet (fpv, overhead) and Clubhouse (follow3p). Clubhouse's overhead removes as many
+  calls and shows no drop. It was not measured per switch. On a quiet machine (integration batch, spec 46 at
+  60 s, paused, all four off against the shipped state and a repeat), the four save 0–1.6 ms of CPU p50:
+  Chalet fpv 18.6 → 17.3 ms (repeat 17.3), follow3p 19.7 → 18.4 (18.5), overhead 14.1 → 14.2 (15.6); Clubhouse
+  fpv 20.2 → 19.6 (19.4), follow3p 21.0 → 19.4 (19.9), overhead 30.6 → 29.9 (32.5). The overheads are within the
+  repeat's noise.
 - **On Chalet the variant rescan still runs about once a second while playing** with `scanEvents`, against
   every 500 ms without; on Clubhouse it runs only at the 2 s safety walk. Something in the Chalet round adds or
   removes instanced meshes, or meshes with their materials, that often. Probably the overhead / minimap cap twins (`tactical/caps.ts`: twins come and go with the drawables

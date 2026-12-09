@@ -93,13 +93,26 @@ so the full pose costs more there and the ratio is if anything larger.
 visible bodies were culled and 1 player was posed (the followed one, for the viewmodel). With them off, all 10
 were posed. Paused frames count bone-write skips instead of writes.
 
-**Real rounds: not measured in this session.** About 15 workers shared one 5 GB Quadro P2200. VRAM was full
-(4.9 GB, plus 5–6 GB spilled to shared memory), the GPU processes were CPU-bound at 70–86 % machine load, and
-real frames took 100 s or more (another unit's spec 46 log from the same hour: map ready in 660 s, first frames
-108 s and 148 s). A first Chalet R04 run of spec 103 (1600 × 900) was stopped after 37 min with its renderer
-blocked in GL calls. A second (1280 × 720, no `reset` per block) was ready after 12 min, then passed its 1 h
-limit without completing a measured block. The low render preset loads in 3 min but draws every
-character as a capsule (`selectTier`), which poses nothing. The runs to take on a free GPU:
+**Real rounds, quiet machine (integration batch, 2026-12-10).** Spec 46 `-g "real round"` on the integration
+branch, at 60 s, 240 paused frames per view (1600 × 900, Quadro P2200 with nothing else running), with
+`R6_46_EXP` turning this unit's two default switches off (`old`) between the shipped state (`new`) and a repeat
+(`same`). CPU / GPU p50 per frame, ms:
+
+| Round         | View     | `new`       | `old`       | `same`      |
+| ------------- | -------- | ----------- | ----------- | ----------- |
+| Chalet R04    | fpv      | 17.3 / 16.9 | 19.9 / 18.0 | 17.3 / 16.8 |
+| Chalet R04    | follow3p | 18.4 / 17.3 | 20.1 / 18.3 | 18.5 / 17.1 |
+| Chalet R04    | overhead | 14.2 / 17.5 | 18.4 / 18.3 | 15.6 / 17.7 |
+| Clubhouse R03 | fpv      | 19.6 / 19.8 | 22.1 / 20.6 | 19.4 / 19.8 |
+| Clubhouse R03 | follow3p | 19.4 / 17.8 | 22.9 / 20.7 | 19.9 / 18.5 |
+| Clubhouse R03 | overhead | 29.9 / 30.2 | 32.1 / 31.8 | 32.5 / 31.4 |
+
+The switches save 1.7–4.2 ms of CPU and 0.8–2.9 ms of GPU (the bone uploads) per frame, well above the repeat's
+noise except in Clubhouse's overhead, where the repeat moved as much. These are paused frames, which mainly
+show the change-only bone writes; while playing, the pose skip adds its saving for players off the view.
+
+Earlier, in the unit's own session, real rounds could not be measured: about 15 workers shared the GPU and real
+frames took 100 s or more. The spec 103 runs (per-section times while playing) still to take on a quiet machine:
 
 ```sh
 # Chalet R04: 60 and 90 s, fpv / follow3p / overhead, 3 interleaved rounds of new / old / same
@@ -183,9 +196,8 @@ be stable. Neither asserts anything about characters.
 
 ## Known gaps
 
-- **No real-round numbers yet.** The real A/B (spec 103 and spec 46 on Chalet R04 and Clubhouse R03) and spec 86
-  on the real maps could not run on the shared GPU (see Measurements). The defaults rest on the unit tests and
-  the mock image A/B.
+- **Real-round numbers are paused frames only.** Spec 46 on a quiet machine (Measurements) gives the per-frame
+  saving; spec 103's played A/B (per-section times, GC) is still to run.
 - **The animation rate is wired to Target 60 fps only.** Since the integration batch, unit 102's controller engages
   it as a CPU step after the minimap refresh (`ANIM_RATE_STEP`, `extra.charAnimRate`). Target 60 fps stays off by
   default, so nothing turns it on by itself.

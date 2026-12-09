@@ -243,13 +243,21 @@ All three switches are on by default.
 
 ## What is left
 
-- **Times on an idle machine.** The draws and program keys above are exact. The times are not: nothing
-  reached 60 fps on this machine (2–33 fps in every view, old and new alike, with the GPU shared by 10 other
-  apps), and only Villa's first person (and Clubhouse's first person and follow3p, less cleanly) showed a
-  direction: about −8 to −12 ms of `scene` CPU for about −1,100 draws. Unit 46's pre-pass added 315 draws and
-  2.7 ms of CPU p50 on Chalet at 60 s in first person on an idle machine (about 9 µs a draw); at that rate
-  the 150–1,190 fewer draws here are worth roughly 1–11 ms of CPU a frame. That is an estimate. Re-run
-  spec 46 with the `R6_46_EXP` above on an idle machine before building on it.
+- **Times on a quiet machine (measured in the integration batch, 2026-12-10).** Spec 46 on the integration
+  branch at 60 s, paused, with the three switches off (`old`) between the shipped state (`new`) and a repeat
+  (`same`), nothing else on the P2200. CPU / GPU p50 per frame (ms) and draws:
+
+  | Round         | View     | `new`              | `old`              | `same`      |
+  | ------------- | -------- | ------------------ | ------------------ | ----------- |
+  | Chalet R04    | fpv      | 17.3 / 16.9 · 908  | 19.9 / 18.4 · 1176 | 17.3 / 16.8 |
+  | Chalet R04    | follow3p | 18.4 / 17.3 · 942  | 18.8 / 17.3 · 1270 | 18.5 / 17.1 |
+  | Chalet R04    | overhead | 14.2 / 17.5 · 927  | 18.7 / 19.0 · 1358 | 15.6 / 17.7 |
+  | Clubhouse R03 | fpv      | 19.6 / 19.8 · 768  | 20.3 / 20.1 · 1025 | 19.4 / 19.8 |
+  | Clubhouse R03 | follow3p | 19.4 / 17.8 · 822  | 21.1 / 19.1 · 1093 | 19.9 / 18.5 |
+  | Clubhouse R03 | overhead | 29.9 / 30.2 · 1936 | 28.7 / 29.0 · 1934 | 32.5 / 31.4 |
+
+  Where draws fall (250–430 fewer), CPU falls 0.4–4.5 ms; Clubhouse's overhead draws the same either way and
+  moves only within the repeat's noise. That is 2–11 µs a draw, the low end of the earlier estimate.
 - **The pre-pass batch's memory** (83–175 MB of GPU memory on Chalet, Villa and Clubhouse; the positions
   are about three quarters of it). The chunks keep their own buffers for colour. Sharing one position
   buffer between colour and depth would need the chunks built into shared buffers at map load. Turning the
