@@ -100,9 +100,14 @@ void main() {
   gl_FragColor = texture2D(tTile, vUv);
 }`;
 
-function quadMaterial(tex: THREE.Texture): THREE.ShaderMaterial {
+/**
+ * One material for every tile quad of a cache: per-tile materials released the shader program whenever the
+ * last old tile was dropped (every follow switch), and the next tile compiled it again (0.27–0.58 s,
+ * docs/units/46-frame-cost.md, "CPU frame time and hitches"). Each quad sets its texture before drawing.
+ */
+function quadMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
-    uniforms: { tTile: { value: tex } },
+    uniforms: { tTile: { value: null } },
     vertexShader: VERT,
     fragmentShader: FRAG,
     depthTest: false,
@@ -125,6 +130,7 @@ export class MinimapTileCache {
   private tiles = new Map<string, Tile>();
   private key = '';
   private geometry = new THREE.PlaneGeometry(1, 1);
+  private material = quadMaterial();
   private lastStale = Number.NEGATIVE_INFINITY;
   private tick = 0;
   /** Tile renders so far (e2e / profiling). */
@@ -180,7 +186,13 @@ export class MinimapTileCache {
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
     });
-    const quad = new THREE.Mesh(this.geometry, quadMaterial(rt.texture));
+    const material = this.material;
+    const quad = new THREE.Mesh(this.geometry, material);
+    // consecutive quads share the material, so three would skip the uniform upload: flag it per quad
+    quad.onBeforeRender = () => {
+      material.uniforms.tTile.value = rt.texture;
+      material.uniformsNeedUpdate = true;
+    };
     quad.frustumCulled = false;
     quad.matrixAutoUpdate = false;
     // The quad covers the tile exactly as the tile camera saw it: in that camera's space (x right, y north,
@@ -216,7 +228,6 @@ export class MinimapTileCache {
 
   private drop(id: string, t: Tile): void {
     this.scene.remove(t.quad);
-    t.quad.material.dispose();
     t.rt.dispose();
     this.tiles.delete(id);
   }
@@ -229,5 +240,6 @@ export class MinimapTileCache {
   dispose(): void {
     this.clear();
     this.geometry.dispose();
+    this.material.dispose();
   }
 }
