@@ -14,6 +14,7 @@ export const HUB_VIDEOS: Record<string, { video: string; timeS: number }> = {
   'ch-garage': { video: 'y10s2_hub_core_playgo.webm', timeS: 5 },
   'kanal-control': { video: 'y10s4_hub_core_playgo.webm', timeS: 10 },
   'fortress-hammam': { video: 'y11s3_hub_core_playgo.webm', timeS: 10 },
+  'calypso-court': { video: 'y11s2_hub_core_playgo.webm', timeS: 5 },
 };
 
 /** PNG bytes of the video frame at `timeS` (full-range BT.601 YCbCr → RGB, 8 bit), decoded in the page. */

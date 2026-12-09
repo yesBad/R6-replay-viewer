@@ -110,7 +110,7 @@ test('look switches reach the engine and every combination renders', async () =>
     await hook(page, 'engine.setQuality', 'high');
     const def = await lookOf(page);
     const keys = Object.keys(def);
-    expect(def).toEqual({ meter: false, diffuseEnergy: true });
+    expect(def).toEqual({ meter: false, diffuseEnergy: true, hubKey: true });
     const off = Object.fromEntries(keys.map((k) => [k, false]));
     const now = (await hook<{ look: Look }>(page, 'engine.experiment', { look: off })).look;
     expect(now).toEqual(off);

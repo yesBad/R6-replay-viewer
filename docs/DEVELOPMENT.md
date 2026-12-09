@@ -173,9 +173,12 @@ In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<
 | `gameLodOrtho` (scale), `giBounds`                                                        | 0 / off     | LODs in ortho views, and the GI volume box test. Off: they change the look.                                                                                                              |
 | `raycastMemo`, `vmGate`, `vmWarm`, `programKeep`, `decalWarm`, `gadgetWarm`, `postNoClip` | on          | Hitch fixes: one matrix update per frame for raycasts, viewmodel gating and warm-up, program keep-alive, decal and gadget programs compiled at load, post passes without the clip plane. |
 
+Look switches (`engine.experiment({ look: {…} })`, `lightingLook.ts`; findings in [research/lighting.md](research/lighting.md#level-2026-12-the-registered-hub-frames-and-spec-86)): `diffuseEnergy` on, `meter` off, `hubKey` on (+0.93 EV on the exposure key, fitted to four registered in-game hub frames; `engine.tune({ expoKey })` sets the base key).
+
 Real-data specs need `R6_REAL=1`, take their round from `R6_SHOTS_ROUND` or their own variables, and write their reports under `%TEMP%\r6-e2e\`:
 
 - `46-frame-cost`: GPU and CPU frame cost and hitch flows (`R6_46_EXP`, `R6_46_DRAWS`, `R6_46_SHOTS`, `R6_46_FLOWS`, `R6_46_HPROF`). See [unit 46](units/46-frame-cost.md).
+- `67` / `70`: the registered in-game hub frames against the viewer (`R6_67_EXP`, `R6_67_ONLY`; a `key60` variant renders with `hubKey` off).
 - `86-look-parity`: the viewer against the game's own frames. Frames are clean by default, without aim indicators, x-ray outlines or name tags (`R6_86_CLEAN=0` keeps them); `R6_86_PICK=1` records what covers each view's corner; an `R6_86_EXP` entry may carry a `tune` object for `engine.tune`. Findings: [research/lighting.md](research/lighting.md#contrast-2026-12-spec-86-and-the-registered-hub-frames). The registered hub frames of specs 67 and 70 are decoded at full range (`e2e/hubFrame.ts`).
 - `90-map-load`: time to ready and first-use shader stalls. `90-readme-shots`: the README images ([RELEASING.md](RELEASING.md#readme-screenshots)).
 - `91-overhead-floors`: every floor of a real round in the overhead (`R6_91_EXP`, with a `caps` key for `tactical.capStyle`).
