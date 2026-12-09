@@ -9,6 +9,8 @@
  * overhead's section-cap look through `tactical.capStyle`). R6_46_CPUPROF=1 adds a
  * sampled JS CPU profile (top self / total functions) per real view.
  * R6_46_DRAWS=1 adds per-subtree draw attribution (`engine.drawStats`), R6_46_SHOTS=1 a screenshot per measurement.
+ * R6_46_FRAMES (default 240) sets the profiled frames per measurement (the bench runs half as many),
+ * R6_46_TIMEOUT_MIN (default 30) the real round's test timeout: both for slow, shared machines.
  * Output: %TEMP%\r6-e2e\46\<R6_46_TAG|run>-{stress,real}.json.
  */
 import fs from 'node:fs';
@@ -80,7 +82,14 @@ function compact(p: Profile): Record<string, string> {
   return o;
 }
 
-async function measure(page: Page, label: string, frames = 240) {
+/** A positive number from the environment, else `d`. */
+function envNumber(v: string | undefined, d: number): number {
+  const n = Number(v);
+  return v && Number.isFinite(n) && n > 0 ? n : d;
+}
+const FRAMES = Math.round(envNumber(process.env.R6_46_FRAMES, 240));
+
+async function measure(page: Page, label: string, frames = FRAMES) {
   await hook(page, 'engine.resetFps');
   const tiles0 = (await hook<{ minimapTiles?: { rendered: number } }>(page, 'tactical').catch(() => null))
     ?.minimapTiles;
@@ -93,7 +102,7 @@ async function measure(page: Page, label: string, frames = 240) {
     fpsAvg: number;
     frames: number;
   };
-  const bench = await hook<Bench>(page, 'engine.bench', { frames: 120 });
+  const bench = await hook<Bench>(page, 'engine.bench', { frames: Math.max(10, Math.round(frames / 2)) });
   // R6_46_DRAWS=1: draws / triangles / GPU ms per render target and scene subtree (EngineDrawStats.ts)
   // R6_46_DRAWS=detail: per material too (the 80 costliest keys)
   const drawsOn = process.env.R6_46_DRAWS === '1' || process.env.R6_46_DRAWS === 'detail';
@@ -314,7 +323,7 @@ const REAL = process.env.R6_REAL === '1';
 const ROUND = process.env.R6_SHOTS_ROUND ?? '';
 
 test('real round: per-pass frame cost', async () => {
-  test.setTimeout(1_800_000);
+  test.setTimeout(envNumber(process.env.R6_46_TIMEOUT_MIN, 30) * 60_000);
   test.skip(!REAL || !ROUND, 'set R6_REAL=1 and R6_SHOTS_ROUND');
   const ud = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-46-'));
   const settings: Record<string, unknown> = {

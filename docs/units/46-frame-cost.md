@@ -1491,12 +1491,15 @@ How to read these:
 - **The CPU is now the limit in most views.** CPU p50 is 13–25 ms on Chalet and 22–49 ms on Clubhouse;
   `engine.profile`'s `scene` section alone (three's traversal and draw submission through ANGLE) is 17–19 ms
   on Chalet at 60 s. Even with the GPU at 14–16 ms, Chalet at 30 and 90 s runs at 54–55 fps. Fewer draws
-  would help most: Clubhouse at 90 s has over 2,200 main-view draws.
+  would help most: Clubhouse at 90 s has over 2,200 main-view draws. [Unit 105](105-draw-submission.md)
+  cuts 150–430 draws a view on Chalet (chunk pre-pass, device gadget parts) and the per-pass program
+  re-derivation of transparent double-sided materials.
 - **The pre-pass costs draws.** It could skip chunks where it does not pay (dense chunks that hide little,
   as in the stress scene), or switch itself off while the frame is CPU-bound. The distance limit did not
   work (above). A CPU-bound test was not tried; it cannot rest on the timer query alone, which counts CPU
-  starvation as GPU time. A position-only merged depth mesh per cell would cut the pre-pass to a few draws, at the
-  cost of a second copy of the chunk positions.
+  starvation as GPU time. Done in [unit 105](105-draw-submission.md) (`prepassBatch`): the chunk pre-pass
+  in a few batch draws from a second copy of the chunk positions (Chalet: about 200 → 4 draws in first
+  person, 83–175 MB of GPU memory).
 - **Clubhouse's overhead** (GPU p10 30–36 ms, 9.5–9.8 M triangles, CPU 31–36 ms): GI is about 8 ms of it
   and MSAA 5 ms (a visible change). The pre-pass measured a loss in the overhead on Chalet (+1.5 ms), so it
   is not drawn there. "Target 60 fps" recovers 6–8 ms of GPU there.

@@ -6,6 +6,8 @@
  *     camera is aimed at up to R6_GADGET_PER_TIME devices / barricades (via `engine.setCamera`) for
  *     close-ups, plus a follow3p view. R6_SHOTS_CACHE points at a COPY of an asset cache.
  *     Output: R6_SHOTS_OUT or %TEMP%\r6-e2e\36\gadget-shots\ (+ devices.json per time).
+ *     R6_36_EXP='{"<name>":{<engine.experiment opts>},…}': each close-up is shot again after each entry
+ *     (`<file>-<name>.png`, reset in between), for image diffs of a switch.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -14,6 +16,9 @@ import { expect, type Page, test } from '@playwright/test';
 import { expectNoConsoleErrors, launchApp, shot, waitForFeature } from './helpers';
 
 const SLUG = '36-gadgets';
+const EXP = process.env.R6_36_EXP
+  ? (JSON.parse(process.env.R6_36_EXP) as Record<string, Record<string, unknown>>)
+  : {};
 
 interface DevStats {
   devices: number;
@@ -190,6 +195,12 @@ test('real round: gadget close-ups', async () => {
         if (d.uid) done.add(d.uid);
         const file = `t${t}-${d.kind}-${d.bar ? d.entityId : (d.uid ?? d.entityId)}.png`;
         await page.screenshot({ path: path.join(out, file) });
+        for (const [name, x] of Object.entries(EXP)) {
+          await hook(page, 'engine.experiment', x);
+          await page.waitForTimeout(900);
+          await page.screenshot({ path: path.join(out, file.replace(/\.png$/, `-${name}.png`)) });
+          await hook(page, 'engine.experiment', { reset: true });
+        }
         log(`  ${file}: ${d.name ?? '-'} model=${d.model} pos=${d.pos.map((v) => v.toFixed(2)).join(',')}`);
       }
       await hook(page, 'engine.setCamera', null);
