@@ -703,7 +703,7 @@ So the renderer picks the level by projected size.
     built on first use, with the same `MergedRigSkeleton`. With per-part outlines (`outlineMerge` off)
     the rig stays at LOD0.
   - Level = first k with projected height ≥ `px[k]`: the screen height of 1.8 m at the hips' view depth,
-    in drawing-buffer pixels. `px = [480, 320, 200, 64, 32]`; behind the camera (shadows only) it uses
+    in drawing-buffer pixels. `px = [400, 200, 120, 64, 32]` (merge: was `[480, 320, 200, 64, 32]`, tightened so the ~230 px Clubhouse character stays at LOD1); behind the camera (shadows only) it uses
     the distance.
   - The followed player and the first-person viewmodel always draw LOD0.
 - **Switch:** `engine.experiment({ charLod: false })`, or `{ charLod: { px: [...] } }`. On by default.

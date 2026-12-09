@@ -24,9 +24,10 @@ const CENTRE_Z = 0.9;
  * px[k]: a character at least this many pixels tall draws LOD k (the first match); smaller ones draw the
  * last level. LOD k has about 2^-k of LOD0's triangles, so LOD1 and LOD2 hold most of the saving; LOD4 and
  * LOD5 (1.7 k / 0.9 k triangles for a body) are kept for characters under 64 / 32 px: at 80 px LOD4 changed
- * the shading inside the x-ray silhouette (Chalet R04, docs/units/46).
+ * the shading inside the x-ray silhouette (Chalet R04, docs/units/46). LOD2 at ~230 px changed which inner
+ * outline-hull lines show (Clubhouse R03), so LOD1 holds down to 200 px and LOD2 down to 120 px.
  */
-export const CHAR_LOD_PX: readonly number[] = [480, 320, 200, 64, 32];
+export const CHAR_LOD_PX: readonly number[] = [400, 200, 120, 64, 32];
 
 export const charLodFlags: { on: boolean; px: number[] } = { on: true, px: [...CHAR_LOD_PX] };
 
