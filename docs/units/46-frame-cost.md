@@ -1189,3 +1189,316 @@ stay in `%TEMP%/r6-e2e/46` (`abchalet-*`, `abclub-*`): they show player names.
   items) and barricades, which `gadgetWarm` does not compile.
 - **Readback wait.** Reading the meter less often, or a frame later, would remove most `gl:readback`
   long frames, but it changes exposure adaptation timing (`lighting.ts`, off-limits).
+
+## GPU per pass, the map depth pre-pass, dynamic resolution (follow-up 4)
+
+Goal: 60 fps on real replays at the same look, on the shared Quadro P2200. All numbers are at 1600×900, the
+high preset (MSAA ×4, SSAO at half resolution, 16 local lights, GI with visibility, a static 4096 sun shadow
+map), from spec 46 with `R6_46_DRAWS=1` and `R6_46_SHOTS=1`, interleaved A/B in one session per map.
+
+### Tools
+
+- **`engine.drawStats({ detail: true })`** (`R6_46_DRAWS=detail`) adds the material to each key
+  (`<target>|<subtree>|<material>[at,a2c,2s,inst]`: alpha test, alpha to coverage, double-sided,
+  instanced) and keeps the 80 costliest keys. Transparent scene draws get a `+tr` subtree suffix.
+- **`R6_46_EXP_WAIT`** (ms, default 1500): the wait after an `experiment` before measuring, for switches
+  that settle (dynamic resolution).
+- Each spec 46 row carries `dynres` (scale, smoothed GPU ms, steps) from the new `engine.dynres` hook.
+- New `engine.experiment` switches: `foliagePrepass` (bit mask, below), `renderScale` (fixed 3D scale),
+  `dynres` (the controller on or off), `giLoop`, `occluderFirst`. `reset` restores the defaults.
+
+### Per pass, before → after
+
+Measured interleaved in one session per map at 60 s: before = `foliagePrepass: 0`, after = the shipped
+state. GPU ms per frame from `drawStats` timer queries (mean of 30 frames), the post passes and the frame
+from `engine.profile`. The overhead shows the floor the spec picks (`auto`).
+
+**Chalet R04:**
+
+| Pass                                   | fpv          | follow3p     | overhead     |
+| -------------------------------------- | ------------ | ------------ | ------------ |
+| Sun shadow map (static, refresh only)  | 0            | 0            | 0            |
+| Map depth pre-pass                     | — → 2.53     | — → 1.79     | —            |
+| Map chunks                             | 8.25 → 7.91  | 7.67 → 6.82  | 7.39 → 7.36  |
+| Instanced props                        | 17.85 → 5.79 | 18.08 → 6.03 | 5.96 → 5.96  |
+| Breakable pieces                       | 0.63 → 1.20  | 0.64 → 1.04  | 0.68 → 0.69  |
+| Characters, overlays, outlines / x-ray | 1.93 → 3.20  | 3.27 → 5.09  | 2.89 → 2.17  |
+| Section caps, markers, other           | 0.10 → 0.19  | 0.08 → 0.14  | 0.60 → 0.60  |
+| Transparent (glass, decals)            | 1.15 → 1.83  | 1.20 → 1.72  | 1.73 → 1.49  |
+| FX particles                           | 0.24 → 0.56  | 0.32 → 0.60  | 0            |
+| Viewmodel                              | 1.05 → 2.13  | —            | —            |
+| Minimap render                         | 0.04 → 0.10  | 0.04 → 0.07  | —            |
+| SSAO (half resolution)                 | 0.80 → 0.88  | 0.96 → 0.80  | 0.67 → 0.67  |
+| Bloom                                  | 0.12 → 0.11  | 0.13 → 0.12  | 0.11 → 0.11  |
+| Composite (tone, LUT, dither)          | 0.15 → 0.10  | 0.10 → 0.11  | 0.10 → 0.10  |
+| **GPU frame p50**                      | 28.7 → 21.9  | 29.0 → 20.0  | 18.4 → 19.3  |
+| **GPU frame p10**                      | 28.4 → 17.4  | 28.6 → 17.7  | 18.2 → 18.3  |
+| Triangles (M)                          | 3.14 → 4.21  | 3.30 → 4.37  | 6.19 → 6.19  |
+| Draws                                  | 847 → 1,162  | 942 → 1,256  | 1,346 → 1,346 |
+
+**Clubhouse R03:**
+
+| Pass                                   | fpv          | follow3p     | overhead      |
+| -------------------------------------- | ------------ | ------------ | ------------- |
+| Sun shadow map (static, refresh only)  | 0            | 0            | 0             |
+| Map depth pre-pass                     | — → 1.50     | — → 1.56     | —             |
+| Map chunks                             | 15.56 → 11.25 | 14.11 → 9.62 | 17.05 → 18.38 |
+| Instanced props                        | 8.85 → 1.57  | 9.50 → 1.30  | 6.03 → 6.10   |
+| Breakable pieces                       | 0.36 → 0.40  | 0.43 → 0.45  | 0.66 → 0.65   |
+| Characters, overlays, outlines / x-ray | 0.69 → 1.18  | 1.83 → 2.41  | 1.99 → 2.11   |
+| Section caps, markers, other           | 0.08 → 0.08  | 0.08 → 0.09  | 1.00 → 1.01   |
+| Transparent (glass, decals)            | 0.42 → 0.46  | 1.08 → 1.13  | 2.48 → 2.58   |
+| FX particles                           | 0.24 → 0.24  | 0.30 → 0.31  | 0             |
+| Viewmodel                              | 2.63 → 2.67  | —            | —             |
+| Minimap render                         | 0.04 → 0.04  | 0.04 → 0.03  | —             |
+| SSAO (half resolution)                 | 0.97 → 1.20  | 0.80 → 1.12  | 0.71 → 0.72   |
+| Bloom                                  | 0.12 → 0.12  | 0.12 → 0.12  | 0.12 → 0.12   |
+| Composite (tone, LUT, dither)          | 0.08 → 0.08  | 0.08 → 0.08  | 0.09 → 0.09   |
+| **GPU frame p50**                      | 27.6 → 25.9  | 25.7 → 21.1  | 32.4 → 32.2   |
+| **GPU frame p10**                      | 27.4 → 21.1  | 25.6 → 17.9  | 31.6 → 31.0   |
+| Triangles (M)                          | 3.11 → 4.65  | 3.34 → 4.92  | 9.73 → 9.73   |
+| Draws                                  | 702 → 1,011  | 754 → 1,081  | 1,922 → 1,922 |
+
+How to read these:
+
+- Triangles and draws count the pre-pass too (it draws the chunks and cut-outs a second time).
+- Small passes (characters, viewmodel, transparent, SSAO) read 0.3–1 ms higher after. They did not get
+  more expensive: the shared P2200 clocks down when the frame leaves it slack, so per-pass ms are not
+  additive across rows. Compare the frame p10.
+- Clubhouse fpv's p50 after is one noisy sample; its repeat in the same session read 21.9 / 20.8.
+- The canvas quad (minimap screen) is left out: its timer includes waiting for the swap chain, 0.05–4 ms
+  from run to run.
+
+What the lit shader's parts cost, by switching them off (Chalet fpv at 60 s; before = an earlier session
+of this follow-up at the same pose):
+
+| Switch                            | Before                                     | After (GPU p10 17.8 in the repeat) | Image       |
+| --------------------------------- | ------------------------------------------ | ---------------------------------- | ----------- |
+| GI off (`lighting {gi: 0}`)       | props 17.9 → 4.9 ms, GPU p10 28.4 → 18.3   | GPU p10 15.9                       | changes     |
+| GI without visibility (`gi: 1`)   | props −2.6 ms                              | GPU p10 15.9                       | changes     |
+| Local lights off (`lights: 0`)    | props −3.6, chunks −2.2 ms                 | GPU p10 16.6                       | changes     |
+| Sky env (spec / IBL) off (`env`)  | within noise                               | GPU p10 16.8                       | changes     |
+| MSAA off                          | props −4.0, chunks −0.9 ms, GPU p10 −4.8   | GPU p10 16.4                       | 0.27 mean   |
+| SSAO off / bloom off              | 0.8 / 0.2 ms                               | GPU p10 15.9 / 17.4                | changes     |
+| Minimap off                       | 0.1 ms                                     | GPU p10 17.7                       | —           |
+| 3D at 0.67 scale (`renderScale`)  | scene 33.0 → 22.3, GPU p10 28.4 → 22.0     | GPU p10 16.3                       | 1.1–1.3 mean |
+
+After the change no single part of the Chalet first-person frame costs more than about 2 ms, and a lower
+render scale saves only about 1.5 ms there (it saved 6 before): what is left is mostly per-triangle and
+fixed cost. On Clubhouse's overhead the picture is the old one: GI 8 ms (`gi: 0` → GPU p10 22.4), MSAA
+5 ms (25.7, a visible change), 0.67 scale 8 ms (23.6).
+
+Findings:
+
+- **The props' cost was GI, and the GI cost was hidden surfaces.** On Chalet the costliest draws were the
+  trees: cut-out leaf cards (`alphaMode: 'mask'`, double-sided, alpha to coverage) in many overlapping
+  layers, every layer running the full lit program with DDGI probe sampling. The opaque pass is sorted by
+  program (`EngineSort.ts`), not by depth, so everything behind the first surface drawn was shaded too.
+- **Reordering proved it.** `occluderFirst` (chunks before the other opaque draws) moved the cost instead
+  of removing it: props 17.8 → 3.4 ms, chunks 7.6 → 23.8 ms. Whatever draws first pays for the screen;
+  what is hidden behind it is rejected by early depth.
+- **The earlier verdict no longer holds.** "Hidden overdraw is not the issue" and "half the pixels: no
+  change" (follow-up 1) were measured before the game's LOD distances (follow-up 2) removed most sub-pixel
+  triangles. Now a 0.67 render scale saves 6 ms, and a depth pre-pass of the chunks and cut-outs saves 10–11.
+- Nothing else is worth cutting without a visible change: the shadow map is static (0 ms per frame), SSAO
+  already runs at half resolution with a depth-aware blur (0.7–1.2 ms), bloom and composite are 0.1–0.2 ms
+  each, the minimap 0.1 ms.
+
+### What changed
+
+**Map depth pre-pass** (`engine/map/foliagePrepass.ts`, switch `foliagePrepass`, default 5 = cut-outs +
+chunks):
+
+- Each merged chunk and each cut-out map mesh gets a child drawn first (render order −1) with a depth-only
+  program: the same geometry, index range and instance buffer, colour writes off, depth pushed back by a
+  polygon offset (factor 1, units 2). The real draws then shade only what is in front; their own depth test
+  still passes on the surface itself, and they write the final depth, so colour and depth are unchanged.
+- Cut-outs keep their map, UV transform and alpha, and write depth only where alpha to coverage is sure to
+  cover every sample: alpha ≥ alphaTest + fwidth(alpha) + 0.04. Leaf edges draw as before.
+- Bits: 1 = cut-out cards (chunks and props), 2 = opaque instanced props, 4 = opaque chunks. Props (2) add
+  about 100 draws for no further gain (Chalet fpv scene 16.7 ms with 5 or 7), so they stay off.
+- Not for breakable chunks and groups (destruction variants discard elements), transparent materials, or
+  materials with their own polygon offset or displacement.
+- **Main camera only.** The children sit on layer 5, which only the main perspective camera enables. The
+  overhead (ortho, looking down at floors) measured a net loss of 1.5 ms with the pre-pass, and the minimap,
+  shadow and relight cameras never need it.
+- **Section caps skip depth-only meshes** (`tactical/caps.ts` `isCappable`: `colorWrite`). Before that fix
+  the overhead made cap twins of the pre-pass children: +0.9 M triangles and thin z-fighting lines.
+- Cost: 130–600 more draws in perspective views, +1–3 ms CPU per frame (`cpuTotal` p50, noisy), and
+  1.5–2.5 ms of GPU for the pre-pass itself.
+
+**Dynamic resolution**, Settings › Graphics › **Target 60 fps** (`render.dynamicResolution`, off by
+default; `engine/DynamicResolution.ts`, `post/PostPipeline.ts`):
+
+- The 3D frame renders at a scale of 1, 11/12, 10/12, 9/12 or 8/12 (0.67) of the canvas. The HUD, the
+  minimap and the canvas size do not change.
+- The scene, SSAO, bloom and meter targets are reallocated at the render size; the composite (tone, LUT)
+  writes a half-float target at that size without dither, and an upscale pass draws it to the canvas:
+  bilinear, then AMD FidelityFX Super Resolution 1 RCAS sharpening (sharpness 0.5; MIT, see
+  `THIRD_PARTY_NOTICES.md`), then the dither at output resolution. At scale 1 the chain is as before.
+- The controller reads one `TIME_ELAPSED` timer query per frame (a few frames late), smooths it (EMA 0.12),
+  and steps down above 15.5 ms or up when the next step is predicted under 13 ms (pixel-proportional), with
+  holds of 0.6 s down and 2.5 s up. It does not step down again when the step below was measured recently
+  and was not faster (a frame bound by triangles, not pixels). Without the timer extension, or while
+  `engine.profile` / `drawStats` use the timer queries, frames count only when the rAF interval was long and
+  the CPU tick short.
+- The exposure meter keeps reading its own targets across scale changes (reallocation keeps them).
+
+**Tried, kept off** (switches stay for A/B; images identical to a repeat in every spec 46 shot):
+
+- **`giLoop: 1`** (`lightingShader.ts` `R6_GI_LOOP`): find the next volume that blends here from its header
+  rows, then run the probe loop, so a lane does not run the probe loop for volumes only its warp's other
+  lanes need. Props −1.2 to −3.7 ms on Chalet but chunks +0–3.5 within the noise; not clearly better.
+- **`occluderFirst`**: moves the cost (above) instead of saving it.
+- **`foliagePrepass: 1`** alone (cut-outs, no chunks): props −1.9 ms, pre-pass +1.1: about 1 ms net.
+
+### Before and after
+
+Both maps, every time and view, in one session per map, interleaved: `R6_46_EXP={"old":{"foliagePrepass":0},
+"dyn":{"dynres":true},"same":{}}`. Before = `old`, after = the shipped state, in brackets its repeat
+(`same`) measured last. Main view only.
+
+**Chalet R04:**
+
+| Time  | View     | fps                | GPU p50            | GPU p10            | Triangles (M) | Draws          | CPU p50     |
+| ----- | -------- | ------------------ | ------------------ | ------------------ | ------------- | -------------- | ----------- |
+| 30.04 | fpv | 54.2 → 53.1 (54.5) | 16.8 → 15.8 (15.8) | 15.3 → 14.3 (14.3) | 2.21 → 3.02 | 526 → 732 | 15.4 → 15.8 |
+| 30.04 | follow3p | 54.3 → 54.6 (55.2) | 17.1 → 16.4 (16.4) | 16.8 → 15.7 (15.6) | 2.51 → 3.33 | 684 → 903 | 16.9 → 16.0 |
+| 30.04 | overhead | 54.5 → 54.6 (54.7) | 17.3 → 17.3 (17.5) | 16.3 → 16.6 (16.6) | 5.94 → 5.94 | 1,305 → 1,305 | 15.5 → 16.1 |
+| 60 | fpv | 33.3 → 42.8 (46.0) | 29.6 → 20.3 (19.6) | 28.8 → 17.6 (17.6) | 3.14 → 4.21 | 847 → 1,162 | 19.7 → 22.4 |
+| 60 | follow3p | 33.6 → 40.9 (39.9) | 29.6 → 20.4 (21.1) | 28.7 → 17.7 (18.0) | 3.30 → 4.37 | 942 → 1,256 | 21.0 → 23.7 |
+| 60 | overhead | 50.7 → 51.1 (50.7) | 19.3 → 19.0 (19.2) | 18.3 → 18.3 (18.6) | 6.19 → 6.19 | 1,346 → 1,346 | 18.9 → 18.7 |
+| 90 | fpv | 54.7 → 54.5 (54.6) | 17.8 → 16.7 (16.9) | 15.7 → 15.0 (15.3) | 2.06 → 2.76 | 398 → 531 | 12.9 → 14.9 |
+| 90 | follow3p | 53.9 → 54.7 (54.4) | 17.3 → 15.7 (15.4) | 15.7 → 14.3 (14.3) | 2.20 → 2.91 | 506 → 638 | 15.3 → 14.7 |
+| 90 | overhead | 50.5 → 50.7 (47.3) | 19.1 → 19.0 (20.0) | 18.5 → 18.5 (18.9) | 6.22 → 6.22 | 1,368 → 1,368 | 18.9 → 18.8 |
+
+**Clubhouse R03:**
+
+| Time  | View     | fps                | GPU p50            | GPU p10            | Triangles (M) | Draws          | CPU p50     |
+| ----- | -------- | ------------------ | ------------------ | ------------------ | ------------- | -------------- | ----------- |
+| 30.04 | fpv | 26.1 → 27.2 (37.2) | 37.8 → 32.9 (26.2) | 37.4 → 27.3 (24.3) | 3.66 → 5.38 | 1,052 → 1,463 | 29.3 → 34.3 |
+| 30.04 | follow3p | 25.8 → 34.9 (33.2) | 38.5 → 26.4 (27.3) | 37.8 → 25.6 (26.1) | 3.85 → 5.57 | 1,092 → 1,506 | 26.6 → 27.7 |
+| 30.04 | overhead | 27.5 → 26.1 (28.0) | 35.6 → 36.6 (34.8) | 34.2 → 35.7 (34.2) | 9.77 → 9.77 | 2,185 → 2,185 | 35.8 → 36.3 |
+| 60 | fpv | 35.3 → 38.8 (39.5) | 27.9 → 21.7 (22.3) | 27.5 → 20.3 (20.7) | 3.11 → 4.65 | 702 → 1,011 | 21.5 → 24.5 |
+| 60 | follow3p | 38.6 → 38.9 (38.3) | 25.7 → 20.5 (23.3) | 25.6 → 18.1 (18.1) | 3.34 → 4.92 | 754 → 1,081 | 23.2 → 24.7 |
+| 60 | overhead | 29.3 → 29.0 (27.6) | 32.3 → 32.4 (33.1) | 31.5 → 31.7 (32.1) | 9.73 → 9.73 | 1,922 → 1,922 | 33.2 → 33.4 |
+| 90 | fpv | 21.3 → 19.8 (21.0) | 45.3 → 48.7 (36.3) | 42.6 → 39.0 (34.9) | 4.60 → 6.46 | 2,219 → 2,762 | 45.7 → 48.9 |
+| 90 | follow3p | 21.5 → 20.1 (19.1) | 45.8 → 37.3 (38.7) | 41.8 → 35.8 (36.5) | 4.79 → 6.65 | 2,354 → 2,949 | 45.2 → 48.1 |
+| 90 | overhead | 31.4 → 30.2 (31.2) | 30.7 → 31.3 (30.8) | 29.9 → 30.4 (29.9) | 9.53 → 9.53 | 1,813 → 1,813 | 30.9 → 32.6 |
+
+How to read these:
+
+- **GPU-bound views gain the most:** Chalet at 60 s −11 ms GPU p10 in fpv and follow3p (+7–13 fps),
+  Clubhouse −4 to −12 ms in fpv and follow3p at all three times.
+- **The overhead is unchanged** and pixel-identical (the pre-pass is not drawn there).
+- **Where the CPU is the limit, fps does not follow the GPU.** The pre-pass adds 130–600 draws and 1–3 ms of
+  CPU per frame. Chalet at 30 and 90 s was already at 54–55 fps; Clubhouse at 90 s (CPU p50 45–49 ms, over
+  2,200 draws) loses 1.2–1.5 fps although its GPU p10 drops 4–6 ms.
+- Clubhouse at 30 s fpv swings 27–38 fps between the after and its repeat: one noisy sample on the shared GPU.
+
+**Spec 24's stress scene** (synthetic, `engine.loadStress`: about 20 k instances merged into chunks) is the
+pre-pass's worst case: dense geometry with little to hide. Back to back against master (mock, `24-engine`
+"stress scene", which fails its 58 fps check on master as well):
+
+| Pose         | master fps | branch fps | Triangles (M) | Draws         |
+| ------------ | ---------- | ---------- | ------------- | ------------- |
+| Aerial orbit | 31.8, 33.3, 29.7, 33.2 | 29.1, 28.2, 30.3 | 9.74 → 18.73 | 1,179 → 1,756 |
+| Street       | 52.8       | 41.5       | 9.81 → 18.80  | 1,230 → 1,817 |
+| Inside       | 54.8       | 54.6       | 9.24 → 18.11  | 832 → 1,352   |
+
+A distance limit for the chunk pre-pass (only chunks within 10–40 m) was tried and dropped: merged chunks
+span whole cells, so their bounding spheres reach the camera almost everywhere (Clubhouse fpv: 5.38 →
+5.33 M triangles at 10 m). See "What is left".
+
+### Dynamic resolution on real replays
+
+Spec 46 with `R6_46_EXP={"dyn":{"dynres":true}}` and `R6_46_EXP_WAIT=6000` (the controller settles in the
+6 s before the measurement; while `engine.profile` measures, the controller only holds its scale). Same
+session as the before / after table, the shipped state without and with the setting. "Controller ms" is the
+controller's own smoothed GPU time per tick at the scale it settled on.
+
+**Chalet R04:**
+
+| Time  | View     | fps         | GPU p50     | GPU p10     | Scale | Controller ms |
+| ----- | -------- | ----------- | ----------- | ----------- | ----- | ------------- |
+| 30.04 | fpv      | 53.1 → 54.6 | 15.8 → 15.3 | 14.3 → 14.3 | 0.92  | 16.0          |
+| 30.04 | follow3p | 54.6 → 54.3 | 16.4 → 16.0 | 15.7 → 14.9 | 0.67  | —             |
+| 30.04 | overhead | 54.6 → 54.4 | 17.3 → 17.2 | 16.6 → 16.4 | 0.92  | 16.6          |
+| 60    | fpv      | 42.8 → 46.5 | 20.3 → 18.6 | 17.6 → 15.7 | 0.83  | 19.3          |
+| 60    | follow3p | 40.9 → 42.1 | 20.4 → 20.2 | 17.7 → 16.7 | 0.75  | —             |
+| 60    | overhead | 51.1 → 47.3 | 19.0 → 19.7 | 18.3 → 19.1 | 0.83  | 17.0          |
+| 90    | fpv      | 54.5 → 54.9 | 16.7 → 16.3 | 15.0 → 15.3 | 0.92  | 16.2          |
+| 90    | follow3p | 54.7 → 55.0 | 15.7 → 15.2 | 14.3 → 14.3 | 0.92  | 16.0          |
+| 90    | overhead | 50.7 → 47.0 | 19.0 → 19.4 | 18.5 → 18.1 | 0.92  | 18.8          |
+
+**Clubhouse R03:**
+
+| Time  | View     | fps         | GPU p50     | GPU p10     | Scale | Controller ms |
+| ----- | -------- | ----------- | ----------- | ----------- | ----- | ------------- |
+| 30.04 | fpv      | 27.2 → 35.3 | 32.9 → 26.6 | 27.3 → 24.6 | 0.83  | 24.2          |
+| 30.04 | follow3p | 34.9 → 35.0 | 26.4 → 25.5 | 25.6 → 21.8 | 0.67  | 24.0          |
+| 30.04 | overhead | 26.1 → 28.1 | 36.6 → 34.3 | 35.7 → 34.2 | 1     | 36.2          |
+| 60    | fpv      | 38.8 → 38.9 | 21.7 → 22.1 | 20.3 → 17.7 | 0.67  | 19.8          |
+| 60    | follow3p | 38.9 → 36.7 | 20.5 → 23.2 | 18.1 → 17.9 | 0.67  | 21.4          |
+| 60    | overhead | 29.0 → 28.9 | 32.4 → 27.8 | 31.7 → 25.1 | 0.67  | 22.5          |
+| 90    | fpv      | 19.8 → 20.5 | 48.7 → 36.9 | 39.0 → 35.0 | 0.83  | 39.8          |
+| 90    | follow3p | 20.1 → 19.5 | 37.3 → 37.7 | 35.8 → 35.9 | 0.83  | 43.0          |
+| 90    | overhead | 30.2 → 31.4 | 31.3 → 25.0 | 30.4 → 22.5 | 0.67  | 22.9          |
+
+How to read these:
+
+- **It does what it should where the GPU is the limit:** Clubhouse's overhead at 60 and 90 s drops 6–8 ms
+  of GPU p10 at 0.67, Chalet fpv at 60 s 1.9 ms (+3.7 fps).
+- **It cannot raise fps where the CPU is the limit**, and that is most of these views: Chalet at 30 and 90 s
+  already runs at the 54–55 fps the frame interval allows (CPU p50 13–16 ms plus the swap), and Clubhouse at
+  30 and 90 s has a CPU p50 of 30–49 ms. The fps changes there (±4) are within run-to-run noise (the same
+  shot repeated read 47.3 against 50.7 on Chalet's overhead at 90 s).
+- **The GPU timer counts CPU starvation.** A timer query spans the tick on the GPU's timeline, gaps
+  included, so a CPU-bound frame reads as a slow GPU frame. The "no gain" rule handles it: when the step
+  below is measured and is not faster, the controller does not go further down and steps back up (Clubhouse's
+  overhead at 30 s ended at scale 1 with a 36 ms reading).
+- It re-tries a step about every 12 s (`memoryMs`) and changes the scale 1–5 times per shot. Each change
+  reallocates the scene targets.
+- Screenshots: `%TEMP%/r6-e2e/46/ppH-*+dyn-view.png` (real player names, never commit). The HUD and the
+  minimap stay sharp; the 3D view is softer at 0.67 (mean difference 0.5–3.3 against full resolution).
+  Mock: `apps/desktop/e2e/artifacts/24-engine/dynres-067.png`.
+
+### Same look
+
+- **Spec 46 shots** (`%TEMP%/r6-e2e/46/pp*`, real player names, never commit): the pre-pass (modes 1, 3, 5,
+  7) differs from the shipped state no more than a repeat of the shipped state does, on Chalet (fpv mean
+  0.13–0.14 against 0.14, follow3p 0.05–0.06 against 0.05) and Clubhouse (0.002 / 0.009 against 0.002 /
+  0.007). The overhead is pixel-identical (max ≤ 1) since the layer and caps fixes.
+- **Spec 86 look parity** (`R6_86_EXP={"pz0":{"foliagePrepass":0},"same":{}}`, Chalet R04, Clubhouse
+  R02, Outback R02, 12 views): pre-pass off against on differs by at most 1/255 in every view, the same as
+  the repeat.
+- **Render scale** is a visible change by design (only with the setting on): mean 1.1 at 0.67 on Chalet
+  fpv, softer edges and texture detail, HUD unchanged.
+
+### Tests
+
+- `engine/map/foliagePrepass.test.ts`: which materials qualify, the cut-out program (UV transform shared
+  by reference, alpha threshold), instanced children sharing the instance buffer and count, the layer, the
+  mode bits.
+- `engine/DynamicResolution.test.ts`: the decision (holds, band, down, up, no-gain memory) and the
+  controller on simulated GPU times.
+- `tactical/caps.test.ts`: depth-only meshes get no cap twin.
+- e2e `24-engine`: "Target 60 fps" with simulated GPU times steps the 3D render size to 2/3 and back while
+  the canvas keeps its size. e2e `20-design-system`: the Graphics toggle persists.
+
+### What is left for 60 fps
+
+- **The CPU is now the limit in most views.** CPU p50 is 13–25 ms on Chalet and 22–49 ms on Clubhouse;
+  `engine.profile`'s `scene` section alone (three's traversal and draw submission through ANGLE) is 17–19 ms
+  on Chalet at 60 s. Even with the GPU at 14–16 ms, Chalet at 30 and 90 s runs at 54–55 fps. Fewer draws
+  would help most: Clubhouse at 90 s has over 2,200 main-view draws.
+- **The pre-pass costs draws.** It could skip chunks where it does not pay (dense chunks that hide little,
+  as in the stress scene), or switch itself off while the frame is CPU-bound. The distance limit did not
+  work (above). A CPU-bound test was not tried; it cannot rest on the timer query alone, which counts CPU
+  starvation as GPU time. A position-only merged depth mesh per cell would cut the pre-pass to a few draws, at the
+  cost of a second copy of the chunk positions.
+- **Clubhouse's overhead** (GPU p10 30–36 ms, 9.5–9.8 M triangles, CPU 31–36 ms): GI is about 8 ms of it
+  and MSAA 5 ms (a visible change). The pre-pass measured a loss in the overhead on Chalet (+1.5 ms), so it
+  is not drawn there. "Target 60 fps" recovers 6–8 ms of GPU there.
+- **GI per fragment** is now 2–4 ms in first person (`gi: 0` on top of the pre-pass); `giLoop` did not
+  clearly beat the noise.
