@@ -253,6 +253,8 @@ uniform vec4 hableA;
 uniform vec4 hableB;
 uniform float useLut;
 uniform sampler2D tLut;
+// 0 while the frame is rendered below the output size: the upscale pass dithers at output resolution instead
+uniform float dither;
 varying vec2 vUv;
 
 vec3 hableCurve( vec3 x ) {
@@ -304,7 +306,7 @@ void main() {
 		c = max( c, vec3( 0.0 ) );
 		c = pow( clamp( c / ( c * 0.977096 + 1.465643 ), 0.0, 1.0 ), vec3( 1.0 / 2.2 ) ) * vig;
 		if ( useLut > 0.5 ) c = gradeLut( c );
-		c += ( hash( gl_FragCoord.xy ) - 0.5 ) / 255.0;
+		c += ( hash( gl_FragCoord.xy ) - 0.5 ) / 255.0 * dither;
 		gl_FragColor = vec4( c, 1.0 );
 		return;
 	}
@@ -321,6 +323,38 @@ void main() {
 	c *= vig;
 	c = toSRGB( clamp( c, 0.0, 1.0 ) );
 	if ( useLut > 0.5 ) c = gradeLut( c );
+	c += ( hash( gl_FragCoord.xy ) - 0.5 ) / 255.0 * dither;
+	gl_FragColor = vec4( c, 1.0 );
+}`;
+
+/**
+ * Upscale of a frame rendered below the output size (dynamic resolution, Settings › Graphics › Target 60 fps):
+ * bilinear from the display-encoded composite, then AMD FidelityFX FSR1's RCAS (robust contrast-adaptive
+ * sharpening; MIT) on the bilinear image: the four neighbours' min / max bound a negative lobe so the sharpened
+ * pixel never leaves the neighbourhood's range (no ringing, no halos). Then the composite's dither, at output
+ * resolution. `sharpness` = exp2(−stops): 1 is the strongest. FSR1's noise term is left out.
+ */
+export const UPSCALE_FRAG = /* glsl */ `
+uniform sampler2D tSrc;
+uniform vec2 outTexel; // 1 / output size
+uniform float sharpness;
+varying vec2 vUv;
+float hash( vec2 p ) { return fract( sin( dot( p, vec2( 12.9898, 78.233 ) ) ) * 43758.5453 ); }
+void main() {
+	vec2 uv = gl_FragCoord.xy * outTexel;
+	vec3 e = texture2D( tSrc, uv ).rgb;
+	vec3 b = texture2D( tSrc, uv - vec2( 0.0, outTexel.y ) ).rgb;
+	vec3 d = texture2D( tSrc, uv - vec2( outTexel.x, 0.0 ) ).rgb;
+	vec3 f = texture2D( tSrc, uv + vec2( outTexel.x, 0.0 ) ).rgb;
+	vec3 h = texture2D( tSrc, uv + vec2( 0.0, outTexel.y ) ).rgb;
+	vec3 mn4 = min( min( b, d ), min( f, h ) );
+	vec3 mx4 = max( max( b, d ), max( f, h ) );
+	// RCAS: the largest negative lobe that keeps e's 4-neighbourhood within [0, 1]
+	vec3 hitMin = mn4 / ( 4.0 * mx4 + 1e-5 );
+	vec3 hitMax = ( 1.0 - mx4 ) / ( 4.0 * mn4 - 4.0 - 1e-5 );
+	vec3 lobeC = max( -hitMin, hitMax );
+	float lobe = max( -0.1875, min( max( lobeC.r, max( lobeC.g, lobeC.b ) ), 0.0 ) ) * sharpness;
+	vec3 c = ( lobe * ( b + d + f + h ) + e ) / ( 4.0 * lobe + 1.0 );
 	c += ( hash( gl_FragCoord.xy ) - 0.5 ) / 255.0;
 	gl_FragColor = vec4( c, 1.0 );
 }`;

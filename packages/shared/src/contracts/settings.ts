@@ -73,6 +73,11 @@ export interface Settings {
     showBreakables: boolean;
     outlines: boolean;
     trails: boolean;
+    /**
+     * "Target 60 fps" (unit 46): scale the 3D render resolution (not the HUD) between 0.67 and 1 from the
+     * measured GPU frame time. Off by default: full resolution.
+     */
+    dynamicResolution: boolean;
   };
   audio: {
     master: number; // 0..1
@@ -118,6 +123,7 @@ export function defaultSettings(): Settings {
       showBreakables: true,
       outlines: true,
       trails: false,
+      dynamicResolution: false,
     },
     audio: {
       master: 0.8,

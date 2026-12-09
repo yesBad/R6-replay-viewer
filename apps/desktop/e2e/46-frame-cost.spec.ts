@@ -95,16 +95,17 @@ async function measure(page: Page, label: string, frames = 240) {
   };
   const bench = await hook<Bench>(page, 'engine.bench', { frames: 120 });
   // R6_46_DRAWS=1: draws / triangles / GPU ms per render target and scene subtree (EngineDrawStats.ts)
-  const draws =
-    process.env.R6_46_DRAWS === '1'
-      ? await hook<Record<string, unknown>>(page, 'engine.drawStats', { frames: 30 }).catch((e) => String(e))
-      : undefined;
+  // R6_46_DRAWS=detail: per material too (the 80 costliest keys)
+  const drawsOn = process.env.R6_46_DRAWS === '1' || process.env.R6_46_DRAWS === 'detail';
+  const draws = drawsOn
+    ? await hook<Record<string, unknown>>(page, 'engine.drawStats', {
+        frames: 30,
+        detail: process.env.R6_46_DRAWS === 'detail',
+      }).catch((e) => String(e))
+    : undefined;
   if (draws) console.log(`[46] draws ${label}`, JSON.stringify(draws, null, 1));
   // instanced map groups by visible triangles at their current LODs
-  const lodTop =
-    process.env.R6_46_DRAWS === '1'
-      ? await hook(page, 'engine.lodTop', 12).catch((e) => String(e))
-      : undefined;
+  const lodTop = drawsOn ? await hook(page, 'engine.lodTop', 12).catch((e) => String(e)) : undefined;
   if (lodTop) console.log(`[46] lodTop ${label}`, JSON.stringify(lodTop));
   const { cull, eye } = (await page.evaluate(() => window.__r6test?.call('engine'))) as {
     cull?: unknown;
@@ -117,8 +118,11 @@ async function measure(page: Page, label: string, frames = 240) {
   const chars = (await page.evaluate(() => window.__r6test?.call('characters')).catch(() => null)) as {
     lods?: number[];
   } | null;
+  // dynamic resolution (Target 60 fps): the render scale this measurement ran at
+  const dynres = await hook(page, 'engine.dynres').catch(() => undefined);
   const row = {
     fpsAvg: Math.round(st.fpsAvg * 10) / 10,
+    dynres,
     interval: prof.interval,
     cpuTotal: prof.cpuTotal,
     gpuTotal: prof.gpuTotal,
@@ -164,7 +168,8 @@ async function measureAll(page: Page, label: string, results: Record<string, unk
     const { caps, ...engineX } = x as { caps?: Record<string, unknown> };
     if (caps) await hook(page, 'tactical.capStyle', { reset: true, ...caps });
     const state = await hook(page, 'engine.experiment', engineX);
-    await page.waitForTimeout(1500); // recompiles / reallocations
+    // recompiles / reallocations; R6_46_EXP_WAIT: longer, e.g. for the dynamic resolution to settle
+    await page.waitForTimeout(Number(process.env.R6_46_EXP_WAIT ?? 1500));
     results[`${label}+${name}`] = { experiment: state, ...(await measure(page, `${label}+${name}`)) };
     await shots(page, `${label}+${name}`);
     await hook(page, 'engine.experiment', { reset: true });

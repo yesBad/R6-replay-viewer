@@ -74,7 +74,11 @@ function isCappable(mesh: Drawable): boolean {
   const list = Array.isArray(m) ? m : [m];
   return list.some(
     (x) =>
-      x.visible && x.alphaTest === 0 && x.side !== THREE.DoubleSide && !(x.transparent && x.opacity < 0.95),
+      x.visible &&
+      x.colorWrite && // depth-only draws (the map's depth pre-pass, engine/map/foliagePrepass.ts) are no surface
+      x.alphaTest === 0 &&
+      x.side !== THREE.DoubleSide &&
+      !(x.transparent && x.opacity < 0.95),
   );
 }
 
