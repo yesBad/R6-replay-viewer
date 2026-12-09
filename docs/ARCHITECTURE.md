@@ -12,13 +12,15 @@ Both are read-only inputs. Everything derived from them (parsed rounds, the forg
 ```mermaid
 flowchart LR
   subgraph Main["Electron main (Node)"]
-    D[domains: app · settings · install · library · assets · sound]
+    D[domains: app · settings · install · library · assets · sound · depot]
     P[protocols: r6asset:// · r6snd://]
     PW[[parse worker: @r6/rec-parser]]
     EW[[extract worker: @r6/forge + koffi → Oodle]]
     OW[[oodle worker: DLL validation]]
     SW[[sound worker: WEM → Ogg/WAV]]
+    XW[[anim · decal · fx workers]]
   end
+  DD([DepotDownloader child process])
   subgraph Renderer["Renderer (Chromium, sandboxed)"]
     UI[React UI: library · player · settings · sound lab · first run]
     ENG[engine: three.js + systems]
@@ -28,11 +30,13 @@ flowchart LR
   D <--> PRE <--> UI
   P -- files / audio --> ENG
   P -- audio --> AUD
-  D --> PW & EW & OW & SW
+  D --> PW & EW & OW & SW & XW
+  D --> DD
 ```
 
 - **Main** (`apps/desktop/src/main`) boots in a fixed order: `userData` isolation, switches, privileged schemes, then the domains, protocols and window. Each domain is a `registerX(ctx)` module that registers typed IPC handlers (`ctx.handle('library', …)`) and can provide a service to other domains (`ctx.provide` / `ctx.use`).
-- **Workers** are Node `worker_threads` built as separate chunks with electron-vite `?nodeWorker`. They speak a small RPC (`{ id, method, args }` → `{ id, result | error | progress }`), start lazily and restart after a crash. Heavy or risky work runs there, never on the main thread: replay parsing, forge indexing and extraction, loading the user's Oodle DLL through koffi (validated in its own worker first), and Vorbis decoding (ww2ogg-ts needs Node `Buffer`).
+- **Workers** are Node `worker_threads` built as separate chunks with electron-vite `?nodeWorker`. They speak a small RPC (`{ id, method, args }` → `{ id, result | error | progress }`), start lazily and restart after a crash. Heavy or risky work runs there, never on the main thread: replay parsing, forge indexing and extraction, loading the user's Oodle DLL through koffi (validated in its own worker first), Vorbis decoding (ww2ogg-ts needs Node `Buffer`), and the animation, decal and effect libraries built from the game data.
+- **Depot domain** (`src/main/depot`): downloads game builds for older seasons by running the pinned DepotDownloader release as a child process (Steam QR login, a download queue, a builds folder). See [Data flow 5](#data-flow-5-game-builds-and-older-seasons).
 - **Preload** is a sandboxed CommonJS bundle. It exposes only the typed `IpcInvokeMap` / `IpcEventMap` channels (`packages/shared/src/contracts/ipc.ts`).
 - **Renderer** (`apps/desktop/src/renderer`): React 19 screens, zustand stores, and one three.js engine (`features/engine`) that features plug into as **systems** (map, camera, tactical, characters, audio) and **camera-mode controllers**.
 - **Custom schemes**: `r6asset://cache/<path>` serves files from the asset cache, and `r6asset://game/videos/…` serves allow-listed hub videos from the install (read-only). `r6snd://…` is answered by the sound service, which decodes on demand and caches.
@@ -62,7 +66,8 @@ All `@r6/*` packages are TypeScript sources that electron-vite bundles into `out
    - `35C4A4AC` possession: which pawn, drone or camera each player controls or views.
    - `0BDD8FA9` property tree (ported from r6-dissect, MIT): players, round clock, kill feed, plant and defuse, scoreboard, **ammo**. Magazine decrements become shots, and increases become reloads.
    - `D354FE63` health, plus the loadout, misc and device channels.
-4. **`RoundData`** contains only plain objects and typed arrays. Tracks are column arrays (`t: Float32Array` with stride-3 positions and stride-4 `[x,y,z,w]` quaternions). Time is **seconds from recording start**, and space is the **replay frame: metres, Z up, feet positions**. Player references are indices into `players`. The structure crosses IPC and worker boundaries by structured clone and is cached under `<userData>\cache`.
+4. **Version profiles** (`rec-parser/src/core/formatSupport.ts`, `profiles.ts`): the header's `version` and build `code` pick the decoder constants. Y10S4 (also used for Y11S1), Y11S3 and Y11S4 are full layouts ([rec-y10s4.md](research/rec-y10s4.md), [rec-y11s4.md](research/rec-y11s4.md)); a newer season decodes with the newest layout, marked unverified. Seasons from Y7S1 to Y11S2 otherwise go to the legacy reader (header, players, kill feed, outcome; [rec-legacy.md](research/rec-legacy.md)). Anything else is `unsupported` and stays listed with its reason.
+5. **`RoundData`** contains only plain objects and typed arrays. Tracks are column arrays (`t: Float32Array` with stride-3 positions and stride-4 `[x,y,z,w]` quaternions). Time is **seconds from recording start**, and space is the **replay frame: metres, Z up, feet positions**. Player references are indices into `players`. The structure crosses IPC and worker boundaries by structured clone and is cached under `<userData>\cache`.
 
 ## Data flow 2: forge → 3D map (`MapScene`)
 
@@ -72,16 +77,16 @@ All `@r6/*` packages are TypeScript sources that electron-vite bundles into `out
                                                    ─► <cache>\mapscene\<worldId>\{manifest.json,*.bin,textures\*.bin} ─► r6asset:// ─► three.js
 ```
 
-1. **Oodle.** Siege links Oodle statically, so the app discovers `oo2core_*_win64.dll` from another installed game (v8 and v6 both work). It validates the DLL by loading it in a separate worker, then calls `OodleLZ_Decompress` through koffi. The DLL is never bundled.
-2. **Index** (`forge-format.md` §2): the app hops container headers (it never uses the obfuscated FAT), masks TOC sizes with `& 0x3FFFFFFF`, and dedupes by uid. A full scan of the install takes about 95 s and finds 1.9 M unique uids. The index is stored as sorted typed arrays at `<cache>\index\forge-index.bin`.
-3. **Map** (`map3d.md`): the World resource whose uid equals the replay's `worldid` → entities (row-vector 4×4 matrices, already in the replay frame) → mesh wrappers (mesh uid plus material list) → `CompiledMeshObject` (LOD0 islands, int16 positions × scale, packed normals and UVs) → materials → texture specs (albedo, normal, masks) → texture maps → a tier-capped (Settings) BCn payload in `textures{k}.forge`. Prefabs are shared between maps, so all map forges are indexed.
-4. **MapScene cache** (frozen format, `contracts/mapscene.ts`): a manifest plus binary buffers and raw texture payloads. Static architecture is merged per material, repeated props are instanced, and distant backdrop is culled. A cold build takes about 15–40 s per map. Later loads take a few seconds.
+1. **Oodle.** Siege links Oodle statically, so the app discovers `oo2core_*_win64.dll` from another installed game (v9, v8 and v6 all work), or downloads v9 from a free Steam game's depot. It validates the DLL by loading it in a separate worker, then calls `OodleLZ_Decompress` through koffi. The DLL is never bundled.
+2. **Index** (`forge-format.md` §2): the app hops container headers (it never uses the obfuscated FAT), masks TOC sizes with `& 0x3FFFFFFF`, and dedupes by uid. A full scan of the install takes about 95 s and finds 1.9 M unique uids. The index is stored as sorted typed arrays at `<cache>\index\forge-index.bin`. Y11S4 re-hashed the class ids of its data forges; the reader translates them back per sub-file, so the rest of the code sees one set of ids ([forge-format.md §7](research/forge-format.md#7-class-id-dialects-y11s4)).
+3. **Map** (`map3d.md`): the World resource whose uid equals the replay's `worldid` → entities (row-vector 4×4 matrices, already in the replay frame) → mesh wrappers (mesh uid, material list, and the LOD selector `0x150C9436` with each LOD's end distance in bounding radii) → `CompiledMeshObject` (LOD islands, int16 positions × scale, packed normals and UVs) → materials → texture specs (albedo, normal, masks) → texture maps → a tier-capped (Settings) BCn payload in `textures{k}.forge`. Prefabs are shared between maps, so all map forges are indexed.
+4. **MapScene cache** (frozen format with additive fields, `contracts/mapscene.ts`, build version 10): a manifest plus binary buffers and raw texture payloads. Static architecture is merged per material into chunks, and each merged item keeps its own coarser LODs after the LOD0 vertices. Repeated props are instanced and switch LOD per instance at the game's own distances (`lodDistances`). The scene also carries the breakables table, the GI bake, lamps and the environment (sun, sky, fog, grading). A cold build takes about 15–40 s per map. Later loads take a few seconds.
 5. **Renderer**: the engine loads the manifest over `r6asset://`, uploads BCn as `CompressedTexture` (S3TC, RGTC or BPTC), or falls back to RGBA decoded by `texture2ddecoder.js` (WASM). It places everything under a world root group with `rotation.x = −π/2` (`worldToThree`: `(x, y, z) → (x, z, −y)`). The same mesh BVH (three-mesh-bvh) serves camera collision, the aim indicator and sound occlusion.
 
 ## Data flow 3: characters and the first-person camera
 
-- **Models** (`characters.md` §3): the header `heroname` → operator record → item slots (body, head, weapons) → appearance → model container (skin binding with inverse binds, skeleton, materials) → skinned `CompiledMeshObject`. The result is cached as a `CharacterAsset` (GLB plus metadata) per operator.
-- **Pose**: animations are not decodable yet. A procedural rig does the work instead: two-bone leg IK driven by the replay's foot IK targets, spine and neck pitch from the view pitch, lean as spine roll, and the weapon on the right hand.
+- **Models** (`characters.md` §3): the header `heroname` → operator record → item slots (body, head, weapons) → appearance → model container (skin binding with inverse binds, skeleton, materials) → skinned `CompiledMeshObject`. The result is cached as a `CharacterAsset` (GLB plus metadata) per operator (character build version 8). Body and head also get `<part>_lods.glb` with the game's own LOD 1–5 (`CharacterPart.lods`); the renderer picks a level by the character's projected height (`[400, 200, 120, 64, 32]` px), keeping the followed player and the viewmodel at LOD0 ([unit 13](units/13-characters-models.md), [unit 46 § Character LODs](units/46-frame-cost.md#character-lods)).
+- **Pose**: the game's animation clips are decoded once into an animation library (`<cache>\anims`, [unit 45](units/45-animations.md)). Third-person characters play the locomotion clips phase-synced to the replay's footfalls ([unit 49](units/49-locomotion.md)), the death, DBNO and revive machines ([unit 51](units/51-actions.md)), melee, weapon aim sweeps and holster / draw ([units 64](units/64-tp-aim.md) and [68](units/68-tp-weapons.md)) and gadget clips ([unit 61](units/61-tp-items.md)), with leg IK to the replay's foot targets on top. The first-person viewmodel plays each weapon's FP clips ([unit 54](units/54-viewmodel-anim.md)). Shields (Blitz, Montagne, Fuze, Clash's CCE) ride their own sockets in first and third person ([unit 83](units/83-shields.md)).
 - **First-person camera** (`characters.md` §2): eye = feet + up·h(stance) + right·lean, smoothed over about 120 ms. Position uses centripetal Catmull-Rom through the samples, and rotation slerps between camera-block quaternions (the lean roll is already in the quaternion). The vertical FOV comes from the user's `GameSettings.ini` `DefaultFOV`, with ADS zoom `fov = 2·atan(tan(base/2)·zoom)`. On death the camera freezes, then shows the killer's view. Device view follows possession to the drone or camera.
 - Other modes: overhead (floor-aware, `[` `]` `\`), free cam, third-person follow.
 
@@ -98,6 +103,28 @@ audio engine ─► fetch r6snd://media/<id>.wav ─► sound service (main/work
 3. **Wwise** (§3): banks (v154) → events → Play actions → sound, random/sequence, switch and layer containers. Names come from the optional wwnames list (downloaded at runtime, never bundled) or from structural classification. Weapon banks are classified into 3P single shots, 3P automatic (PLUG), 1P and reload parts. The output is the `SoundMap` (recipes per weapon and per category).
 4. **Cues** (`packages/shared/src/cues`): `RoundData` + `SoundMap` → a time-ordered `SoundCue[]`. Shots come from magazine decrements (ms-accurate), then reloads, kills and headshots, damage, footsteps (synthesised from position and foot IK), gadgets and explosions, drones, the defuser and the round clock.
 5. **Audio engine** (`features/audio`, §6): WebAudio with a 25 ms scheduler tick and 120 ms lookahead that maps replay time to `ctx.currentTime`. Each voice runs source → gain (distance curve) → low-pass (floor and BVH occlusion) → panner (HRTF near the listener) → one of 7 buses → master compressor. Voice caps and stealing apply. The **listener is the active camera**, so first-person view sounds like the player heard it. Seeking stops voices and restarts loops at their offset. Pause suspends the context. Above 2× speed only key cues play.
+
+## Data flow 5: game builds and older seasons
+
+```text
+replay header (version, code) ─► build catalog (@r6/game-data builds.ts) ─► builds service (install or downloaded build) ─► RoundData.build
+RoundData.build ─► renderer data/assetBuild.ts ─► assets:ensure* { buildKey } ─► <cache>\builds\<key>\… (own index, scenes, characters, …)
+missing build ─► depot service ─► DepotDownloader (core files + the replay's map) ─► <userData>\builds\<key>
+```
+
+1. **Catalog** ([game-builds.md](research/game-builds.md), [unit 73](units/73-build-catalog.md)): replay build codes, seasons and the Steam depot manifests of each public build. One Steam build can serve several codes, so a download is keyed `m<content manifest>` and shared.
+2. **Resolution** ([unit 76](units/76-build-resolution.md)): the library sets `RoundData.build`: which build serves the round, and whether its files are on disk (`available`, or what is missing).
+3. **Asset routing** ([unit 77](units/77-asset-per-build.md)): the renderer's `data/assetBuild.ts` holds the current round's build key, set before the engine emits `round`. Map scene, character, gadget and attachment requests carry it, and the renderer's caches are keyed by it. The live install keeps the original cache layout; every other build gets its own tree under `<cache>\builds\<key>\`. When the build cannot give the map, the installed game's map of the same world is used.
+4. **Downloads** ([units 72](units/72-depot-tool.md), [74](units/74-depot-filelist.md), [75](units/75-depot-service.md), [80](units/80-builds-ui.md)): the depot service installs the pinned DepotDownloader release (SHA-256 checked), signs in with a Steam QR code (no password), and downloads a file list (the core files plus one map, or the whole build) through a queue. **Settings › Game files** shows the tool, login, jobs and builds. The same login fetches the Oodle DLL when none is found.
+
+## Rendering
+
+The engine (`features/engine`) renders the map, characters, destruction, decals, effects and the tactical views with three.js on WebGL 2.
+
+- **Look**: the game's materials, its GI bake with the sun added by the probe update, clustered lamps, sky, fog, the grading LUT and auto-exposure from each map's post settings. See [research/lighting.md](research/lighting.md) and units [38](units/38-lighting.md), [47](units/47-lighting-match.md), [53](units/53-lighting-reference.md), [57](units/57-exposure-data.md), [60](units/60-light-balance.md), [65](units/65-lamps-emissive.md) and [70](units/70-interior-light.md).
+- **Destruction** comes from the replay's events and the map's breakables table ([units 33](units/33-destruction-rec.md), [34](units/34-destruction-map.md), [35](units/35-destruction-render.md)).
+- **Overhead and minimap** ([unit 27](units/27-tactical.md)): the overhead cuts the map at the floor with the ortho near plane and caps cut walls; ground caps outside buildings are grey and a basement's exterior is dimmed (`features/tactical/footprint.ts`). The minimap draws cached 48 m tiles (one shared material) plus marker icons.
+- **Frame cost** ([unit 46](units/46-frame-cost.md)): a program gate keeps objects whose shader is not linked yet out of the draw list, so no frame waits on a compile. Viewmodels, decals and gadgets are compiled ahead, and programs outlive their materials (`EngineProgramKeep.ts`). Every optimisation is a switch on the `engine.experiment` test hook for A/B runs ([DEVELOPMENT.md § Renderer switches](DEVELOPMENT.md#renderer-switches-and-test-hooks)).
 
 ## UI and HUD
 
