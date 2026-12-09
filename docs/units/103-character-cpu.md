@@ -74,7 +74,41 @@ The viewmodel keeps `fpStats.layers` (a fresh object every frame) instead of cop
 
 ## Measurements
 
-<!-- filled from spec 103 / 46 / 86 runs -->
+**What this attacks.** The `chars` section (the characters' frame listener, no GL work) cost 3.4 ms per frame
+playing Chalet R04, and 2–6 ms in follow3p on Clubhouse R03 (unit 46). Posing is the bulk of it, and it was
+paid for every player wherever the camera looked.
+
+**Pose against skip, per player and frame** (`poseSkip.test.ts` bench, `R6_103_BENCH=1`; the mock walk clip
+on the 23-bone mock skeleton, 15 interleaved rounds of 240 frames, on a machine at 70–86 % CPU):
+
+| Path                                                      | p10 (µs) | p50 (µs) |
+| --------------------------------------------------------- | -------: | -------: |
+| full pose: drive, clip sampling, rig write, skin matrices |       95 |      138 |
+| skip: `stepDrive` + `advanceLocoPhase`                    |       11 |       16 |
+
+The skip costs about an eighth of a pose. A real rig has more bones and layers (3P aim, reload, melee, shield),
+so the full pose costs more there and the ratio is if anything larger.
+
+**Who is skipped** (spec 103 mock, a camera looking at the sky, 30 played frames): with the switches on, 9 of 9
+visible bodies were culled and 1 player was posed (the followed one, for the viewmodel). With them off, all 10
+were posed. Paused frames count bone-write skips instead of writes.
+
+**Real rounds: not measured in this session.** About 15 workers shared one 5 GB Quadro P2200. VRAM was full
+(4.9 GB, plus 5–6 GB spilled to shared memory), the GPU processes were CPU-bound at 70–86 % machine load, and
+real frames took 100 s or more (another unit's spec 46 log from the same hour: map ready in 660 s, first frames
+108 s and 148 s). A first Chalet R04 run of spec 103 (1600 × 900) was stopped after 37 min with its renderer
+blocked in GL calls. A second (1280 × 720, no `reset` per block) was ready after 12 min, then passed its 1 h
+limit without completing a measured block. The low render preset loads in 3 min but draws every
+character as a capsule (`selectTier`), which poses nothing. The runs to take on a free GPU:
+
+```sh
+# Chalet R04: 60 and 90 s, fpv / follow3p / overhead, 3 interleaved rounds of new / old / same
+R6_REAL=1 R6_SHOTS_ROUND=<Chalet R04 .rec> R6_103_TAG=chalet \
+  R6_103_EXP='{"new":{},"old":{"charPoseCull":false,"boneUploadDirty":false},"same":{}}' \
+  bun run --cwd apps/desktop e2e 103-character-cpu.spec.ts -g "real round" --retries=0
+# Clubhouse R03 at 90 s (R6_103_TIMES=90), and R6_103_TRACE=1 for GC and long frames;
+# spec 46 -g "real round" with R6_46_EXP='{"old":{…},"same":{}}' for the totals
+```
 
 ## Same look
 
@@ -116,7 +150,7 @@ the last frame; the bone counters are running totals.
 
 ## Tests
 
-Unit (`characters/poseSkip.test.ts`, 13 tests):
+Unit (`characters/poseSkip.test.ts`, 13 tests and an opt-in bench, `R6_103_BENCH=1`):
 
 - **Who must be posed**: the followed player, a shown flash, other views, a downed player and a body inside its
   death blend are always posed. A rate skip needs a pose from the frame before (`fresh`), and a seek or a first
@@ -133,20 +167,29 @@ Unit (`characters/poseSkip.test.ts`, 13 tests):
 - **Bone writes**: an unchanged pose skips the write, the skin matrices and the upload. The switch off, hidden
   bones and explicit joints write every time, and the comparison restarts after them.
 
-E2e: `103-character-cpu.spec.ts` (mock: the switches reach the engine, paused frames skip their bone writes, and a
-camera looking at the sky culls every visible body, which are all posed with the switches off. Real: the A/B
-below). The mock specs 26-characters, 45-animations, 49-locomotion, 51-actions and 64-tp-aim pass. In
+E2e: `103-character-cpu.spec.ts`, mock part (both pass):
+
+- the switches reach the engine; paused frames skip their bone writes; a camera looking at the sky culls every
+  visible body, and with the switches off every body is posed;
+- the image A/B (see Same look).
+
+Its real part is the A/B under Measurements. Other mock specs: 26-characters (both tests; the first-person one
+timed out once at 120 s under load and passed alone in 1.5 min), the 45-animations mock melee test and the 64-tp-aim
+mock test pass. 49-locomotion and 51-actions have only real-data tests, which skip without `R6_REAL`. In
 `24-engine`, the context-loss and dynres tests pass. The stress fps check and the mock MapScene test fail on a
-loaded machine (about 65 Electron processes from parallel runs, CPU at 70 %): the MapScene test timed out at a
-different step on each of three runs, once on its first screenshot waiting for the canvas to be stable. Neither
-asserts anything about characters.
+loaded machine (about 65 Electron processes from parallel runs, CPU at 70 %). The MapScene test timed out on three
+runs: once at its last step after shooting all six poses, once at its first screenshot waiting for the canvas to
+be stable. Neither asserts anything about characters.
 
 ## Known gaps
 
+- **No real-round numbers yet.** The real A/B (spec 103 and spec 46 on Chalet R04 and Clubhouse R03) and spec 86
+  on the real maps could not run on the shared GPU (see Measurements). The defaults rest on the unit tests and
+  the mock image A/B.
 - **The animation rate is not wired to a controller.** `setAnimRate` is the entry point for unit 102's adaptive
   quality. Nothing turns it on by itself, and adaptive quality stays off by default.
-- **Paused screenshots cannot show the animation rate.** A paused pose does not change, so spec 86 shows only that
-  the pose skip and the change-only writes leave the image alone. The rate's pose lag (up to 3 frames under
+- **Paused screenshots cannot show the animation rate.** A paused pose does not change, so the image A/B (and
+  spec 86) shows only that the pose skip and the change-only writes leave the image alone. The rate's pose lag (up to 3 frames under
   64 px) shows only in motion, which is why it is off.
 - **The static sun shadow map holds the poses of its last refresh**, as before. Every player is posed on a refresh
   frame, so an off-view player's shadow in it is as current as an on-view one's.
