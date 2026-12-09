@@ -9,19 +9,28 @@
  * just another fold target; a seek also refreshes the static shadow map at once (while playing, changes
  * refresh it at most once per second).
  *
+ * Timeline drags (unit 101, ../engine/scrubSystems.ts): the shadow map refreshes at most once a second during
+ * the drag and once when it ends; state uploads get a main-thread budget per frame (a long forward jump is
+ * written over a few frames) and are written completely on the first frame after the drag. The next round's
+ * variants are compiled during the current round (./nextRoundWarm.ts).
+ *
  * Test hook: `__r6test.call('destruction')` → state summary at the current time (subjects, holes, pieces,
  * barricades, melee counts). Raycasts through holes: `engine.raycast` (map system).
  */
 import type { DestructionEvent, RoundData, Vec3 } from '@r6/shared';
+import { prefetchMatch, prefetchRound } from '../../data';
 import { gadgetInfo } from '../../data/gadgets';
 import { registerTestHook } from '../../test/r6test';
 import type { EngineContext } from '../engine/context';
 import { getLightingRig } from '../engine/lighting';
 import type { MapBreakables } from '../engine/mapLoader';
 import { registerSystem } from '../engine/registry';
+import { dragging, RefreshSchedule, SCRUB_UPLOAD_MS, scrubFlags } from '../engine/scrubSystems';
+import { usePlayback } from '../playback/store';
 import { BarricadeHoles, barricadeHoleEvents } from './barricadeHoles';
 import { BarricadeLayer, type RayFn, setBarricadeModelProvider } from './barricades';
 import { ChargeDebris, chargeDetonations, chargeKindOfUid } from './chargeDebris';
+import { NextRoundWarm, nextRoundOf, warmProxies } from './nextRoundWarm';
 import { realBarricadeProvider } from './realBarricades';
 import { deviceLookup, ReinforcementHoles, reinforcementIds, reinforcementPlans } from './reinforcements';
 import { DestructionRuntime, type SubjectSummary } from './runtime';
@@ -55,9 +64,34 @@ export function register(): void {
   /** Charges of the bound round whose kind was not known yet (gadget manifests still loading). */
   let debrisPending = false;
   let reinforcementSet: Set<string> = new Set();
-  let shadowDue = false;
-  let lastShadow = 0;
+  /** Static shadow map refreshes for destruction changes (drag-aware, ../engine/scrubSystems.ts). */
+  const shadows = new RefreshSchedule(SHADOW_INTERVAL);
+  /** A discrete seek (not a drag's) since the last update: refresh the shadow map at once. */
   let seeked = false;
+  /** Engine context of the bound system (for the warm-up's compile). */
+  let bound: EngineContext | null = null;
+  const warm = new NextRoundWarm({
+    next: async (round) => {
+      if (!round.matchId || round.roundIndex === undefined) return null;
+      const ref = nextRoundOf(await prefetchMatch(round.matchId), round);
+      if (!ref) return null;
+      const next = await prefetchRound(ref);
+      return next.header?.worldId === round.header?.worldId ? next : null;
+    },
+    plan: (next) => {
+      if (!runtime || !bound) return null;
+      const plan = runtime.planRound(next, [], reinforcementIds(next));
+      return runtime.plannedVariants(plan);
+    },
+    compiled: (m) =>
+      !!bound &&
+      !!(bound.renderer.properties.get(m) as { currentProgram?: unknown } | undefined)?.currentProgram,
+    compile: (items) => {
+      const ctx = bound;
+      if (!ctx || typeof ctx.renderer.compileAsync !== 'function') return Promise.resolve();
+      return ctx.renderer.compileAsync(warmProxies(items), ctx.activeCamera ?? ctx.camera, ctx.scene);
+    },
+  });
   /** TEST-ONLY synthetic events (`destruction.stress`), kept across round rebinds of the same map. */
   let stressExtra: DestructionEvent[] = [];
 
@@ -81,8 +115,10 @@ export function register(): void {
       ctx.world.add(debris.group);
       ctx.world.add(layer.group);
       ctx.addRaycastTarget(layer.group);
+      bound = ctx;
+      // a drag's seeks do not force a refresh (the schedule refreshes once the drag ends)
       const offSeek = ctx.on('seek', () => {
-        seeked = true;
+        if (!dragging()) seeked = true;
       });
       const offRound = ctx.on('round', () => {
         boundRound = undefined; // rebind on the next update
@@ -128,6 +164,9 @@ export function register(): void {
         runtime = null;
         boundRoot = null;
         boundRound = undefined;
+        warm.bind(null);
+        shadows.reset();
+        bound = null;
       };
     },
     update(ctx: EngineContext) {
@@ -140,6 +179,7 @@ export function register(): void {
         const b = root?.userData.breakables as MapBreakables | undefined;
         if (b) runtime = new DestructionRuntime(b);
         stressExtra = [];
+        warm.bind(null);
       }
       if (!runtime) return;
       if (boundRound !== ctx.round) {
@@ -151,9 +191,13 @@ export function register(): void {
         rholes?.bind(reinforcementPlans(ctx.round, reinforcementSet));
         debrisPending = true;
         precompile(ctx, runtime);
+        warm.bind(ctx.round);
         seeked = true;
       }
-      if (runtime.update(ctx.time, ctx.renderer) > 0) destructionEpoch.value++;
+      // a drag writes its state changes within a per-frame budget; the first frame after it writes the rest
+      const drag = dragging();
+      if (runtime.update(ctx.time, ctx.renderer, drag ? SCRUB_UPLOAD_MS : Number.POSITIVE_INFINITY) > 0)
+        destructionEpoch.value++;
       runtime.map.gpu.setTime(ctx.time);
       const rt = runtime;
       if (layer) {
@@ -167,17 +211,19 @@ export function register(): void {
         debris.group.visible = ctx.settings.render?.showBreakables !== false;
         debris.update(ctx.time);
       }
-      if (runtime.takeVisibilityChange()) shadowDue = true;
-      if (shadowDue) {
-        const now = performance.now() / 1000;
-        if (seeked || !ctx.playing || now - lastShadow >= SHADOW_INTERVAL) {
-          const rig = getLightingRig(ctx.scene);
-          if (rig) rig.shadowPending = true;
-          lastShadow = now;
-          shadowDue = false;
-        }
+      if (runtime.takeVisibilityChange()) shadows.mark();
+      if (shadows.frame(performance.now() / 1000, { seeked, playing: ctx.playing, dragging: drag })) {
+        const rig = getLightingRig(ctx.scene);
+        if (rig) rig.shadowPending = true;
       }
       seeked = false;
+      warm.update({
+        dt: ctx.dt,
+        playing: ctx.playing,
+        dragging: usePlayback.getState().scrubbing,
+        nowMs: performance.now(),
+        on: scrubFlags.nextRoundWarm,
+      });
     },
   });
 
@@ -265,6 +311,10 @@ export function register(): void {
         drawnPieces: b.chunks.filter((c) => c.pieces && !c.rt.stateHidden).length,
       },
       patch: b.gpu.patchResult,
+      // unit 101: state not written yet (drag budget), shadow refreshes for destruction, next-round warm-up
+      pending: rt.pendingCount,
+      shadowRefreshes: shadows.count,
+      warm: { ...warm.stats },
       // changed subjects first, so the cap never hides what the round did
       list: [
         ...interesting.filter((s) => s.state !== 'intact'),

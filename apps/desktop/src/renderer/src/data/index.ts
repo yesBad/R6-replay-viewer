@@ -27,7 +27,7 @@ import { create } from 'zustand';
 import { invoke } from '../bridge';
 import { assetBuildKey, assetBuildOptions, buildTag, roundBuildKey } from './assetBuild';
 import { subscribe } from './events';
-import { finishRound, initLoadSignals, trackMapScene } from './loading';
+import { finishRound, initLoadSignals, trackMapScene, useLoadSignals } from './loading';
 import { setPlayerNamesHidden, trackPlayerNames, useNamesVersion } from './playerNames';
 
 export { assetBuildKey, assetBuildOptions, buildTag, roundBuildKey, setAssetBuild } from './assetBuild';
@@ -139,14 +139,50 @@ export function useLibrary(): AsyncState<MatchSummary[]> & { rescan(): Promise<v
 }
 
 export function useMatch(matchId: string | undefined): AsyncState<MatchDetail | null> {
-  const st = useAsync(matchId ? `library:match:${matchId}` : null, async () => {
-    const m = await invoke('library:getMatch', matchId as string);
-    return m ? (await withNames([m]))[0] : m;
-  });
+  const st = useAsync(matchId ? `library:match:${matchId}` : null, () => loadMatch(matchId as string));
   const names = useNamesVersion();
   // biome-ignore lint/correctness/useExhaustiveDependencies: `names` is the trigger
   const data = useMemo(() => (st.data ? { ...st.data } : st.data), [st.data, names]);
   return { ...st, data };
+}
+
+async function loadMatch(matchId: string): Promise<MatchDetail | null> {
+  const m = await invoke('library:getMatch', matchId);
+  return m ? (await withNames([m]))[0] : m;
+}
+
+/** `key`'s cached promise (the one `useAsync` shares), started with `fn` when there is none. */
+function cached<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  let p = promiseCache.get(key) as Promise<T> | undefined;
+  if (!p) {
+    p = fn();
+    promiseCache.set(key, p);
+    p.catch(() => promiseCache.delete(key));
+  }
+  return p;
+}
+
+/**
+ * (additive, unit 101) Background loads outside React: the match and a round through the same cache as
+ * `useMatch` / `useRound`, so a later hook for the same key gets the result at once (the next round's
+ * destruction warm-up, features/destruction/nextRoundWarm.ts).
+ */
+export function prefetchMatch(matchId: string): Promise<MatchDetail | null> {
+  return cached(`library:match:${matchId}`, () => loadMatch(matchId));
+}
+export function prefetchRound(ref: RoundRef): Promise<RoundData> {
+  initLoadSignals();
+  const key = roundKey(ref);
+  return cached(`round:${key}`, () =>
+    loadRound(ref).catch((e) => {
+      // a failed background load leaves no error signal behind: opening the round later loads it afresh
+      useLoadSignals.setState((s) => {
+        const { [key]: _, ...rounds } = s.rounds;
+        return { rounds };
+      });
+      throw e;
+    }),
+  );
 }
 
 /** Replay data as the renderer shows it: player names hidden when the setting says so (./playerNames). */

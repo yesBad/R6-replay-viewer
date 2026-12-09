@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { expect, type Page, test } from '@playwright/test';
 import { scratchDir } from '@r6/shared/node';
+import { PNG } from 'pngjs';
 import { expectNoConsoleErrors, launchApp, waitForFeature } from './helpers';
 
 type Vec3 = [number, number, number];
@@ -545,6 +546,50 @@ function frameCause(f: TraceFrame): string {
   return s ? `section:${s[0]}` : 'none';
 }
 
+/**
+ * Unit 101: drag the timeline for `seconds` (a seek per frame, 10 s ↔ `end` back and forth twice), then release.
+ */
+async function dragTimeline(page: Page, end: number, seconds: number) {
+  await page.evaluate(
+    async ({ end, seconds }) => {
+      const c = window.__r6test?.call('playbackControl') as {
+        beginScrub(): void;
+        scrubTo(t: number): void;
+        endScrub(): void;
+      };
+      c.beginScrub();
+      const t0 = performance.now();
+      await new Promise<void>((res) => {
+        const step = () => {
+          const u = Math.min(1, (performance.now() - t0) / (seconds * 1000));
+          const tri = 1 - Math.abs(((u * 4) % 2) - 1); // 0 → 1 → 0 → 1 → 0 … over the drag
+          c.scrubTo(10 + (end - 10) * (u < 1 ? tri : 1));
+          if (u >= 1) res();
+          else requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      });
+      c.endScrub();
+    },
+    { end, seconds },
+  );
+}
+
+/** Share of pixels more than 8 levels apart (any channel) and the largest difference, of two same-size PNGs. */
+function pngDiff(a: string, b: string): { over8: number; max: number } {
+  const pa = PNG.sync.read(fs.readFileSync(a));
+  const pb = PNG.sync.read(fs.readFileSync(b));
+  let over = 0;
+  let max = 0;
+  for (let i = 0; i < pa.data.length; i += 4) {
+    let d = 0;
+    for (let k = 0; k < 3; k++) d = Math.max(d, Math.abs(pa.data[i + k] - pb.data[i + k]));
+    if (d > 8) over++;
+    if (d > max) max = d;
+  }
+  return { over8: Math.round((over / (pa.data.length / 4)) * 1e6) / 1e6, max };
+}
+
 /** Page-side recorders (installed once): rAF timestamps and long animation frames with script attribution. */
 async function installRecorders(page: Page) {
   await page.evaluate(() => {
@@ -717,6 +762,11 @@ const pbState = (page: Page) =>
  * calls, programs created), the compile log (programs created, slow first uses) and, with R6_46_HPROF=1, a
  * sampled CPU profile (ms by category: gc, shader, texture, geometry, json, gltf, react, render). R6_46_PLAY_S caps the played seconds (default: the whole round),
  * R6_46_FLOWS picks flows (play,seek,camera,follow,round). Output: <tag>-hitches.json.
+ * Unit 101: `drag` / `dragoff` flows (any number, run in the order given, after `seek`) drag the timeline for
+ * R6_46_DRAG_S seconds (default 4, a seek per frame back and forth over the round) with the drag throttle on /
+ * off; R6_46_DRAGSHOT=1 adds a screenshot of the settled view after each drag and after a discrete seek to the
+ * same time, with their pixel differences (%TEMP% only: real rounds show player names). R6_46_HEXP='{…}' is
+ * applied with `engine.experiment` before the flows (e.g. `{"nextRoundWarm": false}` for the round flow).
  */
 test('real round: hitches', async () => {
   test.setTimeout(2_400_000);
@@ -764,6 +814,7 @@ test('real round: hitches', async () => {
       )
       .catch(() => undefined);
     await installRecorders(page);
+    if (process.env.R6_46_HEXP) await hook(page, 'engine.experiment', JSON.parse(process.env.R6_46_HEXP));
     await control(page, 'pause');
     await page.waitForTimeout(3000);
     const st0 = await pbState(page);
@@ -802,6 +853,45 @@ test('real round: hitches', async () => {
           }
         }),
       );
+    }
+    // unit 101: timeline drags, throttle on (`drag`) / off (`dragoff`), in the order given
+    const shots: Record<string, string> = {};
+    let dragN = 0;
+    for (const f of flows) {
+      if (f !== 'drag' && f !== 'dragoff') continue;
+      dragN++;
+      await control(page, 'pause');
+      await control(page, 'seek', at(10));
+      await hook(page, 'engine.experiment', { scrubThrottle: f === 'drag' });
+      await page.waitForTimeout(2000);
+      const dragS = Number(process.env.R6_46_DRAG_S ?? 4);
+      out.push(
+        await flow(page, f, async () => {
+          await dragTimeline(page, Math.max(10, duration - 10), dragS);
+          await page.waitForTimeout(1500);
+        }),
+      );
+      if (process.env.R6_46_DRAGSHOT === '1') {
+        await page.waitForTimeout(1500);
+        shots[`${f}${dragN}`] = path.join(OUT, `${TAG}-${f}${dragN}-settled.png`);
+        await page.screenshot({ path: shots[`${f}${dragN}`] });
+      }
+      await hook(page, 'engine.experiment', { scrubThrottle: true });
+    }
+    if (dragN && process.env.R6_46_DRAGSHOT === '1') {
+      // the same time by a discrete seek (seek away first: the systems refold and refresh)
+      const t = (await pbState(page)).time;
+      await control(page, 'seek', at(10));
+      await page.waitForTimeout(1500);
+      await control(page, 'seek', t);
+      await page.waitForTimeout(3000);
+      shots.seek = path.join(OUT, `${TAG}-seek-settled.png`);
+      await page.screenshot({ path: shots.seek });
+      const diffs: Record<string, unknown> = {};
+      for (const [k, file] of Object.entries(shots))
+        if (k !== 'seek') diffs[`${k}VsSeek`] = pngDiff(file, shots.seek);
+      results.dragShots = diffs;
+      console.log('[46] drag settled vs seek', JSON.stringify(diffs));
     }
     if (flows.includes('camera')) {
       await control(page, 'seek', at(40));
@@ -845,6 +935,11 @@ test('real round: hitches', async () => {
       const st = await pbState(page);
       const next = (st.roundIndex ?? 0) + 1;
       await control(page, 'pause');
+      // unit 101: how far the next round's destruction warm-up got before the change
+      results.warmBeforeRound = await page
+        .evaluate(() => (window.__r6test?.call('destruction') as { warm?: unknown } | undefined)?.warm)
+        .catch(() => undefined);
+      console.log('[46] hitches: warm before the round change', JSON.stringify(results.warmBeforeRound));
       await page.keyboard.press('KeyU');
       const option = page.locator(`[data-testid="round-option"][data-round-index="${next}"]`);
       const has = await page

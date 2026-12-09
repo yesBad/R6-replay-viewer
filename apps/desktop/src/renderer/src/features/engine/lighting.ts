@@ -67,6 +67,7 @@ import { mapEmissiveUniforms } from './map/shaderChunks';
 import { HABLE_TONE_TYPE, hableScale, lutTexture, type PostLook, setPostLook, validHable } from './post/look';
 import type { MeterReading } from './post/PostPipeline';
 import type { QualityPreset } from './quality';
+import { DragDeferred, dragging } from './scrubSystems';
 
 /** Fallback palette (maps without lighting data, the ghost map): the pre-unit-38 look. */
 export const SKY = {
@@ -497,6 +498,8 @@ export class LightingRig {
    * snaps land on the GI estimate (or the last view's reading), the later ones on the new view's own.
    */
   private snapFrames = 0;
+  /** Cuts a timeline drag deferred to its end (unit 101). */
+  private readonly dragCut = new DragDeferred();
   private ctx: EngineContext | null = null;
   private lastFollowed = -1;
   private lastCam: THREE.Camera | null = null;
@@ -607,7 +610,10 @@ export class LightingRig {
     this.ctx = ctx;
     this.unsubs.push(
       ctx.on('map', (m) => void this.onMap(m)),
-      ctx.on('seek', () => this.cut()),
+      // a timeline drag snaps once, when it ends (unit 101, ./scrubSystems.ts)
+      ctx.on('seek', () => {
+        if (this.dragCut.seek(dragging())) this.cut();
+      }),
       ctx.on('round', () => this.cut()),
       ctx.on('cameraMode', () => this.cut()),
     );
@@ -1132,12 +1138,16 @@ export class LightingRig {
 
   /** Cuts no event reports: another camera object, another followed player, a teleport. */
   private detectCut(camera: THREE.Camera) {
+    const drag = dragging();
+    if (this.dragCut.frame(drag)) this.cut();
     camera.getWorldPosition(this.camPos);
     const followed = this.ctx?.followed ?? -1;
     const jumped =
       Number.isFinite(this.lastCamPos.x) && this.camPos.distanceToSquared(this.lastCamPos) > CUT_JUMP_M ** 2;
     if (camera !== this.lastCam || followed !== this.lastFollowed || jumped) {
-      if (this.lastCam) this.cut();
+      // during a drag the camera jumps with the playhead: those jumps snap once, when the drag ends
+      const dragJump = camera === this.lastCam && followed === this.lastFollowed;
+      if (this.lastCam && (!dragJump || this.dragCut.seek(drag))) this.cut();
       this.lastCam = camera;
       this.lastFollowed = followed;
     }

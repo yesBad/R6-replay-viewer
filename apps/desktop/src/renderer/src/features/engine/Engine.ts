@@ -103,6 +103,7 @@ import { installMemoryHooks } from './memoryStats';
 import { PostPipeline, type PostStats, postFlags } from './post/PostPipeline';
 import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
+import { applyScrubExperiment, scrubExperimentState } from './scrubSystems';
 import { registerAllSystems } from './systems';
 import { warmFlags } from './warmFlags';
 
@@ -1282,6 +1283,7 @@ export class Engine {
       setLookFlags(null);
 
       setMemoryFlags({ reset: true });
+      applyScrubExperiment({ reset: true });
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
       o = { env: true };
@@ -1352,6 +1354,7 @@ export class Engine {
     const look = setLookFlags((o.look as Record<string, unknown> | undefined) ?? {});
 
     if (o.memory) setMemoryFlags(o.memory as Parameters<typeof setMemoryFlags>[0]);
+    applyScrubExperiment(o);
     if (typeof o.changeOnlyMatrices === 'boolean') {
       installChangeOnlyMatrices(o.changeOnlyMatrices);
       this.ctx.scene.updateMatrixWorld(true);
@@ -1393,6 +1396,7 @@ export class Engine {
       look,
 
       memory: { ...memoryFlags },
+      ...scrubExperimentState(),
     };
   }
 
