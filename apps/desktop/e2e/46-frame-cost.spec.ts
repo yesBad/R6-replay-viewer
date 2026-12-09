@@ -421,3 +421,475 @@ test('real round: per-pass frame cost', async () => {
     await app.close();
   }
 });
+
+// ── hitches (frame-time spikes) on a real round ──
+
+/** Profile node categories for spike attribution: first match from the sampled frame up the stack. */
+const CATEGORY_RULES: [string, RegExp][] = [
+  ['gc', /^\(garbage collector\)$/],
+  [
+    'shader',
+    /^(compileShader|linkProgram|getProgramParameter|getShaderParameter|getProgramInfoLog|getShaderInfoLog|getActiveUniform|getUniformLocation|WebGLProgram|fetchAttributeLocations|WebGLUniforms|getProgram)$/,
+  ],
+  [
+    'texture',
+    /^(texImage2D|texSubImage2D|compressedTexImage2D|compressedTexSubImage2D|texStorage2D|texImage3D|texSubImage3D|generateMipmap|uploadTexture|uploadCubeTexture|createImageBitmap)$/,
+  ],
+  ['geometry', /^(bufferData|bufferSubData|createBuffer|updateBuffer)$/],
+  ['readback', /^(getBufferSubData|readPixels|clientWaitSync|finish|drawImage)$/],
+  ['json', /^(parse|JSON\.parse)$/],
+  ['gltf', /GLTF|gltf|loadNode|loadMesh|loadSkin|loadAccessor|parseAsync/],
+  [
+    'react',
+    /^(performWorkOnRoot|renderRootSync|renderRootConcurrent|workLoopSync|performUnitOfWork|beginWork|completeWork|commitRoot|commitRootImpl|flushPassiveEffects|flushSyncWorkAcrossRoots_impl|renderWithHooks|reconcileChildFibers|recursivelyTraversePassiveMountEffects)$/,
+  ],
+  ['render', /^(WebGLRenderer\.render|renderScene)$/],
+];
+
+interface ProfileNodeFull extends CpuProfileNode {
+  parent?: number;
+}
+
+/**
+ * Where a flow's main-thread time went, from a sampled CPU profile: ms per category (CATEGORY_RULES; `idle`
+ * excluded) and the top self functions. On a GPU-bound real map the main thread rarely goes idle (it waits
+ * inside GL calls), so the profile is summed over the flow, not split into tasks.
+ */
+function profileSummary(profile: {
+  nodes: CpuProfileNode[];
+  startTime: number;
+  samples: number[];
+  timeDeltas: number[];
+}) {
+  const byId = new Map<number, ProfileNodeFull>(profile.nodes.map((n) => [n.id, { ...n }]));
+  for (const n of byId.values())
+    for (const c of n.children ?? []) {
+      const k = byId.get(c);
+      if (k) k.parent = n.id;
+    }
+  const catOf = new Map<number, string>();
+  const category = (id: number): string => {
+    const hit = catOf.get(id);
+    if (hit) return hit;
+    let cat = 'other';
+    for (let n = byId.get(id); n; n = n.parent !== undefined ? byId.get(n.parent) : undefined) {
+      const name = n.callFrame.functionName;
+      if (name === '(idle)' || name === '(root)') {
+        cat = 'idle';
+        break;
+      }
+      const rule = CATEGORY_RULES.find(([, re]) => re.test(name));
+      if (rule) {
+        cat = rule[0];
+        break;
+      }
+    }
+    catOf.set(id, cat);
+    return cat;
+  };
+  const cats = new Map<string, number>();
+  const self = new Map<string, number>();
+  for (let i = 0; i < profile.samples.length; i++) {
+    const id = profile.samples[i];
+    const w = profile.timeDeltas[i + 1] ?? 0;
+    const c = category(id);
+    cats.set(c, (cats.get(c) ?? 0) + w);
+    const n = byId.get(id);
+    const nm = n ? `${n.callFrame.functionName || '(anon)'}:${n.callFrame.lineNumber + 1}` : '?';
+    self.set(nm, (self.get(nm) ?? 0) + w);
+  }
+  const ms = (us: number) => Math.round(us / 1000);
+  return {
+    cats: Object.fromEntries([...cats.entries()].sort((a, b) => b[1] - a[1]).map(([c, v]) => [c, ms(v)])),
+    top: [...self.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 15)
+      .map(([f, v]) => `${ms(v)} ${f}`),
+  };
+}
+
+interface TraceFrame {
+  at: number;
+  gap: number;
+  tick: number;
+  sections: Record<string, number>;
+  gl: Record<string, number>;
+  programs: number;
+  textures: number;
+  geometries: number;
+  uploadKB: number;
+}
+interface TraceResult {
+  frames: number;
+  gap: { p50: number; p90: number; p99: number; max: number };
+  tick: { p50: number; p90: number; p99: number; max: number };
+  over50: number;
+  over100: number;
+  over250: number;
+  long: TraceFrame[];
+  sections: Record<string, number>;
+  gl: Record<string, number>;
+}
+
+/** Main cause of a long engine frame, from its trace record. */
+function frameCause(f: TraceFrame): string {
+  const gl = Object.entries(f.gl).sort((a, b) => b[1] - a[1])[0];
+  if (gl && gl[1] > f.tick * 0.3 && gl[1] > 20) return `gl:${gl[0]}`;
+  if (f.gap - f.tick > Math.max(30, f.tick)) return 'outside tick';
+  const s = Object.entries(f.sections).sort((a, b) => b[1] - a[1])[0];
+  return s ? `section:${s[0]}` : 'none';
+}
+
+/** Page-side recorders (installed once): rAF timestamps and long animation frames with script attribution. */
+async function installRecorders(page: Page) {
+  await page.evaluate(() => {
+    const w = window as unknown as { __r6raf?: number[]; __r6loaf?: unknown[] };
+    if (w.__r6raf) return;
+    const raf: number[] = [];
+    w.__r6raf = raf;
+    const loop = (t: number) => {
+      raf.push(t);
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop);
+    const loaf: unknown[] = [];
+    w.__r6loaf = loaf;
+    try {
+      new PerformanceObserver((l) => {
+        for (const e of l.getEntries()) {
+          const x = e as PerformanceEntry & {
+            blockingDuration?: number;
+            renderStart?: number;
+            styleAndLayoutStart?: number;
+            scripts?: {
+              invoker: string;
+              sourceFunctionName: string;
+              sourceURL: string;
+              duration: number;
+              forcedStyleAndLayoutDuration: number;
+            }[];
+          };
+          loaf.push({
+            start: Math.round(x.startTime),
+            ms: Math.round(x.duration),
+            blocking: Math.round(x.blockingDuration ?? 0),
+            render: x.renderStart ? Math.round(x.startTime + x.duration - x.renderStart) : 0,
+            styleLayout: x.styleAndLayoutStart
+              ? Math.round(x.startTime + x.duration - x.styleAndLayoutStart)
+              : 0,
+            scripts: (x.scripts ?? [])
+              .filter((s) => s.duration >= 5)
+              .map(
+                (s) =>
+                  `${Math.round(s.duration)} ${s.invoker}${s.sourceFunctionName ? ` ${s.sourceFunctionName}` : ''}`,
+              ),
+          });
+        }
+      }).observe({ type: 'long-animation-frame', buffered: false });
+    } catch {
+      // no LoAF in this Chromium
+    }
+  });
+}
+
+interface FlowResult {
+  name: string;
+  wallMs: number;
+  frames: number;
+  /** rAF gaps of the page (whole main thread: engine, React, loads, GC, presentation). */
+  gap: { p50: number; p90: number; p99: number; max: number };
+  over50: number;
+  over100: number;
+  over250: number;
+  /** Engine-side trace (ticks, sections, GL time), when the build has `engine.trace`. */
+  tick?: TraceResult['tick'];
+  sections?: Record<string, number>;
+  gl?: Record<string, number>;
+  longFrames?: (TraceFrame & { cause: string })[];
+  /** R6_46_HPROF=1: main-thread ms by category over the flow (sampled CPU profile). */
+  profile?: ReturnType<typeof profileSummary>;
+  /** Programs created during the flow (per frame; ms -1 = between frames) and slow first uses. */
+  compiles: { at: number; ms: number; programs: string[]; again?: number }[];
+  firstUses: { at: number; ms: number; program: string; linked: boolean }[];
+  loaf: unknown[];
+}
+
+function pctOf(v: number[], q: number) {
+  if (!v.length) return 0;
+  const s = [...v].sort((a, b) => a - b);
+  return Math.round(s[Math.min(s.length - 1, Math.floor(s.length * q))] * 10) / 10;
+}
+
+/** Run `fn` under the rAF / LoAF recorders, the engine trace and a sampled CPU profile. */
+async function flow(page: Page, name: string, fn: () => Promise<void>): Promise<FlowResult> {
+  const t0 = await page.evaluate(() => performance.now());
+  const traced = await hook(page, 'engine.trace', { start: true }).then(
+    () => true,
+    () => false,
+  );
+  const cdp = process.env.R6_46_HPROF === '1' ? await page.context().newCDPSession(page) : null;
+  if (cdp) {
+    await cdp.send('Profiler.enable');
+    await cdp.send('Profiler.setSamplingInterval', { interval: 500 });
+    await cdp.send('Profiler.start');
+  }
+  await fn();
+  const prof = cdp
+    ? ((await cdp.send('Profiler.stop')) as unknown as {
+        profile: { nodes: CpuProfileNode[]; startTime: number; samples: number[]; timeDeltas: number[] };
+      })
+    : null;
+  await cdp?.detach();
+  const clog = await hook<{
+    entries: FlowResult['compiles'];
+    firstUses: FlowResult['firstUses'];
+  }>(page, 'engine.compileLog', { since: t0 }).catch(() => ({ entries: [], firstUses: [] }));
+  const trace = traced ? await hook<TraceResult>(page, 'engine.trace', { stop: true }) : null;
+  const { raf, loaf, t1 } = await page.evaluate((a) => {
+    const w = window as unknown as { __r6raf: number[]; __r6loaf: { start: number }[] };
+    return {
+      raf: w.__r6raf.filter((t) => t >= a),
+      loaf: w.__r6loaf.filter((e) => e.start >= a),
+      t1: performance.now(),
+    };
+  }, t0);
+  const gaps: number[] = [];
+  for (let i = 1; i < raf.length; i++) gaps.push(raf[i] - raf[i - 1]);
+  const res: FlowResult = {
+    name,
+    wallMs: Math.round(t1 - t0),
+    frames: raf.length,
+    gap: { p50: pctOf(gaps, 0.5), p90: pctOf(gaps, 0.9), p99: pctOf(gaps, 0.99), max: pctOf(gaps, 1) },
+    over50: gaps.filter((g) => g > 50).length,
+    over100: gaps.filter((g) => g > 100).length,
+    over250: gaps.filter((g) => g > 250).length,
+    ...(trace
+      ? {
+          tick: trace.tick,
+          sections: trace.sections,
+          gl: trace.gl,
+          longFrames: trace.long.map((f) => ({ ...f, cause: frameCause(f) })),
+        }
+      : {}),
+    ...(prof ? { profile: profileSummary(prof.profile) } : {}),
+    compiles: clog.entries,
+    firstUses: clog.firstUses,
+    loaf,
+  };
+  console.log(
+    `[46] hitches ${name}: frames ${res.frames}, gap p50 ${res.gap.p50} p90 ${res.gap.p90} p99 ${res.gap.p99} max ${res.gap.max}, >50 ${res.over50} >100 ${res.over100} >250 ${res.over250}, tick ${JSON.stringify(res.tick)}, programs ${clog.entries.reduce((a, e) => a + e.programs.length, 0)}, slow first uses ${clog.firstUses.length}${res.profile ? `, profile ${JSON.stringify(res.profile.cats)}` : ''}`,
+  );
+  return res;
+}
+
+async function control(page: Page, fn: string, ...args: unknown[]) {
+  await page.evaluate(
+    ([f, a]) => {
+      const c = window.__r6test?.call('playbackControl') as Record<string, (...x: unknown[]) => void>;
+      c[f as string](...(a as unknown[]));
+    },
+    [fn, args] as const,
+  );
+}
+
+const pbState = (page: Page) =>
+  page.evaluate(
+    () =>
+      window.__r6test?.call('playback') as {
+        playing: boolean;
+        ended: boolean;
+        time: number;
+        duration?: number;
+        roundIndex?: number;
+        cameraMode: string;
+      },
+  );
+
+/**
+ * Hitches: frame-time spikes (rAF gaps over 50 ms) while playing a real round from start to end at 1×,
+ * seeking backwards and forwards, switching camera modes and the followed player, and changing rounds.
+ * Each spike is attributed from the engine trace (sections, GL time in shader / texture / buffer / read-back
+ * calls, programs created), the compile log (programs created, slow first uses) and, with R6_46_HPROF=1, a
+ * sampled CPU profile (ms by category: gc, shader, texture, geometry, json, gltf, react, render). R6_46_PLAY_S caps the played seconds (default: the whole round),
+ * R6_46_FLOWS picks flows (play,seek,camera,follow,round). Output: <tag>-hitches.json.
+ */
+test('real round: hitches', async () => {
+  test.setTimeout(2_400_000);
+  test.skip(!REAL || !ROUND, 'set R6_REAL=1 and R6_SHOTS_ROUND');
+  const ud = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-46h-'));
+  const settings: Record<string, unknown> = {
+    ui: { firstRunCompleted: true, showIntroVideo: false },
+    assets: {
+      textureTier: 2,
+      autoExtract: true,
+      ...(process.env.R6_SHOTS_CACHE ? { cacheDir: process.env.R6_SHOTS_CACHE } : {}),
+    },
+  };
+  fs.writeFileSync(path.join(ud, 'settings.json'), JSON.stringify({ schemaVersion: 1, settings }));
+  const app = await launchApp({
+    mock: false,
+    paused: true,
+    env: { R6_OPEN_REPLAY: ROUND, R6_USER_DATA_DIR: ud },
+    timeoutMs: 180_000,
+    mainLog: path.join(OUT, `${TAG}-hitches-main.log`),
+  });
+  const { page } = app;
+  const results: Record<string, unknown> = {};
+  const flows = (process.env.R6_46_FLOWS ?? 'play,seek,camera,follow,round').split(',');
+  try {
+    await page.setViewportSize({ width: 1600, height: 900 }).catch(() => {});
+    const t0 = Date.now();
+    await page.waitForFunction(
+      () =>
+        !!document.querySelector('[data-testid="player-screen"][data-ready="true"]') &&
+        (window.__r6test?.isReady('playback') ?? false) &&
+        (window.__r6test?.isReady('map') ?? false),
+      undefined,
+      { timeout: 900_000, polling: 500 },
+    );
+    results.mapReadyMs = Date.now() - t0;
+    await page
+      .waitForFunction(() => window.__r6test?.isReady('characters') ?? false, undefined, { timeout: 600_000 })
+      .catch(() => undefined);
+    await page
+      .waitForFunction(
+        () => !(window.__r6test?.call('loading') as { active?: boolean } | undefined)?.active,
+        undefined,
+        { timeout: 300_000 },
+      )
+      .catch(() => undefined);
+    await installRecorders(page);
+    await control(page, 'pause');
+    await page.waitForTimeout(3000);
+    const st0 = await pbState(page);
+    const duration = st0.duration ?? 180;
+    const playS = Math.min(duration, Number(process.env.R6_46_PLAY_S ?? duration));
+    const out: FlowResult[] = [];
+
+    if (flows.includes('play')) {
+      // from the start to the end at 1× in the default view (the recording player, first person)
+      await control(page, 'seek', 0);
+      await control(page, 'setSpeed', 1);
+      await page.waitForTimeout(1500);
+      out.push(
+        await flow(page, 'play', async () => {
+          await control(page, 'play');
+          const end = Date.now() + playS * 1000 + 5000;
+          while (Date.now() < end) {
+            await page.waitForTimeout(1000);
+            const s = await pbState(page);
+            if (s.ended || s.time >= playS) break;
+          }
+        }),
+      );
+      await control(page, 'pause');
+    }
+    const at = (t: number) => Math.min(Math.max(0, duration - 1), t);
+    if (flows.includes('seek')) {
+      await control(page, 'seek', at(20));
+      await control(page, 'play');
+      await page.waitForTimeout(1500);
+      out.push(
+        await flow(page, 'seek', async () => {
+          for (const t of [90, 30, 150, 10, 120, 60, 5, 100].map(at)) {
+            await control(page, 'seek', t);
+            await page.waitForTimeout(2000);
+          }
+        }),
+      );
+    }
+    if (flows.includes('camera')) {
+      await control(page, 'seek', at(40));
+      await control(page, 'play');
+      await page.waitForTimeout(1500);
+      out.push(
+        await flow(page, 'camera', async () => {
+          for (const m of ['follow3p', 'free', 'overhead', 'fpv', 'overhead', 'follow3p', 'free', 'fpv']) {
+            await control(page, 'setCameraMode', m);
+            await page.waitForTimeout(2000);
+          }
+        }),
+      );
+    }
+    if (flows.includes('follow')) {
+      await control(page, 'seek', at(45));
+      await control(page, 'setCameraMode', 'fpv');
+      await control(page, 'play');
+      await page.waitForTimeout(1500);
+      const n = await page.evaluate(
+        () =>
+          (
+            window.__r6test?.call('playbackControl') as { round(): { players: unknown[] } } | undefined
+          )?.round().players.length ?? 0,
+      );
+      out.push(
+        await flow(page, 'follow', async () => {
+          for (let i = 1; i <= n; i++) {
+            await control(page, 'follow', i % n);
+            await page.waitForTimeout(1500);
+          }
+          await control(page, 'setCameraMode', 'follow3p');
+          for (let i = 1; i <= n; i++) {
+            await control(page, 'follow', i % n);
+            await page.waitForTimeout(1500);
+          }
+        }),
+      );
+    }
+    if (flows.includes('round')) {
+      const st = await pbState(page);
+      const next = (st.roundIndex ?? 0) + 1;
+      await control(page, 'pause');
+      await page.keyboard.press('KeyU');
+      const option = page.locator(`[data-testid="round-option"][data-round-index="${next}"]`);
+      const has = await page
+        .getByTestId('round-menu')
+        .isVisible()
+        .then(async (v) => v && (await option.count()) > 0)
+        .catch(() => false);
+      if (!has) console.log('[46] hitches: no next round in the menu, round flow skipped');
+      else
+        out.push(
+          await flow(page, 'round', async () => {
+            await option.click();
+            const end = Date.now() + 600_000;
+            while (Date.now() < end) {
+              await page.waitForTimeout(500);
+              const s = await pbState(page).catch(() => null);
+              const ld = (await page.evaluate(() => window.__r6test?.call('loading')).catch(() => null)) as {
+                active?: boolean;
+              } | null;
+              if (s?.roundIndex === next && ld && !ld.active) break;
+            }
+            await control(page, 'play');
+            await page.waitForTimeout(5000);
+          }),
+        );
+    }
+    results.flows = out;
+    results.summary = out.map((f) => ({
+      flow: f.name,
+      frames: f.frames,
+      gapP50: f.gap.p50,
+      gapP90: f.gap.p90,
+      gapMax: f.gap.max,
+      over50: f.over50,
+      over100: f.over100,
+      over250: f.over250,
+      tickP50: f.tick?.p50,
+      tickP90: f.tick?.p90,
+      programs: f.compiles.reduce((a, e) => a + e.programs.length, 0),
+      rebuilt: f.compiles.reduce((a, e) => a + (e.again ?? 0), 0),
+      firstUses: f.firstUses.length,
+      firstUseMs: f.firstUses.reduce((a, e) => a + e.ms, 0),
+      causes: (f.longFrames ?? []).reduce<Record<string, number>>((a, x) => {
+        if (x.gap > 50) a[x.cause] = (a[x.cause] ?? 0) + 1;
+        return a;
+      }, {}),
+    }));
+    console.log('[46] hitches summary', JSON.stringify(results.summary, null, 1));
+  } finally {
+    fs.writeFileSync(path.join(OUT, `${TAG}-hitches.json`), JSON.stringify(results, null, 1));
+    await app.close();
+  }
+});

@@ -39,6 +39,7 @@ import {
   readyGadgetModel,
 } from '../../data/gadgets';
 import { registerTestHook } from '../../test/r6test';
+import { warmFlags } from '../engine/warmFlags';
 import { playbackClock, usePlayback } from '../playback/store';
 import { RENDER_ORDER } from './materials';
 
@@ -313,6 +314,11 @@ export class DeviceProxies {
   private readonly barGroup = new THREE.Group();
   private gen = 0;
   private offHook: () => void;
+  /**
+   * Unit 46: compile a loaded gadget model's programs ahead (the round's devices are known when it loads), so
+   * a gadget's first deployment mid-round does not build its lit programs then (../engine/warmFlags.ts).
+   */
+  warm: ((template: THREE.Object3D) => void) | null = null;
 
   constructor() {
     this.group.name = 'devices';
@@ -350,7 +356,12 @@ export class DeviceProxies {
     if (!uids.size) return;
     void loadGadgets([...uids]).then((assets) => {
       if (gen !== this.gen) return;
-      for (const [u, a] of Object.entries(assets)) if (a?.model) void gadgetModel(u);
+      for (const [u, a] of Object.entries(assets)) {
+        if (!a?.model) continue;
+        void gadgetModel(u).then((m) => {
+          if (m && gen === this.gen && warmFlags.gadgets) this.warm?.(m.template);
+        });
+      }
     });
   }
 

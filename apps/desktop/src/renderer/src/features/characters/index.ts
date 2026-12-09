@@ -32,6 +32,7 @@ import { assetBuildKey } from '../../data/assetBuild';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { eyeHeight, sampleView } from '../camera';
 import type { EngineContext } from '../engine/context';
+import { profileMark } from '../engine/EngineProfile';
 import { registerSystem } from '../engine/registry';
 import { setFlashSpriteProvider } from '../fx/muzzle';
 import { OpticsLibrary } from '../optics';
@@ -147,6 +148,7 @@ import { HAND_GAP_MAX, tpItemFlags, tpItemLayer, tpItemPlan, tpStats } from './t
 import { switchPhaseAt, tpWeaponFlags, tpWeaponsHook } from './tpSwitch';
 import { Viewmodel, vmPass } from './viewmodel';
 import { probeSight } from './vmProbe';
+import { litNow, ViewmodelWarm, vmWarmFlags, type WarmStats } from './vmWarm';
 
 export { solveTwoBone } from './ik';
 export { selectPoseKind, selectTier } from './pose';
@@ -179,6 +181,19 @@ export interface CharactersStats {
   assets: number;
   /** Character LODs (./lod.ts): the level each player's body draws (-1: hidden or a capsule). */
   lods: number[];
+  /** Unit 46: viewmodel warm-up (./vmWarm.ts). */
+  vmWarm: WarmStats;
+}
+
+/** The viewmodel's drawn materials (ids), to prepare its programs when they change. */
+function viewmodelSignature(root: THREE.Object3D): string {
+  let sig = '';
+  root.traverse((o) => {
+    const m = (o as THREE.Mesh).material;
+    if (!m) return;
+    for (const x of Array.isArray(m) ? m : [m]) sig += `${x.id},`;
+  });
+  return sig;
 }
 
 class CharacterSystem {
@@ -203,6 +218,11 @@ class CharacterSystem {
   private readonly kills = new KillLines();
   private readonly devices = new DeviceProxies();
   private readonly viewmodel = new Viewmodel();
+  /** Unit 46: every player's viewmodel programs compiled ahead (./vmWarm.ts). */
+  private readonly vmWarm = new ViewmodelWarm();
+  private vmWarmTick = 0;
+  /** Materials the viewmodel showed when last prepared (`viewmodelSignature`). */
+  private vmSig = '';
   private gen = 0;
   private lastTime = Number.NaN;
   /** Character LODs: per-frame projection (./lod.ts). */
@@ -260,6 +280,10 @@ class CharacterSystem {
     this.colours = ctx.teamColors.join();
     this.quality = ctx.settings.render.quality;
     this.overlay.add(this.kills.group, this.devices.group);
+    this.devices.warm = (template) =>
+      void ctx
+        .compilePrograms?.(template, ctx.activeCamera ?? ctx.camera, { clipped: 'later' })
+        .catch(() => undefined);
     ctx.world.add(this.group, this.overlay);
     ctx.scene.add(this.viewmodel.root, this.viewmodel.light);
     // unit 59: fx asks for the third-person flash sprites through this provider (not a scan by name); while
@@ -292,10 +316,14 @@ class CharacterSystem {
       // frame's view and camera (systems update before the controller)
       ctx.on('frame', () => {
         try {
+          profileMark('chars');
           this.update();
+          profileMark('chars:vm');
           this.frame();
         } catch (e) {
           console.error('[characters] frame', e);
+        } finally {
+          profileMark('frame-event');
         }
       }),
       registerTestHook('characters', () => this.stats()),
@@ -447,6 +475,7 @@ class CharacterSystem {
       ),
     );
     this.optics.setRound(round);
+    this.vmWarm.reset();
     this.drive = (round?.players ?? []).map(() => newDriveState());
     this.fp = null;
     this.seeked = true;
@@ -582,6 +611,13 @@ class CharacterSystem {
     if (this.roundMelee) animLibrary.poll();
     // unit 49: clip locomotion on a real round, a bounded number of fetches once its characters are loaded
     this.locoPoll.poll(animLibrary, round, this.loaded.size > 0);
+    // unit 46: the viewmodels of every player, compiled ahead (a check every 30 frames, one group at a time)
+    if (vmWarmFlags.on && this.optics.ready && this.vmWarmTick++ % 30 === 0)
+      for (const p of round.players) {
+        const hero = p.operator.heroName;
+        this.vmWarm.add(hero ? this.loaded.get(hero) : undefined, this.optics.playerWeapons(p.index));
+      }
+    if (vmWarmFlags.on) this.vmWarm.step(ctx);
 
     for (const p of snap.players) {
       const view = this.views[p.index];
@@ -858,6 +894,22 @@ class CharacterSystem {
 
   /** After the camera controller: first-person viewmodel. */
   private frame() {
+    this.viewmodelFrame();
+    if (!vmWarmFlags.on || !this.viewmodel.visible) return;
+    // unit 46: its materials lit from their first draw, and their programs prepared before it: compiled ahead
+    // by ./vmWarm.ts, they are linked already and draw in this frame (the program gate holds the rest)
+    litNow(this.viewmodel.root);
+    const sig = viewmodelSignature(this.viewmodel.root);
+    if (sig !== this.vmSig) {
+      this.vmSig = sig;
+      const ctx = this.ctx;
+      ctx
+        .compilePrograms?.(this.viewmodel.root, ctx.activeCamera, { clipped: 'never' })
+        .catch(() => undefined);
+    }
+  }
+
+  private viewmodelFrame() {
     const ctx = this.ctx;
     const fp = this.fp;
     const v = ctx.view;
@@ -1608,6 +1660,7 @@ class CharacterSystem {
       nameTags: this.tagCount,
       assets: this.loaded.size,
       lods: this.views.map((v) => (v.root.visible && v.tier > 0 ? v.lod : -1)),
+      vmWarm: { ...this.vmWarm.stats },
     };
   }
 

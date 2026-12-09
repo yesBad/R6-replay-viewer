@@ -10,6 +10,7 @@ import type { SoundMap } from '@r6/shared';
 import { invoke } from '../../bridge';
 import { type AudioGraphStats, markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext } from '../engine/context';
+import { profileMark } from '../engine/EngineProfile';
 import { registerSystem } from '../engine/registry';
 import { playbackClock, usePlayback } from '../playback/store';
 import { AudioEngine, type AudioFrame } from './engine';
@@ -95,10 +96,12 @@ export function register(): void {
         ctx.on('seek', ({ t }) => e.seek(t)),
         // after the camera controller ran: the listener is this frame's camera
         ctx.on('frame', () => {
+          profileMark('audio');
           frame = frameFrom(ctx, frame);
           frame.listener = ctx.listenerPose();
           frame.raycast = ctx.settings.audio.occlusion ? raycast : undefined;
           e.updateSpatial(frame);
+          profileMark('frame-event');
         }),
         registerTestHook('audio', () => e.stats()),
       ];
