@@ -9,6 +9,7 @@
 import { crc32, type Vec3 } from '@r6/shared';
 import * as THREE from 'three';
 import type { LoadedCharacter, LoadedPart, LoadedWeapon } from './assets';
+import { CharacterCull } from './cull';
 import { gripCurl } from './hands';
 import { asViewmodelMaterial, cloneForCharacter, RENDER_ORDER, type TeamMaterials } from './materials';
 import { type Delta, deltaMatrix, qrot, qz, vadd } from './math3';
@@ -22,7 +23,7 @@ import {
   type WeaponModelInfo,
 } from './proxy';
 import type { RigPose, WeaponKind } from './rig';
-import { RigFrameSkeleton, RigSkinnedMesh } from './rigSkin';
+import { MergedRigSkeleton, RigFrameSkeleton, RigSkinnedMesh } from './rigSkin';
 import {
   CANON,
   hashFromName,
@@ -79,6 +80,9 @@ export interface RigBuildOptions {
   castShadow?: boolean;
 }
 
+/** Outline draws: merged over a character's parts (`SkinnedRig.mergeOutlines`); `engine.experiment({ outlineMerge })`. */
+export const outlineFlags = { merge: true };
+
 /** Flat-bone skinned rig shared by third-person characters and the first-person viewmodel. */
 export class SkinnedRig {
   readonly group = new THREE.Group();
@@ -87,6 +91,8 @@ export class SkinnedRig {
   private dm: THREE.Matrix4[] = CANON.map(() => new THREE.Matrix4());
   private hull: THREE.Object3D[] = [];
   private xray: THREE.Object3D[] = [];
+  /** One outline hull and x-ray mesh for every skinned part (`mergeOutlines`). */
+  private merged: { hull: THREE.SkinnedMesh; xray: THREE.SkinnedMesh } | null = null;
 
   constructor(
     readonly skeleton: RigSkeleton,
@@ -203,8 +209,86 @@ export class SkinnedRig {
   }
 
   setOutline(hull: boolean, xray: boolean): void {
-    for (const o of this.hull) o.visible = hull;
-    for (const o of this.xray) o.visible = xray;
+    const merged = !!this.merged && outlineFlags.merge;
+    for (const o of this.hull) o.visible = hull && !merged;
+    for (const o of this.xray) o.visible = xray && !merged;
+    if (this.merged) {
+      this.merged.hull.visible = hull && merged;
+      this.merged.xray.visible = xray && merged;
+    }
+  }
+
+  /**
+   * One outline hull and one x-ray mesh over every skinned part (body pieces, head, gear: 15–25 per character)
+   * instead of one of each per part, which made the outlines two thirds of a character's draws. The merged
+   * geometry holds what the outline shader reads (position, normal, skin), with each part's bone indices
+   * offset into a skeleton of all the parts' bones (./rigSkin.ts MergedRigSkeleton). Call once the parts
+   * are added; `outlineFlags.merge` picks the merged or the per-part meshes.
+   */
+  mergeOutlines(): void {
+    const o = this.opts.outline;
+    if (!o || this.merged || this.entries.length < 2) return;
+    let nv = 0;
+    let ni = 0;
+    for (const e of this.entries) {
+      const a = e.meshes[0]?.geometry.attributes;
+      if (!a?.position || !a.normal || !a.skinIndex || !a.skinWeight) return;
+      nv += a.position.count;
+      ni += e.meshes[0].geometry.index?.count ?? a.position.count;
+    }
+    const pos = new Float32Array(nv * 3);
+    const nor = new Float32Array(nv * 3);
+    const si = new Uint16Array(nv * 4);
+    const sw = new Float32Array(nv * 4);
+    const index = nv > 65535 ? new Uint32Array(ni) : new Uint16Array(ni);
+    let v0 = 0;
+    let i0 = 0;
+    let b0 = 0;
+    for (const e of this.entries) {
+      const g = e.meshes[0].geometry;
+      const a = g.attributes;
+      const n = a.position.count;
+      for (let k = 0; k < n; k++) {
+        const v = v0 + k;
+        pos[3 * v] = a.position.getX(k);
+        pos[3 * v + 1] = a.position.getY(k);
+        pos[3 * v + 2] = a.position.getZ(k);
+        nor[3 * v] = a.normal.getX(k);
+        nor[3 * v + 1] = a.normal.getY(k);
+        nor[3 * v + 2] = a.normal.getZ(k);
+        si[4 * v] = a.skinIndex.getX(k) + b0;
+        si[4 * v + 1] = a.skinIndex.getY(k) + b0;
+        si[4 * v + 2] = a.skinIndex.getZ(k) + b0;
+        si[4 * v + 3] = a.skinIndex.getW(k) + b0;
+        sw[4 * v] = a.skinWeight.getX(k);
+        sw[4 * v + 1] = a.skinWeight.getY(k);
+        sw[4 * v + 2] = a.skinWeight.getZ(k);
+        sw[4 * v + 3] = a.skinWeight.getW(k);
+      }
+      const idx = g.index;
+      const m = idx?.count ?? n;
+      for (let k = 0; k < m; k++) index[i0 + k] = (idx ? idx.getX(k) : k) + v0;
+      v0 += n;
+      i0 += m;
+      b0 += e.bones.length;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+    geo.setAttribute('skinIndex', new THREE.BufferAttribute(si, 4));
+    geo.setAttribute('skinWeight', new THREE.BufferAttribute(sw, 4));
+    geo.setIndex(new THREE.BufferAttribute(index, 1));
+    const skeleton = new MergedRigSkeleton(this.entries.map((e) => e.skeleton));
+    const make = (mat: THREE.Material, order: number) => {
+      const m = new RigSkinnedMesh(geo, mat, skeleton);
+      m.name = 'outline';
+      m.frustumCulled = false;
+      m.renderOrder = order;
+      m.visible = false;
+      this.group.add(m);
+      return m;
+    };
+    this.merged = { hull: make(o.hull, RENDER_ORDER.body), xray: make(o.xray, RENDER_ORDER.xray) };
   }
 
   /** Write bone matrices from the pose deltas; `hidden(driver)` collapses bones to `collapseAt`. */
@@ -283,6 +367,11 @@ export class SkinnedRig {
     for (const r of this.rigid) {
       const ms = Array.isArray(r.mesh.material) ? r.mesh.material : [r.mesh.material];
       for (const m of ms) m.dispose();
+    }
+    if (this.merged) {
+      this.merged.hull.geometry.dispose();
+      this.merged.hull.skeleton.dispose();
+      this.merged = null;
     }
     this.entries = [];
     this.rigid = [];
@@ -509,6 +598,8 @@ export class CharacterView {
   readonly held: WeaponHolder;
   /** Unit 83: a carrier's shield on the left hand, body frame. */
   readonly shield: WeaponHolder;
+  /** Frustum culling of the whole character as one sphere (./cull.ts); `cull.sync()` once per frame. */
+  readonly cull: CharacterCull;
   private rig?: SkinnedRig;
   private capsule?: { inner: THREE.Group; hull: THREE.Mesh; xray: THREE.Mesh };
   /** Last applied pose (body frame) and root transform. */
@@ -552,10 +643,12 @@ export class CharacterView {
         rig.addPart(c.body, 0);
         if (c.head) rig.addPart(c.head, 5);
       } else rig.addProxy(o.mats.body);
+      rig.mergeOutlines();
       this.rig = rig;
       this.root.add(rig.group, this.weapon.group, this.held.group, this.shield.group);
     }
     this.root.add(this.flash);
+    this.cull = new CharacterCull(this.root);
   }
 
   setOutline(hull: boolean, xray: boolean): void {

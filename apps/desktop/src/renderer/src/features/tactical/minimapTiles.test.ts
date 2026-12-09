@@ -94,6 +94,18 @@ describe('MinimapTileCache', () => {
     expect(c.prepare(h, 10, 10, 5, 1000 + STALE_REFRESH_MS)).toBe(1);
   });
 
+  it('a per-tile epoch re-renders only the tile it changed in', () => {
+    const c = new MinimapTileCache();
+    const f = frame();
+    // two tiles in view: (0,0) and (1,0)
+    for (let i = 0; i < 10; i++) c.prepare(f, TILE_M, 10, 5, i);
+    expect([...f.renders].sort()).toEqual(['0,0', '1,0']);
+    f.renders.length = 0;
+    const g = frame({ tileEpoch: (ix) => (ix === 1 ? 7 : 0) });
+    for (let i = 0; i < 4; i++) c.prepare(g, TILE_M, 10, 5, 1000 + i * STALE_REFRESH_MS);
+    expect(g.renders).toEqual(['1,0']);
+  });
+
   it('a new key (map, round, floor, clip, resolution) drops every tile', () => {
     const c = new MinimapTileCache();
     const f = frame();
