@@ -5,7 +5,9 @@
  * 2. Instanced groups: group sphere test, then per instance frustum / distance / clip, LOD picked by
  *    distance against each LOD's `maxDistance` (scaled by quality and FOV); visible matrices are packed
  *    into one instance buffer per LOD (shared by that LOD's submesh draws) and uploaded only on change.
- * 3. Merged chunks: cell visibility + distance + clip; three's own frustum test does the rest.
+ * 3. Merged chunks: cell visibility + distance + clip; three's own frustum test does the rest. A chunk with
+ *    coarser levels (`lods`, built from its meshes' own LODs) shows the coarsest one whose distance its
+ *    nearest point is past (`cullTuning.chunkLods`; LOD0 in the `all` pass).
  * Destruction (unit 35): breakable instances whose element is hidden (`elemVisible[e] = 0`) are skipped,
  * and chunks flagged `stateHidden` (every element in them hidden) are not drawn, even in the `all` pass.
  * Nothing runs while the camera, settings, clip height and destruction state are unchanged (the
@@ -51,8 +53,24 @@ export interface InstancedGroupRt {
   elemVisible?: Uint8Array;
 }
 
+/**
+ * Runtime switches (`engine.experiment({ chunkLod, lodScale })`): chunk levels on/off; `lodScale` multiplies
+ * the quality preset's LOD bias (1 = the preset; below 1 switches to coarser LODs nearer).
+ */
+export const CULL_TUNING = { chunkLods: true, lodScale: 1 } as const;
+export const cullTuning: { chunkLods: boolean; lodScale: number } = { ...CULL_TUNING };
+
+export interface ChunkLodRt {
+  mesh: THREE.Mesh;
+  /** Effective distance from which this level is shown (see batching.ts MergedLod). */
+  distance: number;
+}
+
 export interface ChunkRt {
   mesh: THREE.Mesh;
+  /** Coarser levels (finest first) and the chunk's box (for the distance to its nearest point). */
+  lods?: ChunkLodRt[];
+  box?: THREE.Box3;
   category: Category;
   cell: number;
   sphere: [number, number, number, number];
@@ -80,6 +98,9 @@ export interface CullStats {
   visibleChunks: number;
   visibleCells: number;
   lodCounts: number[];
+  /** Visible chunks per level (0 = LOD0 or no levels) and their triangles. */
+  chunkLodCounts: number[];
+  chunkTris: number;
   updates: number;
   uploads: number;
 }
@@ -124,10 +145,12 @@ export class MapCuller {
     visibleChunks: 0,
     visibleCells: 0,
     lodCounts: [],
+    chunkLodCounts: [],
+    chunkTris: 0,
     updates: 0,
     uploads: 0,
   };
-  private last = new Float64Array(16 + 16 + 6);
+  private last = new Float64Array(16 + 16 + 8);
   private dirty = true;
 
   constructor(
@@ -158,6 +181,8 @@ export class MapCuller {
     put(35, view.showBreakables ? 1 : 0);
     put(36, view.all ? 1 : 0);
     put(37, (view.camera as THREE.PerspectiveCamera).zoom ?? 1);
+    put(38, cullTuning.chunkLods ? 1 : 0);
+    put(39, cullTuning.lodScale);
     this.dirty = false;
     return diff;
   }
@@ -181,7 +206,7 @@ export class MapCuller {
     const clip = view.clipZ;
     const maxD = view.maxDrawDistance > 0 ? view.maxDrawDistance : Number.POSITIVE_INFINITY;
     const ortho = orthoDistance(camera);
-    const lodK = cameraLodScale(camera) / Math.max(0.05, view.lodBias);
+    const lodK = cameraLodScale(camera) / Math.max(0.05, view.lodBias * cullTuning.lodScale);
     const st = this.stats;
     st.updates++;
     st.visibleInstances = 0;
@@ -189,6 +214,9 @@ export class MapCuller {
     st.visibleChunks = 0;
     st.visibleCells = 0;
     st.lodCounts.fill(0);
+    st.chunkLodCounts.fill(0);
+    st.chunkTris = 0;
+    const chunkLods = cullTuning.chunkLods && !all;
 
     for (const c of this.cells) {
       if (all) c.visible = true;
@@ -273,8 +301,19 @@ export class MapCuller {
         const d = Math.hypot(sx - cx, sy - cy, sz - cz) - sr;
         vis = cellOk && c.minZ <= clip && d <= maxD;
       }
-      c.mesh.visible = vis;
-      if (vis) st.visibleChunks++;
+      let li = 0;
+      if (vis && chunkLods && c.lods && c.box) {
+        const de = ortho ?? c.box.distanceToPoint(cam) * lodK;
+        while (li < c.lods.length && de > c.lods[li].distance) li++;
+      }
+      c.mesh.visible = vis && li === 0;
+      if (c.lods) for (let k = 0; k < c.lods.length; k++) c.lods[k].mesh.visible = vis && li === k + 1;
+      if (vis) {
+        st.visibleChunks++;
+        st.chunkLodCounts[li] = (st.chunkLodCounts[li] ?? 0) + 1;
+        const g = (li === 0 ? c.mesh : (c.lods as ChunkLodRt[])[li - 1].mesh).geometry;
+        st.chunkTris += (g.index?.count ?? 0) / 3;
+      }
     }
     return true;
   }

@@ -415,3 +415,158 @@ Gates:
 - **Exposure adaptation and stalls.** Adaptation steps are clamped to 0.25 s per frame, so a shot taken
   2.5 s after a view switch depends on how long that switch stalled. With fewer and shorter stalls,
   this code's follow3p shots at 2.5 s are further adapted than base's. Settled, they match.
+
+## GPU frame time on real replays (follow-up)
+
+Goal: bring real-replay GPU frame time toward 16 ms on the shared Quadro P2200 (about GTX 1060 class)
+without visible change. Base on Chalet R04 at 60 s in first person: 23 fps, 41 ms GPU, 1,178 draws,
+6.2 M triangles.
+
+### Tools (`engine/EngineDrawStats.ts`, `46-frame-cost.spec.ts`)
+
+- **Test hook `engine.drawStats({frames, gpu})`.** It patches `renderer.renderBufferDirect` for N frames
+  and tallies draws and triangles per `<target>|<subtree>`:
+  - target: `shadow`, `prepass`, `pass`, `canvas`, `hdr`, `rt:WxH`;
+  - subtree: the `world` child, with `mapscene` split into instanced groups by game LOD (`inst:lN`),
+    merged chunks (`chunk`) and pieces, characters split by part, and `+destr` for breakable parts.
+
+  With `gpu`, it times each run of same-key draws with a timer query (mean and p10 per frame).
+- **`46-frame-cost.spec.ts` environment switches:**
+  - `R6_46_DRAWS=1` adds this attribution to every measurement.
+  - `R6_46_SHOTS=1` takes a screenshot per measurement into `%TEMP%/r6-e2e/46`. These show real player
+    names, so never commit them.
+  - `R6_46_TIMES`, `R6_46_VIEWS` and `R6_46_EXP` choose the run (interleaved A/B in one session).
+- **`engine.profile`** sections now report p10 as well as the mean. Timer queries on a shared GPU are
+  bimodal (clock and contention states), so compare p10 from interleaved runs.
+
+### Where the triangles and the time go
+
+Main view of Chalet R04 at 60 s in first person (before the change below), all in the HDR scene pass:
+
+| Subtree                                          | Triangles | Draws |
+| ------------------------------------------------ | --------- | ----- |
+| Merged map chunks (LOD0 only)                    | 2.09 M    | 373   |
+| Instanced map props at game LOD0 (219 instances) | 1.93 M    | 124   |
+| Player models (all 10, never frustum-culled)     | 1.26 M    | 421   |
+| Breakable pieces                                 | 0.38 M    | —     |
+| Instanced props at LOD1                          | 0.22 M    | —     |
+| Breakable chunks                                 | 0.20 M    | —     |
+| Overlays                                         | 0.12 M    | —     |
+| Viewmodel                                        | 0.03 M    | —     |
+
+The rest of the frame:
+
+- The minimap's 220×220 render draws another 0.7–0.9 M triangles, 0.67 M of them player models.
+- The sun shadow pass is static (about 1 k triangles when it refreshes).
+- SSAO costs about 1 ms, bloom 0.2–1 ms and the composite 0.1 ms.
+
+Between 30 s and 60 s the first-person camera moves into the basement among props: instanced LOD0 grows
+by 1.8 M triangles and player models by 0.8 M. Clubhouse R03 is chunk-heavy: merged chunks are 3.5–4.4 M
+of 4.8–7.7 M main-view triangles.
+
+**The scene pass is bound by triangle count, not by pixels.** Scene p10 on Chalet at 60 s, measured with
+the `experiment` switches below:
+
+| Change                                         | Scene p10   |
+| ---------------------------------------------- | ----------- |
+| Base                                           | about 29 ms |
+| One plain material for everything (`override`) | about 9 ms  |
+| GI off (`lighting {gi: 0}`)                    | 16–19 ms    |
+| Half the pixels (`dpr: 0.5`)                   | no change   |
+| MSAA off, clustered lights off, or shadows off | no change   |
+
+Most map triangles cover less than a pixel. Each still runs at least one 2×2 quad of the full lit shader,
+including DDGI sampling: up to 2 volumes × 8 probes with Chebyshev tests per fragment. So cost scales with
+triangles × fragment cost, whatever the resolution. Hidden overdraw is not the issue: a depth pre-pass
+did not change the scene time.
+
+### What changed
+
+**Player models are frustum-culled** (`engine/EnginePawnCull.ts`, switch `pawnCull`, on by default).
+
+- Every pawn mesh has `frustumCulled = false`, because skinned bounds follow the bind pose. So all ten
+  players were drawn by every scene render, including those behind the camera.
+- Now each pawn root is tested once per scene render (main view, minimap, pick) against that render's
+  camera frustum. The test is a sphere of 2.5 m around a point 1 m above the feet, scaled with the world
+  root. Pawns entirely outside are hidden for that render only.
+- The cull skips while the static shadow map refreshes.
+- Before and after screenshots are **pixel-identical** in all 18 shots: Chalet R04 and Clubhouse R03, at
+  30.04, 60 and 90 s, in fpv, follow3p and overhead.
+
+### Before and after
+
+Each pair was measured in one session, interleaved: `R6_46_EXP={"before":{"pawnCull":false},"after":{}}`,
+1600×900, high preset. In the tables:
+
+- **GPU p50** is the frame's GPU time from the profiler.
+- **GPU p10** is its 10th percentile, the less noisy number on this shared GPU.
+- Times are in ms; triangles (M) and draws are the main view only.
+
+**Chalet R04:**
+
+| Time  | View     | fps         | GPU p50     | GPU p10     | Triangles (M) | Draws         |
+| ----- | -------- | ----------- | ----------- | ----------- | ------------- | ------------- |
+| 30.04 | fpv      | 38.6 → 48.8 | 23.2 → 19.2 | 21.1 → 14.1 | 3.21 → 2.91   | 682 → 572     |
+| 30.04 | follow3p | 30.3 → 34.0 | 33.4 → 27.2 | 21.5 → 24.3 | 3.39 → 3.24   | 839 → 788     |
+| 30.04 | overhead | 55.0 → 55.1 | 11.4 → 11.3 | 9.8 → 9.2   | 0.78 → 0.78   | 1,079 → 1,077 |
+| 60    | fpv      | 21.2 → 21.5 | 46.5 → 48.3 | 41.2 → 37.3 | 6.24 → 5.46   | 1,176 → 921   |
+| 60    | follow3p | 20.7 → 20.9 | 49.0 → 49.3 | 39.0 → 39.7 | 6.31 → 5.69   | 1,272 → 1,066 |
+| 60    | overhead | 52.0 → 53.3 | 12.4 → 11.7 | 11.4 → 10.7 | 1.36 → 1.22   | 1,297 → 1,257 |
+| 90    | fpv      | 30.4 → 32.2 | 31.9 → 30.2 | 27.8 → 25.4 | 3.78 → 2.66   | 816 → 434     |
+| 90    | follow3p | 29.0 → 34.6 | 33.5 → 27.6 | 28.8 → 22.4 | 3.91 → 2.91   | 928 → 588     |
+| 90    | overhead | 55.0 → 54.6 | 16.5 → 14.1 | 12.9 → 11.1 | 1.38 → 1.25   | 1,308 → 1,268 |
+
+**Clubhouse R03** (`Match-2026-11-22_17-54-36-21624`):
+
+| Time  | View     | fps         | GPU p50     | GPU p10     | Triangles (M) | Draws         |
+| ----- | -------- | ----------- | ----------- | ----------- | ------------- | ------------- |
+| 30.04 | fpv      | 25.7 → 25.5 | 38.4 → 38.7 | 38.2 → 37.9 | 6.05 → 5.73   | 1,231 → 1,118 |
+| 30.04 | follow3p | 24.9 → 22.2 | 39.8 → 47.2 | 38.0 → 37.8 | 6.16 → 5.98   | 1,277 → 1,215 |
+| 30.04 | overhead | 23.0 → 20.4 | 42.7 → 45.1 | 40.4 → 41.2 | 11.91 → 11.91 | 2,849 → 2,851 |
+| 60    | fpv      | 24.6 → 31.1 | 40.7 → 31.5 | 34.9 → 31.3 | 5.97 → 4.83   | 1,133 → 734   |
+| 60    | follow3p | 23.2 → 32.7 | 44.1 → 30.4 | 33.7 → 29.4 | 6.28 → 5.27   | 1,208 → 851   |
+| 60    | overhead | 21.4 → 23.0 | 43.6 → 41.8 | 40.2 → 38.9 | 11.56 → 11.38 | 3,027 → 2,950 |
+| 90    | fpv      | 15.0 → 15.7 | 63.2 → 69.1 | 46.6 → 41.9 | 7.73 → 7.73   | 2,495 → 2,495 |
+| 90    | follow3p | 14.8 → 11.5 | 64.4 → 84.6 | 42.4 → 60.7 | 8.06 → 8.06   | 2,664 → 2,664 |
+| 90    | overhead | 16.3 → 16.2 | 60.4 → 64.7 | 47.0 → 46.1 | 11.46 → 11.29 | 3,115 → 3,036 |
+
+How to read these:
+
+- Where players are behind the camera, the cull removes 0.3–1.1 M triangles and 100–400 draws. GPU p10
+  drops by 2–7 ms, for example Chalet 90 s follow3p 28.8 → 22.4 ms.
+- Where every player is in view (Clubhouse at 90 s), it changes nothing. The 90 s follow3p swing on
+  Clubhouse is GPU contention: it draws the identical set.
+- Single p50 values swing by ±10 ms between identical runs on this machine.
+
+### Tried, kept off (switches stay for A/B)
+
+None of these gave a GPU gain outside the noise:
+
+- **`prepass`** (`engine/EngineDepthPrepass.ts`). Depth-only pre-pass of opaque map occluders through
+  `PostPipeline.beforeScene`. It costs about 1 ms GPU and 3 ms CPU, and the scene time did not change.
+- **`opaqueSort: 'bucket' | 'program'`**. Front-to-back by half-octave distance bucket, or by program
+  before material.
+- **`chunkLod`** with `mapLoad: { chunkLodLevels: 3 }`. Merged chunks also bake coarser index buffers
+  from the game LODs of their items, picked per chunk by distance (`map/batching.ts` `mergeItems`
+  `lodLevels`, `map/culling.ts`). On Chalet it cut chunk triangles only from 3.18 to 3.07 M, because
+  chunk items are mostly near or have no LODs, and it added 0.6 s to the merge. The build is off by
+  default (`MAP_LOAD_TUNING.chunkLodLevels: 0`), so the map output is unchanged.
+- **`lodScale: 0.75 | 0.5`**. More aggressive game LODs for instanced props: 6.19 → 5.85 / 5.37 M
+  triangles. This is a visible change, so it stays at 1.
+- **Diagnostics only:** `dpr` (pixel ratio) and `override` (one plain material).
+
+### What would reach 16 ms (not done here)
+
+The remaining cost is the lit forward shader run on sub-pixel triangles. These would address it:
+
+- **Shade fewer fragments per triangle.** A depth or visibility pre-pass does not help forward shading of
+  micro-triangles (see `prepass`). Deferred shading or a visibility buffer would shade each pixel once,
+  with GI sampled per pixel instead of per 2×2 quad of each tiny triangle. That is an architecture change.
+- **Cheaper GI per fragment.** Bake DDGI irradiance to a per-cluster or per-vertex term, or limit the
+  volume count per cluster. GI off saves about 11 ms of the 29.
+- **Coarser geometry where it is sub-pixel.**
+  - Character LODs: forge extracts LOD0 only (`extractLod0`). A visible player model is 30–90 k
+    triangles at any distance.
+  - Merged chunks dominate Clubhouse (3.5–4.4 M). Per-item LOD inside chunks would save about
+    0.3–0.5 M on Chalet (offline estimate), so a different chunk scheme would be needed: split by distance
+    band, or keep far items instanced.

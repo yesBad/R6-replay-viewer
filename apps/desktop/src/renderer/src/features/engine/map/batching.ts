@@ -308,6 +308,8 @@ export interface MergedChunkData {
   elems?: Uint16Array | Float32Array;
   /** Element ids in the chunk (ascending, unique). */
   elemIds?: number[];
+  /** Coarser levels from the meshes' own LODs (`mergeItems` with `lodLevels`), finest first. */
+  lods?: MergedLod[];
 }
 
 /** Vertex cap per merged part (keeps single buffers reasonable). */
@@ -332,12 +334,46 @@ export function splitParts(items: MergeItem[], maxVerts = MAX_CHUNK_VERTICES): M
   return parts;
 }
 
-/** Bake items (mesh-local submesh ranges × instance matrices) into one vertex/index buffer. */
+/** A coarser level of a merged chunk: its own index buffer over the chunk's (shared) vertex buffers. */
+export interface MergedLod {
+  index: Uint16Array | Uint32Array;
+  tris: number;
+  /**
+   * Effective distance (m, as the culler's LOD distances) from which every item of the chunk would show this
+   * level or a coarser one in the game: the largest previous-level `maxDistance` among the items that have it.
+   */
+  distance: number;
+}
+
+/** Fewer than this share of the previous level's triangles, or the level is not kept. */
+const LOD_KEEP = 0.85;
+
+/** Vertex range of an item drawn at some level (the slot's submeshes of that LOD). */
+interface Range {
+  it: MergeItem;
+  subs: SubmeshInfo[];
+}
+
+/** Submeshes of `it`'s slot at `level` (its last LOD when it has fewer); null = the LOD0 submesh itself. */
+function subsAt(it: MergeItem, level: number): SubmeshInfo[] | null {
+  const lods = it.p.mesh.lods;
+  const k = Math.min(level, lods.length - 1);
+  if (k === 0) return null;
+  return lods[k].submeshes.filter((s) => s.slot === it.sub.slot);
+}
+
+/**
+ * Bake items (mesh-local submesh ranges × instance matrices) into one vertex/index buffer.
+ * `lodLevels` > 0 also builds up to that many coarser levels from the meshes' own LODs (index buffers over
+ * extra vertices appended after LOD0's; the LOD0 layout is unchanged): `lods`, empty when no level saves
+ * enough triangles. Not for breakables (their per-vertex element ids cover LOD0 only).
+ */
 export function mergeItems(
   key: string,
   meta: { material: number; category: Category; cell: number },
   items: MergeItem[],
   decode: (mesh: MeshShape) => DecodedMesh,
+  lodLevels = 0,
 ): MergedChunkData {
   let nv = 0;
   let ni = 0;
@@ -345,27 +381,72 @@ export function mergeItems(
     nv += it.sub.maxV - it.sub.minV + 1;
     ni += it.sub.count;
   }
-  const positions = new Float32Array(nv * 3);
-  const normals = new Int8Array(nv * 4);
-  const uvs = new Float32Array(nv * 2);
-  const colors = items.some((it) => decode(it.p.mesh).col) ? new Uint8Array(nv * 4).fill(255) : undefined;
-  const index = nv > 65535 ? new Uint32Array(ni) : new Uint16Array(ni);
-  const min: [number, number, number] = [Infinity, Infinity, Infinity];
-  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-  const placements = new Set<number>();
   let maxElem = -1;
   for (const it of items) maxElem = Math.max(maxElem, it.p.elems?.[it.inst] ?? -1);
   const anyElem = maxElem >= 0;
+  // coarser levels: which source ranges each draws, and the extra vertices they need
+  const levels: { ranges: Range[]; ni: number; distance: number }[] = [];
+  let prevTris = ni / 3;
+  let prevDist = 0;
+  for (let level = 1; level <= (anyElem ? 0 : lodLevels); level++) {
+    let any = false;
+    let li = 0;
+    let dist = prevDist;
+    const ranges: Range[] = [];
+    for (const it of items) {
+      const lods = it.p.mesh.lods;
+      if (lods.length > level) {
+        any = true;
+        dist = Math.max(dist, lods[level - 1].maxDistance ?? Number.POSITIVE_INFINITY);
+      }
+      const subs = subsAt(it, level);
+      if (!subs) {
+        li += it.sub.count;
+        ranges.push({ it, subs: [it.sub] });
+      } else {
+        for (const s of subs) li += s.count;
+        ranges.push({ it, subs });
+      }
+    }
+    if (!any || !Number.isFinite(dist) || li / 3 > prevTris * LOD_KEEP) break;
+    levels.push({ ranges, ni: li, distance: dist });
+    prevTris = li / 3;
+    prevDist = dist;
+  }
+  // vertex ranges of the coarser levels not already in the buffer (LOD0 submeshes are; equal ranges once)
+  const extra = new Map<MergeItem, Map<string, number>>(); // item → "minV:maxV" → base vertex
+  const extraList: { it: MergeItem; minV: number; maxV: number }[] = [];
+  let nvAll = nv;
+  for (const lv of levels)
+    for (const r of lv.ranges)
+      for (const s of r.subs) {
+        if (s === r.it.sub) continue;
+        let m = extra.get(r.it);
+        if (!m) {
+          m = new Map();
+          extra.set(r.it, m);
+        }
+        const k = `${s.minV}:${s.maxV}`;
+        if (m.has(k)) continue;
+        m.set(k, nvAll);
+        extraList.push({ it: r.it, minV: s.minV, maxV: s.maxV });
+        nvAll += s.maxV - s.minV + 1;
+      }
+  const positions = new Float32Array(nvAll * 3);
+  const normals = new Int8Array(nvAll * 4);
+  const uvs = new Float32Array(nvAll * 2);
+  const colors = items.some((it) => decode(it.p.mesh).col) ? new Uint8Array(nvAll * 4).fill(255) : undefined;
+  const index = nvAll > 65535 ? new Uint32Array(ni) : new Uint16Array(ni);
+  const min: [number, number, number] = [Infinity, Infinity, Infinity];
+  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+  const placements = new Set<number>();
   const elems = anyElem ? (maxElem + 1 > 65535 ? new Float32Array(nv) : new Uint16Array(nv)) : undefined;
   const elemIds = anyElem ? new Set<number>() : undefined;
-  let vb = 0;
-  let ib = 0;
   const nm = new Float64Array(9);
-  for (const it of items) {
-    const d = decode(it.p.mesh);
+  /** Item's transform: cofactors into `nm`, returns det. */
+  const prepare = (it: MergeItem): number => {
     const m = it.p.matrices;
     const b = it.inst * 16;
-    placements.add(it.p.index);
     // cofactor matrix (= det · inverse-transpose) → normal transform, sign-corrected for mirrors
     const a00 = m[b];
     const a01 = m[b + 4];
@@ -385,9 +466,30 @@ export function mergeItems(
     nm[6] = a01 * a12 - a02 * a11;
     nm[7] = a02 * a10 - a00 * a12;
     nm[8] = a00 * a11 - a01 * a10;
-    const det = a00 * nm[0] + a01 * nm[1] + a02 * nm[2];
+    return a00 * nm[0] + a01 * nm[1] + a02 * nm[2];
+  };
+  /** Transform mesh vertices [minV, maxV] of `it` into the buffers at `vb` (`bounds`: grow min / max). */
+  const writeVerts = (
+    it: MergeItem,
+    det: number,
+    minV: number,
+    maxV: number,
+    vb: number,
+    bounds: boolean,
+  ) => {
+    const d = decode(it.p.mesh);
+    const m = it.p.matrices;
+    const b = it.inst * 16;
+    const a00 = m[b];
+    const a01 = m[b + 4];
+    const a02 = m[b + 8];
+    const a10 = m[b + 1];
+    const a11 = m[b + 5];
+    const a12 = m[b + 9];
+    const a20 = m[b + 2];
+    const a21 = m[b + 6];
+    const a22 = m[b + 10];
     const sgn = det < 0 ? -1 : 1;
-    const { minV, maxV } = it.sub;
     for (let v = minV; v <= maxV; v++) {
       const s = v * 3;
       const x = d.pos[s];
@@ -400,12 +502,14 @@ export function mergeItems(
       positions[o * 3] = px;
       positions[o * 3 + 1] = py;
       positions[o * 3 + 2] = pz;
-      if (px < min[0]) min[0] = px;
-      if (py < min[1]) min[1] = py;
-      if (pz < min[2]) min[2] = pz;
-      if (px > max[0]) max[0] = px;
-      if (py > max[1]) max[1] = py;
-      if (pz > max[2]) max[2] = pz;
+      if (bounds) {
+        if (px < min[0]) min[0] = px;
+        if (py < min[1]) min[1] = py;
+        if (pz < min[2]) min[2] = pz;
+        if (px > max[0]) max[0] = px;
+        if (py > max[1]) max[1] = py;
+        if (pz > max[2]) max[2] = pz;
+      }
       const nx = d.nrm[s];
       const ny = d.nrm[s + 1];
       const nz = d.nrm[s + 2];
@@ -426,6 +530,37 @@ export function mergeItems(
       }
       if (colors && d.col) for (let c = 0; c < 4; c++) colors[o * 4 + c] = d.col[v * 4 + c];
     }
+  };
+  /** Indices of submesh `sub` (vertices at `base` + v − sub's range start) into `out` at `ib`; new ib. */
+  const writeIndex = (
+    it: MergeItem,
+    det: number,
+    sub: SubmeshInfo,
+    base: number,
+    out: Uint16Array | Uint32Array,
+    ib: number,
+  ) => {
+    const src = decode(it.p.mesh).index;
+    const end = sub.start + sub.count;
+    if (det < 0) {
+      for (let k = sub.start; k < end; k += 3) {
+        out[ib++] = src[k] + base;
+        out[ib++] = src[k + 2] + base;
+        out[ib++] = src[k + 1] + base;
+      }
+    } else {
+      for (let k = sub.start; k < end; k++) out[ib++] = src[k] + base;
+    }
+    return ib;
+  };
+  let vb = 0;
+  let ib = 0;
+  const lod0Base = new Map<MergeItem, number>();
+  for (const it of items) {
+    placements.add(it.p.index);
+    const det = prepare(it);
+    const { minV, maxV } = it.sub;
+    writeVerts(it, det, minV, maxV, vb, true);
     if (elems && elemIds) {
       const e = it.p.elems?.[it.inst] ?? -1;
       if (e >= 0) {
@@ -433,19 +568,36 @@ export function mergeItems(
         elemIds.add(e);
       }
     }
-    const base = vb - minV;
-    const src = d.index;
-    const end = it.sub.start + it.sub.count;
-    if (det < 0) {
-      for (let k = it.sub.start; k < end; k += 3) {
-        index[ib++] = src[k] + base;
-        index[ib++] = src[k + 2] + base;
-        index[ib++] = src[k + 1] + base;
-      }
-    } else {
-      for (let k = it.sub.start; k < end; k++) index[ib++] = src[k] + base;
-    }
+    lod0Base.set(it, vb);
+    ib = writeIndex(it, det, it.sub, vb - minV, index, ib);
     vb += maxV - minV + 1;
+  }
+  const lods: MergedLod[] = [];
+  if (levels.length) {
+    for (const e of extraList)
+      writeVerts(
+        e.it,
+        prepare(e.it),
+        e.minV,
+        e.maxV,
+        extra.get(e.it)?.get(`${e.minV}:${e.maxV}`) ?? 0,
+        false,
+      );
+    for (const lv of levels) {
+      const out = nvAll > 65535 ? new Uint32Array(lv.ni) : new Uint16Array(lv.ni);
+      let o = 0;
+      for (const r of lv.ranges) {
+        const det = prepare(r.it);
+        for (const s of r.subs) {
+          const base =
+            s === r.it.sub
+              ? (lod0Base.get(r.it) ?? 0) - s.minV
+              : (extra.get(r.it)?.get(`${s.minV}:${s.maxV}`) ?? 0) - s.minV;
+          o = writeIndex(r.it, det, s, base, out, o);
+        }
+      }
+      lods.push({ index: out, tris: lv.ni / 3, distance: lv.distance });
+    }
   }
   return {
     key,
@@ -460,5 +612,6 @@ export function mergeItems(
     tris: ni / 3,
     placements: [...placements],
     ...(elems && elemIds ? { elems, elemIds: [...elemIds].sort((a, b) => a - b) } : {}),
+    ...(lods.length ? { lods } : {}),
   };
 }

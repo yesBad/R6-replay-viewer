@@ -21,8 +21,8 @@ interface Pending {
 export interface SectionStats {
   /** Frames in which the section ran. */
   frames: number;
-  cpu: { mean: number; p50: number; max: number };
-  gpu?: { mean: number; p50: number; max: number };
+  cpu: { mean: number; p10?: number; p50: number; max: number };
+  gpu?: { mean: number; p10?: number; p50: number; max: number };
   /** Mean per frame over all profiled frames (0 where it did not run). */
   cpuPerFrame: number;
   gpuPerFrame?: number;
@@ -33,20 +33,22 @@ export interface ProfileResult {
   gpuTimer: boolean;
   disjoint: number;
   /** Wall ms between consecutive frame starts. */
-  interval: { mean: number; p50: number; max: number };
+  interval: { mean: number; p10?: number; p50: number; max: number };
   /** Sum of sections per frame. */
-  cpuTotal: { mean: number; p50: number; max: number };
-  gpuTotal?: { mean: number; p50: number; max: number };
+  cpuTotal: { mean: number; p10?: number; p50: number; max: number };
+  gpuTotal?: { mean: number; p10?: number; p50: number; max: number };
   sections: Record<string, SectionStats>;
 }
 
 const r2 = (v: number) => Math.round(v * 1000) / 1000;
 
-function summary(v: number[]): { mean: number; p50: number; max: number } {
-  if (!v.length) return { mean: 0, p50: 0, max: 0 };
+/** `p10`: robust to other GPU clients sharing the device (their work inflates timer queries of some frames). */
+function summary(v: number[]): { mean: number; p10: number; p50: number; max: number } {
+  if (!v.length) return { mean: 0, p10: 0, p50: 0, max: 0 };
   const s = [...v].sort((a, b) => a - b);
   return {
     mean: r2(v.reduce((a, b) => a + b, 0) / v.length),
+    p10: r2(s[Math.floor(s.length * 0.1)]),
     p50: r2(s[s.length >> 1]),
     max: r2(s[s.length - 1]),
   };

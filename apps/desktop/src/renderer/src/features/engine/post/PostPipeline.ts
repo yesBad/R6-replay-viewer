@@ -471,6 +471,12 @@ export class PostPipeline {
    * The target `render` draws the scene into (null = the canvas). three keys programs on it (linear output
    * and no tone mapping into the HDR target), so pre-compiles must use it too.
    */
+  /**
+   * Runs into the cleared scene target right before the scene (Engine: occluder depth pre-pass, set only
+   * while it is on); true = something was drawn, so the scene render must not clear.
+   */
+  beforeScene: ((camera: THREE.Camera) => boolean) | null = null;
+
   sceneTarget(): THREE.WebGLRenderTarget | null {
     return this.enabled && this.hdr ? this.hdr : null;
   }
@@ -498,6 +504,12 @@ export class PostPipeline {
     r.setRenderTarget(this.hdr);
     r.clear();
     this.vmLayer = false;
+    if (this.beforeScene) {
+      prof?.mark('prepass');
+      // the occluder depth pre-pass (EngineDepthPrepass.ts) must survive into the colour pass
+      if (this.beforeScene(camera)) r.autoClear = false;
+      prof?.mark('scene');
+    }
     r.render(scene, camera);
     r.autoClear = false;
     const color = this.hdr.texture;

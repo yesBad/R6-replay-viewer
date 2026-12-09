@@ -22,6 +22,11 @@ export interface MapLoadTuning {
    * instead of every frame (0: every frame, as before).
    */
   holdMs: number;
+  /**
+   * Coarser levels built per merged chunk from its meshes' own LODs (0: LOD0 only, as before); shown by
+   * distance when `cullTuning.chunkLods` is on (map/culling.ts).
+   */
+  chunkLodLevels: number;
 }
 
 export const MAP_LOAD_TUNING: Readonly<MapLoadTuning> = {
@@ -30,6 +35,7 @@ export const MAP_LOAD_TUNING: Readonly<MapLoadTuning> = {
   finishLinked: true,
   clipDelayMs: 15_000,
   holdMs: 250,
+  chunkLodLevels: 0,
 };
 
 export const mapLoadTuning: MapLoadTuning = { ...MAP_LOAD_TUNING };

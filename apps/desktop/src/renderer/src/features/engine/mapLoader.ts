@@ -68,6 +68,7 @@ import {
   type TextureCaps,
   type TexturePath,
 } from './map/textures';
+import { mapLoadTuning } from './mapTuning';
 
 export interface MapLoadOptions {
   baseUrl: string;
@@ -118,6 +119,8 @@ export interface MapSceneStats {
   instancedMeshes: number;
   mergedChunks: number;
   mergedTris: number;
+  /** Coarser chunk levels built from the meshes' own LODs (chunks with levels, levels, their triangles). */
+  chunkLods?: { chunks: number; levels: number; tris: number };
   duplicateTris: number;
   chunking: { mode: 'manifest' | 'grid' | 'mixed'; cellSize: number; draws: number };
   droppedSubmeshes: number;
@@ -733,12 +736,16 @@ export async function loadMapSceneGroup(
     const chunks: ChunkRt[] = [];
     const gridCells = new Map<number, number>(); // grid cell → index in `cells`
     let mergedTris = 0;
+    const chunkLodStats = { chunks: 0, levels: 0, tris: 0 };
+    const lodLevels = mapLoadTuning.chunkLodLevels;
     let done = 0;
     for (const [key, g] of chunking.groups) {
       for (const [part, items] of splitParts(g.items).entries()) {
         await step();
         const meta = { material: g.material, category: g.category, cell: g.cell };
-        const data: MergedChunkData = mergeItems(`${key}#${part}`, meta, items, decode);
+        // coarser levels from the meshes' own LODs: not for breakables (destruction state is per LOD0 vertex)
+        const levels = g.category === 'breakable' || g.procedural ? 0 : lodLevels;
+        const data: MergedChunkData = mergeItems(`${key}#${part}`, meta, items, decode, levels);
         const geom = new THREE.BufferGeometry();
         geom.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
         geom.setAttribute('normal', new THREE.BufferAttribute(data.normals, 4, true));
@@ -786,6 +793,32 @@ export async function loadMapSceneGroup(
           sphere: [s.center.x, s.center.y, s.center.z, s.radius],
           minZ: data.min[2],
         };
+        if (data.lods?.length) {
+          // same vertex buffers (uploaded once), own index; same material, flags and bounds as LOD0
+          rt.box = geom.boundingBox;
+          rt.lods = data.lods.map((l, k) => {
+            const lg = new THREE.BufferGeometry();
+            for (const [n, a] of Object.entries(geom.attributes)) lg.setAttribute(n, a);
+            lg.setIndex(new THREE.BufferAttribute(l.index, 1));
+            lg.index?.onUpload(releaseArray);
+            lg.boundingBox = geom.boundingBox;
+            lg.boundingSphere = geom.boundingSphere;
+            const lm = new THREE.Mesh(lg, mesh.material);
+            lm.castShadow = mesh.castShadow;
+            lm.receiveShadow = true;
+            lm.renderOrder = mesh.renderOrder;
+            lm.matrixAutoUpdate = false;
+            lm.raycast = () => {};
+            lm.visible = false;
+            lm.name = `chunk:${data.key}:l${k + 1}`;
+            lm.userData = { ...mesh.userData, lod: k + 1 };
+            root.add(lm);
+            chunkLodStats.levels++;
+            chunkLodStats.tris += l.tris;
+            return { mesh: lm, distance: l.distance };
+          });
+          chunkLodStats.chunks++;
+        }
         chunks.push(rt);
         if (data.elemIds)
           destructionChunks.push({
@@ -1010,6 +1043,7 @@ export async function loadMapSceneGroup(
       instancedMeshes,
       mergedChunks: chunks.length,
       mergedTris,
+      chunkLods: chunkLodStats,
       duplicateTris: plan.duplicateTris,
       chunking: { mode: chunking.mode, cellSize: chunking.cellSize, draws: chunking.draws },
       droppedSubmeshes: dropped,

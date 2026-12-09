@@ -47,6 +47,9 @@ import {
 import { AuxCull, type AuxCullStats } from './EngineAuxCull';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
+import { DepthPrepass, depthBucketSort, type PrepassStats, programSort } from './EngineDepthPrepass';
+import { drawStats } from './EngineDrawStats';
+import { PawnCull, type PawnCullStats } from './EnginePawnCull';
 import { FrameProfiler, MINIMAP_TUNING, minimapTuning, type ProfileResult } from './EngineProfile';
 import {
   batchRoot,
@@ -63,6 +66,7 @@ import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineV
 import { LightingRig, type LightingStats, setLightingRig } from './lighting';
 import { setLookFlags } from './lightingLook';
 import { hookTree, lightingShaderConfig, programKeyCalls, setLightingShaderConfig } from './lightingShader';
+import { CULL_TUNING, cullTuning } from './map/culling';
 import { MAP_LOAD_TUNING, mapLoadTuning } from './mapTuning';
 import { changeOnlyMatricesInstalled, installChangeOnlyMatrices } from './matrixUpdates';
 import { memoryFlags, setMemoryFlags } from './memoryFlags';
@@ -112,6 +116,12 @@ export interface EngineStatsExt extends EngineStats {
   /** Clip-plane programs compiled ahead for objects outside the map (EngineClipWarm.ts). */
   clipWarm?: ClipWarmStats;
   programGate?: ProgramGateStats;
+  /** Replay-frame eye of the active view (camera controllers; undefined for the free / test camera). */
+  eye?: Vec3;
+  /** Occluder depth pre-pass and opaque order (EngineDepthPrepass.ts). */
+  prepass?: PrepassStats;
+  pawnCull?: PawnCullStats;
+  opaqueSort?: 'material' | 'bucket' | 'program';
 }
 
 export interface BenchResult {
@@ -198,6 +208,13 @@ export class Engine {
   private appliedShadows: boolean | null = null;
   /** 1×1 linear target: compiles programs for linear targets when the post chain is off. */
   private linearKey: THREE.WebGLRenderTarget | null = null;
+  /** Occluder depth pre-pass of the main view (EngineDepthPrepass.ts). */
+  readonly prepass: DepthPrepass;
+  private opaqueSort: 'material' | 'bucket' | 'program' = 'material';
+  /** Pixel-ratio override (`engine.experiment({ dpr })`; diagnostic: fill-rate vs vertex bound). */
+  private dprOverride: number | null = null;
+  /** Player models outside each scene render's frustum hidden for that render (EnginePawnCull.ts). */
+  readonly pawnCull = new PawnCull();
   /** Running `engine.profile` (per-pass timings), else null. */
   private prof: FrameProfiler | null = null;
 
@@ -230,6 +247,8 @@ export class Engine {
     this.lighting = new LightingRig(scene, renderer);
     setLightingRig(scene, this.lighting);
     this.post = new PostPipeline(renderer);
+    this.prepass = new DepthPrepass(renderer);
+    this.setPrepass(PREPASS_DEFAULT);
     // scene renders (main view, minimap, pick) draw instanced users of shared materials through variants
     this.variants = new InstancingVariants(scene);
     // other views of the scene (the minimap) skip the map instances outside their frustum; not while a
@@ -264,6 +283,7 @@ export class Engine {
         else aux = this.aux.apply(cam, this.ctx.map?.root);
       }
       if (this.variantsOn) this.variants.apply();
+      const pawns = this.pawnCull.apply(cam, this.ctx.world, renderer.shadowMap.needsUpdate);
       try {
         render(obj, cam);
         this.gate.flush();
@@ -278,6 +298,7 @@ export class Engine {
         }
       } finally {
         if (this.variantsOn) this.variants.restore();
+        if (pawns) this.pawnCull.restore();
         if (aux) this.aux.restore();
         if (cam !== this.ctx.activeCamera) {
           this.aux.stats.draws = renderer.info.render.calls - calls;
@@ -523,6 +544,9 @@ export class Engine {
         this.tune(p)) as unknown as () => unknown),
       // scene graph size per subtree: what every scene render's updateMatrixWorld walks (unit 46 follow-up)
       registerTestHook('engine.sceneStats', () => sceneStats(this.ctx.scene)),
+      // draws / triangles / GPU ms per render target and scene subtree (EngineDrawStats.ts)
+      registerTestHook('engine.drawStats', ((o?: { frames?: number; gpu?: boolean }) =>
+        drawStats(this.ctx.renderer, () => this.post.sceneTarget(), o)) as unknown as () => unknown),
       // per frame: world-matrix updates by object kind and matrix multiplies by caller (sampled stacks)
       registerTestHook('engine.matrixCalls', ((o?: { frames?: number }) =>
         matrixCalls(o?.frames ?? 10)) as unknown as () => unknown),
@@ -677,7 +701,9 @@ export class Engine {
     const el = this.ctx.canvas.parentElement ?? this.ctx.canvas;
     const w = Math.max(1, el.clientWidth);
     const h = Math.max(1, el.clientHeight);
-    const dpr = Math.max(0.5, Math.min(window.devicePixelRatio || 1, qualityOf(this.ctx.settings).dpr));
+    const dpr =
+      this.dprOverride ??
+      Math.max(0.5, Math.min(window.devicePixelRatio || 1, qualityOf(this.ctx.settings).dpr));
     const s = this.ctx.size;
     if (s.width === w && s.height === h && s.dpr === dpr) return;
     this.ctx.renderer.setPixelRatio(dpr);
@@ -1025,9 +1051,10 @@ export class Engine {
    * floor cut, ClipUse, instancing variants, aux cull, sky env map, lighting shader config, shadows,
    * the viewmodel's own near plane (`vmNear`), first-person items (`fpItems`, unit 58) and change-only
    * matrix updates (`changeOnlyMatrices`, ./matrixUpdates.ts), the look-parity switches (`look: { meter,
-   * diffuseEnergy }`, ./lightingLook.ts); `reset`
-
-   * restores all. Returns the resulting state.
+   * diffuseEnergy }`, ./lightingLook.ts), and the GPU frame-time switches (docs/units/46-frame-cost.md
+   * "GPU frame time on real replays"): `pawnCull` (on), `prepass`, `opaqueSort`, `chunkLod`, `lodScale`
+   * (off / neutral), and the diagnostics `dpr` and `override`; `reset` restores all. Returns the
+   * resulting state.
    */
   experiment(o: Record<string, unknown>): Record<string, unknown> {
     const q = qualityOf(this.ctx.settings);
@@ -1045,6 +1072,16 @@ export class Engine {
       fpItemFlags.items = true;
       installChangeOnlyMatrices(true);
       setLookFlags(null);
+      this.setPrepass(PREPASS_DEFAULT);
+      this.pawnCull.enabled = PAWN_CULL_DEFAULT;
+      Object.assign(cullTuning, CULL_TUNING);
+      this.ctx.scene.overrideMaterial?.dispose();
+      this.ctx.scene.overrideMaterial = null;
+      if (this.dprOverride !== null) {
+        this.dprOverride = null;
+        this.resize();
+      }
+      this.setOpaqueSort(OPAQUE_SORT_DEFAULT);
 
       setMemoryFlags({ reset: true });
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
@@ -1082,6 +1119,23 @@ export class Engine {
     if (typeof o.shadows === 'boolean') this.lighting.setShadows(o.shadows ? q.shadowMapSize : 0);
     if (typeof o.vmNear === 'boolean') vmPass.ownNear = o.vmNear;
     if (typeof o.fpItems === 'boolean') fpItemFlags.items = o.fpItems;
+    if (typeof o.prepass === 'boolean') this.setPrepass(o.prepass);
+    if (typeof o.pawnCull === 'boolean') this.pawnCull.enabled = o.pawnCull;
+    if (typeof o.chunkLod === 'boolean') cullTuning.chunkLods = o.chunkLod;
+    if (typeof o.lodScale === 'number' && o.lodScale > 0) cullTuning.lodScale = o.lodScale;
+    // diagnostic only: one plain material for the whole scene (state-change vs. triangle cost)
+    if (typeof o.override === 'boolean') {
+      this.ctx.scene.overrideMaterial?.dispose();
+      this.ctx.scene.overrideMaterial = o.override
+        ? new THREE.MeshStandardMaterial({ color: 0x808080 })
+        : null;
+    }
+    if (typeof o.dpr === 'number' && o.dpr > 0) {
+      this.dprOverride = o.dpr;
+      this.resize();
+    }
+    if (o.opaqueSort === 'bucket' || o.opaqueSort === 'material' || o.opaqueSort === 'program')
+      this.setOpaqueSort(o.opaqueSort);
     const look = setLookFlags((o.look as Record<string, unknown> | undefined) ?? {});
 
     if (o.memory) setMemoryFlags(o.memory as Parameters<typeof setMemoryFlags>[0]);
@@ -1101,11 +1155,38 @@ export class Engine {
       shadows: this.ctx.renderer.shadowMap.enabled,
       vmNear: vmPass.ownNear,
       fpItems: fpItemFlags.items,
+      prepass: { ...this.prepass.stats, enabled: this.prepass.enabled },
+      pawnCull: { ...this.pawnCull.stats, enabled: this.pawnCull.enabled },
+      opaqueSort: this.opaqueSort,
+      chunkLod: cullTuning.chunkLods,
+      lodScale: cullTuning.lodScale,
+      dpr: this.ctx.size.dpr,
       changeOnlyMatrices: changeOnlyMatricesInstalled(),
       look,
 
       memory: { ...memoryFlags },
     };
+  }
+
+  /** The occluder depth pre-pass before the main view's scene pass (hooked into the post chain only while on). */
+  private setPrepass(on: boolean): void {
+    this.prepass.enabled = on;
+    this.post.beforeScene = on ? (cam) => this.prepass.render(this.ctx.map?.root, cam) : null;
+  }
+
+  /** Opaque render order (EngineDepthPrepass.ts depthBucketSort): by material (three's) or distance bucket first. */
+  private setOpaqueSort(mode: 'material' | 'bucket' | 'program'): void {
+    this.opaqueSort = mode;
+    const r = this.ctx.renderer;
+    const programOf = (m: THREE.Material) =>
+      (r.properties.get(m) as { currentProgram?: { id: number } }).currentProgram?.id ?? -1;
+    r.setOpaqueSort(
+      mode === 'bucket'
+        ? (depthBucketSort as never)
+        : mode === 'program'
+          ? (programSort(programOf) as never)
+          : null,
+    );
   }
 
   stats(): EngineStatsExt {
@@ -1118,6 +1199,7 @@ export class Engine {
     const f = this.fpsAcc;
     return {
       cameraMode: this.ctx.cameraMode,
+      eye: this.ctx.view ? [...this.ctx.view.eye] : undefined,
       drawCalls: info.calls,
       triangles: info.triangles,
       fps: f.fps,
@@ -1148,6 +1230,9 @@ export class Engine {
       aux: { ...this.aux.stats },
       clipWarm: { ...this.clipWarm.stats },
       programGate: { ...this.gate.stats, enabled: this.gate.enabled, pending: this.gate.pending },
+      prepass: { ...this.prepass.stats, enabled: this.prepass.enabled },
+      pawnCull: { ...this.pawnCull.stats, enabled: this.pawnCull.enabled },
+      opaqueSort: this.opaqueSort,
     };
   }
 
@@ -1176,6 +1261,7 @@ export class Engine {
     this.aux.dispose();
     this.lighting.dispose();
     this.post.dispose();
+    this.prepass.dispose();
     this.linearKey?.dispose();
     setLightingRig(this.ctx.scene, null);
     this.ctx.renderer.dispose();
@@ -1185,6 +1271,11 @@ export class Engine {
 }
 
 let readyMarked = false;
+
+/** Defaults of the GPU frame-time switches (`engine.experiment({ prepass, opaqueSort, pawnCull })`). */
+const PREPASS_DEFAULT = false;
+const PAWN_CULL_DEFAULT = true;
+const OPAQUE_SORT_DEFAULT: 'material' | 'bucket' | 'program' = 'material';
 
 /** Objects per subtree (scene and world children): all, with matrixAutoUpdate, and meshes. */
 function sceneStats(scene: THREE.Scene): Record<string, { objects: number; auto: number; meshes: number }> {
