@@ -41,6 +41,7 @@ import {
 import { registerTestHook } from '../../test/r6test';
 import { warmFlags } from '../engine/warmFlags';
 import { playbackClock, usePlayback } from '../playback/store';
+import { mergedDeviceSource, prepareDeviceInstance } from './deviceMerge';
 import { RENDER_ORDER } from './materials';
 
 interface Shared {
@@ -145,7 +146,13 @@ function attachModel(
   model: GadgetModel,
   accent: THREE.Material | null,
 ): { inst: THREE.Object3D; spins: SpinNode[] } {
-  const inst = instantiateGadget(model);
+  // unit 105: a copy of the model with its static parts merged per material (a reinforcement: 110 draws → 2)
+  const merged = mergedDeviceSource(model.template, {
+    skinned: model.asset.model.skinned,
+    spinNodes: model.asset.model.spin?.map((s) => s.node),
+  });
+  const inst = merged ? merged.clone(true) : instantiateGadget(model);
+  prepareDeviceInstance(inst);
   inst.name = 'model';
   const spins: SpinNode[] = [];
   for (const sp of model.asset.model.spin ?? []) {

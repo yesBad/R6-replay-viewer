@@ -33,6 +33,7 @@ import type { EngineStats } from '../../test/r6test';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { outlineFlags } from '../characters/character';
 import { charCullFlags } from '../characters/cull';
+import { deviceDrawFlags, deviceMergeStats, setDeviceMerge } from '../characters/deviceMerge';
 import { fpItemFlags } from '../characters/fpItems';
 import { CHAR_LOD_PX, charLodFlags } from '../characters/lod';
 import { vmPass } from '../characters/viewmodel';
@@ -73,6 +74,12 @@ import {
   whenLinked,
 } from './EngineProgramGate';
 import { ProgramKeep } from './EngineProgramKeep';
+import {
+  installSideVariants,
+  type SideVariantStats,
+  SideVariants,
+  sideVariantFlags,
+} from './EngineSideVariants';
 import { programSort, programSortFlags } from './EngineSort';
 import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineVariants';
 import { frameReadbackFlags } from './frameReadback';
@@ -89,6 +96,7 @@ import {
   setLightingShaderConfig,
 } from './lightingShader';
 import { LOD_TUNING, lodTuning, type MapCuller } from './map/culling';
+import { depthBatchStats, prepassBatchFlags, setPrepassBatch } from './map/depthBatch';
 import {
   FOLIAGE_PREPASS_DEFAULT,
   foliagePrepassFlags,
@@ -141,6 +149,8 @@ export interface EngineStatsExt extends EngineStats {
   post?: PostStats;
   /** Instancing variants of shared materials (EngineVariants.ts). */
   variants?: VariantStats;
+  /** Per-side variants of transparent double-sided materials (EngineSideVariants.ts). */
+  sideVariants?: SideVariantStats;
   /** Culling of other views of the scene (the tactical minimap; EngineAuxCull.ts). */
   aux?: AuxCullStats;
   /** Clip-plane programs compiled ahead for objects outside the map (EngineClipWarm.ts). */
@@ -200,6 +210,8 @@ export class Engine {
   private readonly dynres: DynamicResolution;
   /** Per-material program stability for materials drawn instanced and not (EngineVariants.ts). */
   readonly variants: InstancingVariants;
+  /** Per-side variants of transparent double-sided materials (EngineSideVariants.ts). */
+  readonly sides: SideVariants;
   private variantsOn = true;
   /** Hides map instances outside other views' frustums during their renders (EngineAuxCull.ts). */
   readonly aux: AuxCull;
@@ -305,6 +317,9 @@ export class Engine {
     );
     // scene renders (main view, minimap, pick) draw instanced users of shared materials through variants
     this.variants = new InstancingVariants(scene);
+    // transparent double-sided materials: one stable program per drawn side (unit 105)
+    this.sides = new SideVariants();
+    this.unsubs.push(installSideVariants(renderer, this.sides));
     // other views of the scene (the minimap) skip the map instances outside their frustum; not while a
     // static shadow map refresh is pending (the shadow pass would run with them hidden)
     this.aux = new AuxCull(scene);
@@ -1235,7 +1250,9 @@ export class Engine {
    * world root (`cameraRootOnly`, ./matrixUpdates.ts), the look-parity switches (`look: { meter,
    * diffuseEnergy }`, ./lightingLook.ts), the game's LOD switch distances (`gameLod`: scale, 0 = the builder's
    * heuristic; `gameLodOrtho`: extra scale in the ortho overhead / minimap; map/culling.ts), the GI volumes' world-box test (`giBounds`, lightingShader.ts), the overhead's
-   * near-plane floor cut (`overheadNearCut`, tactical/index.ts); `reset`
+   * near-plane floor cut (`overheadNearCut`, tactical/index.ts), the chunk pre-pass through a few batch meshes
+   * (`prepassBatch`, map/depthBatch.ts), per-side variants of transparent double-sided materials (`sideVariants`,
+   * ./EngineSideVariants.ts), device models merged per material (`deviceMerge`, characters/deviceMerge.ts); `reset`
 
    * restores all. Returns the resulting state.
    */
@@ -1256,6 +1273,9 @@ export class Engine {
       lightingUniforms.r6GiBounds.value = 0;
       setGiLoop(GI_LOOP_DEFAULT);
       setFoliagePrepass(FOLIAGE_PREPASS_DEFAULT);
+      setPrepassBatch(true);
+      sideVariantFlags.on = true;
+      setDeviceMerge(true);
       this.clipUseOn = true;
       this.auxOn = true;
       this.auxViewOn = true;
@@ -1322,6 +1342,9 @@ export class Engine {
     if (typeof o.giLoop === 'number' || typeof o.giLoop === 'boolean') setGiLoop(Number(o.giLoop));
     if (typeof o.foliagePrepass === 'boolean') setFoliagePrepass(o.foliagePrepass ? 1 : 0);
     else if (typeof o.foliagePrepass === 'number') setFoliagePrepass(o.foliagePrepass);
+    if (typeof o.prepassBatch === 'boolean') setPrepassBatch(o.prepassBatch);
+    if (typeof o.sideVariants === 'boolean') sideVariantFlags.on = o.sideVariants;
+    if (typeof o.deviceMerge === 'boolean') setDeviceMerge(o.deviceMerge);
     if (typeof o.aux === 'boolean') this.auxOn = o.aux;
     if (typeof o.auxView === 'boolean') this.auxViewOn = o.auxView;
     if (typeof o.raycastMemo === 'boolean') this.raycastMemoOn = o.raycastMemo;
@@ -1368,6 +1391,9 @@ export class Engine {
       giBounds: lightingUniforms.r6GiBounds.value > 0.5,
       giLoop: giShaderFlags.loop,
       foliagePrepass: { mode: foliagePrepassFlags.mode, meshes: prepassCount() },
+      prepassBatch: { on: prepassBatchFlags.on, ...depthBatchStats() },
+      sideVariants: sideVariantFlags.on,
+      deviceMerge: { on: deviceDrawFlags.merge, ...deviceMergeStats() },
       aux: this.auxOn,
       auxView: this.auxViewOn,
       raycastMemo: this.raycastMemoOn,
@@ -1433,6 +1459,7 @@ export class Engine {
       lighting: this.lighting.stats(),
       post: this.post.stats(),
       variants: { ...this.variants.stats },
+      sideVariants: { ...this.sides.stats },
       aux: { ...this.aux.stats },
       clipWarm: { ...this.clipWarm.stats },
       programGate: { ...this.gate.stats, enabled: this.gate.enabled, pending: this.gate.pending },
