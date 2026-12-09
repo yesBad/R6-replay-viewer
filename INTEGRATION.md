@@ -648,6 +648,7 @@ From phase 5 on, work landed as pull requests into `master` (merge commits, type
 | #38 | Shader warm-up and program keep-alive (play hitch 7.8 s → 0.44 s)                                                   | [Hitches](#hitches-38-39)                                                                                                      |
 | #39 | Minimap tiles share one material                                                                                    | [Hitches](#hitches-38-39)                                                                                                      |
 | #40 | Release 0.2.0-beta.4                                                                                                | [Releases](#releases-32-40)                                                                                                    |
+| #41 | README shots without x-ray, aim indicators or name tags; `CLAUDE.md`                                                | [Releases](#releases-32-40)                                                                                                    |
 
 ### Per-frame CPU and GPU attribution (#30, #31)
 
@@ -692,4 +693,4 @@ Details: [unit 46 § CPU frame time and hitches](docs/units/46-frame-cost.md#cpu
 ### Releases (#32, #40)
 
 - **0.2.0-beta.3 (#32).** Background-parsed library updates (`library:matchUpdated`) were overlaid on the match detail without the name tracking, so the scoreboard and "Recorded by" showed real account names with Hide player names on. They are now tracked like every loaded match. The README-shots spec fails if any real name of the match, or of another match the library shows, is on screen.
-- **0.2.0-beta.4 (#40).** Version bump and regenerated README shots. From now on the shots are taken without x-ray outlines, aim indicators or name tags ([RELEASING.md](docs/RELEASING.md#readme-screenshots)).
+- **0.2.0-beta.4 (#40).** Version bump and regenerated README shots. #41 then retook the shots without x-ray outlines, aim indicators or name tags (the reference round's follow moment is picked by eye, `PICKS` in the spec), and added `CLAUDE.md` with the agent conventions ([RELEASING.md](docs/RELEASING.md#readme-screenshots)).
