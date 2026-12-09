@@ -129,6 +129,15 @@ Per function, against the master baseline above (KB per frame; these run once pe
 
 The code this unit owns went from about 890 KB per frame to about 25, one sixth of all bytes on master. `getSceneAt` and its sampling still show about 28 KB per frame in `new`: that is the UI's own per-frame call (HUD, kill feed), which keeps the immutable API by design. On master the engine's and the UI's calls cannot be told apart in the profile.
 
+Spec 46 per pass (`-g "real round: per-pass"`, `R6_46_EXP='{"old":{"snapshotPool":false,"frameScratch":false}}'`) ran on the same saturated GPU, at 5–16 fps in both variants. Over its nine paired measurements (30, 60 and 90 s × first person, third person, overhead):
+
+- **No pass this unit touches got slower.**
+  - `snapshot`: 0.20 against 0.19 ms (the browser timer's resolution is 0.1 ms).
+  - `fx`: 0.12 against 0.12 ms.
+  - `camera`: 0.65 against 0.66 ms.
+- **The audio pass is lower in all nine pairs**: 0.05–0.13 ms against 0.11–0.36 ms, means 0.09 and 0.22 ms. That pass takes the listener pose and casts the occlusion rays through `ctx.raycast`, and both now reuse their results (`frameScratch`).
+- The CPU frame total p10 has a median of 28.4 ms against 31.2 ms. The wall frame time follows the shared GPU, and the passes this unit does not touch (minimap, `scene`) swing both ways between pairs.
+
 ## Tests
 
 - `playback/scenePool.test.ts`:
