@@ -2,7 +2,8 @@
  * Unit 67 — interiors against every registered game reference frame (real data only).
  *
  *   R6_REAL=1 R6_67_ROUND=<.rec> R6_67_CACHE=<copy of an asset cache> [R6_67_OUT=<dir>]
- *   [R6_67_FRAMES=<dir of game frames, <id>.png>]
+ *   [R6_67_FRAMES=<dir of game frames, <id>.png>] [R6_67_ONLY=<id>,<id>…]
+ *   [R6_67_EXP={"<name>":{<engine.experiment opts>, "tune"?: {<engine.tune keys>}},…}]
  *   bun run --cwd apps/desktop e2e 67-reference-frames.spec.ts
  *
  * Each frame is a hub video of the game install (`videos\ui`, read-only) at a fixed time, registered to a
@@ -16,7 +17,9 @@
  * behind walls or props the hub removes), waits for the eye adaptation, and saves `<id>-cur.png` (canvas
  * only). With the game frame present it writes `<id>-regions.json`: per region, log2(game / viewer) of the
  * exposed luminance (the inverse of the game's SDR chain on both displays, 640 × 360), as in
- * docs/research/lighting.md § Unit 67. Output: R6_67_OUT or %TEMP%\r6-e2e\67\spec\ (never commit it).
+ * docs/research/lighting.md § Unit 67. Each `R6_67_EXP` entry renders the frame again on top of the shipped look
+ * (`<id>-<name>.png`, its table under `variants` in the evidence), e.g. `{"bright":{"look":{"brightness":true}}}`.
+ * Output: R6_67_OUT or %TEMP%\r6-e2e\67\spec\ (never commit it).
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,6 +30,9 @@ import { decodeHubFrame } from './hubFrame';
 
 const REAL = process.env.R6_REAL === '1';
 const ROUND = process.env.R6_67_ROUND ?? '';
+const EXP = process.env.R6_67_EXP
+  ? (JSON.parse(process.env.R6_67_EXP) as Record<string, Record<string, unknown>>)
+  : {};
 
 type V3 = [number, number, number];
 type Box = [number, number, number, number];
@@ -115,6 +121,30 @@ const REFERENCE_FRAMES: ReferenceFrame[] = [
       floorR: [453, 253, 600, 313],
       stairs: [547, 207, 640, 280],
       frame: [0, 0, 640, 324],
+    },
+  },
+  {
+    // unit 53's `f05`: PnP on hand-picked points, eye (49.45, −8.86, 32.66), yaw 157.7° from +X (67.7° in the
+    // engine's yaw, 0 = +Y), pitch −0.5°, fov 44.4°, near 4.5 m. A night exterior, the one hub frame outside
+    // an interior. The viewer has a signpost at x 480 … 560 that the hub scene removes: the regions avoid it.
+    id: 'calypso-court',
+    video: 'y11s2_hub_core_playgo.webm',
+    timeS: 5,
+    world: '419965653950',
+    pose: { eye: [49.45, -8.86, 32.66], q: [-0.003624, -0.00243, 0.556986, 0.830512], fovDeg: 44.4 },
+    near: 4.5,
+    regions: {
+      facade: [100, 50, 325, 70],
+      wallL: [8, 150, 38, 225],
+      wallR: [565, 150, 635, 215],
+      medallion: [235, 145, 295, 195],
+      stairsL: [55, 212, 155, 238],
+      floorL: [40, 275, 150, 338],
+      floorR: [570, 290, 635, 330],
+      pool: [270, 248, 430, 282],
+      sky: [565, 10, 635, 60],
+      frameL: [0, 0, 480, 360],
+      frame: [0, 0, 640, 360],
     },
   },
 ];
@@ -282,7 +312,8 @@ test('interiors against every registered game reference frame', async () => {
       { timeout: 1_500_000, polling: 1000 },
     );
     await page.waitForTimeout(3000);
-    for (const f of REFERENCE_FRAMES) {
+    const only = (process.env.R6_67_ONLY ?? '').split(',').filter(Boolean);
+    for (const f of REFERENCE_FRAMES.filter((r) => !only.length || only.includes(r.id))) {
       const t0 = Date.now();
       await hook(page, 'engine.loadWorld', f.world);
       await page.waitForFunction(() => window.__r6test?.isReady('lighting') ?? false, undefined, {
@@ -314,7 +345,8 @@ test('interiors against every registered game reference frame', async () => {
         fs.mkdirSync(framesDir, { recursive: true });
         fs.writeFileSync(game, await decodeHubFrame(page, video, f.timeS));
       }
-      if (game && fs.existsSync(game)) {
+      const hasGame = !!game && fs.existsSync(game);
+      if (hasGame) {
         const table = await regionTable(page, game, shot, f.regions);
         fs.writeFileSync(path.join(out, `${f.id}-regions.json`), JSON.stringify(table, null, 1));
         row.regions = Object.fromEntries(
@@ -324,10 +356,39 @@ test('interiors against every registered game reference frame', async () => {
           expect(Number.isFinite(r.logMean)).toBe(true);
           expect(Math.abs(r.logMean)).toBeLessThan(6);
         }
-        // the whole frame stays within the gaps measured on the full-range frames (+0.92 / +1.25 / +0.96 EV)
+        // the whole frame stays within the gaps measured on the full-range frames (+0.92 / +1.25 / +0.96 EV;
+        // docs/research/lighting.md § Contrast, § Level)
         expect(Math.abs(table.frame.logMean)).toBeLessThan(1.5);
       }
       expect(await canvasNonBlank(page)).toBe(true);
+      const variants: Record<string, unknown> = {};
+      for (const [name, opts] of Object.entries(EXP)) {
+        const { tune, ...exp } = opts as { tune?: Record<string, number> } & Record<string, unknown>;
+        // a `reset` call takes no other options: reset first, then switch
+        await hook(page, 'engine.experiment', { reset: true });
+        await hook(page, 'engine.experiment', exp);
+        await hook(page, 'engine.tune', { reset: 1, ...(tune ?? {}) });
+        const vAdapt = await settle(page, 1200);
+        const vShot = path.join(out, `${f.id}-${name}.png`);
+        await canvasShot(page, vShot);
+        const v: Record<string, unknown> = {
+          adapt: vAdapt,
+          ev: (await hook<{ lighting: { ev?: unknown } }>(page, 'engine.lighting')).lighting.ev,
+        };
+        if (hasGame) {
+          const t = await regionTable(page, game, vShot, f.regions);
+          fs.writeFileSync(path.join(out, `${f.id}-${name}-regions.json`), JSON.stringify(t, null, 1));
+          v.regions = Object.fromEntries(
+            Object.entries(t).map(([k, r]) => [k, Number(r.logMean.toFixed(2))]),
+          );
+        }
+        variants[name] = v;
+      }
+      if (Object.keys(EXP).length) {
+        await hook(page, 'engine.experiment', { reset: true });
+        await hook(page, 'engine.tune', { reset: 1 });
+        row.variants = variants;
+      }
       evidence[f.id] = row;
     }
     fs.writeFileSync(

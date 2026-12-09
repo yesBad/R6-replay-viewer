@@ -7,7 +7,8 @@
  *
  * Real (R6_REAL=1 + R6_70_ROUND=<.rec> [+ R6_70_CACHE=<copy of an asset cache>] [+ R6_70_FRAMES=<dir>]):
  * per registered hub frame (unit 62 / 67 poses), the shipped settings (`cur`), unit 69's ones (`legacy`:
- * `giBias: 0, specRough: 0.6`) and R at every roughness (`specR`) are rendered at the frame's pose after the eye adaptation settles. With the
+ * `giBias: 0, specRough: 0.6`), R at every roughness (`specR`) and unit 60's exposure key (`key60`: look switch
+ * `hubKey` off, docs/research/lighting.md § Level) are rendered at the frame's pose after the eye adaptation settles. With the
  * game frame present (`<id>.png` in R6_70_FRAMES; a missing one is decoded full range from the install's hub
  * video, `hubFrame.ts`) it writes `<id>-regions.json`: per region and variant, log2(game / viewer)
  * of the exposed luminance (the inverse of the game's SDR chain on both displays, 640 × 360).
@@ -107,7 +108,10 @@ const VARIANTS: Record<string, Record<string, number>> = {
   cur: {},
   legacy: { giBias: 0, specRough: 0.6 },
   specR: { giBias: 1, specRough: 1.01 },
+  key60: {},
 };
+/** Look switches per variant (`engine.experiment({ look })`): `key60` is unit 60's exposure key (§ Level). */
+const VARIANT_LOOK: Record<string, Record<string, boolean>> = { key60: { hubKey: false } };
 
 async function hook<T = unknown>(page: Page, name: string, ...args: unknown[]): Promise<T> {
   return page.evaluate(
@@ -316,6 +320,9 @@ test('registered hub frames: shipped vs legacy probe lookups', async () => {
       const shots: Record<string, string> = {};
       const row: Record<string, unknown> = {};
       for (const [vn, t] of Object.entries(VARIANTS)) {
+        // a `reset` call takes no other options: reset first, then switch
+        await hook(page, 'engine.experiment', { reset: true });
+        if (VARIANT_LOOK[vn]) await hook(page, 'engine.experiment', { look: VARIANT_LOOK[vn] });
         await hook(page, 'engine.tune', { reset: 1, ...t });
         const adapt = await settle(page, 1200);
         shots[vn] = path.join(out, `${f.id}-${vn}.png`);
@@ -327,6 +334,7 @@ test('registered hub frames: shipped vs legacy probe lookups', async () => {
         row[vn] = { adapt, ev: st.lighting.ev };
         expect(await canvasNonBlank(page)).toBe(true);
       }
+      await hook(page, 'engine.experiment', { reset: true });
       await hook(page, 'engine.tune', { reset: 1 });
       const game = framesDir ? path.join(framesDir, `${f.id}.png`) : '';
       const hub = HUB_VIDEOS[f.id];
