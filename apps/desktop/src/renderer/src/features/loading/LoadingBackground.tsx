@@ -16,13 +16,17 @@ export function LoadingBackground() {
     if (st.active || !st.ready || !st.key || noted.current === st.key) return;
     noted.current = st.key;
     const map = st.stages.find((s) => s.id === 'map');
-    const note = map?.note?.startsWith('Ghost map') ? map.note : st.degraded?.message;
+    // unit 93: a failed equipment build is not a ghost map (the map is there; stand-ins replace the models)
+    const equipment = st.degraded?.stage === 'equipment';
+    const note = map?.note?.startsWith('Ghost map') ? map.note : equipment ? undefined : st.degraded?.message;
     if (note)
       toast(note.replace(/^Ghost map — /, ''), {
         title: 'Showing the ghost map',
         tone: 'warn',
         durationMs: 9000,
       });
+    if (equipment && st.degraded)
+      toast(st.degraded.message, { title: 'Equipment unavailable', tone: 'warn', durationMs: 9000 });
   }, [st.active, st.ready, st.key, st.stages, st.degraded]);
 
   if (!pending.length) return null;

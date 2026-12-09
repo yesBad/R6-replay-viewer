@@ -7,6 +7,7 @@ import type { DecalDefInfo, DecalLibrary, DecalMaterialInfo, MapTexture } from '
 import { decalLibraryUrl } from '@r6/shared';
 import * as THREE from 'three';
 import { buildMapTexture, type TextureCaps } from '../engine/map/textures';
+import { reportLibrary } from '../equipment/progress';
 import { type DecalMaterialPlan, planDecalMaterial } from './material';
 
 export type FetchBytes = (url: string, signal?: AbortSignal) => Promise<ArrayBuffer | null>;
@@ -29,17 +30,20 @@ export function parseDecalLibrary(json: unknown): DecalLibrary | null {
   return l as DecalLibrary;
 }
 
+/** Fetch the library manifest (unit 93: each outcome is reported to the loading screen's Equipment stage). */
 export async function fetchDecalLibrary(
   fetchBytes: FetchBytes,
   signal?: AbortSignal,
 ): Promise<DecalLibrary | null> {
   const buf = await fetchBytes(decalLibraryUrl(), signal);
-  if (!buf) return null;
+  let lib: DecalLibrary | null = null;
   try {
-    return parseDecalLibrary(JSON.parse(new TextDecoder().decode(buf)));
+    lib = buf ? parseDecalLibrary(JSON.parse(new TextDecoder().decode(buf))) : null;
   } catch {
-    return null;
+    lib = null;
   }
+  if (!signal?.aborted) reportLibrary('decals', lib ? 'loaded' : 'missing');
+  return lib;
 }
 
 /** Library lookups by definition uid. */

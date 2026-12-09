@@ -32,6 +32,7 @@ import { profileMark } from '../engine/EngineProfile';
 import { LAMP_GI_PER_LUX } from '../engine/lighting';
 import { lightingUniforms } from '../engine/lightingShader';
 import { registerSystem } from '../engine/registry';
+import { reportLibrary, reportMuzzles } from '../equipment/progress';
 import { roundWeaponLoadouts } from '../optics/loadout';
 import type { FxKind, Surface } from './catalog';
 import { buildDecodedRecipes, decodedLight, withoutUnit52, withoutUnit59 } from './decoded';
@@ -477,10 +478,13 @@ class FxSystem {
     invoke('app:getLaunchOptions').then(
       (o) => {
         this.mock = !!o.mock;
+        // unit 93: the procedural sprites are the mock's library: nothing for the loading screen to wait for
+        if (this.mock) reportLibrary('fx', 'off');
         void this.loadLibrary();
       },
       () => {
         this.mock = true; // no launch options: stay procedural
+        reportLibrary('fx', 'off');
       },
     );
     live = this;
@@ -617,9 +621,12 @@ class FxSystem {
     const weapons = [...new Set(parts.map((w) => w.weapon).filter((u): u is string => !!u))];
     if (!round || !weapons.length) {
       this.muzzleState = 'idle';
+      reportMuzzles(round, 'idle');
       return;
     }
     this.muzzleState = 'loading';
+    // unit 93: the loading screen's Equipment stage waits for the lookup
+    reportMuzzles(round, 'loading');
     const barrels = [...new Set(parts.map((w) => w.barrel).filter((u): u is string => !!u))];
     let ans: FxMuzzleAnswer | null = null;
     try {
@@ -630,6 +637,7 @@ class FxSystem {
     if (gen !== this.muzzleGen) return;
     if (!ans) {
       this.muzzleState = 'failed';
+      reportMuzzles(round, 'failed');
       return;
     }
     for (const [key, w] of loadouts) {
@@ -650,6 +658,7 @@ class FxSystem {
       });
     }
     this.muzzleState = 'loaded';
+    reportMuzzles(round, 'loaded');
   }
 
   /** Test (unit 59): the muzzle key each player holds now. */

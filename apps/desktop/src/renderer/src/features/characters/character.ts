@@ -8,6 +8,8 @@
  */
 import { crc32, type Vec3 } from '@r6/shared';
 import * as THREE from 'three';
+import { applyLightingHook } from '../engine/lightingShader';
+import { warmFlags } from '../engine/warmFlags';
 import type { LoadedCharacter, LoadedPart, LoadedWeapon } from './assets';
 import { CharacterCull } from './cull';
 import { gripCurl } from './hands';
@@ -772,7 +774,13 @@ export class CharacterView {
     this.character = o.character;
     this.root.name = `pawn${o.index}`;
     this.root.userData.playerIndex = o.index;
-    const adapt = (m: THREE.Material) => cloneForCharacter(m, o.mats.rim);
+    // unit 93: lit from the first draw (the lighting rig's scan would hook the clone a frame later, after its
+    // first draw built a throwaway unlit program), so it uses the program the equipment prefetch compiled
+    const adapt = (m: THREE.Material) => {
+      const c = cloneForCharacter(m, o.mats.rim);
+      if (warmFlags.equipment) applyLightingHook(c);
+      return c;
+    };
     this.weapon = new WeaponHolder(false, adapt, RENDER_ORDER.body);
     this.held = new WeaponHolder(false, adapt, RENDER_ORDER.body);
     this.shield = new WeaponHolder(false, adapt, RENDER_ORDER.body);

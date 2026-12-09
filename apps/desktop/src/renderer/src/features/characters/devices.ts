@@ -192,6 +192,19 @@ function newAccent(c: THREE.Color): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({ color: c, emissive: c, emissiveIntensity: 1.4, roughness: 0.4 });
 }
 
+/**
+ * Unit 93: an ownership light as a device draws it (shared LED geometry, an accent material), never drawn:
+ * the equipment prefetch compiles its program before the first device appears (characters/equipment.ts).
+ */
+export function accentProbe(): { root: THREE.Object3D; dispose: () => void } {
+  const accent = newAccent(new THREE.Color(1, 1, 1));
+  const led = new THREE.Mesh(getShared().led, accent);
+  led.name = 'team-light';
+  const root = new THREE.Group();
+  root.add(led);
+  return { root, dispose: () => accent.dispose() };
+}
+
 // ── barricades ──
 
 interface Barricade {
@@ -359,7 +372,8 @@ export class DeviceProxies {
       for (const [u, a] of Object.entries(assets)) {
         if (!a?.model) continue;
         void gadgetModel(u).then((m) => {
-          if (m && gen === this.gen && warmFlags.gadgets) this.warm?.(m.template);
+          // unit 93: the equipment prefetch compiles the round's templates once the map's lighting is in
+          if (m && gen === this.gen && warmFlags.gadgets && !warmFlags.equipment) this.warm?.(m.template);
         });
       }
     });

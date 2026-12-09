@@ -17,6 +17,7 @@
 import { create } from 'zustand';
 import { useLoadSignals } from '../../data';
 import { getEngine } from '../engine/Viewport3D';
+import { type EquipmentSignal, equipmentSignal } from '../equipment/progress';
 import { computeStages, type Stage, type StageId, type StageInput, type StageResult } from './stages';
 
 export interface StageView extends Stage {
@@ -79,6 +80,11 @@ export interface LoadingEnv {
   holdRender?(on: boolean): void;
   /** Smooth time needed after the other gates finished (0 in unit tests). */
   settleMs: number;
+  /**
+   * Unit 93: the equipment prefetch of a round (null: not started for it yet). Absent: not tracked (the
+   * Equipment stage is skipped).
+   */
+  equipment?(round: unknown): EquipmentSignal | null;
 }
 
 export const DEGRADED_CONTINUE_MS = 10_000;
@@ -144,6 +150,7 @@ const defaultEnv: LoadingEnv = {
   compiling: () => getEngine()?.pendingPrograms() ?? 0,
   holdRender: (on) => getEngine()?.setLoadingHold(on),
   settleMs: SETTLE_MS,
+  equipment: equipmentSignal,
 };
 let env: LoadingEnv = defaultEnv;
 
@@ -294,6 +301,7 @@ export function update(): void {
     jobs: sig.jobs,
     charactersReady: attached && env.featureReady('characters'),
     audioReady: attached && env.featureReady('audio'),
+    equipment: env.equipment ? (attached ? env.equipment(feed.round) : null) : undefined,
     since: cur.startedAt,
     settle: settled ?? { state: 'waiting' },
     latched: latchedStages(cur.stages),

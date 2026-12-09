@@ -42,7 +42,10 @@ serveWorker({
       indexPath: e.indexPath,
       oodlePath: e.oodlePath,
       refresh: false,
-      cacheBytes: 64 << 20,
+      // unit 93: the weapons' appearance → visual set → entity chains share ~150–250 MB of decompressed containers;
+      // at 64 MB each weapon re-read them (Chalet R04: 18 weapons in 130 s, 128 MB: 28 s, 256 MB: 1.9 s). Held
+      // only for the lookup: the Forge is closed after it.
+      cacheBytes: 256 << 20,
     });
     try {
       return resolveMuzzles(forgeFxSource(forge), req as FxMuzzleRequest);

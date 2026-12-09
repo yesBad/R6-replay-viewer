@@ -7,6 +7,8 @@
  *   build       assets:ensureMapScene — cached, or a forge index + map scene build job    (gate)
  *   map         engine map system — textures, merge, shader compile; or the ghost map     (gate)
  *   characters  operator models — extraction job, then GLB loads (readiness `characters`) (gate)
+ *   equipment   unit 93: the round's gadget, held-item and weapon-part models, muzzles, fx / decal
+ *               libraries, then their shader programs (characters/equipment.ts; items / groups counted) (gate)
  *   scene       first frames after everything else: waits until the renderer draws smoothly (shader
  *               programs of new materials link synchronously on first use, e.g. 3 s for the minimap's
  *               variants of a fresh map), so the screen never fades into a frozen frame              (gate)
@@ -18,8 +20,9 @@
  */
 import type { JobKind } from '@r6/shared';
 import type { JobSignal, MapLoadSignal, MapSceneSignal, RoundSignal } from '../../data';
+import type { EquipmentSignal } from '../equipment/progress';
 
-export type StageId = 'round' | 'build' | 'map' | 'characters' | 'scene' | 'sound';
+export type StageId = 'round' | 'build' | 'map' | 'characters' | 'equipment' | 'scene' | 'sound';
 export type StageState = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
 
 export interface Stage {
@@ -59,6 +62,11 @@ export interface StageInput {
   /** Readiness flags (window.__r6test) — only meaningful once attached. */
   charactersReady: boolean;
   audioReady: boolean;
+  /**
+   * Unit 93: the equipment prefetch of the attached round (equipment/progress.ts). `null`: tracked, not
+   * started for this round yet; `undefined`: not tracked here (the stage is skipped).
+   */
+  equipment?: EquipmentSignal | null;
   /** Session start (performance.now()); jobs older than this are history, not this load. */
   since: number;
   /**
@@ -92,6 +100,7 @@ export const STAGE_LABEL: Record<StageId, string> = {
   build: 'Map scene',
   map: 'Map',
   characters: 'Operators',
+  equipment: 'Equipment',
   scene: 'Renderer',
   sound: 'Sound',
 };
@@ -104,6 +113,8 @@ export const WEIGHTS = {
   map: 40,
   characters: 6,
   charactersExtract: 20,
+  equipment: 4,
+  equipmentExtract: 15,
   scene: 2,
 } as const;
 
@@ -405,6 +416,53 @@ function charactersStage(i: StageInput): Stage {
   };
 }
 
+/**
+ * Unit 93: the round's equipment (characters/equipment.ts): its items settled / total, then its shader
+ * groups compiled / planned. Extraction jobs (`gadgets`, `attachments`) show their own counts. A failed
+ * extraction job ends the stage failed-soft (like a failed map build: the round is watched with proxies);
+ * models that simply do not exist are a note. The prefetch never holds the screen past its caps.
+ */
+function equipmentStage(i: StageInput): Stage {
+  const s: Stage = {
+    id: 'equipment',
+    label: STAGE_LABEL.equipment,
+    state: 'pending',
+    weight: WEIGHTS.equipment,
+    gate: true,
+  };
+  if (!i.engine) return { ...s, state: 'skipped', weight: 0, note: '3D view unavailable' };
+  if (i.equipment === undefined) return { ...s, state: 'skipped', weight: 0 };
+  if (!i.attached) return s;
+  const jobs = [...jobsOf(i, 'gadgets'), ...jobsOf(i, 'attachments')];
+  const extracting = jobs.some((j) => j.phase !== 'cached');
+  const weight = extracting ? WEIGHTS.equipmentExtract : WEIGHTS.equipment;
+  const e = i.equipment;
+  if (!e) return { ...s, state: 'running', weight, progress: 0, detail: 'Preparing equipment' };
+  if (e.complete) {
+    // only a failed extraction of this round's own models (the prefetch matches the jobs' uids)
+    if (e.error)
+      return { ...s, state: 'failed', weight, progress: 1, error: `Equipment build failed: ${e.error}` };
+    const n = e.total;
+    const note = e.timedOut
+      ? `Continuing, ${e.timedOut} still loading`
+      : n === 0
+        ? 'Nothing to load'
+        : `${n} item${n === 1 ? '' : 's'}${e.missing ? `, ${e.missing} without a model` : ''}`;
+    return { ...s, state: 'done', weight, progress: 1, note };
+  }
+  const units = e.total + e.warmTotal;
+  const progress = Math.min(0.99, e.progress ?? (units > 0 ? (e.done + e.warmDone) / units : 0));
+  const job = jobs.find((j) => ACTIVE.has(j.state));
+  const what = (j: JobSignal) => (j.kind === 'gadgets' ? 'gadget models' : 'weapon attachments');
+  const detail =
+    job?.state === 'running' && job.total > 0
+      ? `Extracting ${what(job)} ${job.done} / ${job.total}`
+      : job
+        ? `${what(job).replace(/^./, (c) => c.toUpperCase())} queued`
+        : (e.detail ?? 'Loading equipment');
+  return { ...s, state: 'running', weight, progress, detail };
+}
+
 function soundStage(i: StageInput): Stage {
   const s: Stage = {
     id: 'sound',
@@ -459,9 +517,10 @@ export function computeStages(i: StageInput): StageResult {
   const build = pick('build', () => buildStage(i));
   const map = pick('map', () => mapStage(i, build));
   const characters = pick('characters', () => charactersStage(i));
-  const scene = pick('scene', () => sceneStage(i, [round, build, map, characters]));
+  const equipment = pick('equipment', () => equipmentStage(i));
+  const scene = pick('scene', () => sceneStage(i, [round, build, map, characters, equipment]));
   const sound = soundStage(i);
-  const stages = [round, build, map, characters, scene, sound];
+  const stages = [round, build, map, characters, equipment, scene, sound];
   let num = 0;
   let den = 0;
   for (const st of stages) {

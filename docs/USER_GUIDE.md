@@ -27,7 +27,7 @@ The builds are **not code-signed**. On first launch Windows SmartScreen may say 
 1. **Game and replays**: the app detects the install and lists the matches in `MatchReplay`.
 2. **Oodle**: the app picks the first working DLL it finds. You can change it in **Settings › Assets**.
 3. **Asset index**: the app scans the game's `.forge` archives once (about 1–2 minutes, read-only) and stores the index in your profile at `<cache>\index\forge-index.bin`.
-4. **Open a round**: the first time you open a map, its 3D scene is rebuilt and cached (roughly 15–40 s). Later opens take a few seconds. The sound index is built once in the same way.
+4. **Open a round**: the first time you open a map, its 3D scene is rebuilt and cached (roughly 15–40 s). Later opens take a few seconds. The sound index is built once in the same way. The loading screen stays up until the map, the operators and the round's equipment (gadgets, weapon attachments, items in hand) are loaded and their shaders compiled, so nothing pops in or stutters when the round starts. If some equipment cannot be extracted, the loading screen says why and the round plays with simple stand-in shapes for it.
 
 Your settings and caches live in `%APPDATA%\R6 Replay Viewer`:
 
