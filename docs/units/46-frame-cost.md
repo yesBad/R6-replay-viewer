@@ -363,6 +363,86 @@ Gates:
 - `R6_WORKER=1 bun run test`: 148 files / 1,546 tests passed, 31 / 136 skipped.
 - `node scripts/check-owned.mjs 46 --base phase4-frame`: ok.
 
+## Real-replay pass (minimap markers, characters, draw order, read-backs)
+
+A second pass on real rounds (Chalet R04 and Villa R04, 1600×900, high). On Chalet, first and third
+person spent 4.7–8.2 ms per frame on the minimap. It drew 1,000–1,300 dynamic objects (characters,
+gadgets, effects) over its tiles and read the result back to the CPU. On top of that came the exposure
+meter's synchronous `getBufferSubData` (3–22 % of wall time), and two to three draws per character
+part. Every change is a switch on `engine.experiment(...)`, all on by default, and `reset` restores
+them.
+
+| Switch           | Where                                     | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `minimapIcons`   | `tactical/index.ts`, `minimapRender.ts`   | As in the game, the minimap shows players, drones, cameras and projectiles as marker icons only (`world/tactical-markers`). There is no live 3D pass over the tiles. Placed gadgets that are part of the map's look (reinforcements, barricades, traps: the devices layer's `device-gadget` and `barricades`) are baked into the tiles. A per-tile hash of what is placed in each tile (`fixtureEpochs`) re-renders only the tile that changed.                                                                                                              |
+| `minimapDraw`    | `tactical/minimapRender.ts` `drawToSink`  | The finished minimap reaches the HUD canvas as a GPU copy instead of a pixel read-back. It is drawn into a corner of the WebGL canvas, then `drawImage`'d (canvas → 2D canvas) in the same task. That corner is drawn over by the next frame, before it is presented.                                                                                                                                                                                                                                                                                        |
+| `tileAdapt`      | `tactical/index.ts` `adaptEpoch`          | A tile is lit at the main view's adaptation when it is drawn, but the resolve rescales by the current one. Tiles drawn while the adaptation settled after a seek or view switch therefore stayed dark (in first person, often half the map) until the map changed. This predates this pass; master shows it too. The tile epoch now includes the adaptation in quarter stops, so tiles re-render (one per 200 ms) as it moves. A flat gain (`now / then`) was tried and dropped: unlit materials (terrain) do not follow the adaptation, so it painted them. |
+| `auxView`        | `engine/Engine.ts` render wrapper         | Other cameras (the minimap tiles) get their own `r6ViewToReplay`. Before, they looked up GI with the main camera's transform, at the wrong positions.                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `charCull`       | `characters/cull.ts`                      | Each character is frustum-tested as one sphere (2.4 m around the hips), not part by part from each part's bind-pose bounds, which were wrong for skinned parts.                                                                                                                                                                                                                                                                                                                                                                                              |
+| `outlineMerge`   | `characters/character.ts`, `rigSkin.ts`   | The hull and x-ray outline are one skinned mesh per character (all parts' geometry, bone indices offset, `MergedRigSkeleton` copying each part's bone matrices), not one per part: 70–130 fewer draws.                                                                                                                                                                                                                                                                                                                                                       |
+| `programSort`    | `engine/EngineSort.ts`                    | Opaque draws are sorted by program before material (`renderer.setOpaqueSort`), so materials sharing a program are drawn together. Otherwise the order is three's painter sort.                                                                                                                                                                                                                                                                                                                                                                               |
+| `frameReadback`  | `engine/frameReadback.ts`, `PostPipeline` | The exposure meter's read-back is a PBO plus a fence. It is read at the start of a later frame once the fence has signalled, not as a synchronous `getBufferSubData` (Chrome's GPU-process round trip).                                                                                                                                                                                                                                                                                                                                                      |
+| `cameraRootOnly` | `engine/context.ts`, `matrixUpdates.ts`   | `applyCameraPose` updates the world root's matrix, not the whole world (integration need 3).                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+
+`engine.profile()` now also returns `drawNames` (draws per scene subtree, with object and
+geometry × material counts, the devices layer one level deeper) and `programSwitchesPerFrame`.
+`e2e/46-frame-cost.spec.ts` with `R6_46_SHOTS=1` saves the minimap and the view after each measurement.
+They go to `%TEMP%/r6-e2e/46`; they show real player names, so they are never committed.
+
+### Numbers (Chalet R04: every switch above on vs all off, one session, interleaved)
+
+| View         | fps new / old | CPU p50 ms new / old | GPU p50 ms new / old | Draws new / old | Minimap ms new / old |
+| ------------ | ------------- | -------------------- | -------------------- | --------------- | -------------------- |
+| t30 fpv      | 52.7 / 38.2   | 16.6 / 24.6          | 17.2 / 25.2          | 540 / 682       | 0.5 / 5.1            |
+| t30 follow3p | 46.4 / 34.8   | 19.2 / 26.3          | 20.0 / 28.5          | 696 / 839       | 0.4 / 4.7            |
+| t30 overhead | 55.0 / 54.9   | 12.1 / 12.5          | 15.4 / 13.0          | 1018 / 1077     | –                    |
+| t60 fpv \*   | 14.5 / 26.2   | 22.9 / 34.6          | 68.6 / 30.7          | 841 / 1176      | 1.1 / 5.9            |
+| t60 follow3p | 28.6 / 26.3   | 25.0 / 38.5          | 34.2 / 39.4          | 936 / 1274      | 0.7 / 7.5            |
+| t60 overhead | 54.2 / 54.9   | 15.6 / 16.0          | 13.9 / 11.8          | 1151 / 1297     | –                    |
+| t90 fpv      | 51.7 / 32.6   | 14.4 / 20.3          | 17.7 / 30.2          | 412 / 818       | 0.7 / 2.5            |
+| t90 follow3p | 39.1 / 28.2   | 17.0 / 35.1          | 24.2 / 34.9          | 520 / 928       | 0.6 / 8.2            |
+| t90 overhead | 52.4 / 53.7   | 16.0 / 17.4          | 17.6 / 15.8          | 1162 / 1308     | –                    |
+
+\* t60 fpv is GPU-bound and is the first measurement after the seek. Re-measured as new, old, new again
+in one session: 13.5 / 14.9 / 17.1 fps, CPU 26.9 / 28.1 / 22.6 ms, GPU 76 / 67 / 55 ms. The other
+workers' GPU load moved GPU p50 by ±20 ms between runs. CPU p50 is the number this pass changes.
+
+Villa R04 (the second map) is GPU-bound in every view on this machine: GPU 38–101 ms, 800–3,700 draws.
+CPU p50 new / old was:
+
+| View     | t30         | t60         | t90         |
+| -------- | ----------- | ----------- | ----------- |
+| fpv      | 27.6 / 38.2 | 34.5 / 39.3 | 47.4 / 58.8 |
+| follow3p | 27.4 / 32.2 | 36.7 / 41.3 | 69.4 / 62.1 |
+| overhead | 45.7 / 74.8 | 96.4 / 79.8 | 49.2 / 50.5 |
+
+The two cells where new is slower were noise. Re-measured as new, old, new again, t60 overhead was
+54.3 / 95.1 / 72.6 ms CPU. Villa's cost is in the main view's draws (2,300–3,600 in fpv at t90 and in
+overhead), which is the LOD and simplification work's area.
+
+### Same look
+
+- **Minimap.** With fresh tiles, the minimap with markers only and the minimap with the live 3D pass
+  differ by a mean of 0.03–0.9 levels. The 3D characters and gadgets under the markers were hidden by
+  the icons anyway; placed gadgets are in the tiles.
+- **Main view.** Unchanged: the same objects with the same programs. The sort changes only the order of
+  opaque draws with depth test on, and a check of the main view's corner shows no leak from the
+  minimap's GPU copy.
+- **fpv minimap.** On master it could be half black after a seek (see `tileAdapt`, `auxView`). It now
+  re-renders to the overhead look within a few hundred ms. Chalet t60 fpv, the first view after the seek,
+  now matches follow3p's minimap. The cost is the minimap's 1.2 vs 0.9 ms while tiles re-render, and
+  equal once the adaptation settles.
+- **Stress scene (mock).** No switch costs there. Everything on vs everything off: aerial 22.8 vs
+  20.7 ms bench (the first, warm-up measurement), street 20.8 vs 21.8, inside 16.1 vs 16.5. Each
+  switch alone is within 1.5 ms of everything on.
+
+### Where the time goes now (Chalet t90 fpv)
+
+- `setProgram`: (program) 11 % self, the uniform refresh of about 400 draws.
+- Character animation (`emit` → `applyPose`, `tpAimLayer`): 13 %. Characters off screen are still
+  animated. Skipping them is the next candidate, but tags, aim lines and flashes read the pose.
+- Matrix multiply and `updateMatrixWorld`: 8 %.
+
 ## Integration needs
 
 1. **None blocking.** Only owned files changed. New files:
@@ -377,9 +457,8 @@ Gates:
    Today that is only the minimap. A new such view (a picture-in-picture, a second minimap) should
    either honour `minimapTuning.clipNext` the way `minimapRender.ts` does, or pass a camera the wrapper
    can tell apart.
-3. **`engine/context.ts` `applyCameraPose` (not owned)** runs a full `world.updateMatrixWorld()` every
-   frame: 3 % of stress CPU. `render()` updates the world again. Whoever owns `context.ts` can update
-   only the camera's chain there (as done in `lighting.ts`).
+3. ~~**`engine/context.ts` `applyCameraPose`** runs a full `world.updateMatrixWorld()` every frame.~~
+   Done in the real-replay pass below: it updates the world root only (`cameraRootOnly`).
 4. **Materials changed after their first draw** (`needsUpdate`, the lighting hook) keep counting as
    "drawn clipped" in ClipUse, which tracks material identity, not version. It only matters if such a
    material is later drawn clipped for the first time in the overhead view; it then pays the first-use

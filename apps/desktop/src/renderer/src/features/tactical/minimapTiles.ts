@@ -70,6 +70,11 @@ export interface TileFrame {
   key: string;
   /** Bumped when what the tiles show changes (destruction, seek, streaming); tiles re-render lazily. */
   epoch: number;
+  /**
+   * Per-tile part of the epoch (added to `epoch`): what changed in one tile only (a gadget placed in it), so
+   * only that tile re-renders.
+   */
+  tileEpoch?(ix: number, iy: number): number;
   /** Tile resolution (px). */
   px: number;
   /** Render the static scene top-down over replay square [x0, x0+size] × [y0, y0+size] into `target`. */
@@ -104,6 +109,10 @@ function quadMaterial(tex: THREE.Texture): THREE.ShaderMaterial {
     depthWrite: false,
     toneMapped: false,
   });
+}
+
+function epochOf(f: TileFrame, ix: number, iy: number): number {
+  return f.tileEpoch ? f.epoch + f.tileEpoch(ix, iy) : f.epoch;
 }
 
 const _cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 2000);
@@ -149,7 +158,7 @@ export class MinimapTileCache {
         t = this.create(f, w.ix, w.iy);
         this.draw(f, t);
         renderedNow++;
-      } else if (t.epoch !== f.epoch) stale.push(t);
+      } else if (t.epoch !== epochOf(f, t.ix, t.iy)) stale.push(t);
       t.used = this.tick;
       t.quad.visible = true;
     }
@@ -192,7 +201,7 @@ export class MinimapTileCache {
 
   private draw(f: TileFrame, t: Tile): void {
     f.renderTile(t.rt, t.ix * TILE_M, t.iy * TILE_M, TILE_M);
-    t.epoch = f.epoch;
+    t.epoch = epochOf(f, t.ix, t.iy);
     this.rendered++;
   }
 

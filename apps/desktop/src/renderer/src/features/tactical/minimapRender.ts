@@ -238,6 +238,10 @@ export class MinimapRenderer {
   private scratch: THREE.WebGLRenderTarget | null = null;
   private copy: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial> | null = null;
   private copyScene = new THREE.Scene();
+  /** Copy of the finished minimap into the WebGL canvas (`drawToSink`). */
+  private screen: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial> | null = null;
+  private screenScene = new THREE.Scene();
+  private vp = new THREE.Vector4();
   private busy = false;
   private last = Number.NEGATIVE_INFINITY;
   private gen = 0;
@@ -370,42 +374,13 @@ export class MinimapRenderer {
         renderer.clippingPlanes = [];
         renderer.setRenderTarget(hdr);
         renderer.render(this.tiles.scene, req.camera);
-        // the moving things (characters, devices, effects) on top: the scene with the map hidden is a few draws
-        const undo = req.tiles.hideStatic();
-        const cam = req.camera;
-        const near0 = cam.near;
-        const far0 = cam.far;
-        try {
-          renderer.autoClear = false;
-          renderer.clearDepth();
-          renderer.clippingPlanes = [];
-          cam.near = Math.max(near0, req.tiles.slab.near);
-          cam.far = Math.max(cam.near + 0.01, Math.min(far0, req.tiles.slab.far));
-          cam.updateProjectionMatrix();
-          renderer.render(req.scene, cam);
-          const list = renderer.renderLists.get(req.scene, 0) as unknown as {
-            opaque: { object: THREE.Object3D }[];
-            transmissive: { object: THREE.Object3D }[];
-            transparent: { object: THREE.Object3D }[];
-          };
-          const items = [...list.opaque, ...list.transmissive, ...list.transparent];
-          this.dynamicDraws = items.length;
-          const groups = new Map<string, number>();
-          for (const i of items) {
-            const k = topName(i.object);
-            groups.set(k, (groups.get(k) ?? 0) + 1);
-          }
-          this.dynamicNames = [...groups.entries()]
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, 12)
-            .map(([k, n]) => `${n} ${k}`);
-        } finally {
-          cam.near = near0;
-          cam.far = far0;
-          cam.updateProjectionMatrix();
-          undo();
-          renderer.autoClear = true;
-        }
+        // the moving things (characters, devices, effects) on top: the scene with the map hidden. Not in
+        // icon mode (as the game's minimap): the markers stand for players, drones, cameras and projectiles,
+        // and the placed gadgets are in the tiles
+        if (minimapTuning.icons) {
+          this.dynamicDraws = 0;
+          this.dynamicNames = [];
+        } else this.dynamicPass(req, req.tiles);
       } else {
         renderer.setRenderTarget(hdr);
         renderClipped(renderer, req.scene, req.camera, req.clipPlanes);
@@ -428,6 +403,11 @@ export class MinimapRenderer {
       renderer.clippingPlanes = prevClip;
       profileResume();
     }
+    if (minimapTuning.draw && this.drawToSink(renderer, out, sink, w)) {
+      this.frames++;
+      sink.onFrame?.({ ...req.info, frames: this.frames });
+      return;
+    }
     const gen = this.gen;
     this.busy = true;
     const done = () => {
@@ -447,6 +427,114 @@ export class MinimapRenderer {
         blit();
       })
       .finally(done);
+  }
+
+  /**
+   * Hand the finished minimap to the sink without a CPU read-back: draw it into the bottom-left corner of the
+   * WebGL canvas's drawing buffer and copy that with the 2D canvas's `drawImage`, a GPU-side copy. The read-back
+   * (`readRenderTargetPixelsAsync`) ends in `getBufferSubData`, a synchronous round trip that waits for the GPU
+   * process to run every command queued so far, this frame's main view included: real Chalet R04, 3 % of the
+   * wall time, 21 % when the GPU is the bottleneck. The main view covers the corner again later in this frame
+   * (it draws the whole canvas), before the drawing buffer is presented. Returns false when it cannot (canvas
+   * smaller than the minimap, no 2D context): the read-back path then runs.
+   */
+  private drawToSink(
+    renderer: THREE.WebGLRenderer,
+    out: THREE.WebGLRenderTarget,
+    sink: MinimapSink,
+    w: number,
+  ): boolean {
+    const gl = renderer.domElement;
+    const c = sink.canvas;
+    if (!c.isConnected || gl.width < w || gl.height < w) return false;
+    if (c.width !== w || c.height !== w) {
+      c.width = w;
+      c.height = w;
+    }
+    const g = c.getContext('2d');
+    if (!g) return false;
+    if (!this.screen) {
+      this.screen = new THREE.Mesh(
+        new THREE.PlaneGeometry(2, 2),
+        new THREE.ShaderMaterial({
+          name: 'tactical-minimap-screen',
+          uniforms: { tSrc: { value: null } },
+          vertexShader:
+            'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+          // `out` is an sRGB target: sampling decodes to linear, the canvas (sRGB output) encodes it back
+          fragmentShader:
+            'uniform sampler2D tSrc; varying vec2 vUv; void main() { gl_FragColor = linearToOutputTexel(vec4(texture2D(tSrc, vUv).rgb, 1.0)); }',
+          depthTest: false,
+          depthWrite: false,
+          toneMapped: false,
+        }),
+      );
+      this.screen.frustumCulled = false;
+      this.screenScene.add(this.screen);
+    }
+    this.screen.material.uniforms.tSrc.value = out.texture;
+    const vp = renderer.getViewport(this.vp);
+    const scissor = renderer.getScissorTest();
+    const pr = renderer.getPixelRatio();
+    const autoClear = renderer.autoClear;
+    const target = renderer.getRenderTarget();
+    try {
+      renderer.setRenderTarget(null);
+      renderer.autoClear = false;
+      renderer.setScissorTest(false);
+      renderer.setViewport(0, 0, w / pr, w / pr);
+      renderer.render(this.screenScene, this.quadCam);
+    } finally {
+      renderer.setViewport(vp);
+      renderer.setRenderTarget(target);
+      renderer.setScissorTest(scissor);
+      renderer.autoClear = autoClear;
+    }
+    // the corner's rows are bottom-up in the sink, as the read-back gave them (the canvas is flipped with CSS)
+    g.setTransform(1, 0, 0, -1, 0, w);
+    g.drawImage(gl, 0, gl.height - w, w, w, 0, 0, w, w);
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    return true;
+  }
+
+  /** The scene with the static map hidden over the tiles (the live 3D pass of the non-icon mode). */
+  private dynamicPass(req: MinimapRenderRequest, tiles: NonNullable<MinimapRenderRequest['tiles']>): void {
+    const { renderer } = req;
+    const undo = tiles.hideStatic();
+    const cam = req.camera;
+    const near0 = cam.near;
+    const far0 = cam.far;
+    try {
+      renderer.autoClear = false;
+      renderer.clearDepth();
+      renderer.clippingPlanes = [];
+      cam.near = Math.max(near0, tiles.slab.near);
+      cam.far = Math.max(cam.near + 0.01, Math.min(far0, tiles.slab.far));
+      cam.updateProjectionMatrix();
+      renderer.render(req.scene, cam);
+      const list = renderer.renderLists.get(req.scene, 0) as unknown as {
+        opaque: { object: THREE.Object3D }[];
+        transmissive: { object: THREE.Object3D }[];
+        transparent: { object: THREE.Object3D }[];
+      };
+      const items = [...list.opaque, ...list.transmissive, ...list.transparent];
+      this.dynamicDraws = items.length;
+      const groups = new Map<string, number>();
+      for (const i of items) {
+        const k = topName(i.object);
+        groups.set(k, (groups.get(k) ?? 0) + 1);
+      }
+      this.dynamicNames = [...groups.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 12)
+        .map(([k, n]) => `${n} ${k}`);
+    } finally {
+      cam.near = near0;
+      cam.far = far0;
+      cam.updateProjectionMatrix();
+      undo();
+      renderer.autoClear = true;
+    }
   }
 
   private blit(sink: MinimapSink, w: number): void {
@@ -481,6 +569,12 @@ export class MinimapRenderer {
     this.tiles.clear();
     this.scratch?.dispose();
     this.scratch = null;
+    if (this.screen) {
+      this.screen.geometry.dispose();
+      this.screen.material.dispose();
+      this.screenScene.remove(this.screen);
+      this.screen = null;
+    }
     if (this.copy) {
       this.copy.geometry.dispose();
       this.copy.material.dispose();

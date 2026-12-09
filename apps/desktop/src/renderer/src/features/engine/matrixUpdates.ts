@@ -44,6 +44,12 @@ export function installChangeOnlyMatrices(on = true): void {
   proto.add = on ? (add as typeof proto.add) : stockAdd;
 }
 
+/**
+ * `applyCameraPose` (./context.ts) updates only the world root's matrix and its ancestors, not the whole world
+ * under it. Switch: `engine.experiment({ cameraRootOnly: false })`.
+ */
+export const cameraPoseFlags = { rootOnly: true };
+
 export function changeOnlyMatricesInstalled(): boolean {
   return installed;
 }

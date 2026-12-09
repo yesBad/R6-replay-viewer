@@ -61,11 +61,37 @@ function summary(v: number[]): { mean: number; p50: number; max: number } {
 /**
  * Minimap knobs. `tiles`: draw the map from the static tile cache (tactical/minimapTiles.ts), which makes a
  * refresh a few quads instead of a second scene render, so it refreshes at 30 Hz (33 ms) instead of 15.
+ * `icons`: as the game's minimap, players, drones, cameras and projectiles are only the marker icons: no live
+ * 3D pass over the tiles (characters, gadgets, effects); placed gadgets (reinforcements, barricades, traps)
+ * are baked into the tiles like the map (tactical/index.ts). `draw`: hand the frame to the HUD canvas with a GPU
+ * copy (`drawImage` of the WebGL canvas) instead of a pixel read-back (tactical/minimapRender.ts drawToSink).
+ * `tileAdapt`: a tile is lit at the main view's adaptation when it is drawn, and the resolve rescales by the
+ * current one, so tiles drawn while it settled (just after a seek or view switch) stayed dark or bright until
+ * the map changed. The tile epoch takes the adaptation in quarter stops, so they re-render as it moves.
  */
-export const MINIMAP_TUNING = { interval: 33, nearCut: true, clipNext: true, tiles: true } as const;
-export const minimapTuning: { interval: number; nearCut: boolean; clipNext: boolean; tiles: boolean } = {
+export const MINIMAP_TUNING = {
+  interval: 33,
+  nearCut: true,
+  clipNext: true,
+  tiles: true,
+  icons: true,
+  draw: true,
+  tileAdapt: true,
+} as const;
+export const minimapTuning: {
+  interval: number;
+  nearCut: boolean;
+  clipNext: boolean;
+  tiles: boolean;
+  icons: boolean;
+  draw: boolean;
+  tileAdapt: boolean;
+} = {
   ...MINIMAP_TUNING,
 };
+
+/** Bumped by every `engine.experiment` call: the minimap tiles re-render (a switch may change what they show). */
+export const experimentEpoch = { value: 0 };
 
 let active: FrameProfiler | null = null;
 

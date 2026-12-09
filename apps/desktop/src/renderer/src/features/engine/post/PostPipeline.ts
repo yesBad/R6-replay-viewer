@@ -12,6 +12,7 @@
  */
 import * as THREE from 'three';
 import { registerTestHook } from '../../../test/r6test';
+import { FrameReadback, frameReadbackFlags } from '../frameReadback';
 import { EV_MAX, EV_MIN, EV_SCALE, GAME_EXPO_SCALE_LOG2 } from '../lightingExposure';
 import { lookFlags } from '../lightingLook';
 import type { PostPreset } from '../quality';
@@ -179,6 +180,8 @@ export class PostPipeline {
   private meterRT: THREE.WebGLRenderTarget | null = null;
   private meterBuf = new Float32Array(4);
   private meterPending = false;
+  /** The meter's read-backs, finished at the start of a frame (../frameReadback.ts). */
+  private readonly readback: FrameReadback;
   /** Frames rendered through the chain (meter age). */
   private chainFrames = 0;
   private reading: MeterReading | null = null;
@@ -190,6 +193,7 @@ export class PostPipeline {
   private readonly unhook: () => void;
 
   constructor(private renderer: THREE.WebGLRenderer) {
+    this.readback = new FrameReadback(renderer);
     this.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
     this.quad.frustumCulled = false;
     this.black = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
@@ -452,19 +456,37 @@ export class PostPipeline {
         buf: Float32Array,
       ) => Promise<Float32Array>;
     };
-    if (!rr.readRenderTargetPixelsAsync) return;
-    this.meterPending = true;
     const rt = this.meterRT;
     const frame = this.chainFrames;
+    const take = (b: Float32Array | Uint8Array) => {
+      if (rt === this.meterRT && Number.isFinite(b[0]) && b[1] > 0)
+        this.reading = { luminance: 2 ** b[0], tag, at: performance.now(), frame };
+    };
+    const settle = () => {
+      this.meterPending = false;
+    };
+    if (frameReadbackFlags.on) {
+      this.meterPending = this.readback.read(
+        rt,
+        0,
+        0,
+        1,
+        1,
+        this.meterBuf,
+        (b) => {
+          take(b);
+          settle();
+        },
+        settle,
+      );
+      if (this.meterPending) return;
+    }
+    if (!rr.readRenderTargetPixelsAsync) return;
+    this.meterPending = true;
     rr.readRenderTargetPixelsAsync(rt, 0, 0, 1, 1, this.meterBuf)
-      .then((b) => {
-        if (rt === this.meterRT && Number.isFinite(b[0]) && b[1] > 0)
-          this.reading = { luminance: 2 ** b[0], tag, at: performance.now(), frame };
-      })
+      .then((b) => take(b as Float32Array))
       .catch(() => undefined)
-      .finally(() => {
-        this.meterPending = false;
-      });
+      .finally(settle);
   }
 
   /**
@@ -655,7 +677,13 @@ export class PostPipeline {
     };
   }
 
+  /** Finish the read-backs whose GPU work is done; the engine calls it first thing in a frame. */
+  pollReadbacks(): void {
+    this.readback.poll();
+  }
+
   dispose(): void {
+    this.readback.clear();
     if (chains.get(this.renderer) === this) chains.delete(this.renderer);
     this.unhook();
     this.release();

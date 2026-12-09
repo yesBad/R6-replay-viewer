@@ -31,6 +31,8 @@ import * as THREE from 'three';
 import { getSettings, setAssetBuild, updateSettings, useSettingsStore } from '../../data';
 import type { EngineStats } from '../../test/r6test';
 import { markReady, registerTestHook } from '../../test/r6test';
+import { outlineFlags } from '../characters/character';
+import { charCullFlags } from '../characters/cull';
 import { fpItemFlags } from '../characters/fpItems';
 import { vmPass } from '../characters/viewmodel';
 import { getSceneAt } from '../playback/scene';
@@ -47,7 +49,13 @@ import {
 import { AuxCull, type AuxCullStats } from './EngineAuxCull';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
-import { FrameProfiler, MINIMAP_TUNING, minimapTuning, type ProfileResult } from './EngineProfile';
+import {
+  experimentEpoch,
+  FrameProfiler,
+  MINIMAP_TUNING,
+  minimapTuning,
+  type ProfileResult,
+} from './EngineProfile';
 import {
   batchRoot,
   GATE_CANVAS,
@@ -59,12 +67,20 @@ import {
   setFinishLinked,
   whenLinked,
 } from './EngineProgramGate';
+import { programSort, programSortFlags } from './EngineSort';
 import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineVariants';
+import { frameReadbackFlags } from './frameReadback';
 import { LightingRig, type LightingStats, setLightingRig } from './lighting';
 import { setLookFlags } from './lightingLook';
-import { hookTree, lightingShaderConfig, programKeyCalls, setLightingShaderConfig } from './lightingShader';
+import {
+  hookTree,
+  lightingShaderConfig,
+  lightingUniforms,
+  programKeyCalls,
+  setLightingShaderConfig,
+} from './lightingShader';
 import { MAP_LOAD_TUNING, mapLoadTuning } from './mapTuning';
-import { changeOnlyMatricesInstalled, installChangeOnlyMatrices } from './matrixUpdates';
+import { cameraPoseFlags, changeOnlyMatricesInstalled, installChangeOnlyMatrices } from './matrixUpdates';
 import { memoryFlags, setMemoryFlags } from './memoryFlags';
 import { installMemoryHooks } from './memoryStats';
 import { PostPipeline, type PostStats } from './post/PostPipeline';
@@ -167,6 +183,15 @@ export class Engine {
   /** Hides map instances outside other views' frustums during their renders (EngineAuxCull.ts). */
   readonly aux: AuxCull;
   private auxOn = true;
+  /**
+   * Other views of the scene (the minimap tiles) get the lighting hook's view → replay transform of their own
+   * camera, not the main camera's: GI is looked up at the replay position `r6ViewToReplay · view position`,
+   * so a tile drawn top-down with the main view's transform sampled the probes somewhere else (first person:
+   * mostly outside every volume, black tiles). The light clusters stay the main view's (see unit 46 doc).
+   * Switch: `engine.experiment({ auxView: false })`.
+   */
+  private auxViewOn = true;
+  private readonly v2rSaved = new THREE.Matrix4();
   /** Compiles the clip-plane programs of objects outside the map ahead of the overhead view (EngineClipWarm.ts). */
   private readonly clipWarm: ClipWarm;
   private readonly compileLog: CompileLog;
@@ -218,6 +243,8 @@ export class Engine {
     renderer.toneMappingExposure = 1.05;
     renderer.info.autoReset = false;
     renderer.shadowMap.autoUpdate = false;
+    // opaque draws grouped by program (./EngineSort.ts)
+    renderer.setOpaqueSort(programSort(renderer) as unknown as Parameters<typeof renderer.setOpaqueSort>[0]);
     filterTextureUnitWarnings(renderer);
     const scene = new THREE.Scene();
     // memory unit: GL allocation tally (e2e only) and the `engine.memory` hook
@@ -264,6 +291,16 @@ export class Engine {
         else aux = this.aux.apply(cam, this.ctx.map?.root);
       }
       if (this.variantsOn) this.variants.apply();
+      // the hook's view → replay transform for this camera (not for the sun-bounce relight, which writes
+      // N·L only and is tuned as it is)
+      const v2r = lightingUniforms.r6ViewToReplay.value;
+      const ownView = other && this.auxViewOn && lightingUniforms.r6RsmMode.value === 0;
+      if (ownView) {
+        this.v2rSaved.copy(v2r);
+        cam.updateMatrixWorld();
+        this.ctx.world.updateWorldMatrix(true, false);
+        v2r.copy(this.ctx.world.matrixWorld).invert().multiply(cam.matrixWorld);
+      }
       try {
         render(obj, cam);
         this.gate.flush();
@@ -277,6 +314,7 @@ export class Engine {
           if (minimapTuning.clipNext) this.clipWarm.stats.lastNew = this.clipUse.reason;
         }
       } finally {
+        if (ownView) v2r.copy(this.v2rSaved);
         if (this.variantsOn) this.variants.restore();
         if (aux) this.aux.restore();
         if (cam !== this.ctx.activeCamera) {
@@ -886,6 +924,8 @@ export class Engine {
     const t0 = performance.now();
     this.compileLog.frame(t0, -1);
     const prof = this.prof;
+    // read-backs whose GPU work is done, before this frame queues anything (./frameReadback.ts)
+    if (!this.contextLost) this.post.pollReadbacks();
     prof?.beginFrame(now);
     prof?.mark('snapshot');
     ctx.dt = Math.min(0.1, Math.max(0, (now - this.lastWall) / 1000));
@@ -979,6 +1019,8 @@ export class Engine {
       triangles: number;
       programKeysPerFrame: number;
       keyNames: string[];
+      drawNames: string[];
+      programSwitchesPerFrame: number;
       aux: AuxCullStats;
       clipWarm: ClipWarmStats;
       programGate: ProgramGateStats;
@@ -991,10 +1033,20 @@ export class Engine {
     const n = Math.max(1, Math.min(5000, frames));
     const keys0 = programKeyCalls.n;
     programKeyCalls.names = new Map();
+    // program switches (every one refreshes all of the program's uniforms in `setProgram`)
+    const state = this.ctx.renderer.state;
+    const useProgram = state.useProgram;
+    let switches = 0;
+    state.useProgram = (program: WebGLProgram) => {
+      const changed = useProgram.call(state, program);
+      if (changed) switches++;
+      return changed;
+    };
     try {
       while (p.frames < n && !this.disposed) await new Promise((r) => requestAnimationFrame(r));
     } finally {
       this.prof = null;
+      state.useProgram = useProgram;
     }
     const keyCalls = (programKeyCalls.n - keys0) / Math.max(1, p.frames);
     const keyNames = [...(programKeyCalls.names ?? new Map()).entries()]
@@ -1006,6 +1058,8 @@ export class Engine {
     const info = this.ctx.renderer.info.render;
     return {
       ...res,
+      drawNames: drawHistogram(this.ctx.renderer, this.ctx.scene),
+      programSwitchesPerFrame: Math.round(switches / Math.max(1, p.frames)),
       drawCalls: info.calls,
       triangles: info.triangles,
       programKeysPerFrame: Math.round(keyCalls),
@@ -1024,13 +1078,21 @@ export class Engine {
    * e2e / profiling switches (unit 46): post preset fields, minimap interval (ms; 0 = off), near-plane
    * floor cut, ClipUse, instancing variants, aux cull, sky env map, lighting shader config, shadows,
    * the viewmodel's own near plane (`vmNear`), first-person items (`fpItems`, unit 58) and change-only
-   * matrix updates (`changeOnlyMatrices`, ./matrixUpdates.ts), the look-parity switches (`look: { meter,
+   * matrix updates (`changeOnlyMatrices`, ./matrixUpdates.ts), character culling as one sphere (`charCull`,
+   * characters/cull.ts), one outline mesh per character (`outlineMerge`, characters/character.ts), the
+   * minimap without its live 3D pass (`minimapIcons`, tactical/index.ts) and without its pixel read-back
+   * (`minimapDraw`, tactical/minimapRender.ts), minimap tiles re-rendered as the adaptation moves
+   * (`tileAdapt`, tactical/index.ts), opaque draws grouped by program (`programSort`,
+   * ./EngineSort.ts), the exposure meter read back at the start of a frame (`frameReadback`,
+   * ./frameReadback.ts), other views' own GI transform (`auxView`), camera poses that update only the
+   * world root (`cameraRootOnly`, ./matrixUpdates.ts), the look-parity switches (`look: { meter,
    * diffuseEnergy }`, ./lightingLook.ts); `reset`
 
    * restores all. Returns the resulting state.
    */
   experiment(o: Record<string, unknown>): Record<string, unknown> {
     const q = qualityOf(this.ctx.settings);
+    experimentEpoch.value++;
     if (o.reset) {
       this.post.configure(q.post);
       Object.assign(minimapTuning, MINIMAP_TUNING);
@@ -1039,10 +1101,16 @@ export class Engine {
       Object.assign(mapLoadTuning, MAP_LOAD_TUNING);
       this.clipUseOn = true;
       this.auxOn = true;
+      this.auxViewOn = true;
       if (this.savedShader) setLightingShaderConfig(this.savedShader);
       this.savedShader = null;
       vmPass.ownNear = true;
       fpItemFlags.items = true;
+      charCullFlags.on = true;
+      outlineFlags.merge = true;
+      programSortFlags.on = true;
+      frameReadbackFlags.on = true;
+      cameraPoseFlags.rootOnly = true;
       installChangeOnlyMatrices(true);
       setLookFlags(null);
 
@@ -1056,6 +1124,14 @@ export class Engine {
     if (typeof o.minimap === 'number') minimapTuning.interval = o.minimap;
     if (typeof o.nearCut === 'boolean') minimapTuning.nearCut = o.nearCut;
     if (typeof o.minimapTiles === 'boolean') minimapTuning.tiles = o.minimapTiles;
+    if (typeof o.minimapIcons === 'boolean') minimapTuning.icons = o.minimapIcons;
+    if (typeof o.minimapDraw === 'boolean') minimapTuning.draw = o.minimapDraw;
+    if (typeof o.tileAdapt === 'boolean') minimapTuning.tileAdapt = o.tileAdapt;
+    if (typeof o.charCull === 'boolean') charCullFlags.on = o.charCull;
+    if (typeof o.outlineMerge === 'boolean') outlineFlags.merge = o.outlineMerge;
+    if (typeof o.programSort === 'boolean') programSortFlags.on = o.programSort;
+    if (typeof o.frameReadback === 'boolean') frameReadbackFlags.on = o.frameReadback;
+    if (typeof o.cameraRootOnly === 'boolean') cameraPoseFlags.rootOnly = o.cameraRootOnly;
     if (typeof o.clipUse === 'boolean') {
       this.clipUseOn = o.clipUse;
       if (!o.clipUse) minimapTuning.clipNext = false;
@@ -1064,6 +1140,7 @@ export class Engine {
     if (typeof o.programGate === 'boolean') this.gate.enabled = o.programGate;
     if (o.mapLoad && typeof o.mapLoad === 'object') Object.assign(mapLoadTuning, o.mapLoad);
     if (typeof o.aux === 'boolean') this.auxOn = o.aux;
+    if (typeof o.auxView === 'boolean') this.auxViewOn = o.auxView;
     if (typeof o.env === 'boolean') {
       const sc = this.ctx.scene;
       if (!o.env && this.savedEnv === undefined) {
@@ -1096,11 +1173,17 @@ export class Engine {
       programGate: this.gate.enabled,
       mapLoad: { ...mapLoadTuning },
       aux: this.auxOn,
+      auxView: this.auxViewOn,
       env: !!this.ctx.scene.environment,
       lighting: lightingShaderConfig(),
       shadows: this.ctx.renderer.shadowMap.enabled,
       vmNear: vmPass.ownNear,
       fpItems: fpItemFlags.items,
+      charCull: charCullFlags.on,
+      outlineMerge: outlineFlags.merge,
+      programSort: programSortFlags.on,
+      frameReadback: frameReadbackFlags.on,
+      cameraRootOnly: cameraPoseFlags.rootOnly,
       changeOnlyMatrices: changeOnlyMatricesInstalled(),
       look,
 
@@ -1185,6 +1268,44 @@ export class Engine {
 }
 
 let readyMarked = false;
+
+/**
+ * Draws of the last render of `scene` (the main view: other views of it render earlier in the frame) per
+ * subtree: the two top-most names under the world / scene (profiling).
+ */
+function drawHistogram(renderer: THREE.WebGLRenderer, scene: THREE.Scene): string[] {
+  const list = renderer.renderLists.get(scene, 0) as unknown as Record<
+    'opaque' | 'transmissive' | 'transparent',
+    { object: THREE.Object3D; geometry: THREE.BufferGeometry; material: THREE.Material }[]
+  >;
+  const groups = new Map<string, { n: number; objects: Set<THREE.Object3D>; pairs: Set<string> }>();
+  for (const i of [...list.opaque, ...list.transmissive, ...list.transparent]) {
+    const parts: THREE.Object3D[] = [];
+    for (let c: THREE.Object3D | null = i.object; c?.parent; c = c.parent) {
+      parts.unshift(c);
+      if (c.parent.name === 'world' || c.parent.type === 'Scene') break;
+    }
+    // the devices layer one level deeper (device kinds, barricades)
+    const depth = parts[1]?.name === 'devices' ? 3 : 2;
+    const k = parts
+      .slice(0, depth)
+      .map((o) => o.name || o.type)
+      .join('/');
+    let g = groups.get(k);
+    if (!g) {
+      g = { n: 0, objects: new Set(), pairs: new Set() };
+      groups.set(k, g);
+    }
+    g.n++;
+    // the object under the group (a device, a pawn) and the geometry × material pairs: instancing potential
+    if (parts[depth]) g.objects.add(parts[depth]);
+    g.pairs.add(`${i.geometry.id}:${i.material.id}`);
+  }
+  return [...groups.entries()]
+    .sort((a, b) => b[1].n - a[1].n)
+    .slice(0, 16)
+    .map(([k, g]) => `${g.n} ${k} (${g.objects.size} obj, ${g.pairs.size} geo×mat)`);
+}
 
 /** Objects per subtree (scene and world children): all, with matrixAutoUpdate, and meshes. */
 function sceneStats(scene: THREE.Scene): Record<string, { objects: number; auto: number; meshes: number }> {

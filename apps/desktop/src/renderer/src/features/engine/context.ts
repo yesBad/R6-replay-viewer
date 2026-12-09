@@ -18,6 +18,7 @@ import type {
   ViewState,
 } from '@r6/shared';
 import * as THREE from 'three';
+import { cameraPoseFlags } from './matrixUpdates';
 
 export interface RaycastHit {
   distance: number;
@@ -141,7 +142,10 @@ export function applyCameraPose(
   eye: Readonly<Vec3>,
   q: Readonly<Quat>,
 ): void {
-  world.updateMatrixWorld();
+  // only the world root's own matrix is needed: `updateMatrixWorld()` walked the whole world (5,500 objects
+  // on real Chalet R04, 2–4 % of the frame), which the render does again anyway
+  if (cameraPoseFlags.rootOnly) world.updateWorldMatrix(true, false);
+  else world.updateMatrixWorld();
   _q.set(q[0], q[1], q[2], q[3]).multiply(CAMERA_TO_REPLAY);
   _p.set(eye[0], eye[1], eye[2]);
   _m.compose(_p, _q, _s).premultiply(world.matrixWorld);
