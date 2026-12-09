@@ -131,6 +131,7 @@ import {
 } from './map/foliagePrepass';
 import { MAP_LOAD_TUNING, mapLoadTuning } from './mapTuning';
 import { cameraPoseFlags, changeOnlyMatricesInstalled, installChangeOnlyMatrices } from './matrixUpdates';
+import { memoryDefaults } from './memoryDefaults';
 import { memoryFlags, setMemoryFlags } from './memoryFlags';
 import { installMemoryHooks } from './memoryStats';
 import { PostPipeline, type PostStats, postFlags } from './post/PostPipeline';
@@ -1586,12 +1587,13 @@ export class Engine {
       this.minimapOverride = false;
       this.variantsOn = true;
       this.gate.enabled = true;
-      Object.assign(mapLoadTuning, MAP_LOAD_TUNING);
+      // the map worker and the pre-pass batch: this machine's defaults (off on memory-tight PCs, ./memoryDefaults.ts)
+      Object.assign(mapLoadTuning, MAP_LOAD_TUNING, { worker: memoryDefaults.current.mapWorker });
       Object.assign(lodTuning, LOD_TUNING);
       lightingUniforms.r6GiBounds.value = 0;
       setGiLoop(GI_LOOP_DEFAULT);
       setFoliagePrepass(FOLIAGE_PREPASS_DEFAULT);
-      setPrepassBatch(true);
+      setPrepassBatch(memoryDefaults.current.prepassBatch);
       sideVariantFlags.on = true;
       setDeviceMerge(true);
       this.clipUseOn = true;
@@ -1730,6 +1732,7 @@ export class Engine {
       variants: this.variantsOn,
       programGate: this.gate.enabled,
       mapLoad: { ...mapLoadTuning },
+      memoryDefaults: { ...memoryDefaults.current, facts: { ...memoryDefaults.facts } },
       gameLod: lodTuning.game,
       gameLodOrtho: lodTuning.ortho,
       giBounds: lightingUniforms.r6GiBounds.value > 0.5,

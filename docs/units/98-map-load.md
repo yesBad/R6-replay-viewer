@@ -276,11 +276,14 @@ work, so it takes 500 or more frames.
 
 | Switch                                                   | Default | What                                                                               |
 | -------------------------------------------------------- | ------- | ---------------------------------------------------------------------------------- |
-| `engine.experiment({ mapLoad: { worker } })`             | on      | Geometry, merge and BVHs in the map worker; off = the main-thread path, lazy BVHs. |
+| `engine.experiment({ mapLoad: { worker } })`             | on¹     | Geometry, merge and BVHs in the map worker; off = the main-thread path, lazy BVHs. |
 | `engine.experiment({ mapLoad: { textureConcurrency } })` | 12      | Textures fetched and built at once.                                                |
 | `engine.experiment({ mapLoad: { digest } })`             | off     | `stats.digest`, a hash of the built map (test aid; costs a few hundred ms).        |
 
 The worker path does not change the image (identical digests and snapshots), so it is on by default.
+
+¹ Off on memory-tight PCs since the integration batch: the hardware detection's low tier (unit 107) or 8 GB of RAM
+or less (unit 99's threshold), `engine/memoryDefaults.ts`.
 
 ## Tests
 
@@ -306,8 +309,8 @@ The worker path does not change the image (identical digests and snapshots), so 
   the load waits for the textures (`texturesWait`).
 - **Tab peak memory.** The renderer's peak during the load is 290–770 MB higher than on master (Measurements). The
   worker's heap and garbage last until the main thread takes its result and terminates it, and the BVHs (136 MB on
-  Clubhouse) now exist before the reveal. On a machine with little RAM, `mapLoad: { worker: false }` restores the
-  old peak. Ways to lower it, not tried yet: post the merged chunks in batches as they are built, and reuse the
+  Clubhouse) now exist before the reveal. Since the integration batch the worker starts off on memory-tight PCs
+  (the low tier or 8 GB of RAM or less, `engine/memoryDefaults.ts`), which restores the old peak there. Ways to lower it, not tried yet: post the merged chunks in batches as they are built, and reuse the
   merge's scratch arrays so that less garbage waits for a GC.
 - **Clubhouse under heavy load.** In the three spec 90 master/branch pairs, Clubhouse was ready 49–148 s later on
   the branch, while Chalet and Outback were ready sooner. In the spec 83 pair it was ready 30 s sooner. In the

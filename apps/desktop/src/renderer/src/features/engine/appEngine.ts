@@ -13,6 +13,7 @@ import { registerTestHook } from '../../test/r6test';
 import { Engine } from './Engine';
 import { EngineHost, type EngineHostState } from './EngineHost';
 import { heapFacts, type KeepLoadedMode, keepMode, type MemoryFacts } from './engineKeep';
+import { applyMemoryDefaults } from './memoryDefaults';
 
 let modeOverride: KeepLoadedMode | null = null;
 let simulated: MemoryFacts | null = null;
@@ -75,10 +76,23 @@ export function installEngineHost(): () => void {
     if (o?.release) engineHost.releaseKept('test');
     return engineHost.state();
   }) as unknown as () => EngineHostState);
+  // memory-tight PCs: the map worker and the pre-pass batch start off (./memoryDefaults.ts); the RAM now, the
+  // hardware tier now and whenever the detection decides
+  const tierOf = () => {
+    try {
+      return getSettings().render?.autoQuality?.tier;
+    } catch {
+      return undefined;
+    }
+  };
+  applyMemoryDefaults({ tier: tierOf() });
+  void memoryFacts().then((m) => applyMemoryDefaults({ totalBytes: m.totalBytes }));
   const onHide = () => void engineHost.releaseKept('page-hide');
   window.addEventListener('pagehide', onHide);
   const offSettings = useSettingsStore.subscribe((s, prev) => {
     if (s.settings.render?.keepLoaded !== prev.settings.render?.keepLoaded) void engineHost.checkNow();
+    const tier = s.settings.render?.autoQuality?.tier;
+    if (tier !== prev.settings.render?.autoQuality?.tier) applyMemoryDefaults({ tier });
   });
   return () => {
     offHook();

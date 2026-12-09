@@ -6,7 +6,7 @@ unit cuts draws and per-draw CPU work in three places, each behind an `engine.ex
 
 | Switch         | Default | What                                                                                    |
 | -------------- | ------- | --------------------------------------------------------------------------------------- |
-| `prepassBatch` | on      | The opaque chunks' depth pre-pass in a few batch draws instead of one draw per chunk.   |
+| `prepassBatch` | on¹     | The opaque chunks' depth pre-pass in a few batch draws instead of one draw per chunk.   |
 | `sideVariants` | on      | Transparent double-sided materials draw their two passes without re-deriving a program. |
 | `deviceMerge`  | on      | A gadget model's static parts merged per material: a reinforcement in 2 draws, not 110. |
 
@@ -60,7 +60,8 @@ each), and the per-item-LOD indices on the CPU. Chalet: 412 chunks, 5.35 M verti
 **83 MB of GPU memory and 17 MB of CPU memory** (`engine.experiment` → `prepassBatch.gpuBytes`, `cpuBytes`);
 Clubhouse 175 MB and 33 MB, Villa 165 MB and 31 MB.
 On a 5 GB card shared with other apps that is not nothing; the switch frees nothing once built (it only
-hides the batches), so a memory-tight tier should start with it off.
+hides the batches), so a memory-tight PC starts with it off: ¹ since the integration batch, off on the hardware
+detection's low tier (unit 107) or with 8 GB of RAM or less (`engine/memoryDefaults.ts`).
 
 ### Transparent double-sided materials (`engine/EngineSideVariants.ts`, switch `sideVariants`)
 
@@ -252,8 +253,8 @@ All three switches are on by default.
 - **The pre-pass batch's memory** (83–175 MB of GPU memory on Chalet, Villa and Clubhouse; the positions
   are about three quarters of it). The chunks keep their own buffers for colour. Sharing one position
   buffer between colour and depth would need the chunks built into shared buffers at map load. Turning the
-  switch off after the build only hides the batches; it frees nothing. A low-memory preset could start
-  with it off.
+  switch off after the build only hides the batches; it frees nothing. Memory-tight PCs start with it off
+  (`engine/memoryDefaults.ts`).
 - **What still costs draws** (Chalet at 60 s, new state):
   - Map chunks in colour: most of what is left (about 700 of fpv's 906). Fewer draws there means
     per-material multi-draw over shared chunk buffers (a map-load change; unit 106 owns culling and
