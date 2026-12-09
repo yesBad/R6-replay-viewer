@@ -25,6 +25,45 @@ import {
 import { RoundStrip } from './RoundStrip';
 import { archiveMatch, useLibraryLive } from './store';
 
+const NOTE = 'font-display text-xs uppercase tracking-[0.18em] text-slate';
+
+/**
+ * The scoreboard panel's note: progress while the rounds are read in the background (the table fills in
+ * round by round), how many rounds the stats cover when some could not be read, or nothing when complete.
+ */
+function statsNote(m: MatchDetail): ReactNode {
+  const s = m.statsRounds;
+  if (!s) {
+    if (m.stats) return null;
+    return (
+      <span className={NOTE} data-testid="stats-pending" title="Player stats appear once the rounds are read">
+        Round stats not read yet
+      </span>
+    );
+  }
+  const done = s.parsed + s.failed;
+  if (done < s.total)
+    return (
+      <span
+        className={clsx(NOTE, 'inline-flex items-center gap-2')}
+        data-testid="stats-pending"
+        title="The rounds of this match are read in the background; the stats fill in as each one finishes"
+      >
+        <Spinner size={12} />
+        Reading rounds {done}/{s.total}
+      </span>
+    );
+  return (
+    <span
+      className={NOTE}
+      data-testid="stats-partial"
+      title={`${s.failed} round${s.failed === 1 ? '' : 's'} of this match could not be read`}
+    >
+      {s.parsed} of {s.total} rounds
+    </span>
+  );
+}
+
 function Fact({ label, children, testId }: { label: string; children: ReactNode; testId?: string }) {
   return (
     <div className="flex min-w-0 flex-col gap-1 border-l border-border px-4 first:border-l-0 first:pl-0">
@@ -212,21 +251,17 @@ export function MatchDetailView({
           </div>
         </Panel>
 
-        <Panel
-          title="Match scoreboard"
-          actions={
-            !m.stats && (
-              <span
-                className="font-display text-xs uppercase tracking-[0.18em] text-slate"
-                data-testid="stats-pending"
-                title="Player stats appear once every round of this match has been parsed"
-              >
-                Round stats not parsed yet
-              </span>
-            )
-          }
-        >
-          <MatchScoreboard match={m} />
+        <Panel title="Match scoreboard" actions={statsNote(m)}>
+          {!m.stats && m.statsRounds && m.statsRounds.parsed + m.statsRounds.failed < m.statsRounds.total ? (
+            <div
+              className="py-4 font-display text-sm uppercase tracking-widest text-muted"
+              data-testid="stats-loading"
+            >
+              Reading the rounds for player stats…
+            </div>
+          ) : (
+            <MatchScoreboard match={m} />
+          )}
         </Panel>
       </div>
     </div>

@@ -372,10 +372,16 @@ export function matchBadges(m: MatchSummary): Badge[] {
  * state, source, folder, size) are kept, since those change through other paths. An update that covers
  * fewer rounds than `base` is outdated (the match kept recording after it was parsed) and is ignored.
  */
+/** Rounds read for a match's stats (parsed or failed); every round when the stats are complete. */
+export function statsProgress(m: Partial<MatchDetail> & Pick<MatchSummary, 'rounds'>): number {
+  if (m.statsRounds) return m.statsRounds.parsed + m.statsRounds.failed;
+  return m.stats ? m.rounds.length : 0;
+}
+
 export function mergeParsed<T extends MatchSummary>(base: T, update: MatchDetail | undefined): T {
   if (!update || update.matchId !== base.matchId) return base;
   if (update.rounds.length < base.rounds.length) return base;
-  return {
+  const merged = {
     ...base,
     ...update,
     archived: base.archived || update.archived,
@@ -383,6 +389,14 @@ export function mergeParsed<T extends MatchSummary>(base: T, update: MatchDetail
     folder: base.folder,
     totalBytes: base.totalBytes,
   };
+  // stats fill in round by round: keep whichever side has read more of them (a refetched detail can be
+  // ahead of the last live update)
+  const b = base as T & Partial<MatchDetail>;
+  if (statsProgress(b) > statsProgress(update)) {
+    merged.stats = b.stats;
+    merged.statsRounds = b.statsRounds;
+  } else if (!update.statsRounds) delete merged.statsRounds;
+  return merged;
 }
 
 /** Narrow an untyped IPC payload to a MatchDetail (defensive: the event is newer than this contract). */

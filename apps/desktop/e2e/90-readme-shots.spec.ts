@@ -263,7 +263,24 @@ test('README screenshots', async () => {
     if (await row.count()) await row.click();
     console.log(`[90] library: ${(await row.count()) ? 'this match' : 'default selection'}`);
     await page.locator('[data-testid="match-detail"]').waitFor({ timeout: 300_000 });
-    await page.waitForTimeout(5000);
+    // the match scoreboard fills in as the rounds are read in the background: wait until every round is in
+    console.log('[90] waiting for the match stats');
+    await page
+      .waitForFunction(
+        () =>
+          !!document.querySelector(
+            '[data-testid="match-detail"] [data-testid="match-scoreboard"]:not([data-empty])',
+          ) && !document.querySelector('[data-testid="stats-pending"], [data-testid="stats-loading"]'),
+        undefined,
+        { timeout: 600_000, polling: 1000 },
+      )
+      .catch(async (e) => {
+        const dbg = path.join(os.tmpdir(), 'r6-e2e', '90-library-stats-debug.png');
+        fs.mkdirSync(path.dirname(dbg), { recursive: true });
+        await page.screenshot({ path: dbg }).catch(() => {});
+        throw new Error(`match stats not complete (screen: ${dbg}): ${e}`);
+      });
+    await page.waitForTimeout(1500);
     // the default selection may be another match: check its names too
     const shownId = await page.locator('[data-testid="match-detail"]').getAttribute('data-match-id');
     if (shownId && shownId !== matchId) await collectRealNames(page, shownId);

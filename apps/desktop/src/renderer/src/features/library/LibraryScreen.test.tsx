@@ -315,6 +315,30 @@ describe('LibraryScreen', () => {
     expect(rows()[0].dataset.result).toBe('unknown');
   });
 
+  it('fills the scoreboard round by round while the rounds are read, and notes rounds that failed', async () => {
+    const full = createMockMatchDetail(VILLA.matchId) as MatchDetail;
+    const total = full.rounds.length;
+    bridge.handlers['library:getMatch'] = (id) =>
+      id === VILLA.matchId
+        ? { ...full, stats: undefined, statsRounds: { parsed: 0, failed: 0, total } }
+        : createMockMatchDetail(id as string);
+    await renderLoaded();
+    expect(within(detail()).getByTestId('stats-loading')).toBeTruthy();
+    expect(within(detail()).getByTestId('stats-pending').textContent).toContain(`Reading rounds 0/${total}`);
+    act(() => bridge.emit('library:matchUpdated', { ...full, statsRounds: { parsed: 1, failed: 0, total } }));
+    await waitFor(() => expect(within(detail()).getByTestId('match-scoreboard')).toBeTruthy());
+    expect(within(detail()).getByTestId('stats-pending').textContent).toContain(`Reading rounds 1/${total}`);
+    act(() =>
+      bridge.emit('library:matchUpdated', { ...full, statsRounds: { parsed: total - 1, failed: 1, total } }),
+    );
+    await waitFor(() =>
+      expect(within(detail()).getByTestId('stats-partial').textContent).toBe(
+        `${total - 1} of ${total} rounds`,
+      ),
+    );
+    expect(within(detail()).queryByTestId('stats-pending')).toBeNull();
+  });
+
   it('hides player names in background-parsed updates (scoreboard and "Recorded by")', async () => {
     await renderLoaded();
     const updated = createMockMatchDetail(VILLA.matchId) as MatchDetail;

@@ -20,6 +20,7 @@ import {
   recordingPlayerIndex,
   roundOutcomes,
   sortMatches,
+  statsProgress,
 } from './model';
 
 const lib = createMockLibrary();
@@ -107,6 +108,23 @@ describe('de-duplication and live updates', () => {
     expect(mergeParsed(base, { ...upd, matchId: 'other' })).toBe(base);
     // an update parsed before more rounds were recorded is outdated
     expect(mergeParsed(base, { ...upd, rounds: upd.rounds.slice(0, 3) })).toBe(base);
+  });
+
+  it('keeps the further-along stats when updates arrive out of order', () => {
+    const full = createMockMatchDetail(lib[0].matchId)!;
+    const total = full.rounds.length;
+    const partial = { ...full, statsRounds: { parsed: 2, failed: 0, total } };
+    expect(statsProgress(lib[0])).toBe(0);
+    expect(statsProgress(partial)).toBe(2);
+    expect(statsProgress(full)).toBe(total);
+    // a late partial update does not replace complete stats
+    const kept = mergeParsed(full, partial);
+    expect(kept.stats).toBe(full.stats);
+    expect(kept.statsRounds).toBeUndefined();
+    // a complete update clears the partial flag
+    const done = mergeParsed(partial, full);
+    expect(done.stats).toBe(full.stats);
+    expect(done.statsRounds).toBeUndefined();
   });
 
   it('narrows untyped event payloads', () => {

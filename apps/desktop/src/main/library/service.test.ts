@@ -165,17 +165,23 @@ describe('LibraryService rounds', () => {
     await lib.dispose();
   });
 
-  it('getMatch returns stats once every round was parsed; background warm-up fills them', async () => {
+  it('getMatch returns stats over the parsed rounds (partial until all); background warm-up fills them', async () => {
     const c = caseDirs();
     makeMatch(c.replayDir, 'Match-2026-03-01_10-00-00-1', 2);
     const d = testDeps({ replayDir: c.replayDir, archiveDir: c.archiveDir, dataCache: c.dataCache });
     const lib = new LibraryService(d);
     const id = 'Match-2026-03-01_10-00-00-1';
-    expect((await lib.getMatch(id))?.stats).toBeUndefined();
+    const none = await lib.getMatch(id);
+    expect(none?.stats).toBeUndefined();
+    expect(none?.statsRounds).toEqual({ parsed: 0, failed: 0, total: 2 });
     await lib.getRound({ matchId: id, roundIndex: 0 });
-    expect((await lib.getMatch(id))?.stats).toBeUndefined();
+    // partial: the first round's stats, flagged as 1 of 2
+    const half = await lib.getMatch(id);
+    expect(half?.stats?.rounds.map((r) => r.roundIndex)).toEqual([0]);
+    expect(half?.statsRounds).toEqual({ parsed: 1, failed: 0, total: 2 });
     await lib.getRound({ matchId: id, roundIndex: 1 });
     const m = await lib.getMatch(id);
+    expect(m?.statsRounds).toBeUndefined();
     expect(m?.stats?.rounds.map((r) => r.roundIndex)).toEqual([0, 1]);
     expect(m?.stats?.players).toHaveLength(10);
     expect(await lib.getMatch('Match-unknown')).toBeNull();
@@ -199,12 +205,55 @@ describe('LibraryService rounds', () => {
     });
     const lib3 = new LibraryService(d3);
     expect((await lib3.getMatch(id))?.stats).toBeUndefined();
-    await waitFor(() => d3.events.some((e) => e.event === 'library:matchUpdated'));
-    const upd = d3.events.find((e) => e.event === 'library:matchUpdated')?.payload as { stats?: unknown };
-    expect(upd.stats).toBeDefined();
+    type Upd = { stats?: { rounds: unknown[] }; statsRounds?: { parsed: number } };
+    const updates = () =>
+      d3.events.filter((e) => e.event === 'library:matchUpdated').map((e) => e.payload as Upd);
+    await waitFor(() => updates().some((u) => u.stats && !u.statsRounds));
+    // one update per round, the scoreboard filling in: 1 of 3, 2 of 3, then complete
+    expect(updates().map((u) => u.statsRounds?.parsed ?? 'all')).toEqual([1, 2, 'all']);
+    expect(updates()[0].stats?.rounds).toHaveLength(1);
     expect(d3.parseCalls).toHaveLength(3);
-    expect((await lib3.getMatch(id))?.stats).toBeDefined();
+    const done = await lib3.getMatch(id);
+    expect(done?.stats?.rounds).toHaveLength(3);
+    expect(done?.statsRounds).toBeUndefined();
     await lib3.dispose();
+  });
+
+  it('a round that cannot be parsed does not hide the stats of the others', async () => {
+    const c = caseDirs();
+    const id = 'Match-2026-03-02_10-00-00-1';
+    makeMatch(c.replayDir, id, 3);
+    const calls: string[] = [];
+    const ok = fakeParse(calls);
+    const d = testDeps({
+      replayDir: c.replayDir,
+      archiveDir: c.archiveDir,
+      dataCache: c.dataCache,
+      extra: {
+        warmStats: true,
+        parse: async (file: string) => {
+          if (/-R02\.rec$/i.test(file)) throw new Error('corrupt round');
+          return ok(file);
+        },
+      },
+    });
+    const lib = new LibraryService(d);
+    await lib.getMatch(id);
+    type Upd = {
+      stats?: { rounds: { roundIndex: number }[] };
+      statsRounds?: { parsed: number; failed: number };
+    };
+    const last = () =>
+      d.events
+        .filter((e) => e.event === 'library:matchUpdated')
+        .map((e) => e.payload as Upd)
+        .at(-1);
+    await waitFor(() => (last()?.statsRounds?.parsed ?? 0) + (last()?.statsRounds?.failed ?? 0) === 3);
+    expect(last()?.statsRounds).toEqual({ parsed: 2, failed: 1, total: 3 });
+    expect(last()?.stats?.rounds.map((r) => r.roundIndex)).toEqual([0, 2]);
+    const m = await lib.getMatch(id);
+    expect(m?.statsRounds).toEqual({ parsed: 2, failed: 1, total: 3 });
+    await lib.dispose();
   });
 
   it('round cache: memory LRU, disk layer, invalidation on file change', async () => {

@@ -47,7 +47,13 @@ export interface MatchSummary {
 }
 
 export interface MatchDetail extends MatchSummary {
+  /** Match stats over the rounds parsed so far (`statsRounds` says how many when not all of them). */
   stats?: MatchStats;
+  /**
+   * Present while `stats` covers only part of the match: rounds whose stats are in it, rounds that could not
+   * be parsed, and the match's round count. Absent once every round is in `stats`.
+   */
+  statsRounds?: { parsed: number; failed: number; total: number };
 }
 
 /**
