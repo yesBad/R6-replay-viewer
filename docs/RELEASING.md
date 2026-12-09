@@ -6,8 +6,9 @@ How a release is cut. Packaging details (what goes into the package, targets, si
 
 1. Bump `"version"` in `apps/desktop/package.json` (the marketing version; `scripts/release/version.mjs` adds the commit count for the Windows file version).
 2. [Regenerate the README screenshots](#readme-screenshots) for that version and look at every image.
-3. Commit both, merge to `master`.
-4. Tag and push: `git tag v<version>` then `git push origin v<version>`. The tag must equal the version.
+3. Check that [INTEGRATION.md](../INTEGRATION.md#pull-request-log) lists every merged pull request, and that the user-facing docs match what ships.
+4. Commit, merge to `master`.
+5. Tag and push: `git tag v<version>` then `git push origin v<version>`. The tag must equal the version.
 
 A version with a `-` suffix (`0.2.0-beta.1`) is published as a **pre-release**.
 
@@ -39,6 +40,8 @@ bun run readme:check       # the same check the release runs
 
 Without `.cache/realenv.sh`, set `R6_REAL=1` and, if the game is not in the default Steam folder, `R6_GAME_DIR` and `R6_OODLE_DLL` yourself.
 
-The spec opens the round with **Settings › Hide player names** on, waits until the map and the characters are loaded, and saves `fpv.jpg` (first person just before a kill), `follow.jpg`, `overhead.jpg`, `scoreboard.jpg` and `library.jpg` (JPEG, 1600 × 900) plus `shots.json` (`version`, `date`, and the round as season and map name only). `R6_README_FPV=<t>@<player index>`, `R6_README_FOLLOW=…` and `R6_README_OVERHEAD=<t>` override the automatic picks; `R6_README_OUT` writes elsewhere. On a machine without a GPU (software GL) a run takes several minutes.
+The spec opens the round with **Settings › HUD & interface › Hide player names** on, waits until the map and the characters are loaded, and saves `fpv.jpg` (first person just before a kill), `follow.jpg`, `overhead.jpg`, `scoreboard.jpg` and `library.jpg` (JPEG, 1600 × 900) plus `shots.json` (`version`, `date`, and the round as season and map name only). `R6_README_FPV=<t>@<player index>`, `R6_README_FOLLOW=…` and `R6_README_OVERHEAD=<t>` override the automatic picks; `R6_README_OUT` writes elsewhere. On a machine without a GPU (software GL) a run takes several minutes.
+
+The shots are clean views: no x-ray outlines, no aim indicators and no name tags, so the operators and the map read as in the game. The spec also reads the real account names of the match from the main process (and of any other match the library shows) and fails if one of them appears in the text on screen in any shot. That check covers the library's background updates, which once showed real names in the scoreboard and "Recorded by" with names hidden (fixed in 0.2.0-beta.3).
 
 **Before committing, open every image** and check that no player name, gamertag, Steam or Ubisoft account name, or local path with a user name is visible, and that the views look right (no grey map, no mannequins). Never screenshot account or login screens. Keep the set under about 3 MB.
