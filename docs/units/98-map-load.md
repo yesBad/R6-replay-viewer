@@ -125,8 +125,11 @@ belong to other units: geometry `bufferData` on first draw, shader links, the li
   snapshot is sensitive: another merge budget and a one-vertex change both change it.
 - **Real data.** `engine.experiment({ mapLoad: { digest: true } })` adds `stats.digest` (`map/mapDigest.ts`). It is
   a hash of the scene graph in draw order, of every geometry's bytes, of the materials in first-use order, and of
-  4096 seeded rays through the raycaster. Spec 90 records it (`R6_ML_EARLY_EXP`). The digests of the worker and
-  main-thread loads are equal (Measurements below).
+  4096 seeded rays through the raycaster. Spec 90 records it (`R6_ML_EARLY_EXP`). On Chalet, the digests of the
+  worker and main-thread loads are equal (Measurements below). Clubhouse and Outback were not compared this way.
+- **Images.** Spec 83's canvas shots of Clubhouse (first and third person, two each) from the master build and this
+  branch differ by at most 3 levels per channel, with no pixel off by more than 8 (mean 0.0006 levels). Two shots
+  from the same run differ by up to 1 level.
 
 ## Measurements
 
@@ -177,9 +180,82 @@ On master, fetching the buffers and merging on the main thread took 12–30 s. T
   the totals are within the noise. The worker path then waits for the textures (`texturesWait`).
 - **Prewarm.** `workerStartDelay` was 2.4 s and 7.9 s in the first two "on" runs (no prewarm in that build), and
   2 ms with the prewarm. `workerDeliveryDelay`, the time the result message waits behind upload tasks, was
-  5.3–17.4 s.
-- **Memory.** The Tab peak with the worker is 0–520 MB higher (the worker's own manifest copy, buffers and BVH
-  arrays until they are transferred). GPU peaks are the same within noise.
+  5.3–17.4 s, and 31.9 s in the Clubhouse trace (Memory below).
+- **Memory.** The Tab peak with the worker was 55–520 MB higher in these pairs. Against master it is 290–770 MB
+  higher (next table and Memory below). GPU peaks are the same within noise.
+
+### Master and this branch, interleaved (heavy load)
+
+The master build and this branch, one after the other per round (`ba98`, `ba98b`), and a third Clubhouse pair with
+the memory trace (`R6_ML_MEMTRACE=1`). **buffers** and **merge** are the main thread's `fetchBuffers` and `merge`
+on master, and the worker's `workerBuffers` and `merge` on the branch.
+
+| Round     | Pair | Build  | ready | map   | gap  | Tab  | GPU  | textures | buffers | merge |
+| --------- | ---- | ------ | ----- | ----- | ---- | ---- | ---- | -------- | ------- | ----- |
+| Chalet    | 1    | master | 95.9  | 63.6  | 15.2 | 2537 | 2819 | 11.2     | 13.6    | 5.0   |
+| Chalet    | 1    | branch | 60.4  | 34.9  | 7.9  | 2823 | 3051 | 15.5     | 0.4     | 2.7   |
+| Chalet    | 2    | master | 198.9 | 163.8 | 22.5 | 2285 | 3447 | 81.2     | 43.9    | 3.3   |
+| Chalet    | 2    | branch | 87.4  | 46.9  | 3.0  | 2772 | 3404 | 31.9     | 0.4     | 2.5   |
+| Clubhouse | 1    | master | 80.8  | 48.4  | 11.2 | 2748 | 3147 | 9.8      | 15.0    | 7.4   |
+| Clubhouse | 1    | branch | 228.7 | 102.9 | 9.5  | 3440 | 3653 | 68.1     | 0.7     | 4.5   |
+| Clubhouse | 2    | master | 228.2 | 189.7 | 14.7 | 2476 | 3640 | 117.3    | 42.4    | 5.0   |
+| Clubhouse | 2    | branch | 311.0 | 266.7 | 15.2 | 3111 | 3708 | 227.0    | 0.4     | 3.2   |
+| Clubhouse | 3    | master | 106.6 | 70.4  | 30.7 | 2698 | 2777 | 8.6      | 16.3    | 9.6   |
+| Clubhouse | 3    | branch | 155.9 | 101.8 | 11.6 | 3269 | 3741 | 59.2     | 1.3     | 6.2   |
+| Outback   | 1    | master | 233.8 | 122.2 | 7.6  | 2433 | 3258 | 21.7     | 23.3    | 14.3  |
+| Outback   | 1    | branch | 129.8 | 89.8  | 17.4 | 3106 | 3393 | 54.8     | 0.6     | 4.3   |
+| Outback   | 2    | master | 221.4 | 147.1 | 29.3 | 2503 | 3729 | 61.4     | 35.2    | 6.3   |
+| Outback   | 2    | branch | 99.4  | 55.8  | 33.8 | 3271 | –    | 31.9     | 0.7     | 5.0   |
+
+(Outback pair 2, branch: the GPU process's peak read 122 MB, so it was probably restarted during the run.)
+
+- **Chalet and Outback** were ready 37–56 % sooner on the branch, in all four pairs.
+- **Clubhouse** was ready later on the branch in all three pairs (49–148 s later). Its texture phase took about 7
+  times longer in pairs 1 and 3, while the worker's own job took 5–14 s. Memory below has the trace of pair 3. This is a
+  known gap.
+- **The longest frame gap** during the load was shorter on the branch in 4 of 7 pairs. Under this load it is
+  dominated by the texture uploads either way.
+- **Tab peak.** 290–770 MB higher on the branch in every pair.
+
+### Memory
+
+**Trace of Clubhouse pair 3** (`R6_ML_MEMTRACE=1`, a sample every 500 ms). The sampler waits for the renderer's
+main thread, so a gap between samples means the main thread was busy or stalled.
+
+- **Master.** The renderer's working set reaches 2.1 GB while the textures load (9–34 s). The 1597 textures are
+  uploaded steadily in 25 s. The working set peaks at 2491 MB while the shaders compile, with 1.4 GB of
+  ArrayBuffers on the main thread (the buffers and the merged geometry).
+- **Branch.** No sample from 9.7 s to 30.1 s: the main thread did not answer while the worker did its 14 s job. The
+  worker's progress messages and its result waited. `workerDeliveryDelay` was 31.9 s, and the worker was
+  terminated about 60 s in. Between 30 s and 44 s the working set rose from 743 MB to its 3226 MB peak, with only
+  36 textures uploaded. The main thread then held 845 MB of ArrayBuffers (the geometry it had received). The rest
+  was outside its heap: the worker (its heap, uncollected garbage, the queued BVH message) and the texture
+  uploads. The working set fell by 520 MB when the worker was terminated (3201 MB at 58.5 s, 2682 MB at 61.4 s).
+
+**The worker's job on its own** (Clubhouse's scene in Node, live typed arrays after a forced GC, the 192 MB of
+buffers aside):
+
+- merge: 301 MB at most;
+- BVHs: 497 MB;
+- the posted result: 516 MB (merged chunks and BVHs).
+
+The main-thread path builds the same arrays, except the BVHs, which master builds after the reveal. Dropping each
+decoded mesh after its last merge group would lower only the merge figure, which is not the peak, so the cache is
+left as it is. So the extra peak on the branch is mostly timing: the worker's heap and its garbage live until the
+main thread takes the result, while the textures load. The BVHs add to it, since they now exist before the reveal.
+
+### After ready (spec 83, Clubhouse)
+
+Spec 83 measures memory once the map and the characters are ready (`R6_83_VARIANTS=mem`, the default flags). Master
+build, then this branch, back to back:
+
+| Build  | map ready (s) | Tab now | Tab peak | JS heap | ArrayBuffers | GL textures | GL buffers |
+| ------ | ------------- | ------- | -------- | ------- | ------------ | ----------- | ---------- |
+| master | 92.5          | 1816    | 2701     | 180     | 915          | 1590        | 751        |
+| branch | 62.6          | 1831    | 3284     | 171     | 930          | 1590        | 751        |
+
+After ready, memory is the same within 1 %. The load peak is 583 MB higher, as in spec 90. In this pair, Clubhouse
+was ready 30 s sooner on the branch.
 
 ### Same map (digest)
 
@@ -209,10 +285,15 @@ The worker path does not change the image (identical digests and snapshots), so 
 ## Tests
 
 - `map/mapPrep.test.ts` (new): worker ≡ main thread (mock and stress scenes), the URL route with byte progress and a
-  stale manifest, `fetchStreamed` with right, short and missing `Content-Length`, packed BVHs and transfer lists, the
+  stale manifest, `fetchStreamed` with right, short and missing `Content-Length`, BVHs and transfer lists, the
   digest.
-- `data/manifestMemo.test.ts` (new): `GET` then `HEAD` on a reload, a new size fetched again, a `mapScene` job
-  dropping the copy.
+- `map/mapPrep.test.ts` also covers a worker that fails mid-build: the main thread takes over and the progress stays
+  monotonic.
+- `map/mapPrepClient.test.ts` (new): the prewarmed worker is reused, or dropped after 31 s unused. A prewarmed
+  worker whose script failed, an error message, a `messageerror` or a failed post all fall back. An abort rejects
+  with `AbortError`.
+- `data/manifestMemo.test.ts` (new): `GET`, then a 512-byte `Range` read on a reload. Also: a rebuild with the same
+  size, a server without ranges, a new size, a `mapScene` job dropping the copy.
 - `loading/stages.test.ts`: the map stage shows the loader's detail text.
 - e2e: specs 32 (loading), 24 (engine), 34 (destruction map) and 35 (destruction render) on the mock data; spec 90
   and 32 on real rounds.
@@ -223,8 +304,16 @@ The worker path does not change the image (identical digests and snapshots), so 
   process. Under GPU contention the texture phase grows, and so does the delivery of the worker's result
   (`workerDeliveryDelay`): the message waits behind upload tasks. On a quiet machine the worker finishes first and
   the load waits for the textures (`texturesWait`).
-- **Tab peak memory.** The worker parses its own copy of the manifest, and holds the buffers and the BVH arrays
-  until it transfers them. That raises the renderer's peak during the load (below); the worker's heap is freed when
-  it is terminated.
+- **Tab peak memory.** The renderer's peak during the load is 290–770 MB higher than on master (Measurements). The
+  worker's heap and garbage last until the main thread takes its result and terminates it, and the BVHs (136 MB on
+  Clubhouse) now exist before the reveal. On a machine with little RAM, `mapLoad: { worker: false }` restores the
+  old peak. Ways to lower it, not tried yet: post the merged chunks in batches as they are built, and reuse the
+  merge's scratch arrays so that less garbage waits for a GC.
+- **Clubhouse under heavy load.** In the three spec 90 master/branch pairs, Clubhouse was ready 49–148 s later on
+  the branch, while Chalet and Outback were ready sooner. In the spec 83 pair it was ready 30 s sooner. In the
+  trace, the main thread did not answer for 20 s while the worker ran, and the texture uploads were slow
+  afterwards. The cause is not established; memory pressure (13 app
+  instances on one machine) is the likely one. The concurrent on/off pair on Clubhouse (142 s against 412 s)
+  favoured the worker.
 - **The first frames.** The cost of the first frames after the reveal (geometry upload on first draw, shader links)
   is not in this unit.
