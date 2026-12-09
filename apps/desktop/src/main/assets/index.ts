@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assetCodeVersion } from '@r6/forge';
 import { ANIM_LIBRARY_DIR, type AssetBuildOptions } from '@r6/shared';
+import { app } from 'electron';
 import type { MainContext } from '../context';
 import { WorkerClient } from '../workers/client';
 import { AnimLibraryService } from './anim';
@@ -143,6 +144,7 @@ export function registerAssets(ctx: MainContext): void {
     'assets:setOodlePath': (p) => service.setOodlePath(p),
     'assets:startJob': (req) => service.startJob(req),
     'assets:cancelJob': (jobId) => service.cancelJob(jobId),
+    'assets:releaseDemand': (token) => service.releaseDemand(token),
     'assets:ensureMapScene': ensureMapScene,
     'assets:ensureCharacters': async (heroNames, opts) => {
       const refs = await service.ensureCharacters(heroNames, opts);
@@ -174,6 +176,12 @@ export function registerAssets(ctx: MainContext): void {
     }
   });
   service.start();
+  // unit 97: a renderer reload or crash ends its player sessions without `assets:releaseDemand`
+  app.on('web-contents-created', (_e, wc) => {
+    const gone = () => service.releaseAllDemand();
+    wc.on('did-navigate', gone);
+    wc.on('render-process-gone', gone);
+  });
   const { decals, anims, fx: fxLib } = live;
   void anims.ensure(); // under R6_MOCK this writes the mock library at once
   if (!ctx.e2e) setTimeout(() => void decals.ensure(), 5000).unref();

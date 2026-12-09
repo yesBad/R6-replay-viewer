@@ -19,7 +19,10 @@
  */
 import type { CameraMode, RoundData, RoundRef } from '@r6/shared';
 import { useEffect, useRef, useState } from 'react';
+import { invoke } from '../../bridge';
 import {
+  beginAssetDemand,
+  endAssetDemand,
   invalidate,
   ipcErrorMessage,
   roundKey,
@@ -102,6 +105,15 @@ export function PlayerScreen({ round: ref }: PlayerScreenProps) {
   // Retry after a failed load: drop the round's cached request and remount the view
   const [attempt, setAttempt] = useState(0);
   const key = roundKey(ref);
+  // unit 97: asset jobs requested while the player is open belong to this session; closing it releases them
+  // (round switches keep it: same map). The round request itself is held by useRound per round.
+  useEffect(() => {
+    const token = beginAssetDemand();
+    return () =>
+      endAssetDemand(token, (t) => {
+        invoke('assets:releaseDemand', t).catch(() => undefined);
+      });
+  }, []);
   return (
     <PlayerView
       key={attempt}

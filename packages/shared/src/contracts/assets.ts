@@ -233,4 +233,10 @@ export function buildCacheUrl(buildKey: string | undefined, relPath: string): st
  */
 export interface AssetBuildOptions {
   buildKey?: string;
+  /**
+   * Demand token (unit 97): the renderer's player session that waits for this asset. Every job the request
+   * waits for is held by the token until `assets:releaseDemand(token)`; a job whose every holder released it
+   * is dropped (queued) or yields to newer demand (running). Omitted = a holder that never releases.
+   */
+  demand?: string;
 }

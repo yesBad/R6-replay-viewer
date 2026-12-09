@@ -9,6 +9,10 @@
  * Every `library:getRound` reports `library:roundProgress` (unit 32; see service.ts) and sets `RoundData.build`
  * from `ctx.use('builds')` (unit 76). R6_MOCK_PARSE_MS
  * (mock mode only) makes mock round loads take that long, with progress, for loading-screen e2e.
+ *
+ * Unit 97: round parses and round cache decodes run in their own WorkerPool (`rounds`, ../workers/pool.ts), so
+ * `library:releaseRound(handle)` can stop an abandoned parse by ending its worker; match summaries keep the
+ * shared parse worker. Opening a match (`library:getMatch`) starts a pool worker ahead of the round.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,6 +21,8 @@ import type { MatchSummary, RoundData } from '@r6/shared';
 import { app } from 'electron';
 import type { MainContext } from '../context';
 import { flushOnQuit } from '../settings/quit';
+import createParseWorker from '../workers/parse.worker?nodeWorker';
+import { WorkerPool } from '../workers/pool';
 import { LibraryService } from './service';
 
 export { archiveMatchFolder, assertSafeArchiveRoot, isArchiveComplete } from './archive';
@@ -52,6 +58,12 @@ function buildId(): string {
 
 export function registerLibrary(ctx: MainContext): void {
   const store = ctx.mock ? undefined : ctx.use('settingsStore');
+  // unit 97: one worker per round parse / cache decode, so a cancelled one is stopped without side effects
+  const rounds = new WorkerPool('rounds', (options) => {
+    const w = createParseWorker(options);
+    w.unref(); // never keeps the app alive
+    return w;
+  });
   const service = new LibraryService({
     mock: ctx.mock,
     // Opt-in: auto-archive (≈75 MB per match) only runs once the user picked settings.library.archiveDir;
@@ -66,12 +78,13 @@ export function registerLibrary(ctx: MainContext): void {
     onSettingsChange: store ? (cb) => store.onChange(cb) : undefined,
     detectInstall: () => ctx.use('install').detect(),
     summarize: (folder, source) => ctx.workers.parse.call<MatchSummary>('summarizeMatch', [folder, source]),
-    parse: (file, onProgress) =>
-      ctx.workers.parse.call<RoundData>(
-        'parseRound',
-        [file],
-        onProgress as ((p: unknown) => void) | undefined,
-      ),
+    parse: (file, onProgress, signal) =>
+      rounds.call<RoundData>('parseRound', [file], {
+        onProgress: onProgress as ((p: unknown) => void) | undefined,
+        signal,
+      }),
+    decodeCached: (file, signal) => rounds.call<RoundData>('decodeRoundFile', [file], { signal }),
+    prewarm: () => rounds.warm(),
     emit: (e, p) => ctx.emit(e, p),
     log: (m) => ctx.log('library', m),
     // e2e of the loading screen (unit 32): a mock round load that takes this long, with progress
@@ -87,7 +100,8 @@ export function registerLibrary(ctx: MainContext): void {
   ctx.handle('library', {
     'library:list': () => service.list(),
     'library:getMatch': (matchId) => service.getMatch(matchId),
-    'library:getRound': (ref) => service.getRound(ref),
+    'library:getRound': (ref, opts) => service.getRound(ref, opts ?? {}),
+    'library:releaseRound': (handle) => service.releaseRound(handle),
     'library:rescan': async () => {
       await service.rescan();
     },
@@ -102,4 +116,5 @@ export function registerLibrary(ctx: MainContext): void {
     void service.getRound(launch).catch((e) => ctx.log('library', `open replay failed: ${String(e)}`));
   }
   if (!ctx.mock) flushOnQuit(() => service.dispose());
+  app.on('before-quit', () => void rounds.terminate());
 }

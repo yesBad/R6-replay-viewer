@@ -8,6 +8,7 @@
  * before it emits `round`, so systems reacting to the round already see the new build.
  */
 import { type AssetBuildOptions, LIVE_BUILD_KEY, type RoundData } from '@r6/shared';
+import { assetDemandToken } from './demand';
 
 let current: string | undefined;
 
@@ -31,9 +32,20 @@ export function assetBuildKey(): string | undefined {
   return current;
 }
 
-/** IPC options for the current build (undefined for the live install, so requests stay unchanged). */
+/**
+ * IPC options for the current build (undefined for the live install, so requests stay unchanged), plus the
+ * player's demand token (unit 97, ./demand.ts).
+ */
 export function assetBuildOptions(key: string | undefined = current): AssetBuildOptions | undefined {
-  return key ? { buildKey: key } : undefined;
+  const demand = assetDemandToken();
+  if (!key && !demand) return undefined;
+  return { ...(key ? { buildKey: key } : {}), ...(demand ? { demand } : {}) };
+}
+
+/** IPC options for a live-install request of the player (only its demand token, unit 97). */
+export function liveAssetOptions(): AssetBuildOptions | undefined {
+  const demand = assetDemandToken();
+  return demand ? { demand } : undefined;
 }
 
 /** Cache-key prefix that separates per-build entries (`live` for the install). */

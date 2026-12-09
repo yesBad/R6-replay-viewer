@@ -25,12 +25,14 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import { create } from 'zustand';
 import { invoke } from '../bridge';
-import { assetBuildKey, assetBuildOptions, buildTag, roundBuildKey } from './assetBuild';
+import { assetBuildKey, assetBuildOptions, buildTag, liveAssetOptions, roundBuildKey } from './assetBuild';
 import { subscribe } from './events';
-import { finishRound, initLoadSignals, trackMapScene } from './loading';
+import { finishRound, initLoadSignals, trackMapScene, useLoadSignals } from './loading';
 import { setPlayerNamesHidden, trackPlayerNames, useNamesVersion } from './playerNames';
+import { RoundHolds } from './roundHolds';
 
 export { assetBuildKey, assetBuildOptions, buildTag, roundBuildKey, setAssetBuild } from './assetBuild';
+export { assetDemandToken, beginAssetDemand, endAssetDemand } from './demand';
 export { subscribe, subscriptionStats } from './events';
 export {
   initLoadSignals,
@@ -83,10 +85,14 @@ export function useAsync<T>(
     setState((s) => ({ ...s, loading: true, error: undefined }));
     let p = opts.cache === false ? undefined : (promiseCache.get(key) as Promise<T> | undefined);
     if (!p) {
-      p = fn();
+      const mine = fn();
+      p = mine;
       if (opts.cache !== false) {
-        promiseCache.set(key, p);
-        p.catch(() => promiseCache.delete(key));
+        promiseCache.set(key, mine);
+        // only its own entry: a released round request (unit 97) may fail after a new one took the key
+        mine.catch(() => {
+          if (promiseCache.get(key) === mine) promiseCache.delete(key);
+        });
       }
     }
     p.then(
@@ -165,23 +171,68 @@ export function roundKey(ref: RoundRef | { mock: number }): string {
       : `${ref.matchId}#${ref.roundIndex}`;
 }
 
-export function useRound(ref: RoundRef | { mock: number } | undefined): AsyncState<RoundData> {
-  initLoadSignals();
-  return useAsync(ref ? `round:${roundKey(ref)}` : null, () => loadRound(ref as RoundRef));
+/** Drop a round's load signal (unit 97: its request was released or cancelled). */
+function dropRoundSignal(key: string): void {
+  useLoadSignals.setState((s) => {
+    if (!(key in s.rounds)) return s;
+    const rounds = { ...s.rounds };
+    delete rounds[key];
+    return { rounds };
+  });
 }
 
-/** `library:getRound` with its load signal closed when the reply arrives (progress: `library:roundProgress`). */
-async function loadRound(ref: RoundRef | { mock: number }): Promise<RoundData> {
+/**
+ * Unit 97: a round request nobody shows any more is released (main stops its parse) and forgotten, so the next
+ * open starts afresh with its own progress (./roundHolds.ts).
+ */
+const roundHolds = new RoundHolds({
+  release: (handle) => {
+    invoke('library:releaseRound', handle).catch(() => undefined); // older main / mock bridge: nothing to stop
+  },
+  dropped: (key, promise) => {
+    if (promiseCache.get(`round:${key}`) === promise) promiseCache.delete(`round:${key}`);
+    dropRoundSignal(key);
+  },
+});
+
+let roundCancelInit = false;
+/** Main confirms a cancelled request after its last progress event: drop whatever arrived in between. */
+function initRoundCancel(): void {
+  if (roundCancelInit) return;
+  roundCancelInit = true;
+  subscribe('library:roundCancelled', (c) => dropRoundSignal(roundKey(c.ref)));
+}
+
+export function useRound(ref: RoundRef | { mock: number } | undefined): AsyncState<RoundData> {
   initLoadSignals();
+  initRoundCancel();
+  const key = ref ? roundKey(ref) : null;
+  // unit 97: while this view shows the round, its request stays wanted (released on unmount / round switch)
+  useEffect(() => (key === null ? undefined : roundHolds.hold(key)), [key]);
+  return useAsync(key === null ? null : `round:${key}`, () => loadRound(ref as RoundRef));
+}
+
+/**
+ * `library:getRound` with its load signal closed when the reply arrives (progress: `library:roundProgress`).
+ * A request released meanwhile (unit 97) ends without a done / error signal: nobody shows it any more.
+ */
+function loadRound(ref: RoundRef | { mock: number }): Promise<RoundData> {
+  initLoadSignals();
+  initRoundCancel();
   const key = roundKey(ref);
-  try {
-    const [round] = await withNames([await invoke('library:getRound', ref as RoundRef)]);
-    finishRound(key);
-    return round;
-  } catch (e) {
-    finishRound(key, e instanceof Error ? e.message : String(e));
-    throw e;
-  }
+  return roundHolds.load(key, async (handle, released) => {
+    try {
+      const [round] = await withNames([await invoke('library:getRound', ref as RoundRef, { handle })]);
+      if (!released()) finishRound(key);
+      return round;
+    } catch (e) {
+      if (!released()) finishRound(key, e instanceof Error ? e.message : String(e));
+      throw e;
+    } finally {
+      // a released request that settled before main could cancel it may have left a late progress event
+      if (released() && !roundHolds.isPending(key)) dropRoundSignal(key);
+    }
+  });
 }
 
 // ── settings (live store) ──
@@ -313,7 +364,7 @@ export async function loadMapScene(
       console.warn(
         `[map] ${worldId} unavailable from build ${buildKey}${why ? ` (${why})` : ''}; using the live install's map`,
       );
-      ref = await invoke('assets:ensureMapScene', worldId);
+      ref = await invoke('assets:ensureMapScene', worldId, liveAssetOptions());
     }
     if (!ref) {
       const why = await mapSceneFailure(worldId);

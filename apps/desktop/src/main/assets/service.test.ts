@@ -16,9 +16,9 @@ import {
 import { afterEach, describe, expect, it } from 'vitest';
 import { STAMP_FILE } from './cache';
 import { type ExtractExecutor, type JobEnv, mockExecutor } from './executors';
-import type { RunnableJob, WorkerProgress } from './jobRunner';
+import { JobCancelledError, type RunnableJob, type WorkerProgress } from './jobRunner';
 import type { OodleBackend } from './oodle';
-import { AssetService, type AssetServiceDeps } from './service';
+import { AssetService, type AssetServiceDeps, PRIORITY } from './service';
 import { makeGameDir, writeTestIndex } from './testing';
 
 const W = '407193663917';
@@ -43,6 +43,8 @@ class FakeExtract implements ExtractExecutor {
   resets = 0;
   /** Progress (done of 2) a run reports before it blocks. */
   startDone = new Map<JobKind, number>();
+  /** Phase a run reports before it blocks (default 'start'). */
+  startPhase = new Map<JobKind, string>();
   private held = new Map<string, { resolve: () => void; reject: (e: Error) => void }>();
 
   tags(): string[] {
@@ -60,7 +62,11 @@ class FakeExtract implements ExtractExecutor {
   async run(job: RunnableJob, env: JobEnv, onProgress: (p: WorkerProgress) => void): Promise<unknown> {
     const { kind, key, force } = job.req;
     this.runs.push({ kind, key, force, env });
-    onProgress({ phase: 'start', done: this.startDone.get(kind) ?? 0, total: 2 });
+    onProgress({
+      phase: this.startPhase.get(kind) ?? 'start',
+      done: this.startDone.get(kind) ?? 0,
+      total: 2,
+    });
     if (this.block.has(kind)) {
       await new Promise<void>((resolve, reject) =>
         this.held.set(`${kind}|${job.jobId}`, { resolve, reject }),
@@ -691,5 +697,223 @@ describe('AssetService mock mode', () => {
     svc.cancelJob(c.jobId);
     await svc.runner.idle();
     expect(progress.filter((p) => p.jobId === c.jobId).at(-1)?.state).toBe('cancelled');
+  });
+});
+
+describe('AssetService demand tokens (unit 97)', () => {
+  const H = ['11', '22'];
+  const stateOf = (svc: AssetService, kind: JobKind, key?: string) =>
+    svc.runner
+      .list()
+      .filter((j) => j.kind === kind && (key === undefined || j.key === key))
+      .map((j) => j.state);
+
+  it('closing the player drops its queued jobs and keeps the running one as cache warm-up', async () => {
+    const { svc, exec, logs } = setup();
+    exec.block.add('mapScene');
+    const scene = svc.ensureMapScene(W, { demand: 'A' });
+    await until(() => exec.tags().includes(`mapScene:${W}`));
+    const chars = svc.ensureCharacters(H, { demand: 'A' });
+    await until(() => svc.runner.findActive('characters', H.join(',')) !== undefined);
+    svc.releaseDemand('A');
+    expect(stateOf(svc, 'characters')).toEqual(['cancelled']);
+    const run = svc.runner.findActive('mapScene', W);
+    expect(run?.state).toBe('running');
+    expect(run?.priority).toBe(0);
+    expect(svc.demand.abandoned(run?.jobId ?? '')).toBe(true);
+    // the map finishes (nothing newer waits), its waiter still gets it; the characters were never built
+    exec.release('mapScene');
+    expect((await scene)?.worldId).toBe(W);
+    expect(await chars).toEqual({ '11': null, '22': null });
+    expect(exec.tags()).toEqual(['index', `mapScene:${W}`]);
+    expect(logs.some((l) => /abandoned characters job .* dropped/.test(l))).toBe(true);
+    expect(logs.some((l) => /abandoned mapScene job .* continues as cache warm-up/.test(l))).toBe(true);
+  });
+
+  it("a running abandoned map yields to the next replay's map", async () => {
+    const { svc, exec, logs } = setup();
+    exec.block.add('mapScene');
+    const first = svc.ensureMapScene(W, { demand: 'A' });
+    await until(() => exec.tags().includes(`mapScene:${W}`));
+    svc.releaseDemand('A');
+    const second = svc.ensureMapScene(W2, { demand: 'B' });
+    await until(() => exec.tags().includes(`mapScene:${W2}`));
+    expect(exec.cancels).toBe(1);
+    expect(
+      logs.some((l) => /abandoned mapScene job .* cancelled: the next replay needs another mapScene/.test(l)),
+    ).toBe(true);
+    exec.block.delete('mapScene');
+    exec.release('mapScene');
+    expect((await second)?.worldId).toBe(W2);
+    expect(await first).toBeNull();
+    expect(stateOf(svc, 'mapScene', W)).toEqual(['cancelled']);
+  });
+
+  it('an abandoned map in its writing phases finishes before the next map', async () => {
+    const { svc, exec } = setup();
+    exec.block.add('mapScene');
+    exec.startPhase.set('mapScene', 'pack');
+    const first = svc.ensureMapScene(W, { demand: 'A' });
+    await until(() => exec.tags().includes(`mapScene:${W}`));
+    svc.releaseDemand('A');
+    const second = svc.ensureMapScene(W2, { demand: 'B' });
+    await sleep(20);
+    expect(exec.cancels).toBe(0);
+    exec.block.delete('mapScene');
+    exec.release('mapScene');
+    expect((await first)?.worldId).toBe(W);
+    expect((await second)?.worldId).toBe(W2);
+    expect(exec.tags()).toEqual(['index', `mapScene:${W}`, `mapScene:${W2}`]);
+  });
+
+  it('a job another session or an untagged request still waits for is left alone', async () => {
+    const { svc, exec } = setup();
+    exec.block.add('mapScene');
+    const a = svc.ensureMapScene(W, { demand: 'A' });
+    const b = svc.ensureMapScene(W, { demand: 'B' });
+    await until(() => exec.tags().includes(`mapScene:${W}`));
+    const job = svc.runner.findActive('mapScene', W);
+    svc.releaseDemand('A');
+    expect(svc.demand.abandoned(job?.jobId ?? '')).toBe(false);
+    expect(job?.priority).toBeGreaterThan(0);
+    // pinned by a request without a token
+    const plain = svc.ensureCharacters(H);
+    const tagged = svc.ensureCharacters(H, { demand: 'C' });
+    await until(() => svc.runner.findActive('characters', H.join(',')) !== undefined);
+    svc.releaseDemand('C');
+    expect(svc.runner.findActive('characters', H.join(','))?.state).toBe('queued');
+    exec.block.delete('mapScene');
+    exec.release('mapScene');
+    await Promise.all([a, b, plain, tagged]);
+    expect(exec.tags()).toEqual(['index', `mapScene:${W}`, `characters:${H.join(',')}`]);
+  });
+
+  it('re-opening joins the abandoned running job and makes it wanted again', async () => {
+    const { svc, exec } = setup();
+    exec.block.add('mapScene');
+    const first = svc.ensureMapScene(W, { demand: 'A' });
+    await until(() => exec.tags().includes(`mapScene:${W}`));
+    svc.releaseDemand('A');
+    const again = svc.ensureMapScene(W, { demand: 'B' });
+    await until(() => (svc.runner.findActive('mapScene', W)?.priority ?? 0) > 0);
+    const job = svc.runner.findActive('mapScene', W);
+    expect(svc.demand.abandoned(job?.jobId ?? '')).toBe(false);
+    // so a third replay's demand does not preempt it
+    const chars = svc.ensureCharacters(H, { demand: 'B' });
+    await sleep(20);
+    expect(exec.cancels).toBe(0);
+    exec.block.delete('mapScene');
+    exec.release('mapScene');
+    expect((await first)?.worldId).toBe(W);
+    expect((await again)?.worldId).toBe(W);
+    await chars;
+    expect(exec.tags().filter((t) => t.startsWith('mapScene'))).toEqual([`mapScene:${W}`]);
+  });
+
+  it('a late request of a closed session starts no job', async () => {
+    const { svc, exec } = setup();
+    svc.releaseDemand('A');
+    expect(await svc.ensureMapScene(W, { demand: 'A' })).toBeNull();
+    expect(await svc.ensureCharacters(H, { demand: 'A' })).toEqual({ '11': null, '22': null });
+    expect(await svc.ensureGadgets(['123'], { demand: 'A' })).toEqual({ '123': null });
+    expect(exec.tags()).toEqual([]);
+    // unknown tokens and junk are a no-op
+    svc.releaseDemand('');
+    svc.releaseDemand(undefined as unknown as string);
+    expect(await svc.ensureMapScene(W, { demand: 'B' })).toMatchObject({ worldId: W });
+  });
+
+  it('index jobs are never dropped by a release', async () => {
+    const { svc, exec } = setup();
+    exec.block.add('index');
+    const scene = svc.ensureMapScene(W, { demand: 'A' });
+    await until(() => exec.tags().includes('index'));
+    svc.releaseDemand('A');
+    // the queued map is dropped, the running index goes on
+    expect(stateOf(svc, 'mapScene', W)).toEqual(['cancelled']);
+    expect(svc.runner.findActive('index')?.state).toBe('running');
+    exec.release('index');
+    expect(await scene).toBeNull();
+    await svc.runner.idle();
+    expect(stateOf(svc, 'index')).toEqual(['done']);
+    expect(svc.demand.size).toEqual({ jobs: 0, tokens: 0 });
+  });
+
+  it("another kind's request never cancels an abandoned map: the next replay's map request may join it", async () => {
+    const { svc, exec } = setup();
+    exec.block.add('mapScene');
+    const first = svc.ensureMapScene(W, { demand: 'A' });
+    await until(() => exec.tags().includes(`mapScene:${W}`));
+    svc.releaseDemand('A');
+    // the next replay (same map) asks for its operators before its map request arrives
+    const chars = svc.ensureCharacters(H, { demand: 'B' });
+    await until(() => svc.runner.findActive('characters', H.join(',')) !== undefined);
+    expect(exec.cancels).toBe(0);
+    const again = svc.ensureMapScene(W, { demand: 'B' });
+    await until(() => (svc.runner.findActive('mapScene', W)?.priority ?? 0) > 0);
+    exec.block.delete('mapScene');
+    exec.release('mapScene');
+    expect((await first)?.worldId).toBe(W);
+    expect((await again)?.worldId).toBe(W);
+    await chars;
+    expect(exec.tags().filter((t) => t.startsWith('mapScene'))).toEqual([`mapScene:${W}`]);
+  });
+
+  it("a next replay whose map is built already cancels a closed session's other map build", async () => {
+    const { svc, exec, logs } = setup();
+    expect(await svc.ensureMapScene(W2)).toMatchObject({ worldId: W2 });
+    exec.block.add('mapScene');
+    const first = svc.ensureMapScene(W, { demand: 'A' });
+    await until(() => exec.tags().includes(`mapScene:${W}`));
+    svc.releaseDemand('A');
+    expect(await svc.ensureMapScene(W2, { demand: 'B' })).toMatchObject({ worldId: W2 });
+    expect(exec.cancels).toBe(1);
+    exec.block.delete('mapScene');
+    exec.release('mapScene');
+    expect(await first).toBeNull();
+    expect(stateOf(svc, 'mapScene', W)).toEqual(['cancelled']);
+    expect(logs.filter((l) => /abandoned mapScene job .* cancelled/.test(l))).toHaveLength(1);
+  });
+
+  it('a session that closed while its request was on its way leaves no job behind', async () => {
+    const { svc, exec, logs } = setup();
+    exec.block.add('mapScene');
+    const scene = svc.ensureMapScene(W, { demand: 'B' }); // keeps the runner busy
+    await until(() => exec.tags().includes(`mapScene:${W}`));
+    svc.releaseDemand('A');
+    // what ensureCharacters / ensureGadgets / attachments do after their awaits, for a token released meanwhile
+    const h = await svc.submit({ kind: 'characters', key: H.join(',') }, PRIORITY.demand + 3, { token: 'A' });
+    expect(svc.runner.get(h.jobId)?.state).toBe('cancelled');
+    await expect(h.promise).rejects.toBeInstanceOf(JobCancelledError);
+    expect(logs.some((l) => /abandoned characters job .* dropped from the queue/.test(l))).toBe(true);
+    // the same for a job a live session waits for: it stays as it was
+    const live = svc.runner.findActive('mapScene', W);
+    const before = live?.priority;
+    const j = await svc.submit({ kind: 'mapScene', key: W }, PRIORITY.demand + 4, { token: 'A' });
+    expect(j.jobId).toBe(live?.jobId);
+    expect(svc.runner.get(j.jobId)).toMatchObject({ state: 'running', priority: before });
+    expect(exec.cancels).toBe(0);
+    exec.block.delete('mapScene');
+    exec.release('mapScene');
+    expect((await scene)?.worldId).toBe(W);
+  });
+
+  it('Settings jobs are pinned; a renderer reload releases every session', async () => {
+    const { svc, exec } = setup();
+    exec.block.add('mapScene');
+    const { jobId } = await svc.startJob({ kind: 'mapScene', key: W });
+    await until(() => exec.tags().includes(`mapScene:${W}`));
+    const viaPlayer = svc.ensureMapScene(W, { demand: 'A' });
+    const chars = svc.ensureCharacters(H, { demand: 'B' });
+    await until(() => svc.demand.size.tokens === 2);
+    svc.releaseAllDemand();
+    expect(svc.runner.get(jobId)?.state).toBe('running');
+    expect(svc.demand.abandoned(jobId)).toBe(false);
+    expect(stateOf(svc, 'characters')).toEqual(['cancelled']);
+    exec.block.delete('mapScene');
+    exec.release('mapScene');
+    expect((await viaPlayer)?.worldId).toBe(W);
+    expect(await chars).toEqual({ '11': null, '22': null });
+    expect(svc.demand.size.tokens).toBe(0);
   });
 });
