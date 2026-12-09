@@ -1,7 +1,7 @@
 import { WORLD_ROOT_ROTATION_X } from '@r6/shared';
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { SCAN_EVERY, SectionCaps } from './caps';
+import { SCAN_EVERY, SectionCaps, twinZRange } from './caps';
 import { placeTopDown, setClipPlane, setOrthoFrustum } from './view';
 
 function world(): THREE.Group {
@@ -55,12 +55,22 @@ describe('SectionCaps', () => {
 
     // mirrors visibility / count, places the under-floor dimmer
     wall.count = 2;
-    caps.show(2.2, { min: [-10, -10, -5], max: [10, 10, 7] });
+    // the unit boxes (replay z −0.5 … 0.5) straddle a cut at 0.2
+    caps.show(2.2, { min: [-10, -10, -5], max: [10, 10, 7] }, 0.2);
     expect(caps.group.visible).toBe(true);
     expect(iw.visible).toBe(true);
     expect(iw.count).toBe(2);
+    expect(caps.shown).toBe(1);
+    // wholly below or above the cut, or no cut: nothing to cap (no draw)
+    caps.show(2.2, null, 1.5);
+    expect(iw.visible).toBe(false);
+    caps.show(2.2, null, -2);
+    expect(iw.visible).toBe(false);
+    caps.show(2.2, null);
+    expect(iw.visible).toBe(false);
+    expect(caps.shown).toBe(0);
     root.visible = false;
-    caps.show(2.2, { min: [-10, -10, -5], max: [10, 10, 7] });
+    caps.show(2.2, { min: [-10, -10, -5], max: [10, 10, 7] }, 0.2);
     expect(iw.visible).toBe(false);
     root.visible = true;
     expect(caps.dimmer.visible).toBe(true);
@@ -150,5 +160,27 @@ describe('top-down view helpers', () => {
     expect(ndc(0, -5).x).toBeCloseTo(0.5, 6);
     // depth: lower points are farther away
     expect(ndc(0, 0, 0).z).toBeGreaterThan(ndc(0, 0, 5).z);
+  });
+});
+
+describe('twinZRange', () => {
+  it('keeps a cap whose geometry has no box and freed vertex arrays (map geometry after upload)', () => {
+    const geo = new THREE.BoxGeometry(1, 1, 1);
+    // the map frees uploaded arrays (three's onUploadCallback pattern)
+    (geo.getAttribute('position') as unknown as { array: unknown }).array = null;
+    const r = twinZRange(new THREE.Mesh(geo));
+    expect(r.lo).toBe(Number.NEGATIVE_INFINITY);
+    expect(r.hi).toBe(Number.POSITIVE_INFINITY);
+  });
+
+  it('spans every instance through the twin matrix', () => {
+    const geo = new THREE.BoxGeometry(1, 1, 1);
+    const im = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial(), 2);
+    im.setMatrixAt(0, new THREE.Matrix4().makeTranslation(0, 0, 3));
+    im.setMatrixAt(1, new THREE.Matrix4().makeTranslation(5, 0, -2));
+    im.matrix.makeTranslation(0, 0, 1);
+    const r = twinZRange(im);
+    expect(r.lo).toBeCloseTo(-1.5, 6);
+    expect(r.hi).toBeCloseTo(4.5, 6);
   });
 });

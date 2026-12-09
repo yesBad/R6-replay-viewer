@@ -7,8 +7,8 @@ Branch: `worktree-agent-a11d1afcfbe4f49bd`. Owned code: `apps/desktop/src/render
 ### Overhead camera mode (`C` → OVERHEAD)
 
 - An orthographic top-down camera, registered through `ctx.cameraModes.register`. It follows the followed player's feet, gliding with smoothing 9/s, and snaps on activate or seek.
-- **Floor clip.** A global `renderer.clippingPlanes` plane is set at the viewed floor's cut height. The cut is a plan section 1.6 m above that floor's walking surface, not at the band top: at the band top, door and window lintels hide the openings. The walking surface is estimated per band as the mode of the round's player feet z (0.1 m bins). The fallback is `zMin + 1.2`, and the cut is capped at `zMax`. Roof and open bands (more than 20 m) are not clipped.
-- **Section caps** (`caps.ts`). Every opaque map mesh gets a twin that shares its geometry and `instanceMatrix`. Twins draw back faces only, in a flat light colour with polygonOffset, so every cut wall reads as a solid plan wall.
+- **Floor clip.** A global `renderer.clippingPlanes` plane is set at the viewed floor's cut height. The cut is a plan section 1.6 m above that floor's walking surface, not at the band top: at the band top, door and window lintels hide the openings. The walking surface is estimated per band as the mode of the round's player feet z (0.1 m bins). The fallback is `zMin + 1.2`, and the cut is capped at `zMax`. The roof and a top band open above (more than 20 m) are not clipped; a bottom band open below (the learned bands start 50 m under the lowest level) is cut like any floor (see Real maps below).
+- **Section caps** (`caps.ts`). Every opaque map mesh gets a twin that shares its geometry and `instanceMatrix`. Twins draw back faces only, in a flat light colour with polygonOffset, so every cut wall reads as a solid plan wall. Only twins whose z range straddles the cut are drawn (see Real maps below).
   - Twins live in the unit's own group; map objects are never modified. Twins never raycast and mirror their source's visibility, count and instances each frame.
   - The map tree is rescanned incrementally every 30 frames, which picks up streamed-in, moved and removed meshes at any depth.
 - **Under-floor dimmer.** A translucent sheet just below the viewed floor darkens whatever shows through underneath.
@@ -91,6 +91,29 @@ Branch: `worktree-agent-a11d1afcfbe4f49bd`. Owned code: `apps/desktop/src/render
 
 Screenshots are written by the frozen `shot()` helper to `apps/desktop/e2e/artifacts/27-tactical/`, which is gitignored. I read each one and compared it with `docs/research/ux-style.md`.
 
+## Real maps: overhead floors (follow-up)
+
+The README's `overhead.jpg` (Chalet R04 at 1:18, floor B) showed a blurred texture, a black wedge and no plan. Spec `91-overhead-floors` shoots every floor of a real round with player names hidden. It also logs `engine.bench` draws and an `engine.pick` grid of what drew each pixel. The picks found three causes:
+
+- **Basement not clipped.** Game-data's learned bands start the bottom band 50 m under the lowest level (Chalet B −53.48 … −1.51). `clipZForFloor` took any band over 20 m for open, so B was drawn unclipped. The view was then the whole map seen from the sky, under a lid. Only a top band open above now means "no cut". A bottom band open below is cut at its surface + 1.6 m, capped at the band top. With no player samples, the surface falls back to the band top − 1.6. `dimZForFloor` dims below the surface − 1.2 on such a band, which covers the ground outside that lies lower than the basement.
+- **Backdrop lid.** At B and R, every pick hit `chunk:600|backdrop`, Chalet's mountain ring. Seen from above it is a lid over the whole view, and the black wedge is where its back faces are culled. `MapCuller` takes `hideBackdrop`, and the map system sets it only in the overhead camera mode; other views keep the backdrop.
+- **Ortho draw distance.** The overhead camera sits above the map's top bound, which a tall backdrop puts hundreds of metres up. Draw distances measured in 3D culled most of the map in the unclipped roof view. For an ortho camera, distances are now horizontal, and the cell test clamps the camera z into the cell box.
+
+**Caps.** A twin is drawn only when its z range straddles the cut (`twinZRange`: the mesh box or the per-instance rows, cached on the instanceMatrix version). A twin wholly below the cut has its back faces hidden under its front faces, and one wholly above is clipped, so neither can show. Map geometry frees its vertex arrays after upload. A missing box then counts as straddling, instead of throwing: before that guard, the minimap path threw and left markers in the 3D view.
+
+**Draw counts** (spec 91, `engine.bench` 20 frames, 1600 × 900, software GL, at 1:18 on Chalet R04 and 0:55 on Clubhouse R02):
+
+| Floor | Chalet before                 | Chalet after      | Clubhouse before      | Clubhouse after   |
+| ----- | ----------------------------- | ----------------- | --------------------- | ----------------- |
+| B     | 1,289 (no cut: backdrop only) | 1,966 (cut −2.10) | 3,449 (no cut: roofs) | 2,021 (cut −2.80) |
+| 1F    | 2,622                         | 2,454             | 2,917                 | 2,793             |
+| 2F    | 2,933                         | 2,568             | 3,388                 | 2,954             |
+| R     | 1,290 (backdrop only)         | 2,301             | 3,450                 | 2,482             |
+
+Every floor that drew a plan before now draws fewer calls: −4 to −41 %, from the caps that no longer draw and the hidden backdrop. Chalet's B and R now draw more, because before they drew only the backdrop lid. Spec 46 (`R6_46_VIEWS=overhead`, Chalet R04) follows player 0 on auto floor B: 1,077 / 1,299 / 1,306 draws at t30 / 60 / 90 before (the lid), and 1,744 / 1,915 / 1,918 after (the basement plan). Frame time on software GL is mostly noise on this machine: two interleaved before / after pairs on Chalet gave 1F 88 / 163 ms before against 122 / 112 ms after, and 2F 102 / 196 against 159 / 161. Running the same after build twice spread 1F over 112–251 ms. Fewer draws and triangles (1F −6 % / −4 %, 2F −12 % / −9 %) do not show as a measured gain through that noise. B and R cost more (B 33–50 ms → 82–88 ms, 1.3 M → 7.0 M triangles), because they now draw the map.
+
+Remaining look: on B, terrain cut at the basement's ceiling shows as white cap islands over the clear colour, where the hillside sits above the cut. The cap colour is still one flat tone.
+
 ## Contract changes
 
 None. `packages/shared` is untouched. The tactical exports are additive only: new fields on `overhead`, and new internal modules.
@@ -121,7 +144,7 @@ None.
 
 ## Known gaps
 
-- **Data validation.** Floor surfaces and cut heights are validated on the mock building only; real maps need checking after merge, together with unit 06's bands. Stairwells and split-level rooms may need per-map tweaks of `CUT_HEIGHT`.
+- **Data validation.** Floor cuts are checked on Chalet R04 and Clubhouse R02 (B, 1F, 2F, R; spec 91). Other maps are not checked yet. Stairwells and split-level rooms may still need per-map tweaks of `CUT_HEIGHT`.
 - **Missing manifest icons.** Without manifest icons, operators show initials discs; no operator-to-icon mapping exists offline.
 - **Cap colour.** The cap colour is a single flat tone. It does not use per-material colours, so very bright map floors can look close to the caps.
 - **Minimap and floor changes.** The minimap auto floor follows the followed player only and ignores the overhead's manual selection, by design.

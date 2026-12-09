@@ -10,13 +10,18 @@ import type { FpPose, FpRig } from './fpanim';
 import { defaultRigInput, solveRig } from './rig';
 import {
   LEFT_HAND,
+  MONTAGNE_HELD,
   SHIELD_GRIP,
   SHIELD_MOUNT,
+  SHIELD_MOUNTS,
   SHIELD_PLATE,
+  SHIELD_PLATE_NORMAL,
+  SHIELD_PLATE_UP,
   shieldFrame3p,
   shieldFrameFp,
   shieldFrameFrom,
   shieldGlass,
+  shieldMount,
   shieldPoseAt,
   shieldSlot,
   skinGeometry,
@@ -67,6 +72,59 @@ describe('shield mount and grip', () => {
     m.decompose(p, q, new THREE.Vector3());
     for (let i = 0; i < 3; i++) expect(f.p[i]).toBeCloseTo(p.toArray()[i], 6);
     expect(qAbsDot(f.q, q.toArray())).toBeCloseTo(1, 6);
+  });
+});
+
+describe('per-shield mounts (Montagne)', () => {
+  const inv = (q: readonly number[]) => new THREE.Quaternion(q[0], q[1], q[2], q[3]).invert();
+  const deg = (a: THREE.Vector3, b: [number, number, number]) =>
+    (a.angleTo(new THREE.Vector3(...b)) * 180) / Math.PI;
+  /** Root axes of the frame `socket × mount` (the frame shieldFrameFrom returns). */
+  const onMount = (old: Quat, mount: Quat) => {
+    // the socket = the measured frame on Blitz's mount × SHIELD_MOUNT⁻¹
+    const socket = new THREE.Quaternion(...old).multiply(inv(SHIELD_MOUNT));
+    return socket.multiply(new THREE.Quaternion(...mount)).toArray() as Quat;
+  };
+
+  it('Blitz (and any unlisted shield) keeps SHIELD_MOUNT; Montagne has his own', () => {
+    expect(shieldMount('303618727718')).toBe(SHIELD_MOUNT);
+    expect(shieldMount(undefined)).toBe(SHIELD_MOUNT);
+    expect(shieldMount(MONTAGNE_HELD)).toEqual(SHIELD_MOUNTS[MONTAGNE_HELD]);
+    expect(Math.hypot(...SHIELD_MOUNTS[MONTAGNE_HELD])).toBeCloseTo(1, 4);
+  });
+
+  it('the plate axes are unit and perpendicular, the long axis 30° off root y', () => {
+    const up = new THREE.Vector3(...SHIELD_PLATE_UP);
+    const n = new THREE.Vector3(...SHIELD_PLATE_NORMAL);
+    expect(up.length()).toBeCloseTo(1, 3);
+    expect(n.length()).toBeCloseTo(1, 3);
+    expect(Math.abs(up.dot(n))).toBeLessThan(1e-3);
+    expect(deg(up, [0, 1, 0])).toBeCloseTo(30.5, 0);
+  });
+
+  /**
+   * Frames measured in the app on Blitz's mount (e2e 83, Montagne R01 t 48, unit 83's shots): hand × grip ×
+   * SHIELD_MOUNT, in the view frame (FP: x right, y forward, z up) and in the body frame (3P ready).
+   */
+  const MONTAGNE_FP: Quat = [0.348, -0.653, 0.478, 0.473];
+  const MONTAGNE_3P: Quat = [0.472, -0.513, 0.518, 0.495];
+
+  it("lay Montagne's plate flat on Blitz's mount; stands it up, facing forward, on his own (FP and 3P)", () => {
+    for (const old of [MONTAGNE_FP, MONTAGNE_3P]) {
+      // before: the plate normal points up (a tray at the waist)
+      expect(deg(rot(old, SHIELD_PLATE_NORMAL), [0, 0, 1])).toBeLessThan(25);
+      const q = onMount(old, SHIELD_MOUNTS[MONTAGNE_HELD]);
+      expect(deg(rot(q, SHIELD_PLATE_UP), [0, 0, 1])).toBeLessThan(8); // upright (roll ±7°)
+      expect(deg(rot(q, SHIELD_PLATE_NORMAL), [0, -1, 0])).toBeLessThan(9); // handle side to the body
+    }
+  });
+
+  it('frames take the mount', () => {
+    const hand: Quat = [0, 0, 0, 1];
+    const a = shieldFrameFrom(hand, [0, 0, 0]);
+    const b = shieldFrameFrom(hand, [0, 0, 0], SHIELD_MOUNTS[MONTAGNE_HELD]);
+    expect(qAbsDot(a.q, b.q)).toBeLessThan(0.99);
+    expect(a.p).toEqual(b.p);
   });
 });
 

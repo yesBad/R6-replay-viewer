@@ -1,4 +1,4 @@
-import { createMockRound, type FloorInfo, MOCK_FLOORS } from '@r6/shared';
+import { createMockRound, type FloorInfo, type FloorKey, MOCK_FLOORS } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
 import {
   autoFloor,
@@ -110,6 +110,33 @@ describe('clip / dim heights', () => {
     expect(clipZForFloor(MOCK_FLOORS, 'R', surfaces)).toBe(Number.POSITIVE_INFINITY);
     expect(clipZForFloor(MOCK_FLOORS, undefined)).toBe(Number.POSITIVE_INFINITY);
     expect(clipZForFloor(MOCK_FLOORS, '3F')).toBe(Number.POSITIVE_INFINITY);
+  });
+
+  // learned bands (game-data floorsFromLevels): the lowest band starts 50 m under its level, the top 200 m
+  // over; Chalet's levels B −3.48, 1F −0.01, 2F 4.49, R 7.58
+  const learned: FloorInfo[] = [
+    { key: 'B', label: 'Basement', zMin: -53.48, zMax: -1.51 },
+    { key: '1F', label: '1st Floor', zMin: -1.51, zMax: 2.99 },
+    { key: '2F', label: '2nd Floor', zMin: 2.99, zMax: 6.08 },
+    { key: 'R', label: 'Roof', zMin: 6.08, zMax: 207.58 },
+  ];
+
+  it('cuts a basement band that is open below (it was left unclipped: the whole map from the sky)', () => {
+    const s = new Map<FloorKey, number>([['B', -3.5]]);
+    expect(clipZForFloor(learned, 'B', s)).toBeCloseTo(-3.5 + CUT_HEIGHT, 5);
+    // no samples: at the band top
+    expect(clipZForFloor(learned, 'B')).toBeCloseTo(-1.51, 5);
+    // the open top band stays unclipped
+    expect(clipZForFloor(learned, 'R', s)).toBe(Number.POSITIVE_INFINITY);
+    const noRoof = learned.slice(0, 3).map((f) => (f.key === '2F' ? { ...f, zMax: 204.49 } : f));
+    expect(clipZForFloor(noRoof, '2F')).toBe(Number.POSITIVE_INFINITY);
+  });
+
+  it('dims the ground under an open-below basement (lower terrain outside)', () => {
+    const s = new Map<FloorKey, number>([['B', -3.5]]);
+    expect(dimZForFloor(learned, 'B', s)).toBeCloseTo(-3.5 - 1.2, 5);
+    expect(dimZForFloor(learned, 'B')).toBeCloseTo(-1.51 - CUT_HEIGHT - 1.2, 5);
+    expect(dimZForFloor(learned, '1F', s)).toBe(-1.51);
   });
 
   it('dims everything below the viewed band (nothing for the lowest floor)', () => {

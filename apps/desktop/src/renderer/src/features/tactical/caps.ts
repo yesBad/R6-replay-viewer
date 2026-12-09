@@ -54,6 +54,68 @@ function visibleInTree(o: THREE.Object3D, stop: THREE.Object3D): boolean {
 
 const _inv = new THREE.Matrix4();
 
+/** Replay-z extent of a twin's geometry; `v` / `n` key an instanced twin's cached range. */
+interface ZRange {
+  lo: number;
+  hi: number;
+  v?: number;
+  n?: number;
+}
+
+/**
+ * Replay-z extent of `geo`'s box under the affine whose z row is (r0, r1, r2, r3): centre ± the box's
+ * half extents along |row|.
+ */
+function zExtent(box: THREE.Box3, r0: number, r1: number, r2: number, r3: number, out: ZRange): void {
+  const cx = (box.min.x + box.max.x) / 2;
+  const cy = (box.min.y + box.max.y) / 2;
+  const cz = (box.min.z + box.max.z) / 2;
+  const c = r0 * cx + r1 * cy + r2 * cz + r3;
+  const e =
+    Math.abs(r0) * (box.max.x - cx) + Math.abs(r1) * (box.max.y - cy) + Math.abs(r2) * (box.max.z - cz);
+  if (c - e < out.lo) out.lo = c - e;
+  if (c + e > out.hi) out.hi = c + e;
+}
+
+/**
+ * Replay-z range of a twin (its `matrix` maps to the replay frame): the geometry box through the matrix,
+ * and for an instanced twin through each of its first `count` instances.
+ */
+export function twinZRange(twin: Drawable, out: ZRange = { lo: 0, hi: 0 }): ZRange {
+  const geo = twin.geometry;
+  // the map frees its vertex arrays once uploaded (null `array`): only a box computed before that counts
+  if (!geo.boundingBox && geo.getAttribute('position')?.array) geo.computeBoundingBox();
+  const box = geo.boundingBox;
+  if (!box) {
+    // extent unknown: keep the cap
+    out.lo = Number.NEGATIVE_INFINITY;
+    out.hi = Number.POSITIVE_INFINITY;
+    return out;
+  }
+  const t = twin.matrix.elements; // column-major: row 2 = t[2], t[6], t[10], t[14]
+  out.lo = Number.POSITIVE_INFINITY;
+  out.hi = Number.NEGATIVE_INFINITY;
+  const im = twin as THREE.InstancedMesh;
+  if (!im.isInstancedMesh) {
+    zExtent(box, t[2], t[6], t[10], t[14], out);
+    return out;
+  }
+  const a = im.instanceMatrix.array;
+  for (let i = 0; i < im.count; i++) {
+    const o = i * 16;
+    // z row of twin.matrix × instance
+    const r0 = t[2] * a[o] + t[6] * a[o + 1] + t[10] * a[o + 2];
+    const r1 = t[2] * a[o + 4] + t[6] * a[o + 5] + t[10] * a[o + 6];
+    const r2 = t[2] * a[o + 8] + t[6] * a[o + 9] + t[10] * a[o + 10];
+    const r3 = t[2] * a[o + 12] + t[6] * a[o + 13] + t[10] * a[o + 14] + t[14];
+    zExtent(box, r0, r1, r2, r3, out);
+  }
+  return out;
+}
+
+/** Tolerance (m) around the cut for the straddle test. */
+const CUT_SLACK = 0.05;
+
 export class SectionCaps {
   readonly group = new THREE.Group();
   readonly dimmer: THREE.Mesh;
@@ -66,6 +128,10 @@ export class SectionCaps {
     fog: false,
   });
   private twins = new Map<Drawable, Drawable>();
+  /** Replay-z range per twin (meshes: at scan; instanced: per instanceMatrix version and count). */
+  private zr = new Map<Drawable, ZRange>();
+  /** Twins drawn in the last `show` (stats / tests). */
+  shown = 0;
   private source: THREE.Object3D | null = null;
   private syncs = 0;
 
@@ -127,11 +193,13 @@ export class SectionCaps {
       }
       twin.matrix.multiplyMatrices(_inv, mesh.matrixWorld);
       twin.matrixWorldNeedsUpdate = true;
+      this.zr.delete(twin);
     });
     for (const [src, twin] of this.twins) {
       if (seen.has(src)) continue;
       this.group.remove(twin);
       this.twins.delete(src);
+      this.zr.delete(twin);
     }
   }
 
@@ -159,17 +227,33 @@ export class SectionCaps {
   private clear(): void {
     for (const t of this.twins.values()) this.group.remove(t);
     this.twins.clear();
+    this.zr.clear();
     this.source = null;
   }
 
-  /** Show caps and place the under-floor dimmer at `dimZ` (−∞ = none). Mirrors source state. */
-  show(dimZ: number, bounds: { min: [number, number, number]; max: [number, number, number] } | null): void {
+  /**
+   * Show caps for a cut at `clipZ` (replay z; ∞ = nothing cut, no caps) and place the under-floor dimmer
+   * at `dimZ` (−∞ = none). Mirrors source state. A cap only shows where the cut opens its solid: twins
+   * of meshes wholly below the cut sit behind their own front faces and those wholly above are clipped
+   * away, so only the twins whose geometry straddles the cut are drawn (each twin is a draw call: on real
+   * Chalet R04 about half the overhead's draws were caps that could not show).
+   */
+  show(
+    dimZ: number,
+    bounds: { min: [number, number, number]; max: [number, number, number] } | null,
+    clipZ = Number.POSITIVE_INFINITY,
+  ): void {
     this.group.visible = true;
     const root = this.source;
+    const cut = Number.isFinite(clipZ);
+    let shown = 0;
     for (const [src, twin] of this.twins) {
-      twin.visible = !!root && visibleInTree(src, root);
+      twin.visible = cut && !!root && visibleInTree(src, root);
       if (!twin.visible) continue;
-      if (twin.geometry !== src.geometry) twin.geometry = src.geometry;
+      if (twin.geometry !== src.geometry) {
+        twin.geometry = src.geometry;
+        this.zr.delete(twin);
+      }
       if ((src as THREE.InstancedMesh).isInstancedMesh) {
         const s = src as THREE.InstancedMesh;
         const t = twin as THREE.InstancedMesh;
@@ -177,7 +261,10 @@ export class SectionCaps {
         if (t.instanceMatrix !== s.instanceMatrix) t.instanceMatrix = s.instanceMatrix;
         if (t.boundingSphere !== s.boundingSphere) t.boundingSphere = s.boundingSphere;
       }
+      twin.visible = this.straddles(twin, clipZ);
+      if (twin.visible) shown++;
     }
+    this.shown = shown;
     const on = Number.isFinite(dimZ);
     this.dimmer.visible = on;
     if (on) {
@@ -187,6 +274,21 @@ export class SectionCaps {
       this.dimmer.position.set((b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2, dimZ - 0.05);
       this.dimmer.scale.set(w, h, 1);
     }
+  }
+
+  /** True when the twin's replay-z range spans the cut (cached; instanced: per instance set). */
+  private straddles(twin: Drawable, clipZ: number): boolean {
+    let r = this.zr.get(twin);
+    const im = twin as THREE.InstancedMesh;
+    const v = im.isInstancedMesh ? im.instanceMatrix.version : undefined;
+    const n = im.isInstancedMesh ? im.count : undefined;
+    if (!r || r.v !== v || r.n !== n) {
+      r = twinZRange(twin, r);
+      r.v = v;
+      r.n = n;
+      this.zr.set(twin, r);
+    }
+    return r.lo <= clipZ + CUT_SLACK && r.hi >= clipZ - CUT_SLACK;
   }
 
   hide(): void {
