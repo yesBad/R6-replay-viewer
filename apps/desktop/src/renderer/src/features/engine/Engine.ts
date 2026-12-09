@@ -848,14 +848,15 @@ export class Engine {
 
   /**
    * Apply the Target 60 fps overrides on top of the preset: only what changed since the last call, so a reset
-   * with nothing engaged leaves `engine.experiment` switches alone.
+   * with nothing engaged leaves `engine.experiment` switches alone. A step that changes applies the preset's value
+   * (post: `q.post`; pre-pass, minimap: the value before the step), over an experiment switch set meanwhile.
    */
   private applyOverrides(o: QualityOverrides): void {
     const prev = this.appliedOv;
     this.appliedOv = o;
     if (o.renderScale !== prev.renderScale) this.post.setRenderScale(o.renderScale);
     if ((o.msaaOff !== prev.msaaOff || o.ssaoOff !== prev.ssaoOff) && this.post.enabled)
-      this.post.configure(this.postPreset());
+      this.post.configure(this.postPreset(), { keepMeter: true });
     if (o.shadowMax !== prev.shadowMax && shadowsOn(this.ctx.settings))
       this.lighting.setShadows(this.shadowSize());
     if (o.prepassOff !== prev.prepassOff) {

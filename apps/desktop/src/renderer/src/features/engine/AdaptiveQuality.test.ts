@@ -70,6 +70,18 @@ describe('classify', () => {
     expect(classify(m(25, 10, 13))).toBe(null);
   });
 
+  it('counts only frames slower than a learned cap as slow, and scales the thresholds to it', () => {
+    // 50 Hz: a 14.5 ms tick is 72 % of the interval, but the display, not the CPU, holds the frame rate
+    expect(classify(m(20, 14.5, 5))).toBe('cpu');
+    expect(classify(m(20, 14.5, 5), T, 20)).toBe(null);
+    expect(classify(m(20, 5, null), T, 20)).toBe(null);
+    // the GPU budget grows with the cap (16.7 → 20 ms)
+    expect(classify(m(20, 5, 17), T, 20)).toBe(null);
+    expect(classify(m(20, 5, 19), T, 20)).toBe('gpu');
+    // slower than the cap: slow again
+    expect(classify(m(30, 6, null), T, 20)).toBe('gpu');
+  });
+
   it('falls back to the interval without a GPU timer', () => {
     expect(classify(m(33, 8, null))).toBe('gpu');
     expect(classify(m(33, 28, null))).toBe('cpu');
@@ -92,9 +104,25 @@ describe('gainOf', () => {
     expect(gainOf(QUALITY_STEPS.prepass, 30, m(30, 25, null))?.noGain).toBe(true);
   });
 
-  it('never rejects a step whose saving is below the noise', () => {
+  it('never rejects a step whose saving is below the noise, unless there is no GPU measurement', () => {
     expect(gainOf(QUALITY_STEPS.ssao, 20, m(22, 5, 21))?.noGain).toBe(false);
     expect(gainOf(QUALITY_STEPS.minimap, 20, m(22, 21, 5))?.noGain).toBe(false);
+    expect(gainOf(QUALITY_STEPS.minimap, 20, m(22, 21, 5), 22)?.noGain).toBe(false);
+    // without the timer the interval is the cost: SSAO off has to show in it
+    expect(gainOf(QUALITY_STEPS.ssao, 20, m(20, 5, null))).toMatchObject({ checked: true, noGain: true });
+  });
+
+  it('rejects a step that left a slow interval where it was (flat), whatever it saved', () => {
+    // the CPU tick fell 10 %, the 20 ms interval (a 50 Hz display) did not move
+    const g = gainOf(QUALITY_STEPS.prepass, 15, m(20, 13.5, 6), 20);
+    expect(g).toMatchObject({ flat: true, noGain: true });
+    // at the target rate (a step taken for headroom): only the cost counts
+    expect(gainOf(QUALITY_STEPS.prepass, 15, m(16.7, 13.5, 6), 16.7)).toMatchObject({
+      flat: false,
+      noGain: false,
+    });
+    // the interval moved with the cost
+    expect(gainOf(QUALITY_STEPS.prepass, 25, m(22.5, 22.5, 6), 25)?.noGain).toBe(false);
   });
 });
 
@@ -139,8 +167,15 @@ describe('decide', () => {
 
   it('skips a step remembered as useless until its memory runs out', () => {
     const memo = { scale11: { at: 0, until: 12_000, noGains: 1, returns: 0 } };
-    expect(decide(state({ memo }), m(33, 8, 30), 11_999, ladder(), env())?.id).toBe('scale10');
+    // the smaller scales come only after 11/12 (their factor is against the scale above): MSAA next
+    expect(decide(state({ memo }), m(33, 8, 30), 11_999, ladder(), env())?.id).toBe('msaa');
     expect(decide(state({ memo }), m(33, 8, 30), 12_000, ladder(), env())?.id).toBe('scale11');
+  });
+
+  it('takes the render scales in order', () => {
+    expect(QUALITY_STEPS.scale10.available?.(FULL_ENV, [])).toBe(false);
+    expect(QUALITY_STEPS.scale10.available?.(FULL_ENV, ['scale11'])).toBe(true);
+    expect(QUALITY_STEPS.scale8.available?.(FULL_ENV, ['scale11', 'scale10'])).toBe(false);
   });
 
   it('releases the most recent step of a kind with headroom, after the up hold', () => {
@@ -174,6 +209,18 @@ describe('decide', () => {
     const s = state({ engaged: ['scale11', 'minimap', 'prepass'] });
     const d = decide(s, m(30, 28, 8), 10_000, ladder(), env({ maxDrawDistance: 150 }));
     expect(d).toMatchObject({ action: 'release', id: 'scale11' });
+  });
+
+  it('probes a GPU step when the GPU reading is the CPU tick (starvation hides the GPU work)', () => {
+    const s = state({ engaged: ['scale11', 'scale10', 'msaa', 'scale9', 'ssao', 'scale8'] });
+    // 13.5 / 0.79 = 17 ms predicted: over gpuUpMs, but the reading is the 13 ms tick plus starvation
+    expect(decide(s, m(16.7, 13, 13.5), T.upHoldMs, ladder(), env())).toMatchObject({
+      action: 'release',
+      id: 'scale8',
+      reason: 'probe',
+    });
+    // a GPU clearly over the tick: no probe
+    expect(decide(s, m(16.7, 8, 13.5), T.upHoldMs, ladder(), env())).toBe(null);
   });
 
   it('probes GPU steps at the target rate without a GPU timer', () => {
@@ -295,26 +342,42 @@ describe('AdaptiveQuality', () => {
     expect(e).toContain('minimap');
   });
 
-  it('releases a step that did not help and skips it for a while, longer each time', () => {
+  it('releases steps that did not help, then stops at a cap outside the engine; longer memory each time', () => {
     const { c, run, now } = controller();
     c.setEnabled(true);
-    // a CPU-bound interval that no step changes
+    // a slow interval no step changes (no GPU timer: every step is checked against the interval)
     run(200, 30, 25);
     let s = c.stats();
-    // the minimap step's saving is below the noise: kept; the others were tried and released
-    expect(s.engaged).toEqual(['minimap']);
-    expect(s.log.filter((l) => l.reason === 'no gain').map((l) => l.id)).toEqual([
-      'prepass',
-      'draw300',
-      'draw200',
-    ]);
-    const until = s.memo.prepass.until as number;
-    expect(until).toBeGreaterThan(now());
-    // after the memory: tried again, then remembered twice as long
+    expect(s.engaged).toEqual([]);
+    expect(s.log.filter((l) => l.reason === 'no gain').map((l) => l.id)).toEqual(['minimap', 'prepass']);
+    // two flat steps in a row: 30 ms is a cap (another program, the display), not slow any more
+    expect(s.capIv).toBe(30);
+    expect(s.steps).toBe(4);
+    run(200, 30, 25);
+    expect(c.stats().steps).toBe(4);
+    // faster frames: the cap is gone; once the memory runs out, slow frames get the steps again
+    run(100, 16.7, 5);
+    expect(c.stats().capIv).toBe(null);
+    const until = s.memo.minimap.until as number;
     run(Math.ceil((until - now()) / 30) + 200, 30, 25);
     s = c.stats();
-    expect(s.memo.prepass.noGains).toBe(2);
-    expect((s.memo.prepass.until as number) - s.memo.prepass.at).toBe(T.memoryMs * 2);
+    expect(s.memo.minimap.noGains).toBe(2);
+    expect((s.memo.minimap.until as number) - s.memo.minimap.at).toBe(T.memoryMs * 2);
+    expect(s.capIv).toBe(30);
+  });
+
+  it('forgets a pending gain check on a disturbance (a seek would compare two views)', () => {
+    const { c, run } = controller();
+    c.setEnabled(true);
+    c.simulate = { gpuMs: 22, cpuMs: 5 };
+    // engaged after the settle frames and the samples; its gain check is still pending
+    run(T.settleFrames + T.minSamples + 5, 16.7, 5);
+    expect(c.stats().engaged).toEqual(['scale11']);
+    // a heavier view right after the step: without the reset, scale11 would look useless
+    c.disturb();
+    c.simulate = { gpuMs: 26, cpuMs: 5 };
+    run(T.settleFrames + T.minSamples, 16.7, 5);
+    expect(c.stats().log.filter((l) => l.reason === 'no gain')).toEqual([]);
   });
 
   it('measures nothing while off and unwatched, and releases everything when switched off', () => {

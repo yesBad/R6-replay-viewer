@@ -364,15 +364,20 @@ export class PostPipeline {
     return { w, h, tag: this.lastTag, rgb };
   }
 
-  configure(p: PostPreset): void {
+  /**
+   * `keepMeter` (additive): keep the exposure meter's targets and last reading when the chain stays on (Target 60
+   * fps' MSAA / SSAO steps): no exposure blip at a step, as with `setRenderScale`.
+   */
+  configure(p: PostPreset, opts?: { keepMeter?: boolean }): void {
     const changed =
       p.enabled !== this.preset.enabled ||
       p.msaa !== this.preset.msaa ||
       p.bloom !== this.preset.bloom ||
       p.ssao !== this.preset.ssao;
+    const keepMeter = !!opts?.keepMeter && p.enabled && this.preset.enabled;
     this.preset = { ...p };
     this.enabled = p.enabled;
-    if (changed) this.allocate();
+    if (changed) this.allocate(keepMeter);
   }
 
   /** Drawing-buffer size in pixels. */

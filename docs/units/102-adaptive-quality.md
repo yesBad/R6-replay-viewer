@@ -37,6 +37,8 @@ Code: `engine/AdaptiveQuality.ts` (statistics, classifier, ladder, controller), 
   (`perfWatch`). With all three off, nothing runs per frame.
 - The frame window is a 256-entry ring buffer of the rAF interval, CPU tick and GPU ms (no allocation per
   frame); its percentiles are nearest-rank, so the p99 catches a single hitch.
+- Draws and triangles come from the renderer's counter for the main view, its shadows and post passes. The
+  minimap, drawn during the systems' update before the counter resets, is not counted.
 
 ## Target 60 fps: the controller
 
@@ -58,6 +60,9 @@ more than 2 ms above the CPU tick (`classify`):
 | GPU   | GPU ms > 15.5 and > CPU ms + 2. Without a timer: the interval is over budget × 1.1 (below 54.5 fps) and the CPU tick under 60 % of the interval. |
 | CPU   | Not GPU-bound, and either the interval is over budget × 1.1 with the CPU tick at 70 % of it or more, or the CPU tick is over 16 ms on its own.   |
 | none  | Neither: at target, or held back by something outside the engine (a display below 60 Hz, another app).                                           |
+
+Under a learned interval cap (see [Hysteresis](#hysteresis)), "slow" means slower than the cap, and the 15.5 / 16
+ms thresholds scale by cap / 16.7 ms.
 
 ### The ladder
 
@@ -83,6 +88,8 @@ first free CPU step.
 
 - A step the preset does not have is skipped (`available`). The scale steps and MSAA need the post chain (medium
   and up), SSAO a preset with SSAO (high, ultra). On low, only GI and the CPU steps remain.
+- The render scales go in order: a scale is available only while the one above it is engaged, since its factor is
+  against that scale. When 11/12 is remembered as useless, the ladder goes on with MSAA, not 10/12.
 - **GI off** must not recompile programs: changing the lighting shader config rebuilds every program (the
   program gate). So the step zeroes the `r6GiCount` uniform during the main camera's render only, and the render
   wrapper puts it back afterwards. Cached minimap tiles keep their GI.
@@ -96,19 +103,30 @@ first free CPU step.
 
 - **One change at a time.** After any change the controller drops 8 frames (reallocated targets, uploads),
   clears its medians and waits for 20 fresh samples (half of them with a GPU time when the timer works) before the
-  next decision. A step down needs the pressure to hold 0.6 s.
-- **Gain check.** For a step with a gain check, the controller compares its kind's median after the step with the
-  median before it. A step that saved less than half of what its factor promised is released and **remembered**:
-  it is skipped for 12 s, doubling on every repeat up to 120 s. The ladder moves on to the next step of that kind.
-  This is how a triangle-bound frame stops wasting the render scale.
+  next decision. A step down also waits 0.6 s after the last change; the medians of those 20 samples are what has
+  to show the pressure.
+- **Gain check.** The frame cost is the larger of the CPU and GPU medians (the interval without a GPU timer). After
+  a step with a gain check (and after every step without a GPU timer), the controller compares the cost with the
+  cost before the step. A step that saved less than half of what its factor promised gives **no gain**. So does a
+  step taken while frames were slow that moved the interval by less than 3 % (**flat**: it saved nothing that shows
+  in the frame rate). Such a step is released and **remembered**: it is skipped for 12 s, doubling on every
+  repeat up to 120 s. The ladder moves on to the next step of that kind. This is how a triangle-bound frame stops
+  wasting the render scale. A seek, round change or loading screen right after a step drops its pending check,
+  since it would compare two different views.
+- **Interval cap.** Two flat steps in a row mean the interval is held outside the engine: a display under 55 Hz,
+  or other programs. The controller learns that interval as a cap (`capIv` in the stats). Only frames slower than
+  the cap count as slow, and the ms thresholds scale with it, so it stops cycling steps that cannot help. Frames
+  10 % faster than the cap forget it.
 - **Up.** With no pressure, the controller looks at the engaged steps newest first, per kind (never the kind
   that is under pressure). It predicts that kind's ms without the step, dividing by the measured factor (when
   measured in the last 30 s) or else by the expected one. It releases the step when the prediction is under
   13 ms (GPU) or 11 ms (CPU). The up hold is 2.5 s, doubled each time the step comes back within 5 s of its
   release (a return), up to 40 s. A release that holds 30 s resets the count. That and the memory make
   it settle instead of oscillating.
-- **No timer.** Without the extension, a GPU step is released as a probe when the frame rate is at the target.
-  If the pressure comes back, the return doubles the next hold.
+- **Probes.** The timer counts CPU starvation as GPU time, so a GPU reading within 2 ms of the CPU tick does not
+  show how much GPU work there is. An engaged GPU step is then released as a probe once its up hold has passed.
+  Without the extension, a GPU step is released as a probe when the frame rate is at the target. If the pressure
+  comes back, the return doubles the next hold.
 - **Released / paused:** the steps are released on a quality preset change, on a shadow on / off change and on a
   map change. Seeks, round changes, the loading screen and `engine.bench` only clear the medians, because their
   first frames are no measure. Turning the setting off releases every step.
@@ -116,10 +134,19 @@ first free CPU step.
 ### Applying the steps
 
 The controller folds the engaged steps into `qualityOverrides.current`. `Engine.applyOverrides` applies only
-the fields that changed: `post.setRenderScale`, `post.configure` (MSAA / SSAO over the preset's post settings),
-`setShadows` (map size), `setFoliagePrepass(0)` (the previous mode is saved and restored), `minimapTuning.interval`
-(saved and restored), and the draw distance through `effectiveDrawDistance` in the map system. GI is read by the
-render wrapper. Experiment switches set in the meantime are kept, since only changed fields are written.
+the fields that changed:
+
+- `post.setRenderScale`;
+- `post.configure` for MSAA / SSAO over the preset's post settings, keeping the exposure meter's targets and last
+  reading (`keepMeter`, as the render scale does), so there is no exposure blip at a step;
+- `setShadows` (map size);
+- `setFoliagePrepass(0)`, with the previous mode saved and restored;
+- `minimapTuning.interval`, saved and restored;
+- the draw distance through `effectiveDrawDistance` in the map system.
+
+GI is read by the render wrapper. A step that changes writes the preset's value (or the value from before the
+step) over any `engine.experiment` switch for the same thing. For A/B runs of those switches, keep Target 60 fps
+off.
 
 ### Adding steps (unit 103 and later)
 
@@ -141,7 +168,8 @@ const off = registerQualityStep(
 // read it where it applies: qualityOverrides.current.extra.charAnimHz
 ```
 
-A step that is unregistered while engaged is released with the reason `unknown`.
+A step that is unregistered while engaged is released with the reason `unknown`. A step registered with a built-in
+id replaces it until unregistered.
 
 ## The prompt
 
@@ -181,10 +209,15 @@ MEASUREMENTS_TBD
 
 ## Tests
 
-- Unit: `AdaptiveQuality.test.ts` covers classification (timer, no timer, starvation), the gain check, `decide`
-  (down, up, memory, holds, probes, unknown steps), ladder registration and order, `effectiveDrawDistance`,
-  `MedianRing`, the controller walking GPU, CPU and mixed loads down and back up, no-gain memory doubling, hitch
-  robustness, gaps and disturbances, measuring only when watched, and `PerfWindow` percentiles.
+- Unit: `AdaptiveQuality.test.ts` covers:
+  - classification: timer, no timer, starvation, a learned cap;
+  - the gain check: cost, flat intervals, steps below the noise, no timer;
+  - `decide`: down, up, memory, holds, starvation and no-timer probes, the render scales' order, unknown steps;
+  - ladder registration and order, `effectiveDrawDistance`, `MedianRing`;
+  - the controller walking GPU, CPU and mixed loads down and back up, flat steps learning a cap and forgetting it,
+    no-gain memory doubling, a disturbance dropping a pending gain check, hitch robustness, gaps, measuring only
+    when watched, and `PerfWindow` percentiles.
+
   `DynamicResolution.test.ts` covers the GPU timer (fake GL). `perfPromptRule.test.ts` covers the banner trigger:
   eligibility, inactive time, the busy rule, decay and sustain. `PerfOverlay.test.ts` covers the lines and bands.
 - e2e `24-engine` "Target 60 fps": simulated GPU ms walk the GPU steps down (scale to 2/3, MSAA off) and back to

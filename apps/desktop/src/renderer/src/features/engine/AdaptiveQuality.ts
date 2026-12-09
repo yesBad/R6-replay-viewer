@@ -109,19 +109,22 @@ export interface QualityStep {
   factor: number;
   /** Check the gain after engaging; false: the saving is below measurement noise (the step is cheap to keep). */
   verify?: boolean;
-  available?(env: QualityEnv): boolean;
+  /** Can it be engaged now (`engaged`: the engaged step ids)? Default: always. */
+  available?(env: QualityEnv, engaged: readonly string[]): boolean;
   apply(o: QualityOverrides): void;
 }
+
+const scaleId = (i: number) => `scale${Math.round(DYNRES_STEPS[i] * 12)}`;
 
 function scaleStep(i: number): QualityStep {
   const s = DYNRES_STEPS[i];
   return {
-    id: `scale${Math.round(s * 12)}`,
+    id: scaleId(i),
     kind: 'gpu',
     label: `3D ${Math.round(s * 100)} %`,
-    // pixels against the step above
+    // pixels against the step above, which is engaged first (its factor holds only in that order)
     factor: (s / DYNRES_STEPS[i - 1]) ** 2,
-    available: (e) => e.post,
+    available: (e, engaged) => e.post && (i === 1 || engaged.includes(scaleId(i - 1))),
     apply: (o) => {
       o.renderScale = Math.min(o.renderScale, s);
     },
@@ -251,13 +254,18 @@ let ladderCache: QualityStep[] | null = null;
  */
 export function registerQualityStep(step: QualityStep, opts: { after?: string } = {}): () => void {
   const entry = { step, after: opts.after };
+  // a step with a built-in id replaces it until unregistered
+  const replaced = QUALITY_STEPS[step.id];
   registered.push(entry);
   QUALITY_STEPS[step.id] = step;
   ladderCache = null;
   return () => {
     const i = registered.indexOf(entry);
     if (i >= 0) registered.splice(i, 1);
-    if (QUALITY_STEPS[step.id] === step) delete QUALITY_STEPS[step.id];
+    if (QUALITY_STEPS[step.id] === step) {
+      if (replaced) QUALITY_STEPS[step.id] = replaced;
+      else delete QUALITY_STEPS[step.id];
+    }
     ladderCache = null;
   };
 }
@@ -328,6 +336,12 @@ export const ADAPTIVE_TUNING = {
   factorMs: 30_000,
   /** Intervals over this are gaps (a hidden window, the debugger), not frames: skipped. */
   gapMs: 1000,
+  /**
+   * A step taken while frames were slow that moved the interval by less than this share did nothing for the frame
+   * rate (no gain); two such steps in a row: the interval is capped outside the engine (a display under 55 Hz,
+   * other programs), and only frames slower than that cap count as slow.
+   */
+  flatShare: 0.03,
 };
 export type AdaptiveTuning = typeof ADAPTIVE_TUNING;
 /** The live tuning (`engine.experiment({ adaptive: { tuning } })`; reset restores ADAPTIVE_TUNING). */
@@ -378,13 +392,25 @@ export class MedianRing {
   }
 }
 
+/** The interval above which frames are slow: the budget, or a learned cap (`capIv`) above it. */
+export function slowMs(t: AdaptiveTuning = adaptiveTuning, capIv: number | null = null): number {
+  const b = t.budgetMs * t.slack;
+  return capIv !== null ? Math.max(b, capIv * (1 + t.flatShare * 2)) : b;
+}
+
+/** The ms thresholds' scale under a learned cap (its frame time against the budget; 1 without one). */
+export function capScale(t: AdaptiveTuning = adaptiveTuning, capIv: number | null = null): number {
+  return capIv !== null ? Math.max(1, capIv / t.budgetMs) : 1;
+}
+
 /** Which resource holds the frame back (null: none, or neither CPU nor GPU explains it). */
-export function classify(m: Metrics, t: AdaptiveTuning = adaptiveTuning): Bound {
-  const slow = m.iv > t.budgetMs * t.slack;
+export function classify(m: Metrics, t: AdaptiveTuning = adaptiveTuning, capIv: number | null = null): Bound {
+  const slow = m.iv > slowMs(t, capIv);
+  const k = capScale(t, capIv);
   const gpuOver =
-    m.gpu !== null ? m.gpu > t.gpuDownMs && m.gpu > m.cpu + t.starveMs : slow && m.cpu < m.iv * 0.6;
+    m.gpu !== null ? m.gpu > t.gpuDownMs * k && m.gpu > m.cpu + t.starveMs : slow && m.cpu < m.iv * 0.6;
   if (gpuOver) return 'gpu';
-  const cpuOver = (slow && m.cpu > m.iv * t.cpuShare) || m.cpu > t.cpuDownMs;
+  const cpuOver = (slow && m.cpu > m.iv * t.cpuShare) || m.cpu > t.cpuDownMs * k;
   return cpuOver ? 'cpu' : null;
 }
 
@@ -415,22 +441,27 @@ export interface AdaptiveState {
   samples: number;
   gpuSamples: number;
   lastChange: number;
-  /** The step engaged at the last change and the frame cost before it (gain check pending). */
-  check: { id: string; before: number } | null;
+  /** The step engaged at the last change, the frame cost and interval before it (gain check pending). */
+  check: { id: string; before: number; beforeIv: number } | null;
   memo: Record<string, StepMemo>;
+  /** Steps in a row that did not move a slow interval (`flatShare`), and the interval cap they imply. */
+  flat: number;
+  capIv: number | null;
 }
 
-export function initialAdaptiveState(): AdaptiveState {
+export function initialAdaptiveState(t: AdaptiveTuning = adaptiveTuning): AdaptiveState {
   return {
     engaged: [],
-    iv: new MedianRing(),
-    cpu: new MedianRing(),
-    gpu: new MedianRing(),
+    iv: new MedianRing(t.samples),
+    cpu: new MedianRing(t.samples),
+    gpu: new MedianRing(t.samples),
     samples: 0,
     gpuSamples: 0,
     lastChange: Number.NEGATIVE_INFINITY,
     check: null,
     memo: {},
+    flat: 0,
+    capIv: null,
   };
 }
 
@@ -448,15 +479,26 @@ export function metricsOf(
   return { iv, cpu, gpu: g };
 }
 
-/** The gain check of a step engaged with the frame cost `before` (pure). */
+/**
+ * The gain check of a step engaged with the frame cost `before` and interval `beforeIv` (pure). Checked: steps
+ * with `verify`, and every step without a GPU measurement (the cost is then the interval). No gain: the cost fell
+ * by less than half the step's promise, or the frames were slow and the interval did not move (`flat`: the step
+ * did nothing for the frame rate, whatever it saved).
+ */
 export function gainOf(
   step: QualityStep,
   before: number,
   m: Metrics,
-): { ratio: number; noGain: boolean } | null {
+  beforeIv?: number,
+  capIv: number | null = null,
+  t: AdaptiveTuning = adaptiveTuning,
+): { ratio: number; noGain: boolean; checked: boolean; flat: boolean } | null {
   if (!(before > 0)) return null;
   const ratio = frameCost(m) / before;
-  return { ratio, noGain: step.verify !== false && ratio > 1 - (1 - step.factor) * 0.5 };
+  const checked = step.verify !== false || m.gpu === null;
+  const flat =
+    checked && beforeIv !== undefined && beforeIv > slowMs(t, capIv) && m.iv > beforeIv * (1 - t.flatShare);
+  return { ratio, checked, flat, noGain: flat || (checked && ratio > 1 - (1 - step.factor) * 0.5) };
 }
 
 export interface Decision {
@@ -475,7 +517,7 @@ export function decide(
   t: AdaptiveTuning = adaptiveTuning,
 ): Decision | null {
   const since = now - s.lastChange;
-  const bound = classify(m, t);
+  const bound = classify(m, t, s.capIv);
   if (bound) {
     if (since < t.downHoldMs) return null;
     let e: QualityEnv | null = null;
@@ -484,7 +526,7 @@ export function decide(
       const mm = s.memo[st.id];
       if (mm?.until !== undefined && now < mm.until) continue;
       e ??= env();
-      if (st.available && !st.available(e)) continue;
+      if (st.available && !st.available(e, s.engaged)) continue;
       return { action: 'engage', id: st.id, reason: bound };
     }
     // nothing left of that kind: the other kind may still give back what it has headroom for
@@ -506,13 +548,16 @@ export function decide(
     const ms = st.kind === 'gpu' ? m.gpu : m.cpu;
     if (ms === null) {
       // no GPU measurement: probe while the frame is at the target rate
-      if (m.iv <= t.budgetMs * t.slack) return { action: 'release', id, reason: 'probe' };
+      if (m.iv <= slowMs(t, s.capIv)) return { action: 'release', id, reason: 'probe' };
       continue;
     }
     const known = mm?.ratio !== undefined && now - mm.at < t.factorMs;
     const f = known ? Math.min(1, Math.max(0.3, mm.ratio as number)) : st.factor;
-    if (ms / f < (st.kind === 'gpu' ? t.gpuUpMs : t.cpuUpMs))
+    if (ms / f < (st.kind === 'gpu' ? t.gpuUpMs : t.cpuUpMs) * capScale(t, s.capIv))
       return { action: 'release', id, reason: 'headroom' };
+    // the timer counts CPU starvation as GPU time: a reading within starveMs of the CPU tick does not tell how
+    // much GPU work there is, so probe (a step that comes straight back holds longer: `returns`)
+    if (st.kind === 'gpu' && ms <= m.cpu + t.starveMs) return { action: 'release', id, reason: 'probe' };
   }
   return null;
 }
@@ -608,7 +653,10 @@ export class PerfWindow {
 
 /** The performance overlay's numbers (Engine.perf). */
 export interface PerfSummary extends PerfWindowSummary {
-  /** The last frame's draw calls and triangles (every pass). */
+  /**
+   * The last frame's draw calls and triangles from the renderer's counter, reset after the systems' update: the
+   * main view, its shadows and post passes; the minimap (drawn during the systems' update) is not counted.
+   */
   draws: number;
   triangles: number;
   /** The 3D render scale. */
@@ -652,6 +700,8 @@ export interface AdaptiveStats {
   /** Frames measured. */
   samples: number;
   bound: Bound;
+  /** The learned interval cap (ms; null: none): frames held back outside the engine. */
+  capIv: number | null;
   /** Engaged step ids and labels, oldest first. */
   engaged: string[];
   labels: string[];
@@ -666,7 +716,8 @@ export class AdaptiveQuality {
   enabled = false;
   /**
    * e2e: replaces the measurement with ms per frame at full quality, scaled by the engaged steps' factors
-   * (`engine.adaptive({ simulate })`, `engine.dynres({ simulateMs })` for the GPU).
+   * (`engine.adaptive({ simulate })`, `engine.dynres({ simulateMs })` for the GPU). The interval is then the
+   * larger of the 60 fps budget and the CPU and GPU ms.
    */
   simulate: { gpuMs?: number; cpuMs?: number } | null = null;
   readonly window = new PerfWindow();
@@ -722,6 +773,8 @@ export class AdaptiveQuality {
 
   /** Measurements forgotten, steps kept: a seek, a round change, the end of the loading hold, a new simulation. */
   disturb(frames = adaptiveTuning.settleFrames): void {
+    // a pending gain check would compare two different views
+    this.state.check = null;
     this.clearSamples();
     this.settleNow(frames);
   }
@@ -772,7 +825,8 @@ export class AdaptiveQuality {
         gpu = sim.gpuMs * this.simFactor('gpu');
         this.gpuSample(gpu);
       }
-      ivs = Math.max(iv, cpu, gpu);
+      // the simulated frame's interval: vsync or its slower side (a test window's own interval says nothing)
+      ivs = Math.max(adaptiveTuning.budgetMs, cpu, gpu);
     }
     if (this.settle > 0) {
       this.settle--;
@@ -816,13 +870,20 @@ export class AdaptiveQuality {
     const s = this.state;
     const m = metricsOf(s, this.gpuKnown);
     if (!m) return;
-    this.bound = classify(m);
+    // frames faster than a learned cap: the cap is gone (the other load ended)
+    if (s.capIv !== null && m.iv < s.capIv * 0.9) {
+      s.capIv = null;
+      s.flat = 0;
+    }
+    this.bound = classify(m, adaptiveTuning, s.capIv);
     const c = s.check;
     if (c) {
       s.check = null;
       const st = QUALITY_STEPS[c.id];
-      const g = st && s.engaged.includes(c.id) ? gainOf(st, c.before, m) : null;
+      const g = st && s.engaged.includes(c.id) ? gainOf(st, c.before, m, c.beforeIv, s.capIv) : null;
       if (g) {
+        if (g.checked) s.flat = g.flat ? s.flat + 1 : 0;
+        if (s.flat >= 2) s.capIv = Math.max(s.capIv ?? 0, Math.min(c.beforeIv, m.iv));
         const mm = this.memo(c.id);
         mm.ratio = g.ratio;
         mm.at = now;
@@ -847,7 +908,7 @@ export class AdaptiveQuality {
         else if (off > t.returnResetMs) mm.returns = 0;
       }
       s.engaged.push(d.id);
-      s.check = { id: d.id, before: frameCost(m) };
+      s.check = { id: d.id, before: frameCost(m), beforeIv: m.iv };
       this.changed(now, d);
     } else this.release(d.id, now, d.reason);
   }
@@ -906,6 +967,7 @@ export class AdaptiveQuality {
       steps: this.changes,
       samples: this.measured,
       bound: this.bound,
+      capIv: round2(s.capIv),
       engaged: [...s.engaged],
       labels: s.engaged.map((id) => QUALITY_STEPS[id]?.label ?? id),
       memo: JSON.parse(JSON.stringify(s.memo)) as Record<string, StepMemo>,
