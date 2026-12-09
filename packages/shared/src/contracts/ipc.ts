@@ -59,6 +59,13 @@ export interface AppInfo {
   isPackaged: boolean;
 }
 
+/** Unit 99: physical memory of the machine (main process `os.totalmem` / `os.freemem`). */
+export interface SystemMemoryInfo {
+  totalBytes: number;
+  /** Memory available to programs now (bytes). */
+  freeBytes: number;
+}
+
 export interface InstallInfo {
   gameDir?: string;
   replayDir?: string;
@@ -87,6 +94,7 @@ export interface OpenDialogOptions {
 export interface IpcInvokeMap {
   'app:getLaunchOptions': { args: []; result: LaunchOptions };
   'app:getInfo': { args: []; result: AppInfo };
+  'app:getMemoryInfo': { args: []; result: SystemMemoryInfo };
   'app:showOpenDialog': { args: [OpenDialogOptions]; result: string[] | null };
   'app:openExternal': { args: [string]; result: void };
   'app:openPath': { args: [string]; result: void };

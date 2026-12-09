@@ -165,6 +165,7 @@ In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<
 | `engine.cullCheck({ steps, seed })`                   | The incremental map culler against the full pass on copies of the loaded map's culler, over a random camera walk; returns the differences.               |
 | `engine.pick(x, y)`                                   | Names the object that drew a pixel.                                                                                                                      |
 | `tactical.capStyle`                                   | The overhead's ground-cap look (`ground`, `exterior`, `groundColor`).                                                                                    |
+| `engineHost`                                          | The session's one engine ([unit 99](units/99-engine-reuse.md)): opens, reuses, releases; `{ mode }`, `{ simulate }`, `{ check }`, `{ release }`.         |
 | `engine.adaptive`, `engine.dynres`                    | Target 60 fps ([unit 102](units/102-adaptive-quality.md)): state, steps and log; `simulate: { gpuMs, cpuMs }` replaces the measured ms.                  |
 | `engine.perf`, `perfPrompt`                           | The performance overlay's numbers (`simulate` replaces them); the Target 60 fps prompt's state and tuning.                                               |
 
@@ -205,6 +206,7 @@ Real-data specs need `R6_REAL=1`, take their round from `R6_SHOTS_ROUND` or thei
 - `91-overhead-floors`: every floor of a real round in the overhead (`R6_91_EXP`, with a `caps` key for `tactical.capStyle`).
 - `93-equipment-prefetch`: the programs built in the first 60 s of round time after the reveal, and which of them are equipment the loading screen should have compiled (`R6_93_EXP`, `R6_93_PLAY_S`, `R6_93_TAG`). See [unit 93](units/93-equipment-prefetch.md).
 - `94-scene-gate`: programs built after the reveal, in the first seconds of play and on the first switch into each camera mode (`R6_94_ROUND`, `R6_94_CACHE`, `R6_94_EXP`, `R6_94_TAG`). See [unit 94](units/94-scene-gate.md).
+- `99-engine-reuse`: re-open times with the engine kept and disposed (`R6_99_ROUND`, `R6_99_SAME_MAP`, `R6_99_OTHER_MAP`, `R6_99_CACHE`, `R6_99_VARIANTS`). See [unit 99](units/99-engine-reuse.md).
 - `102-perf-overlay`: Target 60 fps off against on, interleaved, on played segments of a real round: fps p10 / p50 and the engaged steps (`R6_102_TIMES`, `R6_102_VIEWS`, `R6_102_PLAY_S`, `R6_102_SETTLE_S`).
 - `103-character-cpu`: the characters' CPU per frame while playing, variants interleaved from the same seek (`R6_103_EXP`, `R6_103_TIMES`, `R6_103_VIEWS`, `R6_103_REPS`, `R6_103_TRACE`; `R6_103_UD` keeps the app profile and its GPU program cache across runs). Its mock part also diffs the image with the unit's switches on, off and on again. See [unit 103](units/103-character-cpu.md).
 - `104-frame-alloc`: allocation rate (MB/s, KB per frame) with the top allocating functions, GC count and pause, dropped frames and tick p50 during 1× play, variants interleaved (`R6_104_EXP`, `R6_104_WINDOWS`, `R6_104_SECONDS`, `R6_104_VIEWS`, `R6_104_HEAP`). See [unit 104](units/104-frame-alloc.md).

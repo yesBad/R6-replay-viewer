@@ -124,9 +124,17 @@ export function register(): void {
   let eng: AudioEngine | null = null;
   let frame: AudioFrame | null = null;
   let warm: WarmPublisher | null = null;
+  /** Unit 99: the 25 ms scheduler timer stops while the engine is kept without a viewport. */
+  let timerCtl: { stop(): void; start(): void } | null = null;
   registerSystem({
     id: 'audio',
     order: 200,
+    suspend() {
+      timerCtl?.stop();
+    },
+    resume() {
+      timerCtl?.start();
+    },
     init(ctx) {
       if (typeof AudioContext === 'undefined') {
         // no WebAudio (tests / headless): keep the hook so callers see a defined state
@@ -149,19 +157,24 @@ export function register(): void {
       const pub = new WarmPublisher(performance.now());
       warm = pub;
       const raycast: AudioFrame['raycast'] = (o, d, m) => ctx.raycast(o, d, m);
-      invoke('assets:getSoundMap')
-        .then((m: SoundMap | null) => {
-          if (!alive) return;
-          pub.map = m ? 'ok' : 'none';
-          e.setSoundMap(m);
-          markReady('audio');
-        })
-        .catch((err: unknown) => {
-          console.warn('[audio] no sound map', err instanceof Error ? err.message : err);
-          if (!alive) return;
-          pub.map = 'none';
-          markReady('audio');
-        });
+      let fetchSeq = 0;
+      const fetchSoundMap = () => {
+        const seq = ++fetchSeq;
+        invoke('assets:getSoundMap')
+          .then((m: SoundMap | null) => {
+            if (!alive || seq !== fetchSeq) return;
+            pub.map = m ? 'ok' : 'none';
+            e.setSoundMap(m);
+            markReady('audio');
+          })
+          .catch((err: unknown) => {
+            console.warn('[audio] no sound map', err instanceof Error ? err.message : err);
+            if (!alive || seq !== fetchSeq) return;
+            pub.map = 'none';
+            markReady('audio');
+          });
+      };
+      fetchSoundMap();
       e.setRound(ctx.round);
       const tick = () => {
         frame = frameFrom(ctx, frame);
@@ -169,7 +182,22 @@ export function register(): void {
         // the loading screen only needs the signal while paused (or held)
         if (!frame.playing || frame.hold) pub.publish(e, ctx.round, frame.playing, performance.now());
       };
-      const timer = setInterval(tick, TICK_MS);
+      let timer: ReturnType<typeof setInterval> | undefined = setInterval(tick, TICK_MS);
+      timerCtl = {
+        stop() {
+          if (timer !== undefined) clearInterval(timer);
+          timer = undefined;
+          // nothing plays without a round (the null round came first): stop what still sounds and let the
+          // context sleep now (playing resumes it)
+          e.pump(frameFrom(ctx, frame));
+          if (e.ctx.state === 'running') e.ctx.suspend().catch(() => undefined);
+        },
+        start() {
+          timer ??= setInterval(tick, TICK_MS);
+          // each open fetches the sound map again, as a new engine did (setup finished, index rebuilt)
+          fetchSoundMap();
+        },
+      };
       const unlock = () => e.unlock();
       window.addEventListener('pointerdown', unlock, { capture: true, passive: true });
       window.addEventListener('keydown', unlock, { capture: true, passive: true });
@@ -206,6 +234,7 @@ export function register(): void {
       return () => {
         alive = false;
         clearInterval(timer);
+        timerCtl = null;
         window.removeEventListener('pointerdown', unlock, { capture: true });
         window.removeEventListener('keydown', unlock, { capture: true });
         for (const o of offs) o();

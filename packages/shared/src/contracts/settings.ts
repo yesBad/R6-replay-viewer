@@ -120,6 +120,12 @@ export interface Settings {
     qualityChosen?: boolean;
     /** Unit 107: what the hardware detection chose for this PC (Settings › Graphics shows it). */
     autoQuality?: AutoQualityRecord;
+    /**
+     * Unit 99: keep the 3D view (WebGL context, shader programs, the last map and the last round's operators)
+     * loaded while the library is shown, so opening another round of the same map is near instant.
+     * `auto` (default when missing): kept unless the machine has 8 GB of RAM or less or memory runs low.
+     */
+    keepLoaded?: 'auto' | 'on' | 'off';
   };
   audio: {
     master: number; // 0..1

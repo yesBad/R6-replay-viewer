@@ -554,6 +554,8 @@ class CharacterSystem {
     const gen = ++this.gen;
     const build = assetBuildKey();
     if (build !== this.loadedBuild) {
+      // unit 99: the engine outlives the open, so the other build's operators are released, not just dropped
+      for (const c of this.loaded.values()) releaseCharacter(c);
       this.loaded.clear();
       this.unavailable.clear();
       this.failed.clear();
@@ -1920,6 +1922,15 @@ class CharacterSystem {
     };
   }
 
+  /**
+   * Unit 99: the next open of a kept engine tries operators that failed to load again (setup may be fixed),
+   * and the animation library a previous round found unavailable (unit 92).
+   */
+  retryUnavailable() {
+    this.unavailable.clear();
+    this.animMissing = undefined;
+  }
+
   dispose() {
     this.gen++;
     for (const o of this.offs) o();
@@ -1962,6 +1973,9 @@ export function register(): void {
   registerSystem({
     id: 'characters',
     order: 50,
+    resume() {
+      sys?.retryUnavailable();
+    },
     init(ctx) {
       sys = new CharacterSystem(ctx);
       return () => {

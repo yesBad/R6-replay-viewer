@@ -10,7 +10,7 @@
  */
 import type { MapSceneManifest } from '@r6/shared';
 import * as THREE from 'three';
-import { loadMapScene, mapLoadProgress } from '../../data';
+import { buildTag, loadMapScene, mapLoadProgress } from '../../data';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { effectiveDrawDistance } from './AdaptiveQuality';
 import type { EngineContext } from './context';
@@ -92,6 +92,7 @@ export function register(): void {
   let showBreakables = true;
   let override: SceneSource | null = null;
   let loading: Promise<void> | null = null;
+  let suspendHook: (() => void) | null = null;
   /** First frames after a map is shown: their durations go to the map's `phases` (load stalls). */
   let firstFrames: { left: number; last: number } | null = null;
   /** Quality parameters baked into the loaded scene (textures, anisotropy, AO); a change reloads it. */
@@ -207,13 +208,23 @@ export function register(): void {
   };
 
   const load = async (ctx: EngineContext, force = false) => {
+    // unit 99: the player closed (no round) and the engine is kept: a fully loaded map stays for the next
+    // open (same world: reused as is; another world: disposed before that one loads). A load still running
+    // is abandoned below, as before.
+    if (!force && !override && !ctx.round && current && !loading) return;
     const worldId = override ? `override:${override.manifest.worldId}` : ctx.round?.header.worldId;
-    if (!force && worldId === loadedWorld && (current || ghost || loading)) {
+    // the loaded map is the world's map from one game build (unit 99: a kept map meets rounds of other
+    // matches, e.g. an older season's replay of the same world)
+    const loadKey = override || !worldId ? worldId : `${buildTag()}|${worldId}`;
+    // a kept map built at another quality (Settings changed while the library was shown) loads again now,
+    // under the loading screen, not on the first frame after it is gone
+    const stale = !!current && !loading && loadQualityKey(ctx) !== loadedQuality;
+    if (!force && !stale && loadKey === loadedWorld && (current || ghost || loading)) {
       if (ghost && !current && !loading) showGhost(ctx); // new round, same (missing) map: new pawn cloud
       return;
     }
     unload(ctx);
-    loadedWorld = worldId;
+    loadedWorld = loadKey;
     markReady('map', false);
     mapLoadProgress.begin(worldId);
     if (worldId && mapLoadTuning.worker) prewarmMapWorker(); // unit 98: started while the manifest loads
@@ -249,11 +260,21 @@ export function register(): void {
   registerSystem({
     id: 'map',
     order: 0,
+    suspend() {
+      suspendHook?.();
+    },
     init(ctx) {
       showBreakables = ctx.settings.render?.showBreakables !== false;
       const offRound = ctx.on('round', () => void load(ctx));
       const onRestored = () => void load(ctx, true);
       ctx.canvas.addEventListener('webglcontextrestored', onRestored);
+      // unit 99: a test scene (loadStress / loadWorld) belongs to the open that loaded it
+      suspendHook = () => {
+        if (!override) return;
+        override = null;
+        unload(ctx);
+        loadedWorld = undefined;
+      };
 
       const offFrame = ctx.on('frame', () => {
         const rig = getLightingRig(ctx.scene);
@@ -376,6 +397,7 @@ export function register(): void {
 
       void load(ctx);
       return () => {
+        suspendHook = null;
         offRound();
         offFrame();
         ctx.canvas.removeEventListener('webglcontextrestored', onRestored);

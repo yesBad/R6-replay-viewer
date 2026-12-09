@@ -38,7 +38,7 @@ flowchart LR
 - **Workers** are Node `worker_threads` built as separate chunks with electron-vite `?nodeWorker`. They speak a small RPC (`{ id, method, args }` → `{ id, result | error | progress }`), start lazily and restart after a crash. Round loads use a pool of the parse worker (`main/workers/pool.ts`) whose calls are cancelled by terminating their worker. Heavy or risky work runs there, never on the main thread: replay parsing, forge indexing and extraction, loading the user's Oodle DLL through koffi (validated in its own worker first), Vorbis decoding (ww2ogg-ts needs Node `Buffer`), and the animation, decal and effect libraries built from the game data.
 - **Depot domain** (`src/main/depot`): downloads game builds for older seasons by running the pinned DepotDownloader release as a child process (Steam QR login, a download queue, a builds folder). See [Data flow 5](#data-flow-5-game-builds-and-older-seasons).
 - **Preload** is a sandboxed CommonJS bundle. It exposes only the typed `IpcInvokeMap` / `IpcEventMap` channels (`packages/shared/src/contracts/ipc.ts`).
-- **Renderer** (`apps/desktop/src/renderer`): React 19 screens, zustand stores, and one three.js engine (`features/engine`) that features plug into as **systems** (map, camera, tactical, characters, audio) and **camera-mode controllers**.
+- **Renderer** (`apps/desktop/src/renderer`): React 19 screens, zustand stores, and one three.js engine (`features/engine`) that features plug into as **systems** (map, camera, tactical, characters, audio) and **camera-mode controllers**. The engine lives for the app session, not per player mount ([Engine lifecycle](#engine-lifecycle)).
 - **Custom schemes**: `r6asset://cache/<path>` serves files from the asset cache, and `r6asset://game/videos/…` serves allow-listed hub videos from the install (read-only). `r6snd://…` is answered by the sound service, which decodes on demand and caches.
 
 ## Packages
@@ -126,6 +126,25 @@ The engine (`features/engine`) renders the map, characters, destruction, decals,
 - **Destruction** comes from the replay's events and the map's breakables table ([units 33](units/33-destruction-rec.md), [34](units/34-destruction-map.md), [35](units/35-destruction-render.md)).
 - **Overhead and minimap** ([unit 27](units/27-tactical.md)): the overhead cuts the map at the floor with the ortho near plane and caps cut walls; ground caps outside buildings are grey and a basement's exterior is dimmed (`features/tactical/footprint.ts`). The minimap draws cached 48 m tiles (one shared material) plus marker icons.
 - **Frame cost** ([unit 46](units/46-frame-cost.md)): a program gate keeps objects whose shader is not linked yet out of the draw list, so no frame waits on a compile. Viewmodels, decals and gadgets are compiled ahead, and programs outlive their materials (`EngineProgramKeep.ts`). Every optimisation is a switch on the `engine.experiment` test hook for A/B runs ([DEVELOPMENT.md § Renderer switches](DEVELOPMENT.md#renderer-switches-and-test-hooks)).
+
+### Engine lifecycle
+
+One engine (one WebGL context) serves the whole app session ([unit 99](units/99-engine-reuse.md)). It lives outside
+React, in `features/engine/EngineHost.ts` with the app's instance in `appEngine.ts`.
+
+- **Open**: `<Viewport3D/>` moves the engine's canvas into the player and starts the loop. The engine is created
+  only on the first open, or after its memory was given back.
+- **Back to the library**: the player loads the null round. Every system resets its per-round state; the map
+  system keeps a fully loaded map. Then the engine suspends: no rAF, no audio timer (the AudioContext suspends),
+  the canvas leaves the page, and the camera controller deactivates. Programs, the last map and the last round's
+  operators stay.
+- **Next open**: the loading screen runs as always. A kept map of the same world shows as "Already loaded".
+  Another world's open disposes the kept map before loading its own, so two maps are never held at once.
+- **Keep policy** (Settings › Graphics › Keep 3D view loaded, `engineKeep.ts`): Auto keeps the engine unless the
+  machine has 8 GB of RAM or less, or memory runs low. The check runs on leave and every 60 s while the library
+  is shown; the RAM figures come from main (`app:getMemoryInfo`). Off disposes the engine on leave.
+- **Context loss**: a kept engine is freed. On screen, the engine is rebuilt on a new canvas once the context is
+  restored.
 
 ## UI and HUD
 

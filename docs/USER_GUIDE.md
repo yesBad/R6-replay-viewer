@@ -71,6 +71,8 @@ If playback stays under 55 fps for about 20 seconds while Target 60 fps is off, 
 
 On the first start the app looks at the graphics card, its texture limit, the number of processor cores and the memory, and picks a preset for this PC: Low on integrated graphics (Intel UHD / Iris Xe, most AMD Radeon Graphics APUs, GeForce MX), Medium on entry cards (GTX 1050–1650, RX 550–6500) and fast APUs (Radeon 780M), High otherwise. Settings › Graphics then says **Chosen for this PC: Medium · change any time**. Low also sets the draw distance to 400 m. On cards with little video memory the app also turns on **Reduced texture memory**, which leaves out the largest size of every map texture (about a quarter of the map's texture memory; textures look slightly softer up close). Your own choice always wins: once you pick a preset, the app never changes it, and the note turns into **Recommended for this PC**. **Restore defaults** in the Graphics section clears your pick and checks the PC again; so does starting the app on a different graphics card, as long as you have not picked a preset.
 
+**Settings › Graphics › Keep 3D view loaded** (Auto by default) keeps the 3D view's shaders, the last map and the last round's operators while you are back in the library, so the next round skips most of the loading: the shaders are compiled already, and on the same map the map is already there. Auto gives that memory back on computers with 8 GB of RAM or less and whenever memory runs low; On always keeps it, Off frees it every time you leave a round.
+
 ### Keys
 
 Keys follow the in-game Match Replay, with a few additions.
