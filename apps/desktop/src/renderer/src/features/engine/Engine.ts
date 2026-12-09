@@ -49,6 +49,7 @@ import {
 import { AuxCull, type AuxCullStats } from './EngineAuxCull';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
+import { drawStats } from './EngineDrawStats';
 import {
   experimentEpoch,
   FrameProfiler,
@@ -561,6 +562,9 @@ export class Engine {
         this.tune(p)) as unknown as () => unknown),
       // scene graph size per subtree: what every scene render's updateMatrixWorld walks (unit 46 follow-up)
       registerTestHook('engine.sceneStats', () => sceneStats(this.ctx.scene)),
+      // draws / triangles / GPU ms per render target and scene subtree (EngineDrawStats.ts)
+      registerTestHook('engine.drawStats', ((o?: { frames?: number; gpu?: boolean }) =>
+        drawStats(this.ctx.renderer, () => this.post.sceneTarget(), o)) as unknown as () => unknown),
       // per frame: world-matrix updates by object kind and matrix multiplies by caller (sampled stacks)
       registerTestHook('engine.matrixCalls', ((o?: { frames?: number }) =>
         matrixCalls(o?.frames ?? 10)) as unknown as () => unknown),

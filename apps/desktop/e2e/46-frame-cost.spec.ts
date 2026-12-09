@@ -7,6 +7,7 @@
  * Optional R6_46_EXP='{"name": {experiment}, …}' repeats every measurement after `engine.experiment(x)`
  * (A/B switches: post preset fields, minimap interval, env map, lighting shader config). R6_46_CPUPROF=1 adds a
  * sampled JS CPU profile (top self / total functions) per real view.
+ * R6_46_DRAWS=1 adds per-subtree draw attribution (`engine.drawStats`), R6_46_SHOTS=1 a screenshot per measurement.
  * Output: %TEMP%\r6-e2e\46\<R6_46_TAG|run>-{stress,real}.json.
  */
 import fs from 'node:fs';
@@ -92,6 +93,19 @@ async function measure(page: Page, label: string, frames = 240) {
     frames: number;
   };
   const bench = await hook<Bench>(page, 'engine.bench', { frames: 120 });
+  // R6_46_DRAWS=1: draws / triangles / GPU ms per render target and scene subtree (EngineDrawStats.ts)
+  const draws =
+    process.env.R6_46_DRAWS === '1'
+      ? await hook<Record<string, unknown>>(page, 'engine.drawStats', { frames: 30 }).catch((e) => String(e))
+      : undefined;
+  if (draws) console.log(`[46] draws ${label}`, JSON.stringify(draws, null, 1));
+  const { cull, eye } = (await page.evaluate(() => window.__r6test?.call('engine'))) as {
+    cull?: unknown;
+    eye?: number[];
+  };
+  // R6_46_SHOTS=1: a screenshot per measurement (real rounds show player names: %TEMP% only, never commit)
+  if (process.env.R6_46_SHOTS === '1')
+    await page.screenshot({ path: path.join(OUT, `${TAG}-${label.replace(/[^\w.+-]/g, '_')}.png`) });
   const row = {
     fpsAvg: Math.round(st.fpsAvg * 10) / 10,
     interval: prof.interval,
@@ -108,6 +122,9 @@ async function measure(page: Page, label: string, frames = 240) {
     clipWarm: (prof as unknown as { clipWarm: unknown }).clipWarm,
     minimapTiles: tiles,
     bench,
+    cull,
+    eye,
+    draws,
     sections: compact(prof),
   };
   console.log(`[46] ${label}`, JSON.stringify(row, null, 1));
