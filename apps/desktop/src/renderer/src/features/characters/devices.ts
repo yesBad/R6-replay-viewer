@@ -237,12 +237,32 @@ export const barricades = {
     return active ? active.barricadeStates() : [];
   },
   get(entityId: U64): BarricadeState | undefined {
-    return active?.barricadeStates().find((b) => b.entityId === entityId);
+    return active?.barricadeState(entityId);
+  },
+  /**
+   * The drawn model of barricade `entityId` (visible, model loaded), else null: what `get(id)` gives as
+   * `visible && object`, without building its state. Raycasts ask this for every barricade on every ray (unit 104).
+   */
+  drawn(entityId: U64): THREE.Object3D | null {
+    return active?.barricadeDrawn(entityId) ?? null;
   },
   setHidden(entityId: U64, hidden: boolean | undefined): void {
     active?.setBarricadeHidden(entityId, hidden);
   },
 };
+
+function barricadeState(b: Barricade): BarricadeState {
+  return {
+    entityId: b.entityId,
+    assetUid: b.uid,
+    pos: b.pos,
+    q: b.q,
+    despawn: b.despawn,
+    intactAt: (t: number) => intactAt(b, t),
+    visible: b.obj.visible,
+    object: b.model ? b.obj : null,
+  };
+}
 
 function intactAt(b: Barricade, t: number): boolean {
   if (b.despawn !== undefined && t >= b.despawn) return false;
@@ -470,16 +490,22 @@ export class DeviceProxies {
   }
 
   barricadeStates(): BarricadeState[] {
-    return this.bars.map((b) => ({
-      entityId: b.entityId,
-      assetUid: b.uid,
-      pos: b.pos,
-      q: b.q,
-      despawn: b.despawn,
-      intactAt: (t: number) => intactAt(b, t),
-      visible: b.obj.visible,
-      object: b.model ? b.obj : null,
-    }));
+    return this.bars.map(barricadeState);
+  }
+
+  private barricade(entityId: U64): Barricade | undefined {
+    for (const b of this.bars) if (b.entityId === entityId) return b;
+    return undefined;
+  }
+
+  barricadeState(entityId: U64): BarricadeState | undefined {
+    const b = this.barricade(entityId);
+    return b && barricadeState(b);
+  }
+
+  barricadeDrawn(entityId: U64): THREE.Object3D | null {
+    const b = this.barricade(entityId);
+    return b?.obj.visible && b.model ? b.obj : null;
   }
 
   setBarricadeHidden(entityId: U64, hidden: boolean | undefined): void {

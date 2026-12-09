@@ -71,6 +71,23 @@ export class MapRaycaster {
   /** Geometry source; dropped once every BLAS is built so the loader's buffers can be collected. */
   private source: BlasSource | null;
 
+  /**
+   * Unit 104: the traversal's scratch, reused by every `raycast` (no stack, closure, ray or vectors per ray):
+   * the node stack, the local ray, the hit point, and the ray's origin, inverse direction and best distance
+   * for `slab`. `raycast` is not re-entrant (nothing it calls casts again).
+   */
+  private readonly stack: number[] = [];
+  private readonly ray = new THREE.Ray();
+  private readonly hitP = new THREE.Vector3();
+  private readonly hitPt: [number, number, number] = [0, 0, 0];
+  private ox = 0;
+  private oy = 0;
+  private oz = 0;
+  private ix = 0;
+  private iy = 0;
+  private iz = 0;
+  private best = 0;
+
   constructor(items: RayItem[], boxes: Float32Array, source: BlasSource) {
     this.items = items;
     this.boxes = boxes;
@@ -180,6 +197,42 @@ export class MapRaycaster {
     return m;
   }
 
+  /** Entry distance of the current ray into node `node`'s box, or −1 (missed, or beyond `best`). */
+  private slab(node: number): number {
+    const nb = this.nodeBox;
+    const b = node * 6;
+    let t0 = 0;
+    let t1 = this.best;
+    let ta = (nb[b] - this.ox) * this.ix;
+    let tb = (nb[b + 3] - this.ox) * this.ix;
+    let s = ta;
+    if (ta > tb) {
+      ta = tb;
+      tb = s;
+    }
+    if (ta > t0) t0 = ta;
+    if (tb < t1) t1 = tb;
+    ta = (nb[b + 1] - this.oy) * this.iy;
+    tb = (nb[b + 4] - this.oy) * this.iy;
+    s = ta;
+    if (ta > tb) {
+      ta = tb;
+      tb = s;
+    }
+    if (ta > t0) t0 = ta;
+    if (tb < t1) t1 = tb;
+    ta = (nb[b + 2] - this.oz) * this.iz;
+    tb = (nb[b + 5] - this.oz) * this.iz;
+    s = ta;
+    if (ta > tb) {
+      ta = tb;
+      tb = s;
+    }
+    if (ta > t0) t0 = ta;
+    if (tb < t1) t1 = tb;
+    return t0 <= t1 ? t0 : -1; // NaN-safe: comparisons with NaN fail → -1
+  }
+
   /**
    * Nearest hit along `dir` (need not be normalised) within `far` metres, replay frame.
    * Both faces count (camera collision must see walls from either side).
@@ -195,43 +248,27 @@ export class MapRaycaster {
     const ox = origin[0];
     const oy = origin[1];
     const oz = origin[2];
-    const ix = 1 / dx;
-    const iy = 1 / dy;
-    const iz = 1 / dz;
+    this.ox = ox;
+    this.oy = oy;
+    this.oz = oz;
+    this.ix = 1 / dx;
+    this.iy = 1 / dy;
+    this.iz = 1 / dz;
+    this.best = far;
     let best = far;
     let hit: RayHit | null = null;
-    const stack: number[] = [0];
-    const nb = this.nodeBox;
-    const slab = (node: number): number => {
-      const b = node * 6;
-      let t0 = 0;
-      let t1 = best;
-      let ta = (nb[b] - ox) * ix;
-      let tb = (nb[b + 3] - ox) * ix;
-      if (ta > tb) [ta, tb] = [tb, ta];
-      if (ta > t0) t0 = ta;
-      if (tb < t1) t1 = tb;
-      ta = (nb[b + 1] - oy) * iy;
-      tb = (nb[b + 4] - oy) * iy;
-      if (ta > tb) [ta, tb] = [tb, ta];
-      if (ta > t0) t0 = ta;
-      if (tb < t1) t1 = tb;
-      ta = (nb[b + 2] - oz) * iz;
-      tb = (nb[b + 5] - oz) * iz;
-      if (ta > tb) [ta, tb] = [tb, ta];
-      if (ta > t0) t0 = ta;
-      if (tb < t1) t1 = tb;
-      return t0 <= t1 ? t0 : -1; // NaN-safe: comparisons with NaN fail → -1
-    };
-    if (slab(0) < 0) return null;
-    const ray = new THREE.Ray();
-    const p = new THREE.Vector3();
+    if (this.slab(0) < 0) return null;
+    const stack = this.stack;
+    stack.length = 0;
+    stack.push(0);
+    const ray = this.ray;
+    const p = this.hitP;
     const filter = this.elementFilter;
     const skipElements = !!opts?.skipElements;
-    const pt: [number, number, number] = [0, 0, 0];
+    const pt = this.hitPt;
     while (stack.length) {
       const node = stack.pop() as number;
-      if (slab(node) < 0) continue;
+      if (this.slab(node) < 0) continue;
       const a = this.nodeA[node];
       const b = this.nodeB[node];
       if (b <= 0) {
@@ -277,13 +314,14 @@ export class MapRaycaster {
           }
           if (d < best) {
             best = d;
+            this.best = d;
             hit = { distance: d, point: [p.x, p.y, p.z], placement: it.placement, mesh: it.mesh };
           }
         }
       } else {
         // visit the nearer child first (pushed last)
-        const ta = slab(a);
-        const tb = slab(b);
+        const ta = this.slab(a);
+        const tb = this.slab(b);
         if (ta >= 0 && tb >= 0) {
           if (ta < tb) stack.push(b, a);
           else stack.push(a, b);

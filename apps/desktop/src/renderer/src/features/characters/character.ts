@@ -765,6 +765,8 @@ export class CharacterView {
   pose: RigPose | null = null;
   yaw = 0;
   pos: Vec3 = [0, 0, 0];
+  /** The capsule's own copy of its feet position: the snapshot's `pos` is reused every tick (unit 104). */
+  private readonly capsulePos: Vec3 = [0, 0, 0];
 
   constructor(o: CharacterViewOptions) {
     this.tier = o.tier;
@@ -863,7 +865,11 @@ export class CharacterView {
 
   /** T0: capsule scaled by stance, tipped over when dead. */
   applyCapsule(stance: 0 | 1 | 2, alive: boolean, deadFor: number | undefined, pos: Vec3, yaw: number): void {
-    this.pos = pos;
+    const own = this.capsulePos;
+    own[0] = pos[0];
+    own[1] = pos[1];
+    own[2] = pos[2];
+    this.pos = own;
     this.yaw = yaw;
     this.pose = null;
     this.root.position.set(pos[0], pos[1], pos[2]);

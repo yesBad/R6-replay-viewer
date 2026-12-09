@@ -50,7 +50,7 @@ All frozen names are kept: `usePlayback`, `playback.*`, `playbackClock`, `onSeek
 - **Performance.**
   - Per-round `WeakMap` index with a binary search.
   - Cursor hints in two banks, one per time stream (engine frame time and UI time), with an 8-sample forward scan before falling back to the binary search. Interleaved callers therefore do not thrash each other's cursors.
-  - Snapshots are new objects on every call.
+  - `getSceneAt` snapshots are new objects on every call. The engine samples through a `ScenePool` instead: reused objects, valid until the next tick ([unit 104](104-frame-alloc.md)).
 
 ### Input (`input/keymap.ts`)
 

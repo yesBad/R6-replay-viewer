@@ -343,7 +343,8 @@ export function register(): void {
           far = 200,
         ) => {
           const h = ctx.raycast(o, d, far);
-          return h ? { distance: h.distance, point: h.point } : null;
+          // the engine reuses its hit (valid until the next ray): copy the point out
+          return h ? { distance: h.distance, point: [h.point[0], h.point[1], h.point[2]] } : null;
         }) as unknown as () => unknown),
         registerTestHook('engine.shaderCheck', (() => shaderCheck(ctx)) as () => unknown),
       ];

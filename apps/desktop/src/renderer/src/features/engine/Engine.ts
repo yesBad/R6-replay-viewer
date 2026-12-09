@@ -2,7 +2,8 @@
  * Engine (unit 24): one WebGL2 renderer, a scene with the Z-up `world` group, the system loop,
  * camera-mode dispatch, raycasts, events, quality / DPR / context-loss handling and e2e stats.
  *
- * Per frame: t = playbackClock.getTime() → snapshot = getSceneAt(round, t) → systems.update (by order)
+ * Per frame: t = playbackClock.getTime() → snapshot = scenePool.sample(round, t) (unit 104: reused objects,
+ * valid until the next tick; `getSceneAt` with `snapshotPool` off) → systems.update (by order)
  * → active camera controller.update → (test camera override) → 'frame' event (map culling / LOD)
  * → lighting (adaptation, light pool, GI transforms) → render through the post chain (unit 38:
  * HDR target, SSAO, bloom, ACES, grade) or straight to the canvas on the low preset.
@@ -37,8 +38,9 @@ import { fpItemFlags } from '../characters/fpItems';
 import { CHAR_LOD_PX, charLodFlags } from '../characters/lod';
 import { vmPass } from '../characters/viewmodel';
 import { vmWarmFlags } from '../characters/vmWarm';
-import { getSceneAt } from '../playback/scene';
+import { getSceneAt, ScenePool } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
+import { allocFlags, setAllocFlags } from './allocFlags';
 import {
   applyCameraPose,
   type CameraModeController,
@@ -107,6 +109,10 @@ import { registerAllSystems } from './systems';
 import { warmFlags } from './warmFlags';
 
 type Listener = (payload: never) => void;
+
+/** View axes in the replay frame (forward +Y, up +Z), for `listenerPoseInto`. */
+const AXIS_Y: Vec3 = [0, 1, 0];
+const AXIS_Z: Vec3 = [0, 0, 1];
 
 /** Free-camera override used by e2e / benchmarks (replay frame). */
 export interface CameraOverride {
@@ -230,7 +236,13 @@ export class Engine {
   private activeSystems: { sys: EngineSystem; cleanup?: () => void }[] = [];
   private controllers = new Map<CameraMode, CameraModeController>();
   private activeController: CameraModeController | null = null;
-  private listeners = new Map<keyof EngineEvents, Set<Listener>>();
+  /**
+   * Listener lists are copy-on-write: `on` / its unsubscribe replace the array, so `emit` iterates the list as
+   * it was when the event started (a listener may subscribe or unsubscribe meanwhile) without copying it.
+   */
+  private listeners = new Map<keyof EngineEvents, Listener[]>();
+  /** `ctx.snapshot`, sampled into reused objects (unit 104, ./allocFlags.ts `snapshotPool`). */
+  private readonly scenePool = new ScenePool();
   private raycaster = new THREE.Raycaster();
   private targets = new Set<THREE.Object3D>();
   /**
@@ -251,6 +263,15 @@ export class Engine {
   private readonly rayO = new THREE.Vector3();
   private readonly rayD = new THREE.Vector3();
   private readonly rayTargets: THREE.Object3D[] = [];
+  /** Unit 104 (`frameScratch`): the raycast's intersections, hit point and result, reused by every ray. */
+  private readonly rayHits: THREE.Intersection[] = [];
+  private readonly rayLocal = new THREE.Vector3();
+  private readonly rayHit: RaycastHit = { distance: 0, point: [0, 0, 0], object: undefined };
+  /** Unit 104 (`frameScratch`): the listener pose and its scratch, reused by every `listenerPose()`. */
+  private readonly pose: ListenerPose = { position: [0, 0, 0], forward: [0, 1, 0], up: [0, 0, 1] };
+  private readonly poseV = new THREE.Vector3();
+  private readonly poseQ = new THREE.Quaternion();
+  private readonly poseInv = new THREE.Quaternion();
   private resizeObs: ResizeObserver;
   private unsubs: (() => void)[] = [];
   private fpsAcc = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
@@ -552,7 +573,11 @@ export class Engine {
         this.targets.add(obj);
         this.raycastFresh = false;
       },
-      removeRaycastTarget: (obj) => void this.targets.delete(obj),
+      removeRaycastTarget: (obj) => {
+        this.targets.delete(obj);
+        // the reused hit (unit 104) must not keep an unloaded scene reachable
+        this.rayHit.object = undefined;
+      },
       listenerPose: () => this.listenerPose(),
       on: (ev, cb) => this.on(ev, cb),
       emit: (ev, payload) => this.emit(ev, payload),
@@ -706,21 +731,27 @@ export class Engine {
 
   // ── events ──
   on<K extends keyof EngineEvents>(ev: K, cb: (payload: EngineEvents[K]) => void): () => void {
-    let set = this.listeners.get(ev);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(ev, set);
-    }
-    set.add(cb as Listener);
-    return () => set.delete(cb as Listener);
+    const fn = cb as Listener;
+    const list = this.listeners.get(ev) ?? [];
+    // a set: the same callback twice is one listener, removed by either unsubscribe
+    if (!list.includes(fn)) this.listeners.set(ev, [...list, fn]);
+    return () => {
+      const cur = this.listeners.get(ev);
+      if (cur?.includes(fn))
+        this.listeners.set(
+          ev,
+          cur.filter((x) => x !== fn),
+        );
+    };
   }
 
   emit<K extends keyof EngineEvents>(ev: K, payload: EngineEvents[K]): void {
-    const set = this.listeners.get(ev);
-    if (!set) return;
-    for (const cb of [...set]) {
+    // copy-on-write lists (see `listeners`): this array never changes while it is iterated
+    const list = this.listeners.get(ev);
+    if (!list) return;
+    for (let i = 0; i < list.length; i++) {
       try {
-        (cb as (p: EngineEvents[K]) => void)(payload);
+        (list[i] as (p: EngineEvents[K]) => void)(payload);
       } catch (e) {
         console.error(`[engine] ${ev} listener`, e);
       }
@@ -731,6 +762,7 @@ export class Engine {
   private setRound(round: RoundData | null) {
     this.ctx.round = round;
     this.ctx.snapshot = null;
+    this.scenePool.clear();
     // asset requests of the systems reacting to the round go to the round's game build
     setAssetBuild(round);
     this.emit('round', round);
@@ -880,11 +912,31 @@ export class Engine {
     this.raycaster.firstHitOnly = true;
     this.rayTargets.length = 0;
     for (const t of this.targets) this.rayTargets.push(t);
-    const hits = this.raycaster.intersectObjects(this.rayTargets, true);
+    if (!allocFlags.frameScratch) {
+      const hits = this.raycaster.intersectObjects(this.rayTargets, true);
+      const h = hits[0];
+      if (!h) return null;
+      const local = w.worldToLocal(h.point.clone());
+      return { distance: h.distance, point: [local.x, local.y, local.z], object: h.object };
+    }
+    // unit 104: one intersections array, point and result for every ray (RaycastHit: valid until the next ray)
+    const hits = this.rayHits;
+    hits.length = 0;
+    this.raycaster.intersectObjects(this.rayTargets, true, hits);
     const h = hits[0];
-    if (!h) return null;
-    const local = w.worldToLocal(h.point.clone());
-    return { distance: h.distance, point: [local.x, local.y, local.z], object: h.object };
+    hits.length = 0;
+    const out = this.rayHit;
+    if (!h) {
+      out.object = undefined;
+      return null;
+    }
+    const local = w.worldToLocal(this.rayLocal.copy(h.point));
+    out.distance = h.distance;
+    out.point[0] = local.x;
+    out.point[1] = local.y;
+    out.point[2] = local.z;
+    out.object = h.object;
+    return out;
   }
 
   /**
@@ -963,6 +1015,7 @@ export class Engine {
   }
 
   private listenerPose(): ListenerPose {
+    if (allocFlags.frameScratch) return this.listenerPoseInto(this.pose);
     const v = this.ctx.view;
     if (v) {
       return { position: [...v.eye], forward: quatRotate(v.q, [0, 1, 0]), up: quatRotate(v.q, [0, 0, 1]) };
@@ -979,6 +1032,42 @@ export class Engine {
       .applyQuaternion(cam.getWorldQuaternion(new THREE.Quaternion()))
       .applyQuaternion(inv);
     return { position: [p.x, p.y, p.z], forward: [f.x, f.y, f.z], up: [u.x, u.y, u.z] };
+  }
+
+  /**
+   * Unit 104: `listenerPose` written into `out` with no allocation (the same values: the view's eye and axes, or
+   * the active camera's in the replay frame). The result is valid until the next call.
+   */
+  private listenerPoseInto(out: ListenerPose): ListenerPose {
+    const v = this.ctx.view;
+    const p = out.position;
+    const f = out.forward;
+    const u = out.up;
+    if (v) {
+      p[0] = v.eye[0];
+      p[1] = v.eye[1];
+      p[2] = v.eye[2];
+      quatRotate(v.q, AXIS_Y, f);
+      quatRotate(v.q, AXIS_Z, u);
+      return out;
+    }
+    const cam = this.ctx.activeCamera;
+    const w = this.ctx.world;
+    const q = cam.getWorldQuaternion(this.poseQ);
+    const inv = w.getWorldQuaternion(this.poseInv).invert();
+    const pp = w.worldToLocal(cam.getWorldPosition(this.poseV));
+    p[0] = pp.x;
+    p[1] = pp.y;
+    p[2] = pp.z;
+    const ff = this.poseV.set(0, 0, -1).applyQuaternion(q).applyQuaternion(inv);
+    f[0] = ff.x;
+    f[1] = ff.y;
+    f[2] = ff.z;
+    const uu = this.poseV.set(0, 1, 0).applyQuaternion(q).applyQuaternion(inv);
+    u[0] = uu.x;
+    u[1] = uu.y;
+    u[2] = uu.z;
+    return out;
   }
 
   // ── camera override (tests / benchmarks) ──
@@ -1049,7 +1138,12 @@ export class Engine {
     ctx.dt = Math.min(0.1, Math.max(0, (now - this.lastWall) / 1000));
     this.lastWall = now;
     ctx.time = playbackClock.getTime();
-    ctx.snapshot = ctx.round ? getSceneAt(ctx.round, ctx.time) : null;
+    // valid until the next tick (unit 104): systems copy what they keep
+    const round = ctx.round;
+    if (round && allocFlags.snapshotPool) {
+      this.scenePool.poison = allocFlags.snapshotPoison;
+      ctx.snapshot = this.scenePool.sample(round, ctx.time);
+    } else ctx.snapshot = round ? getSceneAt(round, ctx.time) : null;
     for (const a of this.activeSystems) {
       try {
         prof?.mark(`sys:${a.sys.id}`);
@@ -1235,7 +1329,8 @@ export class Engine {
    * world root (`cameraRootOnly`, ./matrixUpdates.ts), the look-parity switches (`look: { meter,
    * diffuseEnergy }`, ./lightingLook.ts), the game's LOD switch distances (`gameLod`: scale, 0 = the builder's
    * heuristic; `gameLodOrtho`: extra scale in the ortho overhead / minimap; map/culling.ts), the GI volumes' world-box test (`giBounds`, lightingShader.ts), the overhead's
-   * near-plane floor cut (`overheadNearCut`, tactical/index.ts); `reset`
+   * near-plane floor cut (`overheadNearCut`, tactical/index.ts), the per-frame allocation switches (`snapshotPool`,
+   * `frameScratch`, `snapshotPoison`: ./allocFlags.ts, unit 104); `reset`
 
    * restores all. Returns the resulting state.
    */
@@ -1282,6 +1377,7 @@ export class Engine {
       setLookFlags(null);
 
       setMemoryFlags({ reset: true });
+      setAllocFlags({ reset: true });
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
       o = { env: true };
@@ -1352,6 +1448,7 @@ export class Engine {
     const look = setLookFlags((o.look as Record<string, unknown> | undefined) ?? {});
 
     if (o.memory) setMemoryFlags(o.memory as Parameters<typeof setMemoryFlags>[0]);
+    const alloc = setAllocFlags(o);
     if (typeof o.changeOnlyMatrices === 'boolean') {
       installChangeOnlyMatrices(o.changeOnlyMatrices);
       this.ctx.scene.updateMatrixWorld(true);
@@ -1391,6 +1488,9 @@ export class Engine {
       cameraRootOnly: cameraPoseFlags.rootOnly,
       changeOnlyMatrices: changeOnlyMatricesInstalled(),
       look,
+      snapshotPool: alloc.snapshotPool,
+      frameScratch: alloc.frameScratch,
+      snapshotPoison: alloc.snapshotPoison,
 
       memory: { ...memoryFlags },
     };
