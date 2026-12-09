@@ -430,10 +430,18 @@ export class LibraryService {
     });
   }
 
+  /**
+   * The match with stats over the rounds parsed so far. A partial result carries `statsRounds`, so the
+   * library shows the scoreboard filling in, and a round that cannot be parsed does not hide the rest.
+   */
   private detailOf(m: MatchSummary): MatchDetail {
     const stats = this.statsFor(m);
-    const all = stats.length > 0 && stats.every((x): x is RoundStats => !!x);
-    return all ? { ...m, stats: computeMatchStats(stats as RoundStats[]) } : { ...m };
+    const have = stats.filter((x): x is RoundStats => !!x);
+    const total = m.rounds.length;
+    const failed = m.rounds.filter((r, i) => !stats[i] && this.warmFailed.has(normPath(r.file))).length;
+    const out: MatchDetail = have.length ? { ...m, stats: computeMatchStats(have) } : { ...m };
+    if (total > 0 && have.length < total) out.statsRounds = { parsed: have.length, failed, total };
+    return out;
   }
 
   async getMatch(matchId: string): Promise<MatchDetail | null> {
@@ -444,7 +452,7 @@ export class LibraryService {
     const m = await this.summaryFor(matchId);
     if (!m) return null;
     const detail = this.detailOf(m);
-    if (!detail.stats && m.format !== 'unsupported') this.scheduleWarm(matchId);
+    if (detail.statsRounds && m.format !== 'unsupported') this.scheduleWarm(matchId);
     return detail;
   }
 
@@ -668,7 +676,6 @@ export class LibraryService {
   }
 
   private async runWarm(): Promise<void> {
-    let parsedFor: string | undefined;
     const tried = new Set<string>();
     while (this.warmTarget && !this.disposed) {
       const id = this.warmTarget;
@@ -680,10 +687,6 @@ export class LibraryService {
       });
       if (!m || !missing) {
         if (this.warmTarget === id) this.warmTarget = undefined;
-        if (m && parsedFor === id) {
-          const detail = this.detailOf(m);
-          if (detail.stats) this.d.emit('library:matchUpdated', detail);
-        }
         continue;
       }
       await this.waitIdle();
@@ -691,11 +694,12 @@ export class LibraryService {
       tried.add(normPath(missing.file));
       try {
         await this.loadRound(missing.file, { matchId: id, roundIndex: missing.roundIndex }, true);
-        parsedFor = id;
       } catch (e) {
         this.warmFailed.add(normPath(missing.file));
         this.d.log(`stats warm-up: ${path.basename(missing.file)}: ${String(e).split('\n')[0]}`);
       }
+      // after every round, parsed or failed: the library's scoreboard fills in as the rounds come in
+      if (!this.disposed) this.d.emit('library:matchUpdated', this.detailOf(m));
     }
   }
 
