@@ -17,7 +17,13 @@ import type {
 } from './assets';
 import type { CameraMode } from './camera';
 import type { DeepPartial, MatchId, RoundRef, U64 } from './common';
-import type { MatchDetail, MatchSummary, RoundLoadProgress } from './library';
+import type {
+  MatchDetail,
+  MatchSummary,
+  RoundLoadCancelled,
+  RoundLoadOptions,
+  RoundLoadProgress,
+} from './library';
 import type { RoundData } from './replay';
 import type { Settings } from './settings';
 import type { SoundCatalogPage, SoundCatalogQuery, SoundMap, SoundTagPatch } from './sound';
@@ -81,7 +87,10 @@ export interface IpcInvokeMap {
   'install:detect': { args: []; result: InstallInfo };
   'library:list': { args: []; result: MatchSummary[] };
   'library:getMatch': { args: [MatchId]; result: MatchDetail | null };
-  'library:getRound': { args: [RoundRef | { mock: number }]; result: RoundData };
+  /** `opts.handle` (unit 97): `library:releaseRound(handle)` cancels this request. */
+  'library:getRound': { args: [RoundRef | { mock: number }, RoundLoadOptions?]; result: RoundData };
+  /** Unit 97: the renderer no longer waits for the `library:getRound` with this handle (unknown handles: no-op). */
+  'library:releaseRound': { args: [string]; result: void };
   'library:rescan': { args: []; result: void };
   'library:addReplayDir': { args: [string]; result: void };
   'library:archiveMatch': { args: [MatchId]; result: void };
@@ -93,6 +102,8 @@ export interface IpcInvokeMap {
   'assets:setOodlePath': { args: [string | null]; result: AssetStatus };
   'assets:startJob': { args: [JobRequest]; result: { jobId: string } };
   'assets:cancelJob': { args: [string]; result: void };
+  /** Unit 97: the player session `token` (`AssetBuildOptions.demand`) no longer waits for its asset jobs. */
+  'assets:releaseDemand': { args: [string]; result: void };
   /** Resolves when the MapScene for worldId is available (building it if needed); null if impossible. */
   'assets:ensureMapScene': { args: [U64, AssetBuildOptions?]; result: MapSceneRef | null };
   /** Resolves when character assets for the given heroName uids are available. */
@@ -123,6 +134,8 @@ export interface IpcEventMap {
   'library:matchUpdated': MatchDetail;
   /** Progress of an interactive `library:getRound` (cache hits, parse worker steps, transfer; unit 32). */
   'library:roundProgress': RoundLoadProgress;
+  /** Unit 97: a `library:getRound` was cancelled by `library:releaseRound` (after its last progress event). */
+  'library:roundCancelled': RoundLoadCancelled;
   'settings:changed': Settings;
   'assets:progress': ExtractionProgress;
   'assets:status': AssetStatus;
