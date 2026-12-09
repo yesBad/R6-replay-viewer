@@ -313,9 +313,13 @@ export function LoadingOverlay({ roundKey, roundRef, round, match, onBack, onRet
             )}
           </Failure>
         ) : degraded ? (
-          <Failure title="Map unavailable" message={degraded.message}>
+          <Failure
+            title={degraded.stage === 'characters' ? 'Operators incomplete' : 'Map unavailable'}
+            message={degraded.message}
+          >
             <Button variant="primary" size="sm" onClick={dismissLoading} data-testid="loading-continue">
-              Watch without map{continueIn !== undefined ? ` (${continueIn})` : ''}
+              {degraded.stage === 'characters' ? 'Watch anyway' : 'Watch without map'}
+              {continueIn !== undefined ? ` (${continueIn})` : ''}
             </Button>
             <Button size="sm" sound="back" onClick={onBack} data-testid="loading-fail-back">
               Back to library

@@ -1,6 +1,7 @@
 import type { ExtractionProgress } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
 import type { JobSignal, MapLoadSignal, MapSceneSignal, RoundSignal } from '../../data';
+import type { CharacterLoadSignal } from '../characters/readiness';
 import { computeStages, MAP_PHASES, phaseFraction, type StageInput, WEIGHTS } from './stages';
 
 const W = '441825219764';
@@ -383,6 +384,92 @@ describe('computeStages', () => {
     const done = computeStages(input({ ...base, charactersReady: true }));
     expect(byId(done).characters).toMatchObject({ state: 'done', note: '3 operators' });
     expect(done.ready).toBe(true);
+  });
+
+  it('unit 92: the operators stage follows extraction, every model file and the animation library', () => {
+    const base = { roundLoaded: true, attached: true, mapScene: scene('ready'), map: map({ state: 'done' }) };
+    const load = (p: Partial<CharacterLoadSignal>): CharacterLoadSignal => ({
+      round: 1,
+      state: 'loading',
+      phase: 'ensure',
+      heroes: 3,
+      files: { done: 0, total: 0 },
+      progress: 0,
+      anim: 'pending',
+      failures: [],
+      startedAt: SINCE,
+      at: SINCE,
+      ...p,
+    });
+    const extract = (done: number, state: ExtractionProgress['state'] = 'running') => ({
+      'characters:1,2': job({ kind: 'characters', key: '1,2', phase: 'characters', state, done, total: 4 }),
+    });
+    const steps = [
+      computeStages(input({ ...base, charactersLoad: load({}) })),
+      computeStages(input({ ...base, charactersLoad: load({}), jobs: extract(2) })),
+      computeStages(input({ ...base, charactersLoad: load({}), jobs: extract(4, 'done') })),
+      computeStages(
+        input({
+          ...base,
+          charactersLoad: load({ phase: 'models', files: { done: 3, total: 12 }, progress: 0.3 }),
+          jobs: extract(4, 'done'),
+        }),
+      ),
+      computeStages(
+        input({ ...base, charactersLoad: load({ phase: 'anims', progress: 0.9 }), jobs: extract(4, 'done') }),
+      ),
+    ].map((r) => byId(r).characters);
+    expect(steps.map((s) => s.detail)).toEqual([
+      'Checking operator models',
+      'Extracting operator models 2 / 4',
+      'Checking operator models',
+      'Loading operator models 3 / 12',
+      'Loading animation library',
+    ]);
+    const progress = steps.map((s) => s.progress ?? -1);
+    expect(progress[0]).toBe(0);
+    for (let i = 1; i < progress.length; i++) expect(progress[i]).toBeGreaterThanOrEqual(progress[i - 1]);
+    expect(progress[4]).toBeCloseTo(0.6 + 0.4 * 0.9);
+    // the readiness flag still gates: a finished load waits for it
+    expect(steps.every((s) => s.state === 'running')).toBe(true);
+    const ok = computeStages(
+      input({ ...base, charactersReady: true, charactersLoad: load({ state: 'done' }) }),
+    );
+    expect(byId(ok).characters).toMatchObject({ state: 'done', note: '3 operators' });
+    expect(ok.degraded).toBeUndefined();
+    // what an earlier round reported: a note on a done stage, no second hold
+    const known = computeStages(
+      input({
+        ...base,
+        charactersReady: true,
+        charactersLoad: load({
+          state: 'done',
+          note: '1 operator model failed: ASH body (as in an earlier round)',
+        }),
+      }),
+    );
+    expect(byId(known).characters).toMatchObject({
+      state: 'done',
+      note: '1 operator model failed: ASH body (as in an earlier round)',
+    });
+    expect(known.degraded).toBeUndefined();
+    // failed-soft: ready, degraded with the reason (the overlay offers to continue)
+    const failed = computeStages(
+      input({
+        ...base,
+        charactersReady: true,
+        charactersLoad: load({ state: 'failed', error: '2 operator models failed: ASH body, THERMITE head' }),
+      }),
+    );
+    expect(byId(failed).characters).toMatchObject({
+      state: 'failed',
+      error: '2 operator models failed: ASH body, THERMITE head',
+    });
+    expect(failed.degraded).toEqual({
+      stage: 'characters',
+      message: '2 operator models failed: ASH body, THERMITE head',
+    });
+    expect(failed.ready).toBe(true);
   });
 
   it('sound runs in the background and never blocks', () => {

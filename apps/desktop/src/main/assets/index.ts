@@ -39,6 +39,9 @@ export function registerAssets(ctx: MainContext): void {
     w.unref(); // never keeps the app alive
     return w;
   });
+  // e2e under R6_MOCK (unit 92): a slow mock characters job, and operators whose model fails to load
+  const mockCharactersMs = ctx.mock ? Number(process.env.R6_MOCK_CHARACTERS_MS) || 0 : 0;
+  const mockCharacterFail = ctx.mock ? Number(process.env.R6_MOCK_CHARACTER_FAIL) || 0 : 0;
   const service = new AssetService({
     mock: ctx.mock,
     warmup: !ctx.e2e,
@@ -50,12 +53,15 @@ export function registerAssets(ctx: MainContext): void {
     detectGameDir: async () => (ctx.mock ? undefined : (await ctx.use('install').detect()).gameDir),
     // unit 76's resolver: every build the app can read (the live install, downloaded builds)
     listBuilds: () => ctx.use('builds').list(),
-    executor: ctx.mock ? mockExecutor() : workerExecutor(ctx.workers.extract),
+    executor: ctx.mock
+      ? mockExecutor(mockCharactersMs ? { jobMs: { characters: mockCharactersMs } } : {})
+      : workerExecutor(ctx.workers.extract),
     oodle: workerOodleBackend(oodleWorker),
     emit: (event, payload) => ctx.emit(event, payload),
     log: (msg, ...rest) => ctx.log('assets', msg, ...rest),
     devIndexPath: process.env.R6_FORGE_INDEX || undefined,
     codeVersion: assetCodeVersion,
+    mockCharacters: ctx.mock ? { job: mockCharactersMs > 0, broken: mockCharacterFail } : undefined,
   });
 
   // unit 41: decal library (own cache dir `decals/`, built in its own worker after a map scene is ensured)
@@ -149,6 +155,13 @@ export function registerAssets(ctx: MainContext): void {
       const key = await buildOf(opts);
       if (key !== null) void libraries(key).anims.ensure();
       return refs;
+    },
+    // unit 92: the round load waits for the library the renderer reads (animLibraryUrl: the live install's,
+    // joining the build ensureCharacters started) instead of polling its URL; an older build's own library,
+    // which ensureCharacters starts too, is not waited for here
+    'assets:ensureAnimLibrary': async () => {
+      const ready = await live.anims.ensure();
+      return ready ? { ready } : { ready, reason: live.anims.reason ?? 'not built' };
     },
     'assets:ensureGadgets': (assetUids, opts) => service.ensureGadgets(assetUids, opts),
     'assets:ensureAttachments': (uids, opts) => service.ensureAttachments(uids, opts),

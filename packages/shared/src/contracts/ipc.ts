@@ -6,6 +6,7 @@
  */
 
 import type {
+  AnimLibraryEnsure,
   AssetBuildOptions,
   AssetManifest,
   AssetStatus,
@@ -97,6 +98,11 @@ export interface IpcInvokeMap {
   'assets:ensureMapScene': { args: [U64, AssetBuildOptions?]; result: MapSceneRef | null };
   /** Resolves when character assets for the given heroName uids are available. */
   'assets:ensureCharacters': { args: [U64[], AssetBuildOptions?]; result: Record<U64, CharacterRef | null> };
+  /**
+   * Resolves when the animation library is in the cache, building it if needed (it joins the build that
+   * `assets:ensureCharacters` starts); the loading screen waits for it (unit 92).
+   */
+  'assets:ensureAnimLibrary': { args: []; result: AnimLibraryEnsure };
   'assets:getSoundMap': { args: []; result: SoundMap | null };
   /**
    * `opts.buildKey` (phase 5, unit 77): clear that build's cache (`<cacheDir>/builds/<key>/…`); default = the live

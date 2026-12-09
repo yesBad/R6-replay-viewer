@@ -16,6 +16,7 @@
  */
 import { create } from 'zustand';
 import { useLoadSignals } from '../../data';
+import { type CharacterLoadSignal, characterLoadSignal, roundToken } from '../characters/readiness';
 import { getEngine } from '../engine/Viewport3D';
 import { computeStages, type Stage, type StageId, type StageInput, type StageResult } from './stages';
 
@@ -68,6 +69,8 @@ export interface LoadingEnv {
   /** The round the engine currently runs. */
   engineRound(): unknown;
   featureReady(feature: string): boolean;
+  /** Unit 92: the characters system's report of its current round's operator load. */
+  charactersLoad?(): CharacterLoadSignal | null;
   /** Frame pacing: when the last frame was drawn and when the last long frame ended (performance.now()). */
   frames(): { lastFrameAt: number; lastLongAt: number } | undefined;
   /**
@@ -140,6 +143,7 @@ const defaultEnv: LoadingEnv = {
   engine: () => !!getEngine(),
   engineRound: () => getEngine()?.ctx.round,
   featureReady: (f) => (typeof window !== 'undefined' ? !!window.__r6test?.isReady(f) : false),
+  charactersLoad: characterLoadSignal,
   frames: () => (raf ? { lastFrameAt, lastLongAt } : undefined),
   compiling: () => getEngine()?.pendingPrograms() ?? 0,
   holdRender: (on) => getEngine()?.setLoadingHold(on),
@@ -272,6 +276,12 @@ function latchedStages(stages: StageView[]): Partial<Record<StageId, Stage>> {
   return out;
 }
 
+/** The characters system's report when it is for `round` (the session's round). */
+function charactersLoadOf(round: unknown): CharacterLoadSignal | undefined {
+  const s = env.charactersLoad?.();
+  return s && round && typeof round === 'object' && s.round === roundToken(round) ? s : undefined;
+}
+
 /** Recompute the session from its inputs (also called by the timer). */
 export function update(): void {
   const cur = useLoading.getState();
@@ -281,6 +291,7 @@ export function update(): void {
   const round = sig.rounds[cur.key];
   const engine = env.engine();
   const attached = engine && feed.loaded && !!feed.round && env.engineRound() === feed.round;
+  const charactersLoad = attached ? charactersLoadOf(feed.round) : undefined;
   const input: StageInput = {
     roundLoaded: feed.loaded,
     roundError: feed.error,
@@ -292,7 +303,13 @@ export function update(): void {
     mapScene: feed.worldId ? sig.mapScenes[feed.worldId] : undefined,
     map: sig.map,
     jobs: sig.jobs,
-    charactersReady: attached && env.featureReady('characters'),
+    // unit 92: the flag alone may still be the previous round's (systems that react to the round before the
+    // characters system update the signals synchronously): with the report, it must be this round's, finished
+    charactersReady:
+      attached &&
+      env.featureReady('characters') &&
+      (!env.charactersLoad || (charactersLoad !== undefined && charactersLoad.state !== 'loading')),
+    charactersLoad,
     audioReady: attached && env.featureReady('audio'),
     since: cur.startedAt,
     settle: settled ?? { state: 'waiting' },

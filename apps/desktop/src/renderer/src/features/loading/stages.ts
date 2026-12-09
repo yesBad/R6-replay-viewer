@@ -6,7 +6,8 @@
  *   round       library:getRound — cache lookup / parse worker steps / transfer           (gate)
  *   build       assets:ensureMapScene — cached, or a forge index + map scene build job    (gate)
  *   map         engine map system — textures, merge, shader compile; or the ghost map     (gate)
- *   characters  operator models — extraction job, then GLB loads (readiness `characters`) (gate)
+ *   characters  operator models — extraction job, then every GLB file and the animation library
+ *               (characters/readiness.ts; readiness `characters`); failed-soft with a reason   (gate)
  *   scene       first frames after everything else: waits until the renderer draws smoothly (shader
  *               programs of new materials link synchronously on first use, e.g. 3 s for the minimap's
  *               variants of a fresh map), so the screen never fades into a frozen frame              (gate)
@@ -18,6 +19,7 @@
  */
 import type { JobKind } from '@r6/shared';
 import type { JobSignal, MapLoadSignal, MapSceneSignal, RoundSignal } from '../../data';
+import type { CharacterLoadSignal } from '../characters/readiness';
 
 export type StageId = 'round' | 'build' | 'map' | 'characters' | 'scene' | 'sound';
 export type StageState = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
@@ -58,6 +60,8 @@ export interface StageInput {
   jobs: Record<string, JobSignal>;
   /** Readiness flags (window.__r6test) — only meaningful once attached. */
   charactersReady: boolean;
+  /** Unit 92: the characters system's report for this round (files, animation library, failures). */
+  charactersLoad?: CharacterLoadSignal;
   audioReady: boolean;
   /** Session start (performance.now()); jobs older than this are history, not this load. */
   since: number;
@@ -132,6 +136,9 @@ export const MAP_PHASES: readonly [phase: string, share: number][] = [
 ];
 
 const ACTIVE = new Set(['queued', 'running']);
+
+/** Share of the operators stage taken by the extraction job when there is one (the GLB loads take the rest). */
+export const CHARACTERS_EXTRACT_SHARE = 0.6;
 
 export function phaseFraction(
   phases: readonly [string, number][],
@@ -384,18 +391,47 @@ function charactersStage(i: StageInput): Stage {
   const jobs = jobsOf(i, 'characters', (k) => !!k && k.split(',').some((h) => i.heroes.includes(h)));
   const extracting = jobs.some((j) => j.phase !== 'cached');
   const weight = extracting ? WEIGHTS.charactersExtract : WEIGHTS.characters;
-  if (i.charactersReady)
-    return { ...s, state: 'done', progress: 1, weight, note: n ? `${n} operators` : undefined };
+  const load = i.charactersLoad;
+  if (i.charactersReady) {
+    // unit 92: something did not load (or the safety cap ended the wait): failed-soft, with the reason
+    if (load?.state === 'failed')
+      return { ...s, state: 'failed', progress: 1, weight, error: load.error ?? 'Operator models failed' };
+    // what an earlier round already reported missing is a note (shown once as a failure, not every round)
+    return {
+      ...s,
+      state: 'done',
+      progress: 1,
+      weight,
+      note: load?.note ?? (n ? `${n} operator${n === 1 ? '' : 's'}` : undefined),
+    };
+  }
+  // the main process extracts first (its job's progress), then the files and the animation library load
+  const ext = extracting ? CHARACTERS_EXTRACT_SHARE : 0;
+  if (load && load.phase !== 'ensure')
+    return {
+      ...s,
+      state: 'running',
+      weight,
+      progress: ext + (1 - ext) * load.progress,
+      detail:
+        load.phase === 'models'
+          ? `Loading operator models${load.files.total ? ` ${load.files.done} / ${load.files.total}` : ''}`
+          : load.phase === 'anims'
+            ? 'Loading animation library'
+            : 'Operators ready',
+    };
   const job = jobs.find((j) => ACTIVE.has(j.state));
   if (job && job.state === 'running' && job.total > 0)
     return {
       ...s,
       state: 'running',
       weight,
-      progress: 0.8 * (job.done / job.total),
+      progress: (load ? ext : 0.8) * (job.done / job.total),
       detail: `Extracting operator models ${job.done} / ${job.total}`,
     };
   if (job) return { ...s, state: 'running', weight, progress: 0, detail: 'Operator models queued' };
+  if (load) return { ...s, state: 'running', weight, progress: ext, detail: 'Checking operator models' };
+  // no report from the characters system: indeterminate
   return {
     ...s,
     state: 'running',

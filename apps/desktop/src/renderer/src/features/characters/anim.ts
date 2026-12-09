@@ -108,6 +108,17 @@ export class AnimLibraryStore {
     });
   }
 
+  /**
+   * Unit 92: read the library now, after a read in flight (which may predate the main process's build) has
+   * finished; a ready library is re-read and stays in use if the read fails. Resolves `ready`.
+   */
+  async refresh(): Promise<boolean> {
+    if (this.inflight) await this.inflight;
+    this.poll(Date.now(), true);
+    if (this.inflight) await this.inflight;
+    return this.ready;
+  }
+
   /** Load the manifest and clip file; resolves true when ready. `keep`: a failure keeps the current library. */
   async load(keep = false): Promise<boolean> {
     try {
