@@ -47,6 +47,8 @@ Open a match in the library and pick a round. The control bar at the bottom has 
 
 The same section turns single HUD elements on and off: top bar, kill feed, player cards, minimap, first-person HUD, control bar, aim indicators, name tags and crosshair. The team-coloured operator outlines are under **Settings › Graphics › Operator outlines**.
 
+**Settings › Graphics › Target 60 fps** (off by default) lowers the 3D view's resolution, down to two thirds, while the graphics card is what holds the frame rate back; the HUD stays sharp and the image is sharpened after upscaling. It cannot help when the processor is the limit.
+
 ### Keys
 
 Keys follow the in-game Match Replay, with a few additions.

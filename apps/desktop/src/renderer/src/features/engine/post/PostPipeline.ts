@@ -28,6 +28,7 @@ import {
   READBACK_FRAG,
   SSAO_FRAG,
   UP_FRAG,
+  UPSCALE_FRAG,
 } from './shaders';
 
 export interface Grade {
@@ -44,6 +45,10 @@ export interface PostStats {
   ssao: number;
   bloom: boolean;
   size: [number, number];
+  /** Dynamic resolution: the 3D frame's size (the scene, SSAO, bloom) as a share of `size` (1 = full). */
+  renderScale: number;
+  /** The 3D frame's size in pixels. */
+  renderSize: [number, number];
   exposure: number;
   /** Last metered log2 average luminance of the HDR frame (before post exposure). */
   meterLog2?: number;
@@ -163,8 +168,17 @@ export class PostPipeline {
     vignette: 0.18,
   };
   private preset: PostPreset = { enabled: false, msaa: 0, bloom: false, ssao: 0 };
+  /** Output (drawing-buffer) size. */
   private w = 1;
   private h = 1;
+  /** Dynamic resolution (setRenderScale): the 3D frame's share of the output size, and that size. */
+  private scale = 1;
+  private rw = 1;
+  private rh = 1;
+  /** The display-encoded composite at the render size, upscaled to the canvas (scale < 1 only). */
+  private ldr: THREE.WebGLRenderTarget | null = null;
+  /** RCAS strength of the upscale (exp2(−stops)). */
+  sharpness = 0.5;
   private hdr: THREE.WebGLRenderTarget | null = null;
   private ao: THREE.WebGLRenderTarget | null = null;
   private aoBlur: THREE.WebGLRenderTarget | null = null;
@@ -186,6 +200,7 @@ export class PostPipeline {
   private readonly compMat: THREE.ShaderMaterial;
   private readonly lumMat: THREE.ShaderMaterial;
   private readonly meterMat: THREE.ShaderMaterial;
+  private readonly upscaleMat: THREE.ShaderMaterial;
   private lumRT: THREE.WebGLRenderTarget | null = null;
   private meterRT: THREE.WebGLRenderTarget | null = null;
   private meterBuf = new Float32Array(4);
@@ -274,6 +289,12 @@ export class PostPipeline {
       hableB: { value: new THREE.Vector4() },
       useLut: { value: 0 },
       tLut: { value: this.black },
+      dither: { value: 1 },
+    });
+    this.upscaleMat = pass(UPSCALE_FRAG, {
+      tSrc: { value: null },
+      outTexel: { value: new THREE.Vector2() },
+      sharpness: { value: 0.5 },
     });
     this.readMat = pass(READBACK_FRAG, {
       tColor: { value: null },
@@ -299,7 +320,7 @@ export class PostPipeline {
     const st = r.state;
     st.bindFramebuffer(gl.READ_FRAMEBUFFER, cur);
     st.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
-    gl.blitFramebuffer(0, 0, this.w, this.h, 0, 0, this.w, this.h, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+    gl.blitFramebuffer(0, 0, this.rw, this.rh, 0, 0, this.rw, this.rh, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
     st.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
     st.bindFramebuffer(gl.DRAW_FRAMEBUFFER, cur);
     this.vmProj.copy(vmProj);
@@ -362,28 +383,57 @@ export class PostPipeline {
     this.allocate();
   }
 
-  private release() {
+  /**
+   * Dynamic resolution: render the 3D frame (scene, SSAO, bloom, composite) at `s` × the output size and upscale
+   * it to the canvas (bilinear + RCAS, UPSCALE_FRAG). The HUD is DOM and the minimap has its own corner of the
+   * canvas, so neither changes. Reallocates the chain's targets when the size changes (no program changes: the
+   * targets keep their formats). Returns whether it changed.
+   */
+  setRenderScale(s: number): boolean {
+    const next = Math.max(0.5, Math.min(1, Number.isFinite(s) ? s : 1));
+    if (Math.abs(next - this.scale) < 1e-3) return false;
+    this.scale = next;
+    // the meter's targets and its last reading stay (a fixed 64 × 32 chain): no exposure blip at a step
+    if (this.preset.enabled) this.allocate(true);
+    return true;
+  }
+
+  get renderScale(): number {
+    return this.scale;
+  }
+
+  private release(keepMeter = false) {
     this.hdr?.depthTexture?.dispose();
     this.hdr?.dispose();
     this.ao?.dispose();
     this.aoBlur?.dispose();
+    this.ldr?.dispose();
+    this.ldr = null;
     this.worldDepth?.depthTexture?.dispose();
     this.worldDepth?.dispose();
     this.worldDepth = null;
     for (const t of [...this.bloom, ...this.bloomUp]) t.dispose();
-    this.lumRT?.dispose();
-    this.meterRT?.dispose();
-    this.lumRT = this.meterRT = null;
-    this.reading = null;
+    if (!keepMeter) {
+      this.lumRT?.dispose();
+      this.meterRT?.dispose();
+      this.lumRT = this.meterRT = null;
+      this.reading = null;
+    }
     this.hdr = this.ao = this.aoBlur = null;
     this.bloom = [];
     this.bloomUp = [];
   }
 
-  private allocate() {
-    this.release();
+  private allocate(keepMeter = false) {
+    this.release(keepMeter);
+    // the 3D frame's size (dynamic resolution); the output stays w × h
+    const full = this.scale >= 0.999;
+    this.rw = full ? this.w : Math.max(1, Math.round(this.w * this.scale));
+    this.rh = full ? this.h : Math.max(1, Math.round(this.h * this.scale));
     if (!this.preset.enabled) return;
-    const { w, h } = this;
+    const w = this.rw;
+    const h = this.rh;
+    if (!full) this.ldr = rt(w, h, THREE.HalfFloatType);
     const hdr = new THREE.WebGLRenderTarget(w, h, {
       type: THREE.HalfFloatType,
       samples: this.preset.msaa,
@@ -408,14 +458,14 @@ export class PostPipeline {
       });
     }
     this.hdr = hdr;
-    this.lumRT = new THREE.WebGLRenderTarget(METER_W, METER_H, {
+    this.lumRT ??= new THREE.WebGLRenderTarget(METER_W, METER_H, {
       type: THREE.HalfFloatType,
       depthBuffer: false,
       generateMipmaps: true,
       minFilter: THREE.LinearMipmapLinearFilter,
       magFilter: THREE.LinearFilter,
     });
-    this.meterRT = new THREE.WebGLRenderTarget(1, 1, {
+    this.meterRT ??= new THREE.WebGLRenderTarget(1, 1, {
       type: THREE.FloatType,
       depthBuffer: false,
       minFilter: THREE.NearestFilter,
@@ -586,7 +636,7 @@ export class PostPipeline {
     if (this.bloom.length) {
       const p = this.preMat.uniforms;
       p.tColor.value = color;
-      p.texel.value.set(1 / this.w, 1 / this.h);
+      p.texel.value.set(1 / this.rw, 1 / this.rh);
       p.exposure.value = this.exposure;
       p.threshold.value = this.bloomThreshold;
       this.draw(this.preMat, this.bloom[0]);
@@ -626,7 +676,20 @@ export class PostPipeline {
     c.vignette.value = this.grade.vignette;
     c.resolution.value.set(this.w, this.h);
     this.applyLook(c);
-    this.draw(this.compMat, null);
+    if (this.ldr) {
+      // dynamic resolution: composite at the render size, then upscale (and dither) to the canvas
+      c.dither.value = 0;
+      this.draw(this.compMat, this.ldr);
+      prof?.mark('post:upscale');
+      const u = this.upscaleMat.uniforms;
+      u.tSrc.value = this.ldr.texture;
+      u.outTexel.value.set(1 / this.w, 1 / this.h);
+      u.sharpness.value = this.sharpness;
+      this.draw(this.upscaleMat, null);
+    } else {
+      c.dither.value = 1;
+      this.draw(this.compMat, null);
+    }
     r.autoClear = prevAutoClear;
   }
 
@@ -688,6 +751,8 @@ export class PostPipeline {
       ssao: this.ao ? this.preset.ssao : 0,
       bloom: this.bloom.length > 0,
       size: [this.w, this.h],
+      renderScale: Math.round(this.scale * 1e3) / 1e3,
+      renderSize: [this.rw, this.rh],
       exposure: Math.round(this.exposure * 1e4) / 1e4,
       meterLog2: this.reading ? Math.round(Math.log2(this.reading.luminance) * 100) / 100 : undefined,
       tone: this.compMat.uniforms.useGameTone.value
@@ -721,6 +786,7 @@ export class PostPipeline {
       this.compMat,
       this.lumMat,
       this.meterMat,
+      this.upscaleMat,
     ])
       m.dispose();
     this.quad.geometry.dispose();

@@ -93,6 +93,15 @@ test('settings: team colours, FOV and HUD toggles persist; every section renders
       await page.waitForTimeout(250);
       await snap(page, `settings-${id}`);
     }
+    // Graphics › Target 60 fps (dynamic resolution): off by default (full resolution), persists when on
+    await page.getByTestId('settings-tab-graphics').click();
+    const dynres = page.getByTestId('setting-render-dynres');
+    await expect(dynres).toHaveAttribute('aria-checked', 'false');
+    expect((await getSettings(page)).render.dynamicResolution).toBe(false);
+    await dynres.click();
+    await expect.poll(async () => (await getSettings(page)).render.dynamicResolution).toBe(true);
+    await expect(dynres).toHaveAttribute('aria-checked', 'true');
+    await page.getByTestId('settings-tab-storage').click();
     await page.getByTestId('clear-mapscene').click();
     await expect(page.getByTestId('clear-confirm')).toBeVisible();
     await page.waitForTimeout(300);
@@ -106,6 +115,7 @@ test('settings: team colours, FOV and HUD toggles persist; every section renders
     const s = await getSettings(page);
     expect(s.ui.teamColors[1]).toBe('#9D5CF6');
     expect(s.camera.fovDeg).toBe(before + 5);
+    expect(s.render.dynamicResolution).toBe(true);
     expectNoConsoleErrors(app);
   } finally {
     await app.close();

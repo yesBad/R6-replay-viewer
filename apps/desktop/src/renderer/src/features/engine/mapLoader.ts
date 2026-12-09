@@ -60,6 +60,7 @@ import {
   type LodRt,
   MapCuller,
 } from './map/culling';
+import { addPrepass } from './map/foliagePrepass';
 import {
   buildMapMaterial,
   fallbackMaterial,
@@ -724,6 +725,8 @@ export async function loadMapSceneGroup(
               openEdges: meshes[p.mesh.id]?.openEdges,
             };
             root.add(im);
+            // the main view's depth pre-pass child (./map/foliagePrepass.ts; by default cut-out cards only here)
+            if (p.category !== 'breakable') addPrepass(im);
             instancedMeshes++;
             return im;
           });
@@ -804,6 +807,8 @@ export async function loadMapSceneGroup(
           openEdges: chunkOpenEdges(items, meshes),
         };
         root.add(mesh);
+        // the main view's depth pre-pass child (./map/foliagePrepass.ts): chunks and cut-outs by default
+        if (!data.elems && g.category !== 'breakable') addPrepass(mesh);
         let cell: number;
         if (chunking.mode === 'manifest') cell = cellIndexById.get(g.cell) ?? -1;
         else {

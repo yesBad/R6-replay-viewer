@@ -5,7 +5,9 @@
  *     raycasts hit the floors;
  *  2. the ghost map (grid + pawn cloud) renders when there is no scene;
  *  3. WebGL context loss → restore recovers the map;
- *  4. a synthetic Clubhouse-scale stress scene (~20k instances, ~11M instanced tris, 470 materials)
+ *  4. Target 60 fps (Settings › Graphics, off by default): with a simulated slow GPU the 3D render scale steps
+ *     down to 2/3 and back up, the canvas keeps its size;
+ *  5. a synthetic Clubhouse-scale stress scene (~20k instances, ~11M instanced tris, 470 materials)
  *     holds ≥ 60 fps (rAF-paced) and renders a frame in < 16.7 ms with a GPU sync (bench).
  * Screenshots: e2e/artifacts/24-engine/*.png; evidence (stats JSON + copies) in %TEMP%\r6-e2e\24.
  */
@@ -227,6 +229,64 @@ test('WebGL context loss → restore reloads the map', async () => {
     expect(await canvasNonBlank(page)).toBe(true);
     await snap(page, 'context-restored');
     evidence.contextRestore = { contextRestores: st.contextRestores, drawCalls: st.drawCalls };
+    expectNoConsoleErrors(app);
+  } finally {
+    saveEvidence();
+    await app.close();
+  }
+});
+
+interface DynRes {
+  enabled: boolean;
+  scale: number;
+  ms: number | null;
+  steps: number;
+  renderSize: [number, number];
+  size: [number, number];
+}
+
+test('Target 60 fps (dynamic resolution): the 3D render scale follows the GPU time, the canvas does not', async () => {
+  test.setTimeout(120_000);
+  const app = await launchMock();
+  const { page } = app;
+  try {
+    await pose(page, MOCK_POSES['mock-aerial-sw']);
+    // off by default: full resolution
+    let d = await hook<DynRes>(page, 'engine.dynres');
+    expect(d.enabled).toBe(false);
+    expect(d.renderSize).toEqual(d.size);
+    const canvasSize = () =>
+      page.evaluate(() => {
+        const c = document.querySelector('[data-testid="engine-canvas"]') as HTMLCanvasElement;
+        return [c.width, c.height];
+      });
+    const full = await canvasSize();
+    d = await hook<DynRes>(page, 'engine.dynres', { setting: true });
+    expect(d.enabled).toBe(true);
+    // a GPU 2.4× over budget at full resolution (scaled by the pixel count): steps down to 2/3
+    await hook(page, 'engine.dynres', { simulateMs: 40 });
+    await expect
+      .poll(async () => (await hook<DynRes>(page, 'engine.dynres')).scale, { timeout: 20_000 })
+      .toBeCloseTo(2 / 3, 2);
+    d = await hook<DynRes>(page, 'engine.dynres');
+    expect(d.renderSize[0]).toBe(Math.round(d.size[0] * (2 / 3)));
+    expect(d.renderSize[1]).toBe(Math.round(d.size[1] * (2 / 3)));
+    // the canvas (and so the HUD over it) keeps its size; the frame is upscaled into it
+    expect(await canvasSize()).toEqual(full);
+    expect(await canvasNonBlank(page)).toBe(true);
+    await snap(page, 'dynres-067');
+    evidence.dynres = { down: d };
+    // a fast GPU: back up to full resolution, one step per hold
+    await hook(page, 'engine.dynres', { simulateMs: 9 });
+    await expect
+      .poll(async () => (await hook<DynRes>(page, 'engine.dynres')).scale, { timeout: 30_000 })
+      .toBe(1);
+    // switched off: full resolution, no measuring
+    d = await hook<DynRes>(page, 'engine.dynres', { setting: false, simulateMs: null });
+    expect(d.enabled).toBe(false);
+    expect(d.renderSize).toEqual(d.size);
+    expect(await canvasNonBlank(page)).toBe(true);
+    await pose(page, null);
     expectNoConsoleErrors(app);
   } finally {
     saveEvidence();

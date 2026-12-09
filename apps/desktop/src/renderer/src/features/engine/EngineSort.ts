@@ -14,7 +14,24 @@
  */
 import type * as THREE from 'three';
 
-export const programSortFlags = { on: true };
+/**
+ * `occluderFirst` (unit 46 follow-up, `engine.experiment({ occluderFirst })`): within a render order, the
+ * map's merged chunks (walls, floors, the big occluders) draw before everything else, so the depth buffer
+ * holds the rooms before the props, characters and pieces are shaded, and early depth rejects what the walls
+ * hide. Depth testing keeps the image the same (but for exact coplanar ties).
+ */
+export const programSortFlags = { on: true, occluderFirst: false };
+
+const occluderRank = new WeakMap<object, number>();
+function rankOf(o: { name?: string } | undefined): number {
+  if (!o) return 1;
+  let r = occluderRank.get(o);
+  if (r === undefined) {
+    r = typeof o.name === 'string' && o.name.startsWith('chunk:') ? 0 : 1;
+    occluderRank.set(o, r);
+  }
+  return r;
+}
 
 interface Item {
   groupOrder: number;
@@ -23,6 +40,7 @@ interface Item {
   materialVariant?: number;
   z: number;
   id: number;
+  object?: { name?: string };
 }
 
 type Props = { get(o: object): { currentProgram?: { id: number } } };
@@ -33,6 +51,11 @@ export function programSort(renderer: THREE.WebGLRenderer): (a: Item, b: Item) =
   return (a, b) => {
     if (a.groupOrder !== b.groupOrder) return a.groupOrder - b.groupOrder;
     if (a.renderOrder !== b.renderOrder) return a.renderOrder - b.renderOrder;
+    if (programSortFlags.occluderFirst) {
+      const ra = rankOf(a.object);
+      const rb = rankOf(b.object);
+      if (ra !== rb) return ra - rb;
+    }
     const ma = a.material;
     const mb = b.material;
     if (ma.id !== mb.id) {

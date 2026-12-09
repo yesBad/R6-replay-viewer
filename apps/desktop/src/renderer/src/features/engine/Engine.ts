@@ -48,10 +48,11 @@ import {
   type EngineSystem,
   type RaycastHit,
 } from './context';
+import { DynamicResolution } from './DynamicResolution';
 import { AuxCull, type AuxCullStats } from './EngineAuxCull';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
-import { drawStats } from './EngineDrawStats';
+import { drawStats, drawStatsActive } from './EngineDrawStats';
 import { FrameTrace, type TraceResult } from './EngineFrameTrace';
 import {
   experimentEpoch,
@@ -78,13 +79,23 @@ import { frameReadbackFlags } from './frameReadback';
 import { LightingRig, type LightingStats, setLightingRig } from './lighting';
 import { setLookFlags } from './lightingLook';
 import {
+  GI_LOOP_DEFAULT,
+  giShaderFlags,
   hookTree,
   lightingShaderConfig,
   lightingUniforms,
   programKeyCalls,
+  setGiLoop,
   setLightingShaderConfig,
 } from './lightingShader';
 import { LOD_TUNING, lodTuning, type MapCuller } from './map/culling';
+import {
+  FOLIAGE_PREPASS_DEFAULT,
+  foliagePrepassFlags,
+  PREPASS_LAYER,
+  prepassCount,
+  setFoliagePrepass,
+} from './map/foliagePrepass';
 import { MAP_LOAD_TUNING, mapLoadTuning } from './mapTuning';
 import { cameraPoseFlags, changeOnlyMatricesInstalled, installChangeOnlyMatrices } from './matrixUpdates';
 import { memoryFlags, setMemoryFlags } from './memoryFlags';
@@ -185,6 +196,8 @@ export class Engine {
   readonly ctx: EngineContext;
   readonly lighting: LightingRig;
   readonly post: PostPipeline;
+  /** Settings › Graphics › Target 60 fps: the render scale from measured GPU time (./DynamicResolution.ts). */
+  private readonly dynres: DynamicResolution;
   /** Per-material program stability for materials drawn instanced and not (EngineVariants.ts). */
   readonly variants: InstancingVariants;
   private variantsOn = true;
@@ -287,6 +300,9 @@ export class Engine {
     this.lighting = new LightingRig(scene, renderer);
     setLightingRig(scene, this.lighting);
     this.post = new PostPipeline(renderer);
+    this.dynres = new DynamicResolution(renderer.getContext() as WebGL2RenderingContext, (s) =>
+      this.post.setRenderScale(s),
+    );
     // scene renders (main view, minimap, pick) draw instanced users of shared materials through variants
     this.variants = new InstancingVariants(scene);
     // other views of the scene (the minimap) skip the map instances outside their frustum; not while a
@@ -474,6 +490,7 @@ export class Engine {
     }
 
     const camera = new THREE.PerspectiveCamera(settings.camera.fovDeg, 16 / 9, 0.05, 2500);
+    camera.layers.enable(PREPASS_LAYER); // the map's depth pre-pass (./map/foliagePrepass.ts) draws for it alone
     camera.position.set(0, 30, 30);
     camera.lookAt(0, 0, 0);
     scene.add(camera);
@@ -556,6 +573,7 @@ export class Engine {
     const onRestored = () => {
       this.contextLost = false;
       this.contextRestores++;
+      this.dynres.contextRestored();
       this.lighting.setShadows(shadowsOn(this.ctx.settings) ? qualityOf(this.ctx.settings).shadowMapSize : 0);
       console.warn('[engine] WebGL context restored');
     };
@@ -622,7 +640,19 @@ export class Engine {
           null) as unknown as () => unknown,
       ),
       // draws / triangles / GPU ms per render target and scene subtree (EngineDrawStats.ts)
-      registerTestHook('engine.drawStats', ((o?: { frames?: number; gpu?: boolean }) =>
+      // dynamic resolution: state; `simulateMs` replaces the measured GPU ms (null = measure again)
+      // (`setting`: Settings › Graphics › Target 60 fps, through the settings store)
+      registerTestHook('engine.dynres', (async (o?: { simulateMs?: number | null; setting?: boolean }) => {
+        if (typeof o?.setting === 'boolean')
+          await updateSettings({ render: { dynamicResolution: o.setting } });
+        if (o && 'simulateMs' in o) {
+          this.dynres.simulateMs = o.simulateMs ?? null;
+          this.dynres.forget();
+        }
+        const p = this.post.stats();
+        return { ...this.dynres.stats(), renderSize: p.renderSize, size: p.size };
+      }) as unknown as () => unknown),
+      registerTestHook('engine.drawStats', ((o?: { frames?: number; gpu?: boolean; detail?: boolean }) =>
         drawStats(this.ctx.renderer, () => this.post.sceneTarget(), o)) as unknown as () => unknown),
       // per frame: world-matrix updates by object kind and matrix multiplies by caller (sampled stacks)
       registerTestHook('engine.matrixCalls', ((o?: { frames?: number }) =>
@@ -723,6 +753,8 @@ export class Engine {
       this.appliedShadows = sh;
       this.lighting.setShadows(sh ? q.shadowMapSize : 0);
     }
+    // the render scale needs the post chain (low draws straight to the canvas)
+    this.dynres.setEnabled(!!s.render?.dynamicResolution && q.post.enabled);
   }
 
   private setCameraMode(mode: CameraMode, force = false) {
@@ -1010,6 +1042,9 @@ export class Engine {
     // read-backs whose GPU work is done, before this frame queues anything (./frameReadback.ts)
     prof?.mark('readback');
     if (!this.contextLost) this.post.pollReadbacks();
+    // the GPU work of this tick (minimap, shadows, scene, post) for the render scale; stands aside while a
+    // profile or draw attribution runs its own timer queries
+    if (!this.contextLost) this.dynres.begin(!this.prof && !drawStatsActive.on);
     prof?.mark('snapshot');
     ctx.dt = Math.min(0.1, Math.max(0, (now - this.lastWall) / 1000));
     this.lastWall = now;
@@ -1041,6 +1076,7 @@ export class Engine {
     else ctx.renderer.toneMappingExposure = this.lighting.exposure;
     if (!this.contextLost) this.post.render(ctx.scene, ctx.activeCamera, this.lighting.adapt, prof);
     prof?.close();
+    if (!this.contextLost) this.dynres.end(now, performance.now() - t0);
     if (!this.contextLost) this.clipWarm.tick(now, ctx.world, ctx.map?.root, ctx.activeCamera);
     if (sync && !this.contextLost) {
       const gl = ctx.renderer.getContext();
@@ -1208,12 +1244,18 @@ export class Engine {
     experimentEpoch.value++;
     if (o.reset) {
       this.post.configure(q.post);
+      this.dynres.setEnabled(!!this.ctx.settings.render?.dynamicResolution && q.post.enabled);
+      this.dynres.simulateMs = null;
+      this.dynres.reset();
+      if (!this.dynres.enabled) this.post.setRenderScale(1);
       Object.assign(minimapTuning, MINIMAP_TUNING);
       this.variantsOn = true;
       this.gate.enabled = true;
       Object.assign(mapLoadTuning, MAP_LOAD_TUNING);
       Object.assign(lodTuning, LOD_TUNING);
       lightingUniforms.r6GiBounds.value = 0;
+      setGiLoop(GI_LOOP_DEFAULT);
+      setFoliagePrepass(FOLIAGE_PREPASS_DEFAULT);
       this.clipUseOn = true;
       this.auxOn = true;
       this.auxViewOn = true;
@@ -1233,6 +1275,7 @@ export class Engine {
       charLodFlags.px = [...CHAR_LOD_PX];
       outlineFlags.merge = true;
       programSortFlags.on = true;
+      programSortFlags.occluderFirst = false;
       frameReadbackFlags.on = true;
       cameraPoseFlags.rootOnly = true;
       installChangeOnlyMatrices(true);
@@ -1245,6 +1288,8 @@ export class Engine {
     }
     const post = o.post as Partial<typeof q.post> | undefined;
     if (post) this.post.configure({ ...q.post, ...post });
+    if (typeof o.dynres === 'boolean') this.dynres.setEnabled(o.dynres && q.post.enabled);
+    if (typeof o.renderScale === 'number') this.post.setRenderScale(o.renderScale);
     if (typeof o.minimap === 'number') minimapTuning.interval = o.minimap;
     if (typeof o.nearCut === 'boolean') minimapTuning.nearCut = o.nearCut;
     if (typeof o.overheadNearCut === 'boolean') minimapTuning.overheadNearCut = o.overheadNearCut;
@@ -1261,6 +1306,7 @@ export class Engine {
     }
     if (typeof o.outlineMerge === 'boolean') outlineFlags.merge = o.outlineMerge;
     if (typeof o.programSort === 'boolean') programSortFlags.on = o.programSort;
+    if (typeof o.occluderFirst === 'boolean') programSortFlags.occluderFirst = o.occluderFirst;
     if (typeof o.frameReadback === 'boolean') frameReadbackFlags.on = o.frameReadback;
     if (typeof o.cameraRootOnly === 'boolean') cameraPoseFlags.rootOnly = o.cameraRootOnly;
     if (typeof o.clipUse === 'boolean') {
@@ -1273,6 +1319,9 @@ export class Engine {
     if (typeof o.gameLod === 'number') lodTuning.game = o.gameLod;
     if (typeof o.gameLodOrtho === 'number') lodTuning.ortho = o.gameLodOrtho;
     if (typeof o.giBounds === 'boolean') lightingUniforms.r6GiBounds.value = o.giBounds ? 1 : 0;
+    if (typeof o.giLoop === 'number' || typeof o.giLoop === 'boolean') setGiLoop(Number(o.giLoop));
+    if (typeof o.foliagePrepass === 'boolean') setFoliagePrepass(o.foliagePrepass ? 1 : 0);
+    else if (typeof o.foliagePrepass === 'number') setFoliagePrepass(o.foliagePrepass);
     if (typeof o.aux === 'boolean') this.auxOn = o.aux;
     if (typeof o.auxView === 'boolean') this.auxViewOn = o.auxView;
     if (typeof o.raycastMemo === 'boolean') this.raycastMemoOn = o.raycastMemo;
@@ -1309,6 +1358,7 @@ export class Engine {
     }
     return {
       post: this.post.stats(),
+      dynres: this.dynres.stats(),
       minimap: { ...minimapTuning, clipUse: this.clipUseOn },
       variants: this.variantsOn,
       programGate: this.gate.enabled,
@@ -1316,6 +1366,8 @@ export class Engine {
       gameLod: lodTuning.game,
       gameLodOrtho: lodTuning.ortho,
       giBounds: lightingUniforms.r6GiBounds.value > 0.5,
+      giLoop: giShaderFlags.loop,
+      foliagePrepass: { mode: foliagePrepassFlags.mode, meshes: prepassCount() },
       aux: this.auxOn,
       auxView: this.auxViewOn,
       raycastMemo: this.raycastMemoOn,
@@ -1334,6 +1386,7 @@ export class Engine {
       charLod: { on: charLodFlags.on, px: [...charLodFlags.px] },
       outlineMerge: outlineFlags.merge,
       programSort: programSortFlags.on,
+      occluderFirst: programSortFlags.occluderFirst,
       frameReadback: frameReadbackFlags.on,
       cameraRootOnly: cameraPoseFlags.rootOnly,
       changeOnlyMatrices: changeOnlyMatricesInstalled(),
@@ -1412,6 +1465,7 @@ export class Engine {
     this.aux.dispose();
     this.lighting.dispose();
     this.post.dispose();
+    this.dynres.dispose();
     this.programKeep.dispose();
     this.linearKey?.dispose();
     setLightingRig(this.ctx.scene, null);
