@@ -39,7 +39,7 @@ import {
 } from './map/culling';
 import { addPrepass } from './map/foliagePrepass';
 import { type MapDigest, mapDigest } from './map/mapDigest';
-import { fetchStreamed, manifestFingerprint, type PackedBlas, unpackBlas } from './map/mapPrep';
+import { fetchStreamed, manifestFingerprint } from './map/mapPrep';
 import { mapWorkerAvailable, prepareInWorker, WorkerPrepUnavailable } from './map/mapPrepClient';
 import {
   buildMapMaterial,
@@ -456,7 +456,7 @@ export async function loadMapSceneGroup(
   interface GeometryResult {
     geometry: PreparedGeometry;
     tlas?: TlasData;
-    blas?: PackedBlas | null;
+    blas?: BlasData[] | null;
     /** Main-thread path: lazy BLAS source. */
     state?: PrepState;
   }
@@ -831,7 +831,7 @@ export async function loadMapSceneGroup(
         return bg;
       });
     } else {
-      const blas: BlasData[] = geo.blas ? unpackBlas(geo.blas) : [];
+      const blas: BlasData[] = geo.blas ?? [];
       raycaster = new MapRaycaster(prep.ray.items, prep.ray.boxes, null, { tlas: geo.tlas, blas });
     }
     if (opts.showBreakables === false) for (const b of breakables) raycaster.disabled.add(b);

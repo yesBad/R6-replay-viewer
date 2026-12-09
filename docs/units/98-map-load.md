@@ -126,11 +126,75 @@ belong to other units: geometry `bufferData` on first draw, shader links, the li
 - **Real data.** `engine.experiment({ mapLoad: { digest: true } })` adds `stats.digest` (`map/mapDigest.ts`). It is
   a hash of the scene graph in draw order, of every geometry's bytes, of the materials in first-use order, and of
   4096 seeded rays through the raycaster. Spec 90 records it (`R6_ML_EARLY_EXP`). The digests of the worker and
-  main-thread loads are equal on all three reference rounds (below).
+  main-thread loads are equal (Measurements below).
 
 ## Measurements
 
-MEASUREMENTS
+Spec 90, warm cache, reference rounds Chalet R04, Clubhouse R02 and Outback R02. Columns:
+
+- **ready**: the loading session's start to ready;
+- **map**: the map stage;
+- **gap**: the longest rAF interval during the load;
+- **Tab / GPU**: each process's peak working set (`app.getAppMetrics()`).
+
+Times are in seconds, memory in MB.
+
+**The machine was shared.** Up to 13 instances of this app (other units' e2e runs) were loading maps on one GPU at
+the same time. The same load varied by a factor of 2–10 between runs, for example Chalet's texture phase took
+5.4–450 s. So only runs made back to back, or at the same time, are compared, and the phase breakdown says more
+than the totals.
+
+### Master baseline (early in the session, lighter load)
+
+| Round     | Run | ready | map  | gap  | Tab  | GPU  | fetchBuffers | merge | textures |
+| --------- | --- | ----- | ---- | ---- | ---- | ---- | ------------ | ----- | -------- |
+| Chalet    | 1   | 49.3  | 30.8 | 7.6  | 2336 | 2593 | 8.5          | 3.9   | 5.4      |
+| Chalet    | 2   | 70.0  | 42.1 | 9.3  | 2481 | 2770 | 12.6         | 4.7   | 7.5      |
+| Clubhouse | 1   | 63.3  | 38.7 | 6.9  | 2527 | 1997 | 11.4         | 4.7   | 7.1      |
+| Clubhouse | 2   | 92.2  | 58.3 | 11.0 | 2598 | 3212 | 14.9         | 14.7  | 7.1      |
+| Outback   | 1   | 76.3  | 41.5 | 9.0  | 2655 | 2875 | 7.3          | 6.2   | 11.4     |
+| Outback   | 2   | 103.6 | 58.7 | 22.7 | 2563 | 3390 | 11.2         | 11.4  | 15.9     |
+
+On master, fetching the buffers and merging on the main thread took 12–30 s. That was longer than the texture phase
+(5–16 s), so it was the critical path of the map stage.
+
+### Worker on / off, back to back (heavy load)
+
+| Run                  | ready | map   | gap  | Tab  | GPU  | buffers | merge | textures | worker (all) |
+| -------------------- | ----- | ----- | ---- | ---- | ---- | ------- | ----- | -------- | ------------ |
+| Chalet, on           | 76.5  | 44.2  | 8.7  | 2749 | 2846 | 0.5     | 3.3   | 25.4     | 13.7         |
+| Chalet, off          | 162.1 | 119.9 | 26.5 | 2694 | 2684 | 18.6    | 21.4  | 59.7     | –            |
+| Clubhouse, on        | 142.5 | 104.9 | 22.0 | 3241 | 3318 | 2.2     | 6.9   | 73.5     | 31.1         |
+| Clubhouse, off       | 412.3 | 295.4 | 9.8  | 2719 | 3271 | 22.1    | 79.3  | 198.8    | –            |
+| Chalet, on (digest)  | 751.0 | 535.6 | 24.7 | 2667 | 2962 | 0.8     | 12.5  | 450.0    | 31.2         |
+| Chalet, off (digest) | 664.3 | 464.6 | 32.4 | 2585 | 2921 | 103.5   | 173.9 | 380.0    | –            |
+
+- **On.** The buffers (in the worker) take 0.5–2.2 s, against 18–104 s on the main thread. The merge and every BVH
+  are done before the textures finish.
+- **Off.** The main thread spends 40–277 s in buffers and merge. Those are 12 ms slices between texture uploads, so
+  the textures take longer as well.
+- **Texture-bound runs.** When the texture uploads dominate (the last pair: 380–450 s of GPU-contended uploads),
+  the totals are within the noise. The worker path then waits for the textures (`texturesWait`).
+- **Prewarm.** `workerStartDelay` was 2.4 s and 7.9 s in the first two "on" runs (no prewarm in that build), and
+  2 ms with the prewarm. `workerDeliveryDelay`, the time the result message waits behind upload tasks, was
+  5.3–17.4 s.
+- **Memory.** The Tab peak with the worker is 0–520 MB higher (the worker's own manifest copy, buffers and BVH
+  arrays until they are transferred). GPU peaks are the same within noise.
+
+### Same map (digest)
+
+| Round  | objects            | geometry           | materials          | rays (4096)        |
+| ------ | ------------------ | ------------------ | ------------------ | ------------------ |
+| Chalet | `980ff0ded5cb706a` | `51ea2e8659a54da3` | `da2c7b3ed997daa8` | `cc854f23abd256fc` |
+
+Worker on and off give the same digest. The digest costs 1.2 s (on) and 2.6 s (off: its rays build lazy BVHs
+first).
+
+### After the reveal
+
+With the worker, `raycaster.ready` is true when the map is shown, so `prebuild(3)` does nothing. Without it, the
+BVHs of the whole map are built 3 ms per frame after the reveal. On Chalet that is the worker's 1.6–6 s of BVH
+work, so it takes 500 or more frames.
 
 ## Switches
 

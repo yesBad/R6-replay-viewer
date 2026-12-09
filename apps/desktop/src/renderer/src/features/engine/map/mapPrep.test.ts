@@ -22,7 +22,6 @@ import {
   manifestFingerprint,
   runMapPrep,
   transferables,
-  unpackBlas,
 } from './mapPrep';
 import { type WorkerPrepResult, WorkerPrepUnavailable } from './mapPrepClient';
 
@@ -420,7 +419,7 @@ describe('map worker path ≡ main-thread path', () => {
         { onProgress: (...a) => log.push(a) },
       );
       expect(r.geometry.instanceCount).toBe(mock.manifest.stats.instances);
-      expect(r.blas?.mesh.length).toBeGreaterThan(0);
+      expect(r.blas?.length).toBeGreaterThan(0);
       const bufLog = log.filter((x) => x[0] === 'buffers');
       expect(bufLog.length).toBeGreaterThan(0);
       const total = mock.manifest.buffers.reduce((a, b) => a + b.byteLength, 0);
@@ -484,8 +483,8 @@ describe('fetchStreamed', () => {
   });
 });
 
-describe('packed BLASes and transfer lists', () => {
-  it('unpack gives back each mesh, and transfer lists hold every buffer once', async () => {
+describe('BLASes and transfer lists', () => {
+  it('every BLAS travels with its own arrays, and transfer lists hold every buffer once', async () => {
     const mock = createMockMapScene();
     const files = mock.files;
     const r = await runInProcess({
@@ -502,12 +501,20 @@ describe('packed BLASes and transfer lists', () => {
         chunkItemLods: true,
       },
     });
-    const list = unpackBlas(r.blas as NonNullable<typeof r.blas>);
-    expect(list.length).toBe(r.blas?.mesh.length);
+    const list = r.blas ?? [];
+    expect(list.length).toBeGreaterThan(0);
+    const owners = new Set<ArrayBuffer>();
     for (const b of list) {
       expect(b.index.length % 3).toBe(0);
+      expect(b.index.length / 3).toBe(b.tris);
       expect(b.roots.length).toBeGreaterThan(0);
       expect(b.position.length % 3).toBe(0);
+      // not views into the geometry buffers (those leave with the first message)
+      for (const a of [b.position, b.index]) {
+        expect(a.byteLength).toBe(a.buffer.byteLength);
+        expect(owners.has(a.buffer as ArrayBuffer)).toBe(false);
+        owners.add(a.buffer as ArrayBuffer);
+      }
     }
     const a = new Float32Array(8);
     const v = new Uint8Array(a.buffer, 4, 4);

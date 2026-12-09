@@ -3,16 +3,16 @@
  * the job ends, fails or is aborted, so its heap (the geometry buffers while it merges) never outlives a load.
  * Pattern as characters/bcPool.ts (electron-vite bundles the worker from `new URL(…, import.meta.url)`).
  */
-import type { MapPrepMessage, MapPrepRequest, PackedBlas } from './mapPrep';
+import type { MapPrepMessage, MapPrepRequest } from './mapPrep';
 import type { PreparedGeometry } from './prepare';
-import type { TlasData } from './raycast';
+import type { BlasData, TlasData } from './raycast';
 
 export interface WorkerPrepResult {
   geometry: PreparedGeometry;
   /** The fetched geometry buffers (the instanced meshes' attribute data are views into them). */
   buffers: ArrayBuffer[];
   tlas: TlasData;
-  blas: PackedBlas | null;
+  blas: BlasData[] | null;
   phases: Record<string, number>;
 }
 
