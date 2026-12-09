@@ -9,6 +9,15 @@ export interface HotkeyActionMap {
   'playback.rewind5': 'KeyL';
   'playback.seekBack': 'ArrowLeft';
   'playback.seekForward': 'ArrowRight';
+  /** (additive) One frame (1/60 s) back / forward; pauses first. */
+  'playback.frameBack': 'Comma';
+  'playback.frameForward': 'Period';
+  /** (additive) Previous / next timeline event (jumps a little before it). */
+  'playback.prevEvent': 'ArrowUp';
+  'playback.nextEvent': 'ArrowDown';
+  /** (additive) Speed one step down / up the ladder 0.25× … 4×. */
+  'playback.slower': 'Minus';
+  'playback.faster': 'Equal';
   'player.prev': 'KeyQ';
   'player.next': 'KeyE';
   'player.select1': 'Digit1';
@@ -44,6 +53,12 @@ export const DEFAULT_HOTKEYS: { [A in HotkeyAction]: string } = {
   'playback.rewind5': 'KeyL',
   'playback.seekBack': 'ArrowLeft',
   'playback.seekForward': 'ArrowRight',
+  'playback.frameBack': 'Comma',
+  'playback.frameForward': 'Period',
+  'playback.prevEvent': 'ArrowUp',
+  'playback.nextEvent': 'ArrowDown',
+  'playback.slower': 'Minus',
+  'playback.faster': 'Equal',
   'player.prev': 'KeyQ',
   'player.next': 'KeyE',
   'player.select1': 'Digit1',

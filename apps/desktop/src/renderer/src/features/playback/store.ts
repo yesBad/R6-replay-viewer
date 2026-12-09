@@ -19,7 +19,13 @@ import { create } from 'zustand';
 import { getSceneAt, roundFloors } from './scene';
 import { playerAtSlot, playerSlots } from './slots';
 
+/** The in-game speed cycle (K). */
 export const SPEEDS = [0.5, 1, 1.5, 2] as const;
+/** (additive) The slower / faster ladder (− / =); K keeps the in-game cycle above. */
+export const SPEED_LADDER = [0.25, 0.5, 1, 1.5, 2, 4] as const;
+/** (additive) One frame step (, / .): a 60 fps frame. The tracks are sampled at about 28.6 Hz, so a
+ * step lands between samples about half the time; positions and animations are interpolated there. */
+export const FRAME_STEP_S = 1 / 60;
 export const MIN_SPEED = 0.1;
 export const MAX_SPEED = 8;
 export const ZOOM_STEP = 1.25;
@@ -175,6 +181,19 @@ function pickFollow(round: RoundData): number {
   return Math.max(rec, 0);
 }
 
+/** (additive) The SPEED_LADDER rung after `speed` in direction `dir`; `speed` itself at or past that end
+ * (8× from settings stays 8× on "faster", it never steps the other way). */
+export function nextLadderSpeed(speed: number, dir: number): number {
+  const eps = 1e-6;
+  if (dir < 0) {
+    for (let i = SPEED_LADDER.length - 1; i >= 0; i--)
+      if (SPEED_LADDER[i] < speed - eps) return SPEED_LADDER[i];
+    return speed;
+  }
+  for (const x of SPEED_LADDER) if (x > speed + eps) return x;
+  return speed;
+}
+
 let prevMode: CameraMode = 'fpv';
 let resumeAfterScrub = false;
 
@@ -276,6 +295,11 @@ export const playback = {
     const s = usePlayback.getState().speed;
     const next = SPEEDS.find((x) => x > s + 1e-6) ?? SPEEDS[0];
     playback.setSpeed(next);
+  },
+  /** (additive) One step down (−1) or up (+1) SPEED_LADDER from the current speed; stays at the ends.
+   * A speed between rungs (e.g. 0.75× from settings) goes to the next rung in that direction. */
+  stepSpeed(dir: number): void {
+    playback.setSpeed(nextLadderSpeed(usePlayback.getState().speed, dir));
   },
   follow(index: number): void {
     const n = usePlayback.getState().round?.players.length ?? 0;

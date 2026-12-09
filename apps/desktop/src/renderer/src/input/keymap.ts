@@ -39,6 +39,10 @@ const CODE_LABEL: Record<string, string> = {
   BracketLeft: '[',
   BracketRight: ']',
   Backslash: '\\',
+  Comma: ',',
+  Period: '.',
+  Minus: '-',
+  Equal: '=',
 };
 
 function isTextTarget(t: EventTarget | null): boolean {

@@ -3,15 +3,18 @@
  * compile error). Defaults (docs/research/ux-style.md): Space play/pause, K speed, L rewind 5 s,
  * ←/→ seek ∓5 s, Q/E previous/next player, 1–5 / 6–0 follow team 0 / team 1, C overhead, F free cam,
  * T third person, V device, H HUD, Tab scoreboard (hold), R control bar, U rounds, PgUp/PgDn zoom,
- * [ / ] / \ floor down / up / auto, Esc back.
+ * [ / ] / \ floor down / up / auto, Esc back; unit 100: , / . frame step, ↑ / ↓ previous / next event,
+ * − / = slower / faster. Held seek keys repeat through the per-frame seek coalescer (./transport.ts).
  */
 import type { HotkeyAction } from '@r6/shared';
 import { bindHotkey } from '../../input/keymap';
 import { goBack } from '../../screens';
 import { type PlaybackState, playback, usePlayback } from '../playback/store';
+import { frameStep, jumpToEvent, seekRelative } from './transport';
 
 export interface HotkeySpec {
-  down(): void;
+  /** `repeat` is true for key auto-repeat (only when `repeat` is set below). */
+  down(repeat?: boolean): void;
   up?(): void;
   /** Fire on key auto-repeat. */
   repeat?: boolean;
@@ -32,9 +35,15 @@ const notFree = (s: PlaybackState) => s.cameraMode !== 'free';
 export const GAME_HOTKEYS: { [A in HotkeyAction]: HotkeySpec } = {
   'playback.toggle': { down: () => playback.toggle(), label: 'Play / pause' },
   'playback.speedCycle': { down: () => playback.cycleSpeed(), label: 'Playback speed' },
-  'playback.rewind5': { down: () => playback.seekBy(-5), repeat: true, label: 'Rewind 5 s' },
-  'playback.seekBack': { down: () => playback.seekBy(-5), repeat: true, label: 'Back 5 s' },
-  'playback.seekForward': { down: () => playback.seekBy(5), repeat: true, label: 'Forward 5 s' },
+  'playback.rewind5': { down: (r) => seekRelative(-5, r), repeat: true, label: 'Rewind 5 s' },
+  'playback.seekBack': { down: (r) => seekRelative(-5, r), repeat: true, label: 'Back 5 s' },
+  'playback.seekForward': { down: (r) => seekRelative(5, r), repeat: true, label: 'Forward 5 s' },
+  'playback.frameBack': { down: (r) => frameStep(-1, r), repeat: true, label: 'Frame back' },
+  'playback.frameForward': { down: (r) => frameStep(1, r), repeat: true, label: 'Frame forward' },
+  'playback.prevEvent': { down: (r) => jumpToEvent(-1, r), repeat: true, label: 'Previous event' },
+  'playback.nextEvent': { down: (r) => jumpToEvent(1, r), repeat: true, label: 'Next event' },
+  'playback.slower': { down: () => playback.stepSpeed(-1), label: 'Slower' },
+  'playback.faster': { down: () => playback.stepSpeed(1), label: 'Faster' },
   'player.prev': { down: () => playback.nextPlayer(-1), enabled: notFree, label: 'Previous player' },
   'player.next': { down: () => playback.nextPlayer(1), enabled: notFree, label: 'Next player' },
   'player.select1': select(0),
@@ -82,8 +91,8 @@ export function bindGameHotkeys(): () => void {
     const ok = () => !spec.enabled || spec.enabled(usePlayback.getState());
     return bindHotkey(
       action,
-      () => {
-        if (ok()) spec.down();
+      (e) => {
+        if (ok()) spec.down(e.repeat);
       },
       { repeat: spec.repeat, onUp: spec.up ? () => spec.up?.() : undefined },
     );
