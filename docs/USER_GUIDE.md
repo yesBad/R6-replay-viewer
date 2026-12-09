@@ -7,7 +7,7 @@ How to install, set up and use R6 Replay Viewer. Problems: [TROUBLESHOOTING.md](
 - **Windows 10 or 11, 64-bit**, with a GPU that supports WebGL 2 (any recent DirectX 11/12 card).
 - **Rainbow Six Siege X installed.** The Steam location is detected automatically (`C:\Program Files (x86)\Steam\steamapps\common\Tom Clancy's Rainbow Six Siege`). For other locations, pick the folder in **Settings**.
 - **Match Replay enabled in the game** (Options → General). The game keeps your last 30 matches in `<game>\MatchReplay\Match-*`. Turn on the replay archive in **Settings** to keep older ones.
-- **An Oodle decompressor DLL** (`oo2core_*_win64.dll`). Siege compiles Oodle into its executable, so the app borrows the DLL from **another game you have installed**. Many games ship one (for example `oo2core_8_win64.dll` or `oo2core_6_win64.dll`). The app searches your Steam libraries automatically and checks each candidate by loading it in a separate worker. If it finds none, **Settings › Oodle › Download from Steam** fetches `oo2core_9_win64.dll` (0.6 MB) from the depot of Destiny 2, which is free to play: sign in to Steam once with the QR code, Steam adds the game to your library without installing it, and the app keeps the one DLL in its data folder. With a remembered Steam login this happens automatically. You can also set the path in **Settings**. The DLL is never bundled or redistributed.
+- **An Oodle decompressor DLL** (`oo2core_*_win64.dll`). Siege compiles Oodle into its executable, so the app borrows the DLL from **another game you have installed**. Many games ship one (for example `oo2core_8_win64.dll` or `oo2core_6_win64.dll`). The app searches your Steam libraries automatically and checks each candidate by loading it in a separate worker. If it finds none, **Download from Steam** (on the first-run screen and under **Settings › Assets › Oodle DLL**) fetches `oo2core_9_win64.dll` (0.6 MB) from the depot of Destiny 2, which is free to play: sign in to Steam once with the QR code, Steam adds the game to your library without installing it, and the app keeps the one DLL in its data folder. With a remembered Steam login this happens automatically. You can also set the path there. The DLL is never bundled or redistributed.
 - **Free disk space** for the local asset cache: a few hundred MB per map at the default texture quality, more at higher tiers.
 
 ## Install
@@ -25,23 +25,27 @@ The builds are **not code-signed**. On first launch Windows SmartScreen may say 
 ## First run
 
 1. **Game and replays**: the app detects the install and lists the matches in `MatchReplay`.
-2. **Oodle**: the app picks the first working DLL it finds. You can change it in Settings.
+2. **Oodle**: the app picks the first working DLL it finds. You can change it in **Settings › Assets**.
 3. **Asset index**: the app scans the game's `.forge` archives once (about 1–2 minutes, read-only) and stores the index in your profile at `<cache>\index\forge-index.bin`.
 4. **Open a round**: the first time you open a map, its 3D scene is rebuilt and cached (roughly 15–40 s). Later opens take a few seconds. The sound index is built once in the same way.
 
 Your settings and caches live in `%APPDATA%\R6 Replay Viewer`:
 
-| Path                      | Contents                                                                                            |
-| ------------------------- | --------------------------------------------------------------------------------------------------- |
-| `assets\` (the `<cache>`) | Extracted assets: forge index, map scenes, characters, UI art, decoded sounds. Move it in Settings. |
-| `cache\`                  | Parsed replay rounds and match summaries.                                                           |
-| `logs\`                   | Log files for bug reports.                                                                          |
+| Path                      | Contents                                                                                                                                                                            |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `assets\` (the `<cache>`) | Extracted assets: forge index, map scenes, characters, UI art, decoded sounds. Move it in **Settings › Storage**. Assets of a downloaded game build go to `assets\builds\<build>\`. |
+| `cache\`                  | Parsed replay rounds and match summaries.                                                                                                                                           |
+| `builds\`                 | Game files downloaded in **Settings › Game files** (one folder per game build). The folder can be changed there.                                                                    |
+| `tools\`                  | DepotDownloader and a downloaded Oodle DLL, if the app fetched them.                                                                                                                |
+| `logs\`                   | Log files for bug reports.                                                                                                                                                          |
 
 ## Using the player
 
 Open a match in the library and pick a round. The control bar at the bottom has play/pause, rewind, speed, the camera modes, the player buttons and the timeline. Kills, the plant, the defuse and the end of the prep phase are marked on the timeline.
 
-**Hide player names** (Settings › HUD & interface) is a streamer mode: every player name in the HUD, kill feed, scoreboard, name tags, timeline and library becomes a neutral label, "Blue 1" … "Blue 5" and "Orange 1" … "Orange 5", numbered in the same order as the follow keys below.
+**Hide player names** (Settings › HUD & interface) is a streamer mode: every player name in the HUD, kill feed, scoreboard, name tags, timeline and library becomes a neutral label, "Blue 1" … "Blue 5" and "Orange 1" … "Orange 5", numbered in the same order as the follow keys below. This includes the match details the library fills in while it parses in the background, such as the scoreboard and "Recorded by".
+
+The same section turns single HUD elements on and off: top bar, kill feed, player cards, minimap, first-person HUD, control bar, aim indicators, name tags and crosshair. The team-coloured operator outlines are under **Settings › Graphics › Operator outlines**.
 
 ### Keys
 
@@ -73,4 +77,13 @@ Click the view to capture the mouse. Use `W` `A` `S` `D` to move, `Space` or `E`
 
 ## Older seasons and game files
 
-Siege X replays (Y11S3 and Y11S4) play in full. Older seasons (Y10 and earlier) show the scoreboard, kill feed and outcome; their 3D playback is in progress. The library shows each match's season and what can be shown. A season that is not installed needs its game files: **Settings › Game files** downloads them from Steam.
+What a replay shows depends on its season (the match details in the library list the replay's version):
+
+| Season                                | What plays                                                                                    |
+| ------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Y11S3, Y11S4 (and newer)              | Everything. A season newer than Y11S4 is decoded with the Y11S4 layout until it is verified.  |
+| Y10S4, Y11S1                          | Everything (Y10S4 is verified; Y11S1 was measured with the same layout).                      |
+| Y7S1 to Y11S2, except the two above   | Scoreboard, kill feed and outcome only (the legacy reader). Their 3D playback is in progress. |
+| Older, or a file that is not a replay | Listed in the library, but the round does not open; the error says why.                       |
+
+A replay is drawn with the game files of its own build: the map, operators, gadgets and weapon attachments come from that build. Your installed game covers its own season. For any other season, **Settings › Game files** downloads the core files and the map that replay needs from Steam with DepotDownloader (sign in once with the Steam app's QR code; there is no password field). With **Download automatically** on, opening such a replay starts the download by itself. Until the files are there, the round still plays, drawn with your installed game's models and, when it has the same map, its map. A full build is about 53 GB; one map and the core files are a few GB.

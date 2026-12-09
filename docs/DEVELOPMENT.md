@@ -20,16 +20,16 @@ Never commit `bun.lock` changes. New dependencies need the maintainers' approval
 
 ## Repository layout
 
-| Path                  | What                                                                                                                                                                                    |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/shared`     | Browser-safe contracts (`src/contracts`, frozen and additive only), math (`worldToThree`, track sampling), mocks, sound cues and stats. `@r6/shared/node` holds Node-only test helpers. |
-| `packages/rec-parser` | `.rec` replay parser: container, zstd frame stream, channel decoders → `RoundData`. Has a CLI.                                                                                          |
-| `packages/forge`      | `.forge` archive reader (Oodle via koffi), uid index, textures, meshes, materials, map scenes, characters, UI art, fonts, sound media, codecs, Wwise, sound map. Has a CLI.             |
-| `packages/game-data`  | Static ids → names: maps by `worldid`, operators, weapons and items.                                                                                                                    |
-| `apps/desktop`        | Electron app: `src/main` (domains, protocols, workers), `src/preload` (sandboxed bridge), `src/renderer` (React UI and the three.js engine), `e2e/` (Playwright).                       |
-| `scripts/`            | Repo tooling (`guard`, `typecheck`, `check-owned`, `fixtures-build`). `scripts/release/` holds the packaging helpers.                                                                   |
-| `docs/research/`      | Ground-truth format notes with byte layouts and validation numbers. `test-corpus.json` lists the reference matches.                                                                     |
-| `docs/units/`         | Work-unit brief and per-unit reports.                                                                                                                                                   |
+| Path                  | What                                                                                                                                                                                             |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `packages/shared`     | Browser-safe contracts (`src/contracts`, frozen and additive only), math (`worldToThree`, track sampling), mocks, sound cues and stats. `@r6/shared/node` holds Node-only test helpers.          |
+| `packages/rec-parser` | `.rec` replay parser: container, zstd frame stream, channel decoders → `RoundData`. Has a CLI.                                                                                                   |
+| `packages/forge`      | `.forge` archive reader (Oodle via koffi), uid index, textures, meshes, materials, map scenes, characters, UI art, fonts, sound media, codecs, Wwise, sound map. Has a CLI.                      |
+| `packages/game-data`  | Static ids → names: maps by `worldid`, operators, weapons and items.                                                                                                                             |
+| `apps/desktop`        | Electron app: `src/main` (domains, protocols, workers), `src/preload` (sandboxed bridge), `src/renderer` (React UI and the three.js engine), `e2e/` (Playwright).                                |
+| `scripts/`            | Repo tooling (`guard`, `typecheck`, `check-owned`, `fixtures-build`, `check-readme-shots`). `scripts/release/` holds the packaging helpers, `scripts/accuracy/` the first-person accuracy tools. |
+| `docs/research/`      | Ground-truth format notes with byte layouts and validation numbers. `test-corpus.json` lists the reference matches.                                                                              |
+| `docs/units/`         | Work-unit brief and per-unit reports.                                                                                                                                                            |
 
 Conventions (time, coordinate frame, ids, the "plain objects and typed arrays" rule) are in [packages/shared/CONVENTIONS.md](../packages/shared/CONVENTIONS.md).
 
@@ -111,6 +111,8 @@ What the suite and the real e2e specs expect, by season:
 | Y10S4 (`Y10S4_01`)        | 9429324            | Full decoding with its own `Y10S4` profile; see `docs/research/rec-y10s4.md`.                         | Steam build 8940650768731128085 (inferred from dates) |
 | Y9S3 (`Y9S3`)             | 8583286, 8605680   | The legacy reader (header, players, kill feed, outcome).                                              | Unknown (SteamDB has no manifests for late 2024)      |
 
+Which parser reads a header is decided in `packages/rec-parser/src/core/formatSupport.ts`: full layouts for Y10S4 (and Y11S1), Y11S3 and Y11S4 (newer seasons decode with the newest layout, unverified), the legacy reader for Y7S1–Y11S2 otherwise, and `unsupported` for the rest.
+
 Reference rounds used in the docs and specs: Chalet `Match-2026-11-25_20-06-26-22976` R04 (the 628-shot round; frame cost, minimap), Villa R04 (views and sound), Oregon R03 / Clubhouse R03 / Outback R02 (lighting and effects). Look parity (spec 86, `R6_86_ROUNDS` / `R6_86_NAMES`): Chalet R04, Clubhouse `Match-2026-11-22_17-54-36-21624` R02, Outback `Match-2026-11-22_15-47-23-21624` R02. Keep at least one match per season above; more maps make the real-data checks broader.
 
 Game files for a season other than the installed one come from Steam through the app's DepotDownloader pipeline (**Settings › Game files**, or `R6_DEPOT_TOOL` / `R6_DEPOT_BUILDS_DIR` for tests). A full build is about 53 GB; a map subset a few GB. Point `R6_GAME_DIR` at `<builds>\m<content manifest>` to run the real tests against a downloaded build.
@@ -145,6 +147,38 @@ await app.close();
 ```
 
 Other helpers: `audioGraphStats` (the live WebAudio graph), `engineStats`, `decodeAudioInRenderer` (Chromium `decodeAudioData` on bytes), `fetchInRenderer`, `press`. Each launch gets a fresh temporary `userData`. Run with `bun run --cwd apps/desktop e2e <spec>` (it builds first). For real data, pass `env: { R6_OPEN_REPLAY: '<.rec>' }`.
+
+### Renderer switches and test hooks
+
+In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<name>', …)`, or the spec's `hook(page, …)` helper). The ones used most:
+
+| Hook                                                  | What it does                                                                                                                                             |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `engine.experiment({…})`                              | Turns renderer optimisations on and off for interleaved A/B runs; `{ reset: true }` restores the defaults. Switches below.                               |
+| `engine.tune({…})`                                    | Look-dev scales (`ao`, `aoPower`, `lamps`, `specRough`, …); `{ reset: 1 }` restores them.                                                                |
+| `engine.trace({…})`                                   | Per-frame hitch tracer: rAF gap, tick, profiler sections and GL time by kind (shader, texture, buffer, read-back). `start`, then `stop` for the summary. |
+| `engine.compileLog`                                   | Programs created per frame, rebuilt programs, long frames and slow first uses.                                                                           |
+| `engine.profile`, `engine.drawStats`, `engine.lodTop` | CPU sections per pass; draws, triangles and GPU time per render target and subtree; the costliest instanced groups.                                      |
+| `engine.pick(x, y)`                                   | Names the object that drew a pixel.                                                                                                                      |
+| `tactical.capStyle`                                   | The overhead's ground-cap look (`ground`, `exterior`, `groundColor`).                                                                                    |
+
+`engine.experiment` switches (details and measurements in [unit 46](units/46-frame-cost.md)):
+
+| Switch                                                                                    | Default     | What                                                                                                                                                                                     |
+| ----------------------------------------------------------------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `programGate`, `mapLoad: {…}`                                                             | on          | Objects wait for their linked program instead of stalling a frame; map-load compile and hold settings.                                                                                   |
+| `charCull`, `outlineMerge`, `minimapIcons`, `frameReadback`, `programSort`, …             | on          | Per-frame CPU work on real replays (character cull, merged outlines, icon minimap, async read-back).                                                                                     |
+| `charLod` (or `{ px: [...] }`)                                                            | on          | Character LODs by projected height, `[400, 200, 120, 64, 32]` px.                                                                                                                        |
+| `gameLod` (scale), `mapLoad: { chunkItemLods }`, `overheadNearCut`                        | 1 / on / on | The game's LOD distances, per-item LODs in merged chunks, the overhead floor cut by the near plane.                                                                                      |
+| `gameLodOrtho` (scale), `giBounds`                                                        | 0 / off     | LODs in ortho views, and the GI volume box test. Off: they change the look.                                                                                                              |
+| `raycastMemo`, `vmGate`, `vmWarm`, `programKeep`, `decalWarm`, `gadgetWarm`, `postNoClip` | on          | Hitch fixes: one matrix update per frame for raycasts, viewmodel gating and warm-up, program keep-alive, decal and gadget programs compiled at load, post passes without the clip plane. |
+
+Real-data specs need `R6_REAL=1`, take their round from `R6_SHOTS_ROUND` or their own variables, and write their reports under `%TEMP%\r6-e2e\`:
+
+- `46-frame-cost`: GPU and CPU frame cost and hitch flows (`R6_46_EXP`, `R6_46_DRAWS`, `R6_46_SHOTS`, `R6_46_FLOWS`, `R6_46_HPROF`). See [unit 46](units/46-frame-cost.md).
+- `86-look-parity`: the viewer against the game's own frames. Frames are clean by default, without aim indicators, x-ray outlines or name tags (`R6_86_CLEAN=0` keeps them); `R6_86_PICK=1` records what covers each view's corner; an `R6_86_EXP` entry may carry a `tune` object for `engine.tune`. Findings: [research/lighting.md](research/lighting.md#contrast-2026-12-spec-86-and-the-registered-hub-frames). The registered hub frames of specs 67 and 70 are decoded at full range (`e2e/hubFrame.ts`).
+- `90-map-load`: time to ready and first-use shader stalls. `90-readme-shots`: the README images ([RELEASING.md](RELEASING.md#readme-screenshots)).
+- `91-overhead-floors`: every floor of a real round in the overhead (`R6_91_EXP`, with a `caps` key for `tactical.capStyle`).
 
 ## Packaging
 
