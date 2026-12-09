@@ -85,6 +85,7 @@ import {
   resetHeldStats,
   socketModel,
 } from './heldModels';
+import { CharacterLodPicker } from './lod';
 import {
   createTeamMaterials,
   disposeTeamMaterials,
@@ -172,6 +173,8 @@ export interface CharactersStats {
   devices: number;
   nameTags: number;
   assets: number;
+  /** Character LODs (./lod.ts): the level each player's body draws (-1: hidden or a capsule). */
+  lods: number[];
 }
 
 class CharacterSystem {
@@ -198,6 +201,8 @@ class CharacterSystem {
   private readonly viewmodel = new Viewmodel();
   private gen = 0;
   private lastTime = Number.NaN;
+  /** Character LODs: per-frame projection (./lod.ts). */
+  private readonly lodPicker = new CharacterLodPicker();
   private seeked = true;
   private fp: { p: PlayerSnapshot; d: DriveResult } | null = null;
   private offs: (() => void)[] = [];
@@ -554,6 +559,7 @@ class CharacterSystem {
     for (const tm of this.team) setOutlines(tm, outlines, ctx.size.height);
     const camera = ctx.activeCamera;
     const camPos = camera.getWorldPosition(new THREE.Vector3());
+    this.lodPicker.begin(camera, ctx.world, ctx.size.height * (ctx.size.dpr || 1));
     const aims: AimEntry[] = [];
     this.fp = null;
     this.flashes = 0;
@@ -727,6 +733,8 @@ class CharacterSystem {
           // unit 83: a carrier's shield on the left hand (hidden while another item is in the hands)
           this.shield3p(view, p, pose, t, d, !!held3p);
           view.applyPose(pose, d.pos, d.yaw);
+          // the followed player (third person) draws LOD0; the rest by projected size
+          view.setLod(followed ? 0 : this.lodPicker.level(d.pos));
           const fl =
             !held3p && p.alive && pose.weapon && shots && !view.weapon.info.suppressed
               ? flashAt(shots, t)
@@ -1531,6 +1539,7 @@ class CharacterSystem {
       devices: this.devices.count,
       nameTags: this.tagCount,
       assets: this.loaded.size,
+      lods: this.views.map((v) => (v.root.visible && v.tier > 0 ? v.lod : -1)),
     };
   }
 

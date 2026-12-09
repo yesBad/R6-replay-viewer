@@ -16,6 +16,7 @@ import {
   type BoneInfo,
   type CharacterAsset,
   type CharacterPart,
+  type CharacterPartLods,
   type CharacterWeapon,
   characterUrl,
   crc32,
@@ -33,8 +34,11 @@ import {
   bakeBindPose,
   buildRigidGlb,
   buildSkinnedGlb,
+  extractLod,
   extractLod0,
   type LodGeometry,
+  lodCount,
+  type MaterialInput,
   type SkinnedPartMesh,
   skinWeights,
 } from './glb';
@@ -109,7 +113,7 @@ function weaponItems(ws: readonly CharacterWeapon[]): { slot?: number; itemUid: 
 }
 
 /** Bumped when the output format/logic changes (invalidates caches). */
-export const CHARACTER_BUILD_VERSION = 7; // 7: game shaders ported (eyes, layered, detail normals; unit 48); 6: positional material reader (unit 37); 5: real layered materials, PBR bake
+export const CHARACTER_BUILD_VERSION = 8; // 8: body / head LOD 1…n (<part>_lods.glb), LOD0 files unchanged; 7: game shaders ported (eyes, layered, detail normals; unit 48); 6: positional material reader (unit 37); 5: real layered materials, PBR bake
 
 /** Layer blocks of a layered material (undefined for other materials). */
 export function readMaterialLayers(forge: Forge, uid: bigint): MaterialLayers | undefined {
@@ -161,6 +165,8 @@ export interface CharacterBuildInfo {
       /** Remap-table entries of the part's containers; default weapon skin uid. */
       remaps?: number;
       skin?: string;
+      /** Triangles at LOD 1…n (`<part>_lods.glb`). */
+      lodTriangles?: number[];
     }
   >;
   rig: { nodes: number; skeletons: number; orphanJoints: number };
@@ -207,6 +213,26 @@ function readJson<T>(file: string): T | undefined {
 function operatorInfo(ids: string[]): { key?: string; name?: string } {
   const op = OPERATORS.find((o) => o.heroNames?.some((h) => ids.includes(h)));
   return op ? { key: op.key, name: op.name } : {};
+}
+
+/** Parts whose LOD 1…n are written: the third-person ones (fparms is the viewmodel, drawn at LOD0). */
+const LOD_PARTS: ReadonlySet<string> = new Set(['body', 'head']);
+
+/** A prepared part mesh and the decoded mesh it came from (its other LODs). */
+type PartMesh = SkinnedPartMesh & { decoded: DecodedMesh };
+
+/** Textures dropped (one copy per input): a LOD file's materials only name the part's LOD0 materials. */
+function untextured(): (m: MaterialInput | undefined) => MaterialInput | undefined {
+  const done = new Map<MaterialInput, MaterialInput>();
+  return (m) => {
+    if (!m) return m;
+    let s = done.get(m);
+    if (!s) {
+      s = { ...m, baseColorPng: undefined, normalPng: undefined, ormPng: undefined, emissivePng: undefined };
+      done.set(m, s);
+    }
+    return s;
+  };
 }
 
 interface DecodedBinding {
@@ -380,7 +406,7 @@ export async function buildCharacter(
   /** Decode, skin and bake a list of bindings onto `rig` (rigid parts are baked too). */
   const preparePart = async (part: string, rig: Rig, bindings: ModelBinding[], matCtx: MaterialContext) => {
     const decoded = await decodeAll(bindings);
-    const meshes: SkinnedPartMesh[] = [];
+    const meshes: PartMesh[] = [];
     for (const [i, d] of decoded.entries()) {
       if (!d.mesh || !d.geo?.vertexCount) continue;
       const skin = skinWeights(d.mesh, d.geo, d.binding);
@@ -398,6 +424,7 @@ export async function buildCharacter(
         binding: d.binding,
         inverseBinds: rigInverseBinds(rig, d.binding),
         materials: await materials.slots(d.binding.materialUids, `${part}_${i}`, matCtx),
+        decoded: d.mesh,
       });
     }
     const failed = decoded.filter((d) => d.failed).length;
@@ -445,7 +472,59 @@ export async function buildCharacter(
     fs.writeFileSync(path.join(dir, file), res.glb);
     stats.triangles = res.triangles;
     stats.file = file;
-    return { url: characterUrl(hero, file), bones: bindings[0].bones.length, triangles: res.triangles };
+    const lods = LOD_PARTS.has(part) ? await writeLods(part, rig, meshes) : undefined;
+    if (lods) stats.lodTriangles = lods.triangles;
+    return {
+      url: characterUrl(hero, file),
+      bones: bindings[0].bones.length,
+      triangles: res.triangles,
+      ...(lods ? { lods } : {}),
+    };
+  };
+
+  /** `<part>_lods.glb`: LOD 1…n of the part's meshes, skinned and baked like LOD0 (CharacterPartLods). */
+  const writeLods = async (
+    part: string,
+    rig: Rig,
+    meshes: PartMesh[],
+  ): Promise<CharacterPartLods | undefined> => {
+    const levels = Math.max(1, ...meshes.map((m) => lodCount(m.decoded)));
+    const file = `${part}_lods.glb`;
+    fs.rmSync(path.join(dir, file), { force: true });
+    if (levels < 2) return undefined;
+    const strip = untextured();
+    const out: SkinnedPartMesh[] = [];
+    const triangles: number[] = [];
+    const last = new Map<PartMesh, number>(meshes.map((m) => [m, m.geo.triangles]));
+    for (let k = 1; k < levels; k++) {
+      checkAbort();
+      let tris = 0;
+      for (const m of meshes) {
+        if (k < lodCount(m.decoded)) {
+          const geo = extractLod(m.decoded, k);
+          last.set(m, geo.triangles);
+          if (geo.vertexCount) {
+            const skin = skinWeights(m.decoded, geo, m.binding);
+            if (skin) bakeBindPose(geo, skin, bindPoseMatrices(rig, m.binding));
+            out.push({
+              name: m.name,
+              geo,
+              skin,
+              binding: m.binding,
+              inverseBinds: m.inverseBinds,
+              materials: m.materials.map(strip),
+              lod: k,
+            });
+          }
+        }
+        tris += last.get(m) ?? 0;
+      }
+      triangles.push(tris);
+    }
+    if (!out.length) return undefined;
+    const res = await buildSkinnedGlb(rig, out, { heroName: hero, part, lods: levels - 1 });
+    fs.writeFileSync(path.join(dir, file), res.glb);
+    return { url: characterUrl(hero, file), triangles };
   };
 
   const bodyPart = await writeSkinned('body', rig3p, bodyBindings, body);

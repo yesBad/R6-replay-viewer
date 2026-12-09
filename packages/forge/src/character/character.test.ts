@@ -13,7 +13,15 @@ import type { SubFile } from '../core/container';
 import type { Forge } from '../core/forge';
 import { boneHash, boneName, knownBoneName } from './boneNames';
 import { readSub } from './forgeRead';
-import { bakeBindPose, buildRigidGlb, buildSkinnedGlb, extractLod0, skinWeights } from './glb';
+import {
+  bakeBindPose,
+  buildRigidGlb,
+  buildSkinnedGlb,
+  extractLod,
+  extractLod0,
+  lodCount,
+  skinWeights,
+} from './glb';
 import { buildCharacter, type CharacterBuildInfo } from './index';
 import { characterColor, isPlaceholderTexture, MaterialLoader, NEUTRAL_CHARACTER_COLOR } from './materials';
 import { compose, invert, type Mat4, multiply, type Q4, transformPoint, type V3 } from './math';
@@ -423,6 +431,23 @@ describe('character geometry', () => {
     expect(g.uv0?.[1]).toBeCloseTo(0.75);
     expect(g.normals?.[2]).toBeCloseTo(1);
     near(g.bounds.max, [1.05, 0, 0.05]);
+  });
+
+  it('extracts a later LOD: its own island range over the shared vertex buffer', () => {
+    const m = triMesh(1n, [tri([0, 0, 0], 0), tri([1, 0, 0], 0), tri([2, 0, 0], 0)]);
+    m.lods = [
+      { submeshes: [{ start: 0, count: 9, slot: 0 }] },
+      { submeshes: [{ start: 3, count: 3, slot: 1 }] },
+      { submeshes: [] },
+    ];
+    expect(lodCount(m)).toBe(2);
+    const g = extractLod(m, 1);
+    expect(g.triangles).toBe(1);
+    expect(g.groups.map((x) => x.slot)).toEqual([1]);
+    expect(Array.from(g.source)).toEqual([3, 4, 5]);
+    near(g.bounds.min, [1, 0, 0]);
+    expect(extractLod(m, 2).vertexCount).toBe(0);
+    expect(extractLod(m, 0).triangles).toBe(extractLod0(m).triangles);
   });
 
   it('maps skin weights through the bone palette, merges duplicates and normalises', () => {
@@ -861,6 +886,55 @@ describe('buildCharacter (synthetic game)', () => {
       fs.readFileSync(path.join(tmp, 'characters', '777777777', 'build.json'), 'utf8'),
     ) as CharacterBuildInfo;
     expect(info.error).toMatch(/no operator record/);
+  });
+
+  it('writes the game LODs of body and head as <part>_lods.glb (LOD0 files unchanged)', async () => {
+    const { forge, decodeMesh } = syntheticGame();
+    const dir = path.join(tmp, 'characters', HERO.toString());
+    const lod0 = fs.readFileSync(path.join(dir, 'body.glb'));
+    // body mesh: LOD1 = its first two triangles, LOD2 = the first; holster and head: LOD0 only
+    const withLods = async (f: Forge, uid: bigint) => {
+      const m = await decodeMesh(f, uid);
+      if (!m || uid !== ID.meshBody) return m;
+      return {
+        ...m,
+        lods: [
+          m.lods[0],
+          { submeshes: [{ start: 0, count: 6, slot: 0 }] },
+          { submeshes: [{ start: 0, count: 3, slot: 0 }] },
+        ],
+      };
+    };
+    const a = await buildCharacter(ctx(forge, true), HERO.toString(), { deps: deps(withLods) });
+    expect(fs.readFileSync(path.join(dir, 'body.glb')).equals(lod0)).toBe(true);
+    // the holster (one level) counts its LOD0 at every level
+    expect(a.body?.lods).toEqual({
+      url: `r6asset://cache/characters/${HERO}/body_lods.glb`,
+      triangles: [3, 2],
+    });
+    expect(a.head?.lods).toBeUndefined();
+    expect(a.fpArms?.lods).toBeUndefined();
+    expect(fs.existsSync(path.join(dir, 'head_lods.glb'))).toBe(false);
+    const doc = await new NodeIO().readBinary(
+      new Uint8Array(fs.readFileSync(path.join(dir, 'body_lods.glb'))),
+    );
+    const nodes = doc
+      .getRoot()
+      .listNodes()
+      .filter((n) => n.getMesh());
+    expect(nodes.map((n) => [n.getName(), n.getExtras()])).toEqual([
+      ['body_0_lod1', { r6lod: { level: 1, node: 'body_0' } }],
+      ['body_0_lod2', { r6lod: { level: 2, node: 'body_0' } }],
+    ]);
+    // same skin joints as LOD0, no textures
+    expect(nodes.map((n) => n.getSkin()?.listJoints().length)).toEqual([
+      BODY_JOINTS.length,
+      BODY_JOINTS.length,
+    ]);
+    expect(doc.getRoot().listTextures()).toHaveLength(0);
+    // a build without LODs removes a stale LOD file
+    await buildCharacter(ctx(forge, true), HERO.toString(), { deps: deps(decodeMesh) });
+    expect(fs.existsSync(path.join(dir, 'body_lods.glb'))).toBe(false);
   });
 
   it('renders bind-pose previews', () => {

@@ -503,7 +503,7 @@ overhead), which is the LOD and simplification work's area.
 > - **`pawnCull`:** master's `charCull` (#30) already culls each character as one sphere, per view, including the shadow and minimap views.
 > - **`prepass`, `opaqueSort`, `chunkLod`, `lodScale`:** none of these beat the noise, so they stay on branch `t3/bcdbda98` for reference.
 >
-> The attribution and the "what reaching 16 ms would take" list below still apply.
+>   The attribution and the "what reaching 16 ms would take" list below still apply.
 
 Goal: bring real-replay GPU frame time toward 16 ms on the shared Quadro P2200 (about GTX 1060 class)
 without visible change. Base on Chalet R04 at 60 s in first person: 23 fps, 41 ms GPU, 1,178 draws,
@@ -652,8 +652,138 @@ The remaining cost is the lit forward shader run on sub-pixel triangles. These w
 - **Cheaper GI per fragment.** Bake DDGI irradiance to a per-cluster or per-vertex term, or limit the
   volume count per cluster. GI off saves about 11 ms of the 29.
 - **Coarser geometry where it is sub-pixel.**
-  - Character LODs: forge extracts LOD0 only (`extractLod0`). A visible player model is 30–90 k
-    triangles at any distance.
+  - ~~Character LODs: forge extracts LOD0 only (`extractLod0`). A visible player model is 30–90 k
+    triangles at any distance.~~ Done: see "Character LODs" below.
   - Merged chunks dominate Clubhouse (3.5–4.4 M). Per-item LOD inside chunks would save about
     0.3–0.5 M on Chalet (offline estimate), so a different chunk scheme would be needed: split by distance
     band, or keep far items instanced.
+
+## Character LODs
+
+### Where the LODs come from
+
+The game ships them. Every third-person character mesh resource (CompiledMesh `0xFC9E1595`, header
+`f13` = LOD count) holds 6 levels in its island table; later levels index the same vertex buffer, and
+island `rec[6]` is the level's vertex count. Forge decoded them already (`decodeMesh` → `lods[k]`) but
+the character builder kept only `lods[0]`. Measured with `decodeMesh` on the real install:
+
+| Mesh (Thermite)            | Triangles per level (LOD0 → LOD5)             |
+| -------------------------- | --------------------------------------------- |
+| body (103 joints)          | 34,767 / 17,382 / 8,691 / 4,345 / 1,736 / 868 |
+| head (34 joints)           | 3,958 / 1,978 / 988 / 494 / 196 / 98          |
+| gear (1 joint)             | 1,010 / 505 / 252 / 125 / 50 / 24             |
+| primary weapon             | 13,201 / 8,580 / 4,620 / 856                  |
+| first-person arms (fparms) | one level only                                |
+
+Two other operators probed (heronames 350237835, 153816115804) have the same structure.
+
+No switch distances were found:
+
+- **Mesh header.** `f17`/`f18` are floats, but they track neither size nor level count. First-person
+  meshes with one level carry them too.
+- **Model containers `0x590E73FB`.** A scan for plausible distance floats found only 1, 32 and 64.5,
+  the same in containers with and without LODs.
+
+So the renderer picks the level by projected size.
+
+### What changed
+
+- **Forge** (`character/glb.ts` `extractLod`, `character/index.ts`, `CHARACTER_BUILD_VERSION` 8): body
+  and head also write `<part>_lods.glb` with LOD 1…5 of every mesh, skinned and bind-pose baked like
+  LOD0. It has the same rig and the same skin joints per binding. Each node is `<lod0 node>_lod<k>` with
+  extras `r6lod: { level, node }`. Materials carry the LOD0 names and no textures (2.4 MB + 0.8 MB for
+  Thermite). `CharacterPart.lods = { url, triangles[] }` is additive. `body.glb`, `head.glb` and
+  `fparms.glb` are byte-identical to master's build (checked on Thermite, tier 2).
+- **Renderer** (`characters/lod.ts`, `character.ts` `SkinnedRig.addLods` / `setLod`, `assets.ts`):
+  - Each LOD mesh is a `RigSkinnedMesh` on the **same `RigFrameSkeleton`** as its LOD0 node's entry,
+    because a binding's joints are identical across levels. It uses the part's LOD0 materials, matched
+    by name.
+  - A node with fewer levels keeps its last one.
+  - The merged outline hull and x-ray (`outlineMerge`) swap to a merged geometry of the drawn level,
+    built on first use, with the same `MergedRigSkeleton`. With per-part outlines (`outlineMerge` off)
+    the rig stays at LOD0.
+  - Level = first k with projected height ≥ `px[k]`: the screen height of 1.8 m at the hips' view depth,
+    in drawing-buffer pixels. `px = [480, 320, 200, 64, 32]`; behind the camera (shadows only) it uses
+    the distance.
+  - The followed player and the first-person viewmodel always draw LOD0.
+- **Switch:** `engine.experiment({ charLod: false })`, or `{ charLod: { px: [...] } }`. On by default.
+  `__r6test.call('characters').lods` gives each player's level, and spec 46 logs it as `charLods`.
+
+### Before and after
+
+Same session, interleaved: `R6_46_EXP={"lodoff":{"charLod":false},"same":{"charLod":true}}`, with
+`R6_46_DRAWS=1 R6_46_SHOTS=1`, 1600×900, high. Before = `lodoff`, after = default. `same` repeats the
+default after a reset, which shows the noise. The GPU was shared with another worker's runs the whole
+time: Chalet t60 fpv measured 34–76 ms GPU p50 across runs of the same build, so only large GPU deltas
+mean anything. Triangles are deterministic. "Player tris" counts the main view's (`hdr`) player meshes:
+body, head, outline hull and x-ray, weapons.
+
+**Chalet R04:**
+
+Each cell is before → after (`same`).
+
+| Time  | View     | fps                | GPU p50             | GPU p10            | Triangles (M) | Player tris (M) |
+| ----- | -------- | ------------------ | ------------------- | ------------------ | ------------- | --------------- |
+| 30.04 | fpv      | 17.0 → 16.5 (16.5) | 56.5 → 58.0 (57.4)  | 49.5 → 52.4 (52.1) | 2.91 → 2.91   | 0.188 → 0.188   |
+| 30.04 | follow3p | 12.2 → 12.4 (19.3) | 77.9 → 77.0 (50.8)  | 70.9 → 69.4 (27.7) | 3.24 → 3.24   | 0.466 → 0.466   |
+| 30.04 | overhead | 40.7 → 43.0 (24.6) | 23.2 → 20.6 (26.2)  | 20.7 → 18.6 (22.6) | 6.36 → 6.09   | 0.437 → 0.167   |
+| 60    | fpv      | 12.4 → 20.5 (11.3) | 76.2 → 34.8 (75.0)  | 61.1 → 33.7 (56.4) | 5.46 → 5.16   | 0.475 → 0.183   |
+| 60    | follow3p | 14.1 → 8.5 (14.4)  | 74.4 → 121.8 (66.8) | 54.2 → 78.5 (62.2) | 5.69 → 5.27   | 0.785 → 0.368   |
+| 60    | overhead | 19.9 → 22.5 (18.8) | 49.0 → 44.5 (52.9)  | 45.7 → 34.6 (46.4) | 6.95 → 6.35   | 0.859 → 0.265   |
+| 90    | fpv      | 35.7 → 36.1 (36.3) | 27.7 → 27.4 (27.1)  | 24.3 → 23.0 (24.0) | 2.66 → 2.66   | 0.165 → 0.165   |
+| 90    | follow3p | 38.0 → 38.0 (38.3) | 25.4 → 25.9 (25.5)  | 22.4 → 23.0 (22.5) | 2.91 → 2.77   | 0.435 → 0.295   |
+| 90    | overhead | 16.8 → 20.8 (18.9) | 59.1 → 48.0 (51.6)  | 52.7 → 34.7 (46.1) | 6.95 → 6.35   | 0.892 → 0.299   |
+
+**Clubhouse R03:**
+
+(`Match-2026-11-22_17-54-36-21624`)
+
+| Time  | View     | fps                | GPU p50            | GPU p10            | Triangles (M) | Player tris (M) |
+| ----- | -------- | ------------------ | ------------------ | ------------------ | ------------- | --------------- |
+| 30.04 | fpv      | 15.8 → 13.9 (11.4) | 42.2 → 71.8 (96.3) | 40.3 → 69.1 (64.8) | 5.73 → 5.57   | 0.262 → 0.102   |
+| 30.04 | follow3p | 12.2 → 11.3 (14.0) | 75.8 → 94.8 (70.8) | 72.4 → 63.7 (61.5) | 5.98 → 5.68   | 0.556 → 0.257   |
+| 30.04 | overhead | 27.0 → 14.2 (21.7) | 36.5 → 69.9 (44.5) | 36.2 → 67.5 (40.7) | 10.11 → 9.77  | 0.512 → 0.172   |
+| 60    | fpv      | 31.0 → 32.6 (24.4) | 31.7 → 30.0 (31.2) | 30.1 → 29.7 (29.6) | 4.83 → 4.76   | 0.165 → 0.093   |
+| 60    | follow3p | 34.3 → 19.3 (32.0) | 28.6 → 62.4 (29.0) | 28.4 → 28.3 (28.3) | 5.27 → 5.05   | 0.439 → 0.218   |
+| 60    | overhead | 16.0 → 20.5 (17.0) | 70.4 → 44.3 (64.3) | 42.4 → 39.7 (40.9) | 10.52 → 9.90  | 0.864 → 0.252   |
+| 90    | fpv      | 11.1 → 12.1 (12.9) | 93.8 → 87.8 (79.7) | 74.3 → 61.5 (61.3) | 7.73 → 6.67   | 1.333 → 0.274   |
+| 90    | follow3p | 12.8 → 12.8 (10.7) | 82.7 → 81.2 (93.6) | 65.6 → 66.0 (86.8) | 8.06 → 6.99   | 1.478 → 0.408   |
+| 90    | overhead | 19.1 → 19.8 (18.5) | 51.8 → 49.8 (55.4) | 39.9 → 37.7 (40.5) | 10.42 → 9.81  | 0.891 → 0.280   |
+
+- **Triangles.** These are deterministic.
+  - Player models in the main view drop by 50–80 % wherever characters are seen at a distance.
+  - Clubhouse t90 fpv: 1.33 → 0.27 M of 7.73 → 6.67 M.
+  - Overhead (everyone at LOD4): 0.86–0.89 → 0.25–0.30 M.
+  - Views where the visible characters are close, like the Chalet spawn at t30, are unchanged.
+- **GPU.** Only one pair is outside the noise: Clubhouse t90 fpv, where p10 goes from 74.3 ms off to
+  61.5 ms on, and `same` reads 61.3. That fits the 14 % of the frame's triangles removed. In the other
+  pairs, `same` differs from the default by as much as default differs from `lodoff`, so they show no
+  measurable change in either direction.
+
+### Same look
+
+`R6_46_SHOTS` view screenshots, LOD on vs off, diffed per pixel against the `same` pair as noise floor:
+
+- **Silhouettes are unchanged everywhere.** Every difference is inside a character.
+- **Chalet.** All shots are at their noise floor (the minimap corner, muzzle flashes), except two
+  characters seen through a wall at t60, about 70–80 px tall. There the shading inside the x-ray moves
+  by up to 111 levels on a few pixels: 0.26 % of the frame, invisible at 1×.
+- **First tuning.** `px = [480, 320, 200, 120, 64]` drew those two at LOD4 and changed them more (0.34 %,
+  max 125). LOD3 → LOD5 only saves about 3.5 k triangles per character, so LOD4 and LOD5 now start under
+  64 and 32 px.
+- **Clubhouse.** Follow3p and fpv shots differ by 0.4–1.3 % of pixels, against a noise floor of
+  0–0.23 %. The changes are interior:
+  - the x-ray's layered shading;
+  - which interior lines of the outline hull poke through the body. This is clearest on a character
+    about 230 px tall at LOD2, whose backpack shows a few different short orange lines.
+- **Overhead.** Shots differ by at most 17 levels on under 0.1 % of pixels.
+- **Tuning.** The thresholds are a choice. `engine.experiment({ charLod: { px } })` moves them without a
+  rebuild: for example `[480, 320, 160, 64, 32]` keeps 160–200 px characters at LOD1.
+
+Screenshots stay in `%TEMP%/r6-e2e/46` (`chalet2-*`, `club-*`; they show player names).
+
+### Not done
+
+- **Weapons** have 4 game levels too (13.2 k → 0.9 k for a rifle). Third-person weapons are
+  0.02–0.05 M of the main view, so they still draw LOD0.
+- **The game's own switch distances** were not found. The thresholds come from the screenshots above.
