@@ -651,6 +651,7 @@ From phase 5 on, work landed as pull requests into `master` (merge commits, type
 | #41 | README shots without x-ray, aim indicators or name tags; `CLAUDE.md`                                                | [Releases](#releases-32-40)                                                                                                    |
 | #42 | Top-level docs brought up to date with #32–#41                                                                      | —                                                                                                                              |
 | #43 | Exposure key fitted to the registered hub frames (`hubKey`, +0.93 EV)                                               | [Exposure level](#exposure-level-43)                                                                                           |
+| #44 | Map depth pre-pass (`foliagePrepass`); **Target 60 fps** dynamic resolution (off by default)                        | [Depth pre-pass](#depth-pre-pass-and-target-60-fps-44)                                                                         |
 
 ### Per-frame CPU and GPU attribution (#30, #31)
 
@@ -677,6 +678,10 @@ Details: [unit 46 § the game's own LOD distances](docs/units/46-frame-cost.md#t
 ### Interior contrast (#36)
 
 The interior contrast gap was in the measurements, not the renderer. Spec 86's free camera stood inside the followed player's aim indicator, a team-tinted veil that squeezed the measured spread, so spec 86 now renders clean frames by default (`R6_86_CLEAN=0` restores aim indicators, outlines and name tags; `R6_86_PICK=1` names what covers each view's corner). The registered hub frames of units 62–70 were decoded as limited range although the videos are full range; `e2e/hubFrame.ts` now decodes them at full range in the page, which takes the game's spread from 6.4 / 10.3 / 4.2 to 4.3 / 6.0 / 3.4 EV. At full range the game is flatter than the viewer at block scale and about 1 EV brighter, so no shading switch was turned on. The post composite takes the game's AO form, with `engine.tune({ aoPower })` (1 = unchanged), and `R6_86_EXP` entries can carry `tune` values. Findings: [lighting.md § Contrast](docs/research/lighting.md#contrast-2026-12-spec-86-and-the-registered-hub-frames).
+
+### Depth pre-pass and Target 60 fps (#44)
+
+A GPU breakdown per pass found the instanced props costing 18 ms at Chalet 60 s: hidden surfaces (tree leaf cards behind walls) ran the full lit + GI shader, because opaque draws are sorted by shader, not depth. A depth pre-pass for merged chunks and cut-out cards (`foliagePrepass`, on) takes GPU p10 from 28.4 to 17.4 ms (Chalet fpv) and 25.6 to 17.9 ms (Clubhouse follow3p) with no visible change (spec 86 within 1/255). It costs 130–600 draws and 1–3 ms CPU, so views that are already CPU-bound lose about 1 fps, and the synthetic `24-engine` stress scene is slower; real replays were the deciding case. Overheads skip the pre-pass, and section caps ignore depth-only meshes. **Settings › Graphics › Target 60 fps** (off) scales the 3D view between 0.67 and 1 from measured GPU time, with an FSR1 RCAS sharpen. The remaining limit is CPU draw submission (17–19 ms per frame at Chalet 60 s). Details: [unit 46](docs/units/46-frame-cost.md).
 
 ### Exposure level (#43)
 
