@@ -205,7 +205,34 @@ id replaces it until unregistered.
 
 ## Measurements
 
-MEASUREMENTS_TBD
+**Real rounds: not measured under representative conditions yet.** The A/B (spec 102 `-g "real round"`, Target 60
+fps off / on / off / on on the same played segments of Chalet R04 and Clubhouse R03) ran while the parallel units'
+e2e suites shared the machine: 35–81 Electron processes, CPU at 70–100 %, and the GPU (Quadro P2200, 5 GB) at
+92 % with 4.85 GB of video memory in use. Both arms drew 0.1–6 fps (GPU 60–300 ms and a CPU tick of 45–190 ms per
+frame, gaps of 1–60 s between frames), so their fps p10 / p50 say nothing about the controller. To measure on an
+idle machine:
+
+```
+source .cache/realenv.sh   # R6_REAL=1 and the game paths; never print or commit its values
+R6_SHOTS_ROUND=<Chalet R04 .rec> R6_SHOTS_CACHE=<copy of an asset cache> R6_102_VIEWS=fpv,overhead \
+  R6_102_TIMES=30,60 bun run --cwd apps/desktop e2e 102-perf-overlay.spec.ts -g "real round" --retries=0
+```
+
+Each row (console and `%TEMP%\r6-e2e\102\<tag>-real.json`) has fps mean / p10 / p50, frame p99, the CPU and GPU
+medians while on, the engaged steps and the controller's log.
+
+What the contended runs do show:
+
+- On real rounds the controller gets CPU ticks and GPU timer readings and acts on them. Examples: `scale11` on
+  Chalet's overhead (GPU-bound, 67–104 ms GPU); `scale11`, then `draw300` on Clubhouse's overhead when the CPU
+  tick (71 ms of a 129 ms interval) became the limit.
+- It does not thrash: at most two changes in a 25 s pass. Frames over 1 s apart are skipped as gaps, as for a
+  hidden window.
+- The mock e2e checks that measured frames (no simulation) reach the controller.
+
+The size of each step's saving comes from unit 46's measurements on these rounds. The render scale alone took
+Clubhouse R03 30 s fpv from 27.2 to 35.3 fps (GPU p50 32.9 → 26.6 ms). MSAA ×4 costs 4–5 ms of GPU. The pre-pass
+costs 130–600 draws and 1–3 ms of CPU, and saves up to 10 ms of GPU on Chalet.
 
 ## Tests
 
@@ -224,9 +251,11 @@ MEASUREMENTS_TBD
   full quality; simulated CPU ms walk the CPU steps (minimap 66 ms, pre-pass off, draw 300 / 200 m) without
   touching the render scale; turning it off restores the minimap interval and the pre-pass.
 - e2e `20-design-system` "settings": the overlay switch is off by default and persists.
-- e2e `102-perf-overlay` (mock): F3, the overlay's lines and refresh, the Target 60 fps line; the banner never
-  counts paused playback, shows with simulated slow frames, and Not now, Don't ask again and Enable work and
-  persist. With `R6_REAL=1`: the real A/B above.
+- e2e `102-perf-overlay` (mock): F3, the overlay's lines and refresh, the Target 60 fps line, and measured frames
+  (nothing simulated) reaching the controller; the banner never counts paused playback, shows with simulated slow
+  frames, and Not now, Don't ask again and Enable work and persist. With `R6_REAL=1`: the real A/B above. The
+  real test keeps its window on top: a test window behind others gets about one frame a second (Chromium's
+  occlusion tracking), which the controller skips as gaps.
 
 ## Known gaps
 
@@ -235,3 +264,6 @@ MEASUREMENTS_TBD
   monitor) is never asked.
 - MSAA and SSAO changes reconfigure the post chain: one frame of reallocation per change, as with the render
   scale.
+- Each decision needs 20 fresh samples after 8 settle frames. At 3 fps that is about 10 s per step, so a very slow
+  machine takes minutes to walk the ladder.
+- The real-round A/B above is still to be run on an idle machine.
