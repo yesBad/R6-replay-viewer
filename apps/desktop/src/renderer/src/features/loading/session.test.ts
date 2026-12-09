@@ -2,6 +2,7 @@ import { createMockRound } from '@r6/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mapLoadProgress, useLoadSignals } from '../../data';
 import { applyRoundProgress, resetLoadSignals, trackMapScene } from '../../data/loading';
+import { readTimings, recordTimings, setTimingStorage } from './history';
 import {
   appendSample,
   beginLoading,
@@ -12,6 +13,7 @@ import {
   loadingTestState,
   resetLoadingEnv,
   setLoadingEnv,
+  shownProgress,
   update,
   useLoading,
 } from './session';
@@ -31,6 +33,7 @@ beforeEach(() => {
   lastLongAt = Number.NEGATIVE_INFINITY;
   for (const k of Object.keys(ready)) delete ready[k];
   resetLoadSignals();
+  setTimingStorage(undefined);
   setLoadingEnv({
     now: () => t,
     engine: () => true,
@@ -315,5 +318,154 @@ describe('a map reload during the renderer gate', () => {
     update();
     expect(stage('map')?.state).toBe('done');
     expect(useLoading.getState()).toMatchObject({ ready: true, active: false });
+  });
+});
+
+describe('shown progress and time left (unit 96)', () => {
+  const W = '441825219764';
+  const buildJob = (phase: string, done: number, total: number) =>
+    useLoadSignals.setState((st) => ({
+      jobs: {
+        ...st.jobs,
+        [`mapScene:${W}`]: {
+          jobId: 'b',
+          kind: 'mapScene',
+          key: W,
+          state: 'running',
+          phase,
+          done,
+          total,
+          at: t,
+          startedAt: t0,
+        },
+      },
+    }));
+  /** A round on map W attached with a cold build running. */
+  function coldBuild() {
+    beginLoading(KEY);
+    const round = createMockRound(1);
+    round.header.worldId = W;
+    feedLoading(KEY, { loaded: true, round, worldId: W, heroes: [] });
+    engineRound = round;
+    mapLoadProgress.begin(W);
+    trackMapScene(W, 'ensuring');
+    update();
+    return round;
+  }
+
+  it('eases through a build step that reports nothing, never backwards', () => {
+    coldBuild();
+    t = t0 + 1000;
+    buildJob('placements', 0, 1);
+    const at0 = stage('build')?.progress ?? 0;
+    expect(at0).toBe(0);
+    const seen: number[] = [];
+    for (let i = 1; i <= 100; i++) {
+      t = t0 + 1000 + i * 100;
+      update();
+      seen.push(stage('build')?.progress ?? 0);
+    }
+    for (let i = 1; i < seen.length; i++) expect(seen[i]).toBeGreaterThanOrEqual(seen[i - 1]);
+    // moving, but short of the phase's end (0.15) until it reports
+    expect(seen[seen.length - 1]).toBeGreaterThan(0.02);
+    expect(seen[seen.length - 1]).toBeLessThan(0.15);
+    const before = useLoading.getState().overall;
+    t += 100;
+    buildJob('meshes', 1, 100);
+    expect(stage('build')?.progress ?? 0).toBeGreaterThanOrEqual(seen[seen.length - 1]);
+    expect(useLoading.getState().overall).toBeGreaterThanOrEqual(before);
+  });
+
+  it('an unknown build phase never moves the bar back', () => {
+    coldBuild();
+    t = t0 + 1000;
+    buildJob('textures', 400, 800);
+    const p = stage('build')?.progress ?? 0;
+    expect(p).toBeGreaterThan(0.4);
+    t = t0 + 1100;
+    buildJob('future-phase', 1, 3);
+    expect(stage('build')).toMatchObject({
+      state: 'running',
+      detail: 'Building map scene: future-phase 1 / 3',
+    });
+    expect(stage('build')?.progress ?? 0).toBeGreaterThanOrEqual(p);
+  });
+
+  it('shownProgress keeps a stage from moving back and caps the easing', () => {
+    const s = { id: 'map', label: 'Map', state: 'running', weight: 40, gate: true } as const;
+    expect(
+      shownProgress({ ...s, progress: 0.3 }, { state: 'running', progress: 0.5 }, {}, { totalMs: 1 }, 0),
+    ).toBe(0.5);
+    const eased = shownProgress(
+      { ...s, progress: 0.96, ceiling: 1 },
+      undefined,
+      { stepAt: 0 },
+      { totalMs: 10_000 },
+      1e9,
+    );
+    expect(eased).toBeCloseTo(0.96 + 0.04 * 0.9, 6);
+    // indeterminate stays indeterminate
+    expect(
+      shownProgress({ ...s }, { state: 'running', progress: 0.5 }, {}, { totalMs: 1 }, 0),
+    ).toBeUndefined();
+  });
+
+  it('shows the time left from earlier loads of this map, then records this one', () => {
+    recordTimings({
+      [`build:cached:${W}`]: 700,
+      [`map:load:${W}`]: 10_000,
+      'characters:load': 3000,
+      [`scene:settle:${W}`]: 1000,
+      'round:parse': 500,
+    });
+    beginLoading(KEY);
+    applyRoundProgress({ ref: { mock: 1 }, phase: 'decode', progress: 0.5, source: 'parse' });
+    const round = createMockRound(1);
+    round.header.worldId = W;
+    t = t0 + 200;
+    feedLoading(KEY, { loaded: true, round, worldId: W, heroes: [] });
+    attach(round);
+    update();
+    expect(useLoading.getState().etaSeconds).toBeUndefined(); // not yet confident for long enough
+    trackMapScene(W, 'ready');
+    const etas: number[] = [];
+    for (let i = 1; i <= 60; i++) {
+      t = t0 + 200 + i * 100;
+      mapLoadProgress.progress({ phase: 'textures', done: i, total: 100 });
+      const e = useLoading.getState().etaSeconds;
+      if (e !== undefined) etas.push(e);
+    }
+    expect(etas.length).toBeGreaterThan(40);
+    expect(etas[0]).toBeGreaterThanOrEqual(8);
+    expect(etas[0]).toBeLessThanOrEqual(12);
+    for (let i = 1; i < etas.length; i++) expect(etas[i]).toBeLessThanOrEqual(etas[i - 1]);
+    expect(loadingTestState().etaText).toMatch(/^about \d+ s left$/);
+    expect(stage('map')?.etaSeconds).toBeGreaterThan(0);
+    // finish: the time left goes, and this load's timings are recorded once
+    t = t0 + 7000;
+    mapLoadProgress.end(false);
+    ready.characters = true;
+    update();
+    expect(useLoading.getState()).toMatchObject({ ready: true, active: false, etaSeconds: undefined });
+    const rec = readTimings();
+    expect(rec[`map:load:${W}`].n).toBe(2);
+    expect(rec[`map:load:${W}`].ms).toBeLessThan(10_000);
+    expect(rec['build:cached'].n).toBe(1);
+    t = t0 + 8000;
+    update();
+    expect(readTimings()[`map:load:${W}`].n).toBe(2);
+  });
+
+  it('a degraded load records nothing', () => {
+    beginLoading(KEY);
+    const round = createMockRound(1);
+    feedLoading(KEY, { loaded: true, round, worldId: round.header.worldId, heroes: [] });
+    attach(round);
+    ready.characters = true;
+    trackMapScene(round.header.worldId, 'ready');
+    mapLoadProgress.fail(new Error('boom'));
+    mapLoadProgress.end(true);
+    expect(useLoading.getState().ready).toBe(true);
+    expect(readTimings()).toEqual({});
   });
 });

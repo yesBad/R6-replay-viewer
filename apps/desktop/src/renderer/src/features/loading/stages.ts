@@ -15,9 +15,11 @@
  * Every number shown comes from code doing the work (job / loader / worker progress); stages without a
  * measurable fraction are indeterminate. Weights are fixed per stage kind; a stage that turns out to be a
  * cache hit drops to a small weight at the moment it completes, which only moves the bar forward.
+ * A step that reports no counts (a single-step phase, or silent work after a phase) sets `ceiling`, where
+ * the stage will be when the step ends; the session moves the bar toward it while the step runs (unit 96).
  */
-import type { JobKind } from '@r6/shared';
-import type { JobSignal, MapLoadSignal, MapSceneSignal, RoundSignal } from '../../data';
+import type { JobKind, MapSceneBuildPhase } from '@r6/shared';
+import type { JobSignal, MapLoadSignal, MapSceneSignal, RoundDelivery, RoundSignal } from '../../data';
 
 export type StageId = 'round' | 'build' | 'map' | 'characters' | 'scene' | 'sound';
 export type StageState = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
@@ -28,6 +30,12 @@ export interface Stage {
   state: StageState;
   /** 0..1 within the stage; undefined = indeterminate (running) or not started. */
   progress?: number;
+  /**
+   * Progress at the end of the step running now, when that step reports nothing until it ends (a single-step
+   * phase like the build's `placements`, or the silent work after `pack`). The session eases the bar toward
+   * it while the step runs, never reaching it (unit 96). Undefined = no such step.
+   */
+  ceiling?: number;
   /** Current phase in words ("Decoding pawns", "Textures 120 / 860"). */
   detail?: string;
   /** Result note once finished ("From cache", "Built in 23 s", ghost map reason). */
@@ -71,6 +79,11 @@ export interface StageInput {
    * goes back, e.g. when the engine reloads the map for a test scene or a quality change meanwhile.
    */
   latched?: Partial<Record<StageId, Stage>>;
+  /**
+   * The stages as last shown (session). A build phase without a share holds the stage at its last progress
+   * instead of dropping back (a phase added to the forge builder before it got a share here).
+   */
+  previous?: Partial<Record<StageId, Stage>>;
 }
 
 export interface StageResult {
@@ -108,16 +121,27 @@ export const WEIGHTS = {
 } as const;
 
 /**
- * Map scene build phases (packages/forge mapscene builder `progress(phase, done, total)`) and the share
- * of the build each takes. Calibrated on a cold Outback build (docs/units/32-loading.md).
+ * A phase of a stage, the share of the stage's time it takes, and the share of silent work after it (time
+ * between the phase's last report and the next phase's first, e.g. writing files).
  */
-export const BUILD_PHASES: readonly [phase: string, share: number][] = [
-  ['placements', 0.13],
-  ['meshes', 0.07],
-  ['materials', 0.01],
-  ['textures', 0.65],
-  ['pack', 0.11],
-  ['validate', 0.03],
+export type PhaseShare = readonly [phase: string, share: number, tail?: number];
+
+/**
+ * Map scene build phases (`MAP_SCENE_BUILD_PHASES`, reported by the forge map scene build as
+ * `progress(phase, done, total)`) and their shares of the build. From the per-phase timings of 7 cold
+ * builds (27-56 s; docs/units/96-loading-eta.md): `placements`, `lighting` and `emissive-bake` report one
+ * step, and `pack` is followed by breakables and file writes, which report nothing (its tail).
+ * stages.test.ts checks that every phase of MAP_SCENE_BUILD_PHASES has a share here.
+ */
+export const BUILD_PHASES: readonly (readonly [phase: MapSceneBuildPhase, share: number, tail?: number])[] = [
+  ['placements', 0.15],
+  ['meshes', 0.08],
+  ['materials', 0.02],
+  ['textures', 0.44],
+  ['pack', 0.12, 0.01],
+  ['lighting', 0.09],
+  ['emissive-bake', 0.08],
+  ['validate', 0.01],
 ];
 
 /**
@@ -125,7 +149,7 @@ export const BUILD_PHASES: readonly [phase: string, share: number][] = [
  * Textures stream from the start (fetch + decode + upload, concurrent with buffers / meshes), then the
  * merge of static geometry, then shader compilation. Calibrated on Outback (docs/units/32-loading.md).
  */
-export const MAP_PHASES: readonly [phase: string, share: number][] = [
+export const MAP_PHASES: readonly PhaseShare[] = [
   ['textures', 0.83],
   ['merge', 0.13],
   ['compile', 0.04],
@@ -133,16 +157,41 @@ export const MAP_PHASES: readonly [phase: string, share: number][] = [
 
 const ACTIVE = new Set(['queued', 'running']);
 
+/** Fraction of the stage at `done / total` of `phase`; undefined for a phase without a share. */
 export function phaseFraction(
-  phases: readonly [string, number][],
+  phases: readonly PhaseShare[],
   phase: string,
   done: number,
   total: number,
 ): number | undefined {
+  return phaseSpan(phases, phase, done, total)?.progress;
+}
+
+/**
+ * Fraction of the stage at `done / total` of `phase`, and its `ceiling`: where the stage will be when the
+ * step running now reports again (the phase's end for a single-step phase, the end of its silent tail once
+ * the phase is complete, the next count otherwise). Undefined for a phase without a share.
+ */
+export function phaseSpan(
+  phases: readonly PhaseShare[],
+  phase: string,
+  done: number,
+  total: number,
+): { progress: number; ceiling?: number } | undefined {
   let acc = 0;
-  for (const [p, share] of phases) {
-    if (p === phase) return acc + share * (total > 0 ? Math.min(1, Math.max(0, done / total)) : 0);
-    acc += share;
+  for (const [p, share, tail = 0] of phases) {
+    if (p === phase) {
+      const f = total > 0 ? Math.min(1, Math.max(0, done / total)) : 0;
+      const progress = acc + share * f;
+      const ceiling =
+        f >= 1
+          ? acc + share + tail
+          : total <= 1
+            ? acc + share
+            : acc + share * Math.min(1, (Math.max(0, done) + 1) / total);
+      return ceiling > progress + 1e-9 ? { progress, ceiling } : { progress };
+    }
+    acc += share + tail;
   }
   return undefined;
 }
@@ -162,6 +211,40 @@ function mb(bytes: number | undefined): string {
   return bytes ? ` (${(bytes / 1048576).toFixed(1)} MB)` : '';
 }
 
+/**
+ * The request that delivered the round in this session: the first one that finished in it, else the current
+ * one. Main's own prefetch of the launch round can request it again after the player's request finished; that
+ * later request must not hide where the round came from. Undefined = no request in this session: the
+ * renderer's request cache had the round.
+ */
+export function deliveredBy(sig: RoundSignal | undefined, since: number): RoundDelivery | undefined {
+  if (!sig) return undefined;
+  const first = sig.earlier?.find((e) => e.at >= since);
+  if (first) return first;
+  return sig.at >= since ? sig : undefined;
+}
+
+/**
+ * Where the round came from. No request in this session (no signal, or only an earlier request's) means the
+ * renderer had the round already: its request cache answered without asking the main process.
+ */
+export function roundNote(sig: RoundSignal | undefined, since: number): string {
+  const d = deliveredBy(sig, since);
+  if (!d) return 'From memory cache';
+  switch (d.source) {
+    case 'memory':
+      return 'Already in memory';
+    case 'disk':
+      return 'From round cache';
+    case 'parse':
+      return `Parsed${mb(d.bytes)}`;
+    case 'mock':
+      return 'Mock round';
+    default:
+      return 'Received from the library';
+  }
+}
+
 function roundStage(i: StageInput): Stage {
   const s: Stage = {
     id: 'round',
@@ -172,19 +255,7 @@ function roundStage(i: StageInput): Stage {
   };
   const sig = i.roundSignal;
   if (i.roundError) return { ...s, state: 'failed', error: i.roundError, progress: sig?.progress };
-  if (i.roundLoaded) {
-    const note =
-      sig?.source === 'memory'
-        ? 'Already in memory'
-        : sig?.source === 'disk'
-          ? 'From round cache'
-          : sig?.source === 'parse'
-            ? `Parsed${mb(sig.bytes)}`
-            : sig?.source === 'mock'
-              ? 'Mock round'
-              : 'Ready';
-    return { ...s, state: 'done', progress: 1, note };
-  }
+  if (i.roundLoaded) return { ...s, state: 'done', progress: 1, note: roundNote(sig, i.since) };
   if (!sig) return { ...s, progress: 0, detail: 'Opening replay' };
   const detail =
     sig.phase === 'queued'
@@ -301,16 +372,25 @@ function buildStage(i: StageInput): Stage {
     };
   }
   if (job && job.state === 'running') {
-    const f =
+    const span =
       job.phase === 'cached' || job.phase === 'done'
-        ? 1
-        : (phaseFraction(BUILD_PHASES, job.phase, job.done, job.total) ?? 0);
+        ? { progress: 1 }
+        : phaseSpan(BUILD_PHASES, job.phase, job.done, job.total);
     const counts = job.total > 1 ? ` ${job.done} / ${job.total}` : '';
+    const detail = job.phase === 'cached' ? 'Map scene cached' : `Building map scene: ${job.phase}${counts}`;
+    const scale = (f: number) => idxShare + (1 - idxShare) * f;
+    if (!span) {
+      // a phase without a share: hold where the stage was
+      const prev = i.previous?.build;
+      const held = prev?.state === 'running' && prev.progress !== undefined ? prev.progress : idxShare;
+      return { ...s, state: 'running', progress: held, detail };
+    }
     return {
       ...s,
       state: 'running',
-      progress: idxShare + (1 - idxShare) * f,
-      detail: job.phase === 'cached' ? 'Map scene cached' : `Building map scene: ${job.phase}${counts}`,
+      progress: scale(span.progress),
+      ...(span.ceiling !== undefined ? { ceiling: scale(span.ceiling) } : {}),
+      detail,
     };
   }
   if (job && job.state === 'queued') {
@@ -321,7 +401,8 @@ function buildStage(i: StageInput): Stage {
     return {
       ...s,
       state: 'running',
-      progress: 0,
+      // after the forge index its share is done; while the index itself waits, nothing is
+      progress: idx ? 0 : idxShare,
       detail: other ? `Queued behind ${JOB_LABEL[other.kind]}${queueCounts(other)}` : 'Queued',
     };
   }
@@ -358,7 +439,7 @@ function mapStage(i: StageInput, build: Stage): Stage {
   // loading: the ensure step belongs to the build stage
   if (m.phase === 'ensure')
     return build.state === 'done' ? { ...s, state: 'running', progress: 0, detail: 'Fetching map scene' } : s;
-  const f = phaseFraction(MAP_PHASES, m.phase, m.done, m.total) ?? 0;
+  const span = phaseSpan(MAP_PHASES, m.phase, m.done, m.total);
   const detail =
     m.phase === 'textures'
       ? `Textures ${m.done} / ${m.total}`
@@ -367,7 +448,13 @@ function mapStage(i: StageInput, build: Stage): Stage {
         : m.phase === 'compile'
           ? 'Compiling shaders'
           : m.phase;
-  return { ...s, state: 'running', progress: f, detail };
+  return {
+    ...s,
+    state: 'running',
+    progress: span?.progress ?? 0,
+    ...(span?.ceiling !== undefined ? { ceiling: span.ceiling } : {}),
+    detail,
+  };
 }
 
 function charactersStage(i: StageInput): Stage {
@@ -453,6 +540,19 @@ function sceneStage(i: StageInput, before: Stage[]): Stage {
   };
 }
 
+/** Weighted progress of the stages (finished ones count as complete). */
+export function overallOf(stages: readonly Pick<Stage, 'state' | 'progress' | 'weight'>[]): number {
+  let num = 0;
+  let den = 0;
+  for (const st of stages) {
+    if (!st.weight) continue;
+    den += st.weight;
+    const p = TERMINAL.has(st.state) ? 1 : (st.progress ?? 0);
+    num += st.weight * p;
+  }
+  return den > 0 ? num / den : 0;
+}
+
 export function computeStages(i: StageInput): StageResult {
   const pick = (id: StageId, make: () => Stage): Stage => i.latched?.[id] ?? make();
   const round = pick('round', () => roundStage(i));
@@ -462,15 +562,7 @@ export function computeStages(i: StageInput): StageResult {
   const scene = pick('scene', () => sceneStage(i, [round, build, map, characters]));
   const sound = soundStage(i);
   const stages = [round, build, map, characters, scene, sound];
-  let num = 0;
-  let den = 0;
-  for (const st of stages) {
-    if (!st.weight) continue;
-    den += st.weight;
-    const p = TERMINAL.has(st.state) ? 1 : (st.progress ?? 0);
-    num += st.weight * p;
-  }
-  const overall = den > 0 ? num / den : 0;
+  const overall = overallOf(stages);
   const fatal =
     round.state === 'failed' ? { stage: 'round' as const, message: round.error ?? 'Failed' } : undefined;
   const failedGate = stages.find((st) => st.gate && st.state === 'failed' && st.id !== 'round');

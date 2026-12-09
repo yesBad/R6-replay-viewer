@@ -1,0 +1,305 @@
+import { describe, expect, it } from 'vitest';
+import {
+  CONFIDENT_FOR_MS,
+  estimateOverall,
+  estimateStage,
+  expectedDuration,
+  formatEta,
+  formatEtaShort,
+  HIDE_AFTER_MS,
+  PRIOR_BUILT_MS,
+  PRIOR_MS,
+  quantizeSeconds,
+  type StageEstimate,
+  smoothEta,
+  stageTimings,
+  stageVariant,
+} from './eta';
+import type { TimingRecord } from './history';
+import type { Stage, StageId } from './stages';
+import { WEIGHTS } from './stages';
+
+const W = '441825219764';
+const st = (id: StageId, p: Partial<Stage> = {}): Stage => ({
+  id,
+  label: id,
+  state: 'running',
+  weight: 1,
+  gate: id !== 'sound',
+  ...p,
+});
+const rec = (ms: number, at = 1): TimingRecord[string] => ({ ms, n: 1, at });
+
+describe('stageVariant', () => {
+  it('names the kind of work from the stage', () => {
+    expect(stageVariant(st('build', { state: 'done', note: 'From asset cache' }))).toBe('cached');
+    expect(stageVariant(st('build', { state: 'done', note: 'Built in 40 s' }))).toBe('built');
+    expect(stageVariant(st('build', { state: 'done', note: 'Already loaded' }))).toBe('loaded');
+    expect(stageVariant(st('build', { detail: 'Building map scene: textures 3 / 9' }), { worldId: W })).toBe(
+      'built',
+    );
+    expect(stageVariant(st('build', { detail: 'Checking map cache' }), { worldId: W })).toBeUndefined();
+    expect(stageVariant(st('build', { state: 'pending' }), { worldId: W, sameMap: true })).toBe('loaded');
+    expect(stageVariant(st('build', { state: 'pending' }))).toBeUndefined();
+    expect(stageVariant(st('map', { state: 'pending' }), { worldId: W })).toBe('load');
+    expect(stageVariant(st('map', { state: 'pending' }))).toBeUndefined();
+    expect(stageVariant(st('characters', { weight: WEIGHTS.charactersExtract }))).toBe('extract');
+    expect(stageVariant(st('characters', { weight: WEIGHTS.characters }))).toBe('load');
+    expect(stageVariant(st('round', { state: 'done', note: 'From memory cache' }))).toBe('cache');
+    expect(stageVariant(st('round'), { roundSource: 'parse' })).toBe('parse');
+  });
+});
+
+describe('expectedDuration', () => {
+  const timings: TimingRecord = {
+    'map:load': rec(9000, 1),
+    [`map:load:${W}`]: rec(14_000, 2),
+    'build:built': rec(45_000, 1),
+    [`build:built:${W}`]: rec(50_000, 3),
+    'round:parse': rec(1200, 1),
+    'round:memory': rec(150, 5),
+  };
+
+  it('prefers this map, then any map, then the prior', () => {
+    expect(expectedDuration({ id: 'map' }, 'load', W, timings)).toEqual({ ms: 14_000, source: 'history' });
+    expect(expectedDuration({ id: 'map' }, 'load', 'other', timings)).toEqual({
+      ms: 9000,
+      source: 'history',
+    });
+    expect(expectedDuration({ id: 'map' }, 'load', W, {})).toEqual({ ms: PRIOR_MS.map, source: 'prior' });
+    expect(expectedDuration({ id: 'map' }, 'loaded', W, {}).ms).toBeLessThan(1000);
+  });
+
+  it('a map built before is guessed from the cache now, a new map as a cold build', () => {
+    const e = expectedDuration({ id: 'build' }, undefined, W, timings);
+    expect(e.source).toBe('prior');
+    expect(e.ms).toBeLessThan(5000);
+    // a map never seen: it may need a cold build
+    expect(expectedDuration({ id: 'build' }, undefined, 'new', timings)).toEqual({
+      ms: PRIOR_BUILT_MS,
+      source: 'prior',
+    });
+    // a cold build without any history is a guess too
+    expect(expectedDuration({ id: 'build' }, 'built', 'new', {})).toEqual({
+      ms: PRIOR_BUILT_MS,
+      source: 'prior',
+    });
+    expect(expectedDuration({ id: 'build' }, 'built', 'new', timings)).toEqual({
+      ms: 45_000,
+      source: 'history',
+    });
+  });
+
+  it('while the kind of work is unknown, the newest record is only a guess', () => {
+    expect(expectedDuration({ id: 'round' }, undefined, undefined, timings)).toEqual({
+      ms: 150,
+      source: 'prior',
+    });
+    expect(expectedDuration({ id: 'map' }, undefined, undefined, timings).source).toBe('prior');
+    expect(expectedDuration({ id: 'characters' }, undefined, undefined, {})).toEqual({
+      ms: PRIOR_MS.characters,
+      source: 'prior',
+    });
+  });
+});
+
+describe('estimateStage', () => {
+  const exp = { ms: 10_000, source: 'history' as const };
+
+  it('finished stages have nothing left; pending ones their expected time', () => {
+    expect(estimateStage(st('map', { state: 'done' }), {}, exp, 0).remainingMs).toBe(0);
+    expect(estimateStage(st('map', { state: 'pending' }), {}, exp, 0)).toMatchObject({
+      remainingMs: 10_000,
+      source: 'history',
+    });
+  });
+
+  it('blends from history to the measured rate as progress is seen', () => {
+    // 2 s in, 40 % done since 0: the rate says 3 s left, history 6 s
+    const e = estimateStage(
+      st('map', { progress: 0.4 }),
+      { startedAt: 0, movedAt: 0, movedFrom: 0 },
+      exp,
+      2000,
+    );
+    expect(e.source).toBe('rate');
+    expect(e.remainingMs).toBeCloseTo(3000, 0);
+    // barely moved: mostly history
+    const early = estimateStage(
+      st('map', { progress: 0.02 }),
+      { startedAt: 0, movedAt: 0, movedFrom: 0 },
+      exp,
+      400,
+    );
+    expect(early.source).toBe('history');
+    expect(early.remainingMs).toBeGreaterThan(9000);
+  });
+
+  it('indeterminate stages count down their expected time, then fall back to a guess', () => {
+    expect(estimateStage(st('scene'), { startedAt: 0 }, exp, 4000)).toMatchObject({
+      remainingMs: 6000,
+      source: 'history',
+    });
+    expect(estimateStage(st('scene'), { startedAt: 0 }, exp, 12_000).source).toBe('prior');
+  });
+});
+
+describe('estimateOverall', () => {
+  const e = (remainingMs: number, source: StageEstimate['source'] = 'history'): StageEstimate => ({
+    remainingMs,
+    source,
+    totalMs: remainingMs,
+  });
+
+  it('runs the operators alongside the map scene and map', () => {
+    const stages = [st('round'), st('build'), st('map'), st('characters'), st('scene')];
+    const r = estimateOverall(stages, {
+      round: e(1000),
+      build: e(2000),
+      map: e(10_000),
+      characters: e(5000),
+      scene: e(1000),
+    });
+    expect(r?.remainingMs).toBe(14_000);
+    expect(r?.confident).toBe(true);
+    const slowOps = estimateOverall(stages, {
+      round: e(0, 'done'),
+      build: e(0, 'done'),
+      map: e(1000),
+      characters: e(8000),
+      scene: e(1000),
+    });
+    expect(slowOps?.remainingMs).toBe(9000);
+  });
+
+  it('is not confident when most of the time left is guessed', () => {
+    const stages = [st('round'), st('build'), st('map'), st('scene')];
+    const r = estimateOverall(stages, {
+      round: e(500, 'rate'),
+      build: e(1000, 'prior'),
+      map: e(12_000, 'prior'),
+      scene: e(1000),
+    });
+    expect(r?.confident).toBe(false);
+  });
+
+  it('nothing left when every gate stage finished', () => {
+    expect(estimateOverall([st('map', { state: 'done' }), st('sound')], {})).toBeUndefined();
+  });
+});
+
+describe('smoothEta', () => {
+  it('counts down in real time and shows only after some confidence', () => {
+    let t = smoothEta(undefined, { remainingMs: 20_000, confident: true }, 0);
+    expect(t?.shown).toBe(false);
+    t = smoothEta(t, { remainingMs: 19_500, confident: true }, 500);
+    expect(t?.shown).toBe(false);
+    t = smoothEta(t, { remainingMs: 19_000, confident: true }, CONFIDENT_FOR_MS + 200);
+    expect(t?.shown).toBe(true);
+    expect(t?.seconds).toBe(20);
+  });
+
+  it('never jumps: a noisy estimate gives a steadily falling label', () => {
+    let t: ReturnType<typeof smoothEta>;
+    const labels: number[] = [];
+    // true time left 30 s, estimate noise ±40 % every 100 ms
+    for (let ms = 0; ms <= 25_000; ms += 100) {
+      const noise = 1 + 0.4 * Math.sin(ms / 170) * Math.cos(ms / 530);
+      t = smoothEta(t, { remainingMs: (30_000 - ms) * noise, confident: true }, ms);
+      if (t?.shown) labels.push(t.seconds);
+    }
+    expect(labels.length).toBeGreaterThan(100);
+    let ups = 0;
+    for (let i = 1; i < labels.length; i++) if (labels[i] > labels[i - 1]) ups++;
+    expect(ups).toBe(0);
+    // and it tracks the truth: ~5 s left at the end
+    expect(labels[labels.length - 1]).toBeLessThanOrEqual(10);
+  });
+
+  it('rises slowly when the load falls behind, and only when clearly behind', () => {
+    let t: ReturnType<typeof smoothEta>;
+    for (let ms = 0; ms <= 2000; ms += 100)
+      t = smoothEta(t, { remainingMs: 10_000 - ms, confident: true }, ms);
+    const before = t?.seconds ?? 0;
+    // a stall: the estimate jumps to 30 s
+    t = smoothEta(t, { remainingMs: 30_000, confident: true }, 2100);
+    expect(t?.seconds).toBe(before);
+    for (let ms = 2200; ms <= 12_000; ms += 100)
+      t = smoothEta(t, { remainingMs: 30_000, confident: true }, ms);
+    expect(t?.seconds ?? 0).toBeGreaterThan(before);
+    expect(t?.ms ?? 0).toBeLessThan(30_000);
+  });
+
+  it('hides after a while without confidence, and ends with nothing left', () => {
+    let t = smoothEta(undefined, { remainingMs: 9000, confident: true }, 0);
+    t = smoothEta(t, { remainingMs: 8000, confident: true }, 1000);
+    expect(t?.shown).toBe(true);
+    t = smoothEta(t, { remainingMs: 8000, confident: false }, 1100);
+    expect(t?.shown).toBe(true);
+    t = smoothEta(t, { remainingMs: 8000, confident: false }, 1100 + HIDE_AFTER_MS);
+    expect(t?.shown).toBe(false);
+    expect(smoothEta(t, undefined, 5000)).toBeUndefined();
+  });
+});
+
+describe('labels', () => {
+  it('rounds coarser as the time grows', () => {
+    expect(quantizeSeconds(300)).toBe(1);
+    expect(quantizeSeconds(7200)).toBe(8);
+    expect(quantizeSeconds(23_000)).toBe(25);
+    expect(quantizeSeconds(80_000)).toBe(90);
+    expect(quantizeSeconds(250_000)).toBe(240);
+    expect(formatEta(2)).toBe('almost done');
+    expect(formatEta(8)).toBe('about 8 s left');
+    expect(formatEta(60)).toBe('about 1 min left');
+    expect(formatEta(90)).toBe('about 1.5 min left');
+    expect(formatEta(150)).toBe('about 2.5 min left');
+    expect(formatEta(240)).toBe('about 4 min left');
+    expect(formatEtaShort(25)).toBe('~25 s');
+    expect(formatEtaShort(90)).toBe('~1.5 min');
+    expect(formatEtaShort(120)).toBe('~2 min');
+  });
+});
+
+describe('stageTimings', () => {
+  it('records finished gate stages by kind of work, per map where it matters', () => {
+    const out = stageTimings(
+      [
+        { ...st('round', { state: 'done', note: 'Parsed (5.0 MB)' }), startedAt: 0, endedAt: 900 },
+        { ...st('build', { state: 'done', note: 'From asset cache' }), startedAt: 900, endedAt: 1600 },
+        { ...st('map', { state: 'done' }), startedAt: 1600, endedAt: 12_000 },
+        { ...st('characters', { state: 'done', weight: WEIGHTS.characters }), startedAt: 900, endedAt: 5000 },
+        { ...st('scene', { state: 'skipped' }), startedAt: 12_000, endedAt: 12_000 },
+        { ...st('sound', { state: 'done', gate: false }), startedAt: 900, endedAt: 9000 },
+      ],
+      W,
+      'parse',
+    );
+    expect(out).toEqual({
+      'round:parse': 900,
+      'build:cached': 700,
+      [`build:cached:${W}`]: 700,
+      'map:load': 10_400,
+      [`map:load:${W}`]: 10_400,
+      'characters:load': 4100,
+    });
+  });
+
+  it('never records a map load that began before this load (partial)', () => {
+    const map = { ...st('map', { state: 'done' }), startedAt: 0, endedAt: 4000 };
+    expect(stageTimings([map], W, undefined, { mapStartedBefore: true })).toEqual({});
+    const same = { ...st('map', { state: 'done', note: 'Already loaded' }), startedAt: 0, endedAt: 5 };
+    expect(stageTimings([same], W, undefined, { mapStartedBefore: true })).toEqual({
+      'map:loaded': 5,
+      [`map:loaded:${W}`]: 5,
+    });
+  });
+
+  it('never records a ghost map', () => {
+    const out = stageTimings(
+      [{ ...st('map', { state: 'done', note: 'Ghost map — x' }), startedAt: 0, endedAt: 5 }],
+      W,
+    );
+    expect(out).toEqual({});
+  });
+});

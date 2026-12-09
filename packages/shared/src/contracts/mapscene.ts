@@ -263,3 +263,22 @@ export interface MapSceneManifest {
   floors?: FloorInfo[];
   stats: { meshes: number; instances: number; triangles: number; textures: number; textureBytes: number };
 }
+
+/**
+ * Phases a map scene build job reports through `assets:progress` (`ExtractionProgress.phase`), in the order
+ * the forge build runs them (`packages/forge/src/mapscene/{builder,index}.ts`, `lighting/hook.ts`). A
+ * finished job reports `cached` (fresh cache hit) or `done`. The loading screen gives each phase a share of
+ * the build stage (unit 96); `packages/forge/src/mapscene/phases.test.ts` fails when the build reports a
+ * phase missing here, and the loading screen's own test fails when a phase here has no share.
+ */
+export const MAP_SCENE_BUILD_PHASES = [
+  'placements',
+  'meshes',
+  'materials',
+  'textures',
+  'pack',
+  'lighting',
+  'emissive-bake',
+  'validate',
+] as const;
+export type MapSceneBuildPhase = (typeof MAP_SCENE_BUILD_PHASES)[number];

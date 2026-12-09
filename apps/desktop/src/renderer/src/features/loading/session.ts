@@ -12,17 +12,44 @@
  * The last gate (`scene`) watches frame pacing (requestAnimationFrame) once everything else is done and
  * waits for SETTLE_MS without a frame longer than LONG_FRAME_MS (at most SETTLE_CAP_MS): the first frames
  * with a fresh map or new operators link shader programs synchronously (seconds on Outback).
+ * Shown progress (unit 96): a stage's bar never moves back while it runs, and during a step that reports
+ * nothing until it ends (the stage's `ceiling`) it eases toward that step's end over the step's expected
+ * time, never reaching it. Time left (eta.ts) comes from this load's rates and earlier loads' timings
+ * (history.ts, recorded when a load is ready).
  * Test hook: `__r6test.call('loading')` → `loadingTestState()`.
  */
 import { create } from 'zustand';
 import { useLoadSignals } from '../../data';
 import { getEngine } from '../engine/Viewport3D';
-import { computeStages, type Stage, type StageId, type StageInput, type StageResult } from './stages';
+import {
+  type EtaTrack,
+  estimateOverall,
+  estimateStage,
+  expectedDuration,
+  formatEta,
+  type StageClock,
+  type StageEstimate,
+  smoothEta,
+  stageTimings,
+  stageVariant,
+} from './eta';
+import { readTimings, recordTimings } from './history';
+import {
+  computeStages,
+  deliveredBy,
+  overallOf,
+  type Stage,
+  type StageId,
+  type StageInput,
+  type StageResult,
+} from './stages';
 
 export interface StageView extends Stage {
   /** performance.now() when the stage started running / finished. */
   startedAt?: number;
   endedAt?: number;
+  /** Time left shown for the stage (seconds, smoothed), when confident. */
+  etaSeconds?: number;
 }
 
 export interface LoadingSample {
@@ -49,6 +76,8 @@ export interface LoadingState {
   continueAt?: number;
   /** Overall progress over time (for tests / the report). */
   log: LoadingSample[];
+  /** Time left until the loading screen goes (seconds, smoothed), when confident; undefined = not shown. */
+  etaSeconds?: number;
 }
 
 export interface RoundFeed {
@@ -90,6 +119,18 @@ export const SETTLE_MS = 500;
 export const SETTLE_CAP_MS = 8_000;
 /** Never wait longer than this for pending programs (they draw once linked; nothing stalls meanwhile). */
 export const COMPILE_CAP_MS = 30_000;
+/** A step without reports eases at most this far toward its end (the rest when it reports). */
+export const CREEP_MAX = 0.9;
+/** Shortest easing time of a silent step (ms). */
+const CREEP_MIN_MS = 400;
+/** A stage's own time left is shown from this many seconds up. */
+const STAGE_ETA_MIN_S = 3;
+/**
+ * Stages that stay without measurable progress until they finish (frame pacing; the operators' model loads):
+ * the overall bar eases through their share over their expected time. Not the map scene stage: its "Checking
+ * map cache" turns into a build with real progress from 0.
+ */
+const EASED_STAGES: ReadonlySet<StageId> = new Set(['scene', 'characters']);
 const TICK_MS = 100;
 const MAX_LOG = 600;
 /** Samples closer than this with the same kind of phase text replace the previous one. */
@@ -175,6 +216,28 @@ let dismissed = false;
 /** The scene gate's result once reached (kept for the session). */
 let settled: StageInput['settle'];
 
+/** Per-stage rate / easing bookkeeping of the session. */
+interface Clock extends StageClock {
+  /** Real progress last seen and when it last changed. */
+  lastP?: number;
+  lastPAt?: number;
+  /** Ceiling of the step running now and when that step started (progress or ceiling changed). */
+  ceiling?: number;
+  stepAt?: number;
+}
+let clocks = new Map<StageId, Clock>();
+let etaOverall: EtaTrack | undefined;
+let etaStages = new Map<StageId, EtaTrack>();
+/** This load's timings went into the history. */
+let recorded = false;
+
+function resetSessionState(): void {
+  clocks = new Map();
+  etaOverall = undefined;
+  etaStages = new Map();
+  recorded = false;
+}
+
 /**
  * Frame pacing for the scene gate, which started running at `since`: settled after env.settleMs without a
  * long frame (a frame overdue right now counts as one: the main thread just came out of a stall).
@@ -217,6 +280,7 @@ export function beginLoading(key: string): void {
   feed = { loaded: false };
   dismissed = false;
   settled = undefined;
+  resetSessionState();
   const t = env.now();
   useLoading.setState({ ...idle(), key, startedAt: t, active: true });
   startTimer();
@@ -240,6 +304,7 @@ export function dismissLoading(): void {
 export function endLoading(key?: string): void {
   if (key !== undefined && useLoading.getState().key !== key) return;
   stopTimer();
+  resetSessionState();
   useLoading.setState(idle());
 }
 
@@ -256,7 +321,8 @@ function sameStages(a: StageView[], b: StageView[]): boolean {
       x.error !== y.error ||
       x.weight !== y.weight ||
       x.startedAt !== y.startedAt ||
-      x.endedAt !== y.endedAt
+      x.endedAt !== y.endedAt ||
+      x.etaSeconds !== y.etaSeconds
     )
       return false;
   }
@@ -297,6 +363,7 @@ export function update(): void {
     since: cur.startedAt,
     settle: settled ?? { state: 'waiting' },
     latched: latchedStages(cur.stages),
+    previous: Object.fromEntries(cur.stages.map((st) => [st.id, st])),
   };
   let res = computeStages(input);
   // the scene gate: once it runs, decide from the frame pacing since it started (this update included)
@@ -311,7 +378,7 @@ export function update(): void {
   // stages are frozen; background stages (sound) keep updating for the chip.
   const completed = cur.ready && !cur.active;
   const prev = new Map<StageId, StageView>(cur.stages.map((s) => [s.id, s]));
-  const stages: StageView[] = res.stages.map((s) => {
+  const timed: StageView[] = res.stages.map((s) => {
     const p = prev.get(s.id);
     if (completed && s.gate && p) return p;
     const running = s.state !== 'pending';
@@ -319,19 +386,83 @@ export function update(): void {
     const endedAt = TERMINAL.has(s.state) ? (p?.endedAt ?? t) : undefined;
     return { ...s, startedAt, endedAt };
   });
+  // time left and shown progress (eased silent steps, never backwards)
+  const hints = {
+    roundSource: deliveredBy(round, cur.startedAt)?.source,
+    worldId: feed.worldId,
+    sameMap:
+      !!feed.worldId &&
+      sig.map?.worldId === feed.worldId &&
+      sig.map.state === 'done' &&
+      sig.map.startedAt < cur.startedAt,
+  };
+  const timings = readTimings();
+  const est: Partial<Record<StageId, StageEstimate>> = {};
+  /** Progress the overall bar counts for an indeterminate running stage (eased over its expected time). */
+  const eased: Partial<Record<StageId, number>> = {};
+  const stages: StageView[] = timed.map((s) => {
+    if (completed && s.gate) return s;
+    const clock = trackClock(s, t);
+    const expected = expectedDuration(s, stageVariant(s, hints), feed.worldId, timings);
+    const e = estimateStage(s, clock, expected, t);
+    if (s.gate) est[s.id] = e;
+    const progress = shownProgress(s, prev.get(s.id), clock, e, t);
+    if (
+      s.state === 'running' &&
+      progress === undefined &&
+      s.startedAt !== undefined &&
+      EASED_STAGES.has(s.id)
+    )
+      eased[s.id] = indeterminateShare(t - s.startedAt, expected.ms);
+    let etaSeconds: number | undefined;
+    if (s.state === 'running' && !completed) {
+      const track = smoothEta(
+        etaStages.get(s.id),
+        { remainingMs: e.remainingMs, confident: e.source !== 'prior' },
+        t,
+      );
+      if (track) etaStages.set(s.id, track);
+      if (track?.shown && track.seconds >= STAGE_ETA_MIN_S) etaSeconds = track.seconds;
+    } else etaStages.delete(s.id);
+    return { ...s, progress, etaSeconds };
+  });
   const ready = completed || res.ready;
   const fatal = completed ? undefined : res.fatal;
   const degraded = completed ? cur.degraded : res.degraded;
   const phaseText = completed
     ? (stages.find((s) => s.state === 'running')?.detail ?? 'Ready')
     : res.phaseText;
-  const overall = completed ? 1 : Math.max(cur.overall, res.overall);
+  const overall = completed
+    ? 1
+    : Math.max(
+        cur.overall,
+        res.ready
+          ? 1
+          : Math.min(
+              0.995,
+              overallOf(stages.map((s) => (eased[s.id] !== undefined ? { ...s, progress: eased[s.id] } : s))),
+            ),
+        res.overall,
+      );
   const readyAt = ready ? (cur.readyAt ?? t) : undefined;
   let continueAt = cur.continueAt;
   if (ready && degraded && continueAt === undefined) continueAt = t + DEGRADED_CONTINUE_MS;
   const holdForDegraded =
     !completed && !!degraded && !dismissed && (continueAt === undefined || t < continueAt);
   const active = !completed && (!!fatal || !ready || holdForDegraded);
+  // time left until the screen goes: only while loading normally
+  const raw = active && !fatal && !ready ? estimateOverall(stages, est) : undefined;
+  etaOverall = smoothEta(etaOverall, raw, t);
+  const etaSeconds = etaOverall?.shown ? etaOverall.seconds : undefined;
+  if (ready && !completed && !recorded) {
+    recorded = true;
+    if (!fatal && !degraded)
+      recordTimings(
+        stageTimings(stages, feed.worldId, hints.roundSource, {
+          mapStartedBefore: !!sig.map && sig.map.startedAt < cur.startedAt,
+        }),
+      );
+  }
   // the overlay hides the scene until the map is in: the engine draws a few frames a second meanwhile, and
   // the map load gets the main thread and the GPU
   const mapStage = stages.find((st) => st.id === 'map');
@@ -345,6 +476,7 @@ export function update(): void {
     fatal?.message !== cur.fatal?.message ||
     degraded?.message !== cur.degraded?.message ||
     continueAt !== cur.continueAt ||
+    etaSeconds !== cur.etaSeconds ||
     !sameStages(stages, cur.stages);
   if (changed)
     useLoading.setState({
@@ -358,10 +490,72 @@ export function update(): void {
       degraded,
       continueAt,
       log,
+      etaSeconds,
     });
   // keep ticking while the overlay is up or a background stage (sound) still runs
   const pending = active || stages.some((s) => !TERMINAL.has(s.state) && s.state !== 'pending');
   if (!pending && !fatal) stopTimer();
+}
+
+/** Rate bookkeeping of a stage: when it started, when its real progress first moved and last changed. */
+function trackClock(s: StageView, t: number): Clock {
+  let c = clocks.get(s.id);
+  if (!c) {
+    c = {};
+    clocks.set(s.id, c);
+  }
+  c.startedAt = s.startedAt;
+  const p = s.state === 'running' ? s.progress : undefined;
+  if (p === undefined) return c;
+  if (c.lastP === undefined) {
+    c.lastP = p;
+    c.lastPAt = t;
+  } else if (Math.abs(p - c.lastP) > 1e-9) {
+    if (c.movedAt === undefined) {
+      // the rate counts from the first move; a stage that sat at one value (queued) counts from now
+      const sat = t - (c.lastPAt ?? t) > 1000;
+      c.movedAt = sat ? t : (c.lastPAt ?? t);
+      c.movedFrom = sat ? p : c.lastP;
+    }
+    c.lastP = p;
+    c.lastPAt = t;
+    c.stepAt = t;
+  }
+  if (c.stepAt === undefined || s.ceiling !== c.ceiling) c.stepAt = t;
+  c.ceiling = s.ceiling;
+  return c;
+}
+
+/**
+ * The progress shown for a stage: its real progress, eased toward `ceiling` while a step without reports
+ * runs (at most CREEP_MAX of the way, over the step's expected time), and never below what was shown before
+ * while the stage keeps running.
+ */
+export function shownProgress(
+  s: Stage,
+  prev: Pick<Stage, 'state' | 'progress'> | undefined,
+  clock: { stepAt?: number },
+  e: Pick<StageEstimate, 'totalMs'>,
+  t: number,
+): number | undefined {
+  if (s.state !== 'running' || s.progress === undefined) return s.progress;
+  let p = s.progress;
+  if (s.ceiling !== undefined && s.ceiling > p && clock.stepAt !== undefined) {
+    const gap = s.ceiling - p;
+    const tau = Math.max(CREEP_MIN_MS, gap * e.totalMs);
+    p += gap * CREEP_MAX * (1 - Math.exp(-Math.max(0, t - clock.stepAt) / tau));
+  }
+  if (prev?.state === 'running' && prev.progress !== undefined) p = Math.max(p, prev.progress);
+  return Math.min(1, p);
+}
+
+/**
+ * The share of an indeterminate stage (no measurable progress, e.g. the renderer gate's frame pacing) the
+ * overall bar counts after `elapsedMs` of an expected `expectedMs`: eased (63 % of CREEP_MAX at the expected
+ * time, CREEP_MAX at most). Only the overall bar uses it; the stage itself stays indeterminate.
+ */
+export function indeterminateShare(elapsedMs: number, expectedMs: number): number {
+  return CREEP_MAX * (1 - Math.exp(-Math.max(0, elapsedMs) / Math.max(CREEP_MIN_MS, expectedMs)));
 }
 
 /** `__r6test.call('loading')`. */
@@ -377,6 +571,16 @@ export function loadingTestState() {
     fatal: s.fatal,
     degraded: s.degraded,
     elapsedMs: s.key ? Math.round((s.readyAt ?? t) - s.startedAt) : 0,
+    /** Time left as shown (seconds) and its text; undefined while not confident. */
+    etaSeconds: s.etaSeconds,
+    etaText: s.etaSeconds !== undefined ? formatEta(s.etaSeconds) : undefined,
+    /** The round request's last progress event (`library:roundProgress`), relative to the session start. */
+    roundSignal: (() => {
+      const r = s.key ? useLoadSignals.getState().rounds[s.key] : undefined;
+      return (
+        r && { phase: r.phase, source: r.source, progress: r.progress, at: Math.round(r.at - s.startedAt) }
+      );
+    })(),
     /** Session start and ready time on the performance.now() clock (for frame timing in e2e). */
     startedAt: Math.round(s.startedAt),
     readyAt: s.readyAt === undefined ? undefined : Math.round(s.readyAt),
@@ -385,12 +589,14 @@ export function loadingTestState() {
       label: st.label,
       state: st.state,
       progress: st.progress,
+      ceiling: st.ceiling,
       detail: st.detail,
       note: st.note,
       error: st.error,
       gate: st.gate,
       background: !!st.background,
       weight: st.weight,
+      etaSeconds: st.etaSeconds,
       elapsedMs: st.startedAt !== undefined ? Math.round((st.endedAt ?? t) - st.startedAt) : undefined,
     })),
     log: s.log,

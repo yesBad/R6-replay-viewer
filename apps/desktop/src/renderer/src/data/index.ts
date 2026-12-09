@@ -41,6 +41,7 @@ export {
   type MapLoadSignal,
   type MapSceneSignal,
   mapLoadProgress,
+  type RoundDelivery,
   type RoundSignal,
   refKey,
   useLoadSignals,
