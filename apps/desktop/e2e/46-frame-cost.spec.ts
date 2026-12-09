@@ -106,6 +106,10 @@ async function measure(page: Page, label: string, frames = 240) {
   // R6_46_SHOTS=1: a screenshot per measurement (real rounds show player names: %TEMP% only, never commit)
   if (process.env.R6_46_SHOTS === '1')
     await page.screenshot({ path: path.join(OUT, `${TAG}-${label.replace(/[^\w.+-]/g, '_')}.png`) });
+  // character LOD level per player (-1: hidden / capsule), characters/lod.ts
+  const chars = (await page.evaluate(() => window.__r6test?.call('characters')).catch(() => null)) as {
+    lods?: number[];
+  } | null;
   const row = {
     fpsAvg: Math.round(st.fpsAvg * 10) / 10,
     interval: prof.interval,
@@ -121,6 +125,7 @@ async function measure(page: Page, label: string, frames = 240) {
     aux: (prof as unknown as { aux: unknown }).aux,
     clipWarm: (prof as unknown as { clipWarm: unknown }).clipWarm,
     minimapTiles: tiles,
+    charLods: chars?.lods,
     bench,
     cull,
     eye,

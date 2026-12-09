@@ -28,6 +28,10 @@ export interface SkinnedSource {
   jointParents?: number[];
   /** glTF inverse bind matrices (model frame). */
   boneInverses: THREE.Matrix4[];
+  /** glTF node the mesh belongs to (`body_0`: one per binding; a node's primitives share it). */
+  node?: string;
+  /** A LOD file's mesh: its level and the LOD0 node it stands in for (CharacterPartLods). */
+  lod?: { level: number; node: string };
 }
 
 export interface RigidSource {
@@ -42,6 +46,8 @@ export interface RigidSource {
 export interface LoadedPart {
   skinned: SkinnedSource[];
   rigid: RigidSource[];
+  /** The part's LOD 1…n meshes (`<part>_lods.glb`; skinned sources with `lod` set), if any. */
+  lods?: LoadedPart;
 }
 
 export interface LoadedWeapon {
@@ -274,6 +280,24 @@ function jointParents(bones: readonly THREE.Object3D[]): number[] {
   });
 }
 
+/**
+ * The glTF node of a mesh (the mesh itself for a one-primitive node, else the group of its primitives) and
+ * its LOD tag (node extras `r6lod`).
+ */
+function gltfNode(o: THREE.Object3D, root: THREE.Object3D): Pick<SkinnedSource, 'node' | 'lod'> {
+  for (let p: THREE.Object3D | null = o; p && p !== root; p = p.parent) {
+    const name = p.userData?.name;
+    if (typeof name !== 'string') continue;
+    const r = p.userData.r6lod as { level?: unknown; node?: unknown } | undefined;
+    const lod =
+      typeof r?.level === 'number' && typeof r.node === 'string'
+        ? { level: r.level, node: r.node }
+        : undefined;
+    return { node: name, lod };
+  }
+  return {};
+}
+
 /** Flatten a GLB scene into skinned and rigid mesh sources (model frame). */
 export function extractPart(root: THREE.Object3D): LoadedPart {
   root.updateMatrixWorld(true);
@@ -287,6 +311,7 @@ export function extractPart(root: THREE.Object3D): LoadedPart {
         jointNames: sm.skeleton.bones.map((b) => b.name),
         jointParents: jointParents(sm.skeleton.bones),
         boneInverses: sm.skeleton.boneInverses.map((m) => m.clone()),
+        ...gltfNode(sm, root),
       });
       return;
     }
@@ -426,12 +451,17 @@ function pointsBounds(points: Float32Array): THREE.Box3 {
 }
 
 export async function loadCharacter(asset: CharacterAsset, manifestUrl: string): Promise<LoadedCharacter> {
-  const [body, head, fpArms, ...weapons] = await Promise.all([
+  const [body, head, fpArms, bodyLods, headLods, ...weapons] = await Promise.all([
     loadPart(asset.body?.url, manifestUrl, `${asset.heroName} body`),
     loadPart(asset.head?.url, manifestUrl, `${asset.heroName} head`),
     loadPart(asset.fpArms?.url, manifestUrl, `${asset.heroName} fpArms`),
+    loadPart(asset.body?.lods?.url, manifestUrl, `${asset.heroName} body LODs`),
+    loadPart(asset.head?.lods?.url, manifestUrl, `${asset.heroName} head LODs`),
     ...asset.weapons.map((w) => loadPart(w.url, manifestUrl, `${asset.heroName} weapon ${w.slot}`)),
   ]);
+  // a part's LODs: copies of its source lists (the cached GLTF part may be shared by other loads)
+  const withLods = (p: LoadedPart | undefined, lods: LoadedPart | undefined): LoadedPart | undefined =>
+    p && lods?.skinned.some((s) => s.lod) ? { ...p, lods } : p;
   const loadedWeapons: LoadedWeapon[] = [];
   asset.weapons.forEach((w, i) => {
     const part = weapons[i];
@@ -447,14 +477,21 @@ export async function loadCharacter(asset: CharacterAsset, manifestUrl: string):
     // the manifest skeleton also skins fparms.glb / head.glb, so it is used even without a body GLB
     // (resolveSkeleton falls back to the default pivots when it is missing or not sane)
     skeleton: resolveSkeleton(asset.skeleton?.bones, asset.heights?.eye),
-    body,
-    head,
+    body: withLods(body, bodyLods),
+    head: withLods(head, headLods),
     fpArms,
     weapons: loadedWeapons,
   };
   holdGlbs(
     character,
-    [asset.body?.url, asset.head?.url, asset.fpArms?.url, ...asset.weapons.map((w) => w.url)]
+    [
+      asset.body?.url,
+      asset.head?.url,
+      asset.fpArms?.url,
+      asset.body?.lods?.url,
+      asset.head?.lods?.url,
+      ...asset.weapons.map((w) => w.url),
+    ]
       .filter((u): u is string => !!u)
       .map((u) => resolveUrl(u, manifestUrl)),
   );
