@@ -44,6 +44,8 @@ export interface PlacementInfo {
   fragment?: boolean;
   /** Holds a procedural (hole-cut) breakable: always merged (holes are cut in the merged shader path). */
   procedural?: boolean;
+  /** The game's LOD switch distances (MapPlacementGroup.lodDistances), in bounding radii. */
+  lodDistances?: number[];
 }
 
 export interface PlanOptions {
@@ -128,6 +130,16 @@ export function planBatches(placements: PlacementInfo[], opts: PlanOptions = DEF
     candidates = candidates.filter((p) => !demoted.has(p));
   }
   return { instanced: candidates, merged, pieces, instancedDraws: draws, duplicateTris };
+}
+
+/**
+ * A placement's LOD switch distances when they fit the mesh as loaded (`lods` LODs: one distance per LOD but
+ * the last, positive and increasing); extra entries for LODs the loader dropped are cut off.
+ */
+export function validLodDistances(ld: readonly number[] | undefined, lods: number): number[] | undefined {
+  if (!Array.isArray(ld) || lods < 2 || ld.length < lods - 1) return undefined;
+  const out = ld.slice(0, lods - 1);
+  return out.every((d, i) => Number.isFinite(d) && d > 0 && d >= (out[i - 1] ?? 0)) ? out : undefined;
 }
 
 // ── instance bounds ──
@@ -308,6 +320,30 @@ export interface MergedChunkData {
   elems?: Uint16Array | Float32Array;
   /** Element ids in the chunk (ascending, unique). */
   elemIds?: number[];
+  /** Per-item LODs (`mergeItems` with `itemLods`): absent when no item has the game's LOD distances. */
+  lod?: ChunkLodData;
+}
+
+/**
+ * Per-item LODs of a merged chunk. Items with the game's LOD distances (`PlacementInfo.lodDistances`) keep
+ * every LOD of their submesh; each frame the culler picks a level per item and rebuilds the chunk's index
+ * from `fixed` (the other items, always LOD0) followed by each LOD item's chosen range of `ranges`. The
+ * chunk's own `index` (LOD0, unchanged layout) stays the index whenever the per-item levels are off.
+ */
+export interface ChunkLodData {
+  /** LOD0 indices of the items without LODs, in chunk order. */
+  fixed: Uint16Array | Uint32Array;
+  /** Every LOD of every LOD item, rebased to the chunk's vertices. */
+  ranges: Uint16Array | Uint32Array;
+  /** Per LOD item × level (`levels` per item): start and count in `ranges` (count 0 = no such level). */
+  start: Uint32Array;
+  count: Uint32Array;
+  levels: number;
+  /** Per LOD item: bounds centre (xyz) and bounding radius (mesh half diagonal × largest scale). */
+  sphere: Float32Array;
+  /** Per LOD item × (levels − 1): switch distance in radii (Infinity past the item's last LOD). */
+  dist: Float32Array;
+  items: number;
 }
 
 /** Vertex cap per merged part (keeps single buffers reasonable). */
@@ -332,12 +368,31 @@ export function splitParts(items: MergeItem[], maxVerts = MAX_CHUNK_VERTICES): M
   return parts;
 }
 
-/** Bake items (mesh-local submesh ranges × instance matrices) into one vertex/index buffer. */
+/** Levels kept per item at most (the builder keeps up to 4 LODs). */
+const ITEM_LEVELS = 4;
+
+/** An item's submeshes of its slot at each LOD (LOD0 = its own submesh), when it takes part in per-item LODs. */
+function itemLevels(it: MergeItem): SubmeshInfo[][] | null {
+  const ld = it.p.lodDistances;
+  const lods = it.p.mesh.lods;
+  if (!ld || lods.length < 2 || it.p.elems) return null;
+  const out: SubmeshInfo[][] = [[it.sub]];
+  for (let k = 1; k < Math.min(lods.length, ITEM_LEVELS); k++)
+    out.push(lods[k].submeshes.filter((s) => s.slot === it.sub.slot));
+  return out;
+}
+
+/**
+ * Bake items (mesh-local submesh ranges × instance matrices) into one vertex/index buffer. With `itemLods`,
+ * items carrying the game's LOD distances also keep their coarser LODs (`lod`, see ChunkLodData): vertex
+ * ranges those need beyond LOD0's are appended after all LOD0 vertices, so the LOD0 buffers are unchanged.
+ */
 export function mergeItems(
   key: string,
   meta: { material: number; category: Category; cell: number },
   items: MergeItem[],
   decode: (mesh: MeshShape) => DecodedMesh,
+  itemLods = false,
 ): MergedChunkData {
   let nv = 0;
   let ni = 0;
@@ -345,6 +400,45 @@ export function mergeItems(
     nv += it.sub.maxV - it.sub.minV + 1;
     ni += it.sub.count;
   }
+  // per-item LODs: the levels of each LOD item and the extra vertex ranges they need
+  const lvls = itemLods && !items.some((it) => it.p.elems) ? items.map(itemLevels) : [];
+  // per item: coarser submesh → its vertex base (− its minV) in the chunk. Per item, not per submesh: every
+  // instance of a mesh shares the submesh objects, and each instance has its own vertices
+  const extraBase: Map<SubmeshInfo, number>[] = [];
+  const extraList: { it: MergeItem; minV: number; maxV: number; at: number }[] = [];
+  let nvAll = nv;
+  {
+    let vb = 0;
+    for (let j = 0; j < items.length; j++) {
+      const it = items[j];
+      const lv = lvls[j];
+      if (lv) {
+        const bases = new Map<SubmeshInfo, number>();
+        extraBase[j] = bases;
+        const byRange = new Map<string, number>();
+        for (let k = 1; k < lv.length; k++)
+          for (const s of lv[k]) {
+            if (s.minV >= it.sub.minV && s.maxV <= it.sub.maxV) {
+              bases.set(s, vb - it.sub.minV);
+              continue;
+            }
+            const rk = `${s.minV}:${s.maxV}`;
+            let at = byRange.get(rk);
+            if (at === undefined) {
+              at = nvAll;
+              byRange.set(rk, at);
+              extraList.push({ it, minV: s.minV, maxV: s.maxV, at });
+              nvAll += s.maxV - s.minV + 1;
+            }
+            bases.set(s, at - s.minV);
+          }
+      }
+      vb += it.sub.maxV - it.sub.minV + 1;
+    }
+  }
+  if (!lvls.some(Boolean)) nvAll = nv;
+  const lodNv = nvAll;
+  nv = nvAll;
   const positions = new Float32Array(nv * 3);
   const normals = new Int8Array(nv * 4);
   const uvs = new Float32Array(nv * 2);
@@ -360,72 +454,11 @@ export function mergeItems(
   const elemIds = anyElem ? new Set<number>() : undefined;
   let vb = 0;
   let ib = 0;
-  const nm = new Float64Array(9);
   for (const it of items) {
     const d = decode(it.p.mesh);
-    const m = it.p.matrices;
-    const b = it.inst * 16;
     placements.add(it.p.index);
-    // cofactor matrix (= det · inverse-transpose) → normal transform, sign-corrected for mirrors
-    const a00 = m[b];
-    const a01 = m[b + 4];
-    const a02 = m[b + 8];
-    const a10 = m[b + 1];
-    const a11 = m[b + 5];
-    const a12 = m[b + 9];
-    const a20 = m[b + 2];
-    const a21 = m[b + 6];
-    const a22 = m[b + 10];
-    nm[0] = a11 * a22 - a12 * a21;
-    nm[1] = a12 * a20 - a10 * a22;
-    nm[2] = a10 * a21 - a11 * a20;
-    nm[3] = a02 * a21 - a01 * a22;
-    nm[4] = a00 * a22 - a02 * a20;
-    nm[5] = a01 * a20 - a00 * a21;
-    nm[6] = a01 * a12 - a02 * a11;
-    nm[7] = a02 * a10 - a00 * a12;
-    nm[8] = a00 * a11 - a01 * a10;
-    const det = a00 * nm[0] + a01 * nm[1] + a02 * nm[2];
-    const sgn = det < 0 ? -1 : 1;
     const { minV, maxV } = it.sub;
-    for (let v = minV; v <= maxV; v++) {
-      const s = v * 3;
-      const x = d.pos[s];
-      const y = d.pos[s + 1];
-      const z = d.pos[s + 2];
-      const o = vb + v - minV;
-      const px = a00 * x + a01 * y + a02 * z + m[b + 12];
-      const py = a10 * x + a11 * y + a12 * z + m[b + 13];
-      const pz = a20 * x + a21 * y + a22 * z + m[b + 14];
-      positions[o * 3] = px;
-      positions[o * 3 + 1] = py;
-      positions[o * 3 + 2] = pz;
-      if (px < min[0]) min[0] = px;
-      if (py < min[1]) min[1] = py;
-      if (pz < min[2]) min[2] = pz;
-      if (px > max[0]) max[0] = px;
-      if (py > max[1]) max[1] = py;
-      if (pz > max[2]) max[2] = pz;
-      const nx = d.nrm[s];
-      const ny = d.nrm[s + 1];
-      const nz = d.nrm[s + 2];
-      // n' = sign(det) · C·n, with nm[r*3 + c] = cofactor C_rc
-      let tx = (nm[0] * nx + nm[1] * ny + nm[2] * nz) * sgn;
-      let ty = (nm[3] * nx + nm[4] * ny + nm[5] * nz) * sgn;
-      let tz = (nm[6] * nx + nm[7] * ny + nm[8] * nz) * sgn;
-      const l = Math.hypot(tx, ty, tz) || 1;
-      tx /= l;
-      ty /= l;
-      tz /= l;
-      normals[o * 4] = Math.round(tx * 127);
-      normals[o * 4 + 1] = Math.round(ty * 127);
-      normals[o * 4 + 2] = Math.round(tz * 127);
-      if (d.uv) {
-        uvs[o * 2] = d.uv[v * 2];
-        uvs[o * 2 + 1] = d.uv[v * 2 + 1];
-      }
-      if (colors && d.col) for (let c = 0; c < 4; c++) colors[o * 4 + c] = d.col[v * 4 + c];
-    }
+    const det = writeVertices(it, d, minV, maxV, vb, positions, normals, uvs, colors, min, max);
     if (elems && elemIds) {
       const e = it.p.elems?.[it.inst] ?? -1;
       if (e >= 0) {
@@ -447,6 +480,62 @@ export function mergeItems(
     }
     vb += maxV - minV + 1;
   }
+  // coarser LODs' vertices (after every LOD0 vertex) and the per-item index ranges
+  let lod: ChunkLodData | undefined;
+  if (lvls.some(Boolean)) {
+    for (const e of extraList) {
+      const d = decode(e.it.p.mesh);
+      writeVertices(e.it, d, e.minV, e.maxV, e.at, positions, normals, uvs, colors);
+    }
+    const lodItems: number[] = [];
+    let nFixed = 0;
+    let nRanges = 0;
+    for (let j = 0; j < items.length; j++) {
+      const lv = lvls[j];
+      if (!lv) nFixed += items[j].sub.count;
+      else {
+        lodItems.push(j);
+        for (const subs of lv) for (const sb of subs) nRanges += sb.count;
+      }
+    }
+    const Idx = lodNv > 65535 ? Uint32Array : Uint16Array;
+    const fixed = new Idx(nFixed);
+    const ranges = new Idx(nRanges);
+    const L = ITEM_LEVELS;
+    const start = new Uint32Array(lodItems.length * L);
+    const count = new Uint32Array(lodItems.length * L);
+    const sphere = new Float32Array(lodItems.length * 4);
+    const dist = new Float32Array(lodItems.length * (L - 1)).fill(Number.POSITIVE_INFINITY);
+    const box = new Float32Array(6);
+    let fo = 0;
+    let ro = 0;
+    let vb0 = 0;
+    let li = 0;
+    for (let j = 0; j < items.length; j++) {
+      const it = items[j];
+      const lv = lvls[j];
+      const base0 = vb0 - it.sub.minV;
+      vb0 += it.sub.maxV - it.sub.minV + 1;
+      const src = decode(it.p.mesh).index;
+      const flip = det3(it.p.matrices, it.inst * 16) < 0;
+      if (!lv) {
+        fo = copyIndices(src, it.sub, base0, flip, fixed, fo);
+        continue;
+      }
+      for (let k = 0; k < lv.length; k++) {
+        start[li * L + k] = ro;
+        for (const sb of lv[k])
+          ro = copyIndices(src, sb, k === 0 ? base0 : (extraBase[j].get(sb) ?? 0), flip, ranges, ro);
+        count[li * L + k] = ro - start[li * L + k];
+      }
+      instanceAabb(it.p, it.inst, box);
+      sphere.set([box[0], box[1], box[2], lodRadius(it.p, it.inst)], li * 4);
+      const ld = it.p.lodDistances as number[];
+      for (let k = 0; k < lv.length - 1; k++) dist[li * (L - 1) + k] = ld[k] ?? Number.POSITIVE_INFINITY;
+      li++;
+    }
+    lod = { fixed, ranges, start, count, levels: L, sphere, dist, items: lodItems.length };
+  }
   return {
     key,
     ...meta,
@@ -460,5 +549,125 @@ export function mergeItems(
     tris: ni / 3,
     placements: [...placements],
     ...(elems && elemIds ? { elems, elemIds: [...elemIds].sort((a, b) => a - b) } : {}),
+    ...(lod ? { lod } : {}),
   };
+}
+
+/**
+ * Transform vertices [minV, maxV] of item `it` (decoded mesh `d`) into the chunk buffers at vertex `at`
+ * (`min` / `max`: grown by the positions when given). Returns the item's determinant (< 0: mirrored).
+ */
+function writeVertices(
+  it: MergeItem,
+  d: DecodedMesh,
+  minV: number,
+  maxV: number,
+  at: number,
+  positions: Float32Array,
+  normals: Int8Array,
+  uvs: Float32Array,
+  colors: Uint8Array | undefined,
+  min?: [number, number, number],
+  max?: [number, number, number],
+): number {
+  const m = it.p.matrices;
+  const b = it.inst * 16;
+  const nm = _nm;
+  // cofactor matrix (= det · inverse-transpose) → normal transform, sign-corrected for mirrors
+  const a00 = m[b];
+  const a01 = m[b + 4];
+  const a02 = m[b + 8];
+  const a10 = m[b + 1];
+  const a11 = m[b + 5];
+  const a12 = m[b + 9];
+  const a20 = m[b + 2];
+  const a21 = m[b + 6];
+  const a22 = m[b + 10];
+  nm[0] = a11 * a22 - a12 * a21;
+  nm[1] = a12 * a20 - a10 * a22;
+  nm[2] = a10 * a21 - a11 * a20;
+  nm[3] = a02 * a21 - a01 * a22;
+  nm[4] = a00 * a22 - a02 * a20;
+  nm[5] = a01 * a20 - a00 * a21;
+  nm[6] = a01 * a12 - a02 * a11;
+  nm[7] = a02 * a10 - a00 * a12;
+  nm[8] = a00 * a11 - a01 * a10;
+  const det = a00 * nm[0] + a01 * nm[1] + a02 * nm[2];
+  const sgn = det < 0 ? -1 : 1;
+  for (let v = minV; v <= maxV; v++) {
+    const s = v * 3;
+    const x = d.pos[s];
+    const y = d.pos[s + 1];
+    const z = d.pos[s + 2];
+    const o = at + v - minV;
+    const px = a00 * x + a01 * y + a02 * z + m[b + 12];
+    const py = a10 * x + a11 * y + a12 * z + m[b + 13];
+    const pz = a20 * x + a21 * y + a22 * z + m[b + 14];
+    positions[o * 3] = px;
+    positions[o * 3 + 1] = py;
+    positions[o * 3 + 2] = pz;
+    if (min && max) {
+      if (px < min[0]) min[0] = px;
+      if (py < min[1]) min[1] = py;
+      if (pz < min[2]) min[2] = pz;
+      if (px > max[0]) max[0] = px;
+      if (py > max[1]) max[1] = py;
+      if (pz > max[2]) max[2] = pz;
+    }
+    const nx = d.nrm[s];
+    const ny = d.nrm[s + 1];
+    const nz = d.nrm[s + 2];
+    // n' = sign(det) · C·n, with nm[r*3 + c] = cofactor C_rc
+    let tx = (nm[0] * nx + nm[1] * ny + nm[2] * nz) * sgn;
+    let ty = (nm[3] * nx + nm[4] * ny + nm[5] * nz) * sgn;
+    let tz = (nm[6] * nx + nm[7] * ny + nm[8] * nz) * sgn;
+    const l = Math.hypot(tx, ty, tz) || 1;
+    tx /= l;
+    ty /= l;
+    tz /= l;
+    normals[o * 4] = Math.round(tx * 127);
+    normals[o * 4 + 1] = Math.round(ty * 127);
+    normals[o * 4 + 2] = Math.round(tz * 127);
+    if (d.uv) {
+      uvs[o * 2] = d.uv[v * 2];
+      uvs[o * 2 + 1] = d.uv[v * 2 + 1];
+    }
+    if (colors && d.col) for (let c = 0; c < 4; c++) colors[o * 4 + c] = d.col[v * 4 + c];
+  }
+  return det;
+}
+const _nm = new Float64Array(9);
+
+/** Copy submesh `sb`'s indices (+ `base`; winding reversed for mirrored items) into `out` at `o`; new o. */
+function copyIndices(
+  src: Uint16Array | Uint32Array,
+  sb: SubmeshInfo,
+  base: number,
+  flip: boolean,
+  out: Uint16Array | Uint32Array,
+  o: number,
+): number {
+  const end = sb.start + sb.count;
+  if (flip)
+    for (let k = sb.start; k < end; k += 3) {
+      out[o++] = src[k] + base;
+      out[o++] = src[k + 2] + base;
+      out[o++] = src[k + 1] + base;
+    }
+  else for (let k = sb.start; k < end; k++) out[o++] = src[k] + base;
+  return o;
+}
+
+/** Bounding radius for the game's LOD distances: mesh half diagonal × the instance's largest axis scale. */
+export function lodRadius(p: PlacementInfo, i: number): number {
+  const m = p.matrices;
+  const o = i * 16;
+  return (
+    Math.hypot(...p.mesh.half) *
+    Math.max(
+      Math.hypot(m[o], m[o + 1], m[o + 2]),
+      Math.hypot(m[o + 4], m[o + 5], m[o + 6]),
+      Math.hypot(m[o + 8], m[o + 9], m[o + 10]),
+    )
+  );
 }

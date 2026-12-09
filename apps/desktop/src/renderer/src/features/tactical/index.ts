@@ -38,7 +38,13 @@ import {
   stepFloor,
 } from './floors';
 import { MarkerLayer, type MarkerView } from './markers';
-import { activeMinimapSink, MinimapRenderer, type MinimapSink, minimapHost } from './minimapRender';
+import {
+  activeMinimapSink,
+  MinimapRenderer,
+  type MinimapSink,
+  minimapHost,
+  nearPlaneCut,
+} from './minimapRender';
 import { TILE_M, type TileFrame, tilePixels } from './minimapTiles';
 import { OverheadOverlay } from './overlay';
 import {
@@ -239,12 +245,19 @@ export function register(): void {
       overhead.clipZ = clipZ;
       ctx.clipZ = clipZ;
       setClipPlane(clip, ctx.world, clipZ);
-      if (ctx.renderer.clippingPlanes[0] !== clip) ctx.renderer.clippingPlanes = [clip];
       // camera
       const aspect = ctx.size.width / Math.max(1, ctx.size.height);
       const { eyeZ, far } = eyeHeight(ctx, clipZ, feet?.[2] ?? 0);
       setOrthoFrustum(ortho, overhead.halfHeight, aspect, 0.1, far);
       placeTopDown(ortho, ctx.world, overhead.centre[0], overhead.centre[1], eyeZ, 0);
+      // the floor cut: the camera's near plane where it lies on the cut (minimapTuning.overheadNearCut), else
+      // the clipping plane
+      const cut = minimapTuning.overheadNearCut ? nearPlaneCut(ortho, [clip]) : null;
+      if (cut !== null) {
+        ortho.near = cut;
+        ortho.updateProjectionMatrix();
+        if (ctx.renderer.clippingPlanes.length) ctx.renderer.clippingPlanes = [];
+      } else if (ctx.renderer.clippingPlanes[0] !== clip) ctx.renderer.clippingPlanes = [clip];
       // markers, caps, overlay
       const mpp = metresPerPixel(overhead.halfHeight, ctx.size.height);
       markers?.update(ctx, markerView(ctx, src, overhead.floor, clipZ, mpp, OVERHEAD_STYLE));

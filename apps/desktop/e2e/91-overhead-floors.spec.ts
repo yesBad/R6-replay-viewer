@@ -7,6 +7,8 @@
  *   R6_REAL=1 R6_SHOTS_ROUND=<.rec> R6_SHOTS_CACHE=<asset cache> [R6_SHOTS_OUT=<dir>]
  *   [R6_OVH_AT=<t>@<player>]   default: the README overhead pick (2 s before the third kill, its killer)
  *   [R6_OVH_PICKS=0]           skip the pick grid
+ *   [R6_91_EXP={"<name>":{<engine.experiment opts>},…}]  A/B per floor: each variant measured in turn
+ *                              (3 rounds, interleaved; the row keeps the fastest), plus one screenshot each
  *   bun run --cwd apps/desktop e2e 91-overhead-floors.spec.ts --retries=0
  *
  * Player names are hidden (Settings › Hide player names); shots stay under %TEMP% unless R6_SHOTS_OUT.
@@ -19,6 +21,9 @@ import { launchApp } from './helpers';
 
 const REAL = process.env.R6_REAL === '1';
 const ROUND = process.env.R6_SHOTS_ROUND ?? '';
+const EXP = process.env.R6_91_EXP
+  ? (JSON.parse(process.env.R6_91_EXP) as Record<string, Record<string, unknown>>)
+  : undefined;
 
 type Control = Record<string, (...a: unknown[]) => unknown>;
 
@@ -140,16 +145,27 @@ test('overhead floors (real data)', async () => {
       await control(page, 'setFloor', key);
       await page.waitForTimeout(5000);
       const tac = await hook<{ floor?: string; clipZ: number | null; capTwins: number }>(page, 'tactical');
-      const b = await hook<{ drawCalls: number; triangles: number; msPerFrameSynced: number } | undefined>(
-        page,
-        'engine.bench',
-        { frames: 20 },
-      );
-      const file = path.join(out, `overhead-${key}.png`);
-      await page.screenshot({ path: file });
-      const row = `${key}: clip ${tac.clipZ?.toFixed(2) ?? '∞'} draws ${b?.drawCalls} tris ${b?.triangles} ${b?.msPerFrameSynced.toFixed(1)} ms (${(1000 / (b?.msPerFrameSynced ?? 1)).toFixed(1)} fps) caps ${tac.capTwins}`;
-      rows.push(row);
-      log(row);
+      type Bench = { drawCalls: number; triangles: number; msPerFrameSynced: number };
+      const best: Record<string, Bench | undefined> = {};
+      for (let rep = 0; rep < (EXP ? 3 : 1); rep++)
+        for (const [name, opts] of Object.entries(EXP ?? { '': {} })) {
+          if (EXP) {
+            await hook(page, 'engine.experiment', { reset: true });
+            await hook(page, 'engine.experiment', opts);
+            await page.waitForTimeout(1500);
+          }
+          const b = await hook<Bench | undefined>(page, 'engine.bench', { frames: 20 });
+          const was = best[name];
+          if (b && (!was || b.msPerFrameSynced < was.msPerFrameSynced)) best[name] = b;
+          if (rep === 0)
+            await page.screenshot({ path: path.join(out, `overhead-${key}${name ? `-${name}` : ''}.png`) });
+        }
+      if (EXP) await hook(page, 'engine.experiment', { reset: true });
+      for (const [name, b] of Object.entries(best)) {
+        const row = `${key}${name ? ` ${name}` : ''}: clip ${tac.clipZ?.toFixed(2) ?? '∞'} draws ${b?.drawCalls} tris ${b?.triangles} ${b?.msPerFrameSynced.toFixed(1)} ms (${(1000 / (b?.msPerFrameSynced ?? 1)).toFixed(1)} fps) caps ${tac.capTwins}`;
+        rows.push(row);
+        log(row);
+      }
       if (process.env.R6_OVH_PICKS !== '0') {
         // 6 × 4 grid inside the 3D area (clear of the HUD bars)
         for (let gy = 0; gy < 4; gy++)
