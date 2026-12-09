@@ -490,7 +490,7 @@ function translate(D: Delta[], bones: Iterable<number>, d: Vec3) {
 /** The locomotion clip samples for a rig input (empty: no locomotion in the library). */
 export function locoSamples(
   lib: AnimLibrary,
-  inp: RigInput,
+  inp: LocoInput,
   ratio: number,
   phase: number,
   time: number,
@@ -541,16 +541,22 @@ function strideOf(samples: readonly ClipSampleRef[]): number {
   return w > 0 ? s / w : 0;
 }
 
+/** The rig input fields the locomotion blend and its phase read. */
+export type LocoInput = Pick<RigInput, 'crouch' | 'prone' | 'speed' | 'moveDir'>;
+
 /**
- * Locomotion pose (body frame) for a living, non-DBNO rig input, or null when the library has no
- * locomotion or the skeleton can't play clips.
+ * The locomotion blend's samples with the cycle phase advanced (`ctx.st.phase`): the replay feet, else the
+ * distance integrated over the blend's stride. Null (phase untouched) without locomotion clips for the skeleton.
  */
-export function locoPose(sk: RigSkeleton, inp: RigInput, ctx: LocoContext, info?: LocoInfo): RigPose | null {
+function locoStep(
+  sk: RigSkeleton,
+  inp: LocoInput,
+  ctx: LocoContext,
+): { samples: ClipSampleRef[]; ratio: number; cs: ClipSkeleton } | null {
   const lib = ctx.store.lib;
   const cs = clipSkeleton(sk);
   if (!lib?.locomotion?.length || !cs) return null;
   const ratio = sizeRatio(sk, lib);
-  // phase: the replay feet, else integrated distance over the blend's stride
   const st = ctx.st;
   const samples = locoSamples(lib, inp, ratio, ctx.phase ?? st?.phase ?? 0, ctx.time, ctx.store);
   if (!samples.length) return null;
@@ -561,6 +567,27 @@ export function locoPose(sk: RigSkeleton, inp: RigInput, ctx: LocoContext, info?
     if (stride > 0.05) st.phase = (((st.phase + (inp.speed * st.dt) / stride) % 1) + 1) % 1;
     setPhase(samples, st.phase, ctx.time);
   }
+  return { samples, ratio, cs };
+}
+
+/**
+ * Unit 103: what `animatePose` does to the carried cycle phase of a living player who is not down, without
+ * sampling a clip: for a player whose pose is skipped this frame (off screen, or between its animation-rate
+ * frames), so the phase is where the full pose would have left it when the player is posed again.
+ */
+export function advanceLocoPhase(sk: RigSkeleton, inp: LocoInput, ctx: LocoContext): void {
+  if (!locoStats.enabled || !ctx.store.ready || !ctx.st) return;
+  locoStep(sk, inp, ctx);
+}
+
+/**
+ * Locomotion pose (body frame) for a living, non-DBNO rig input, or null when the library has no
+ * locomotion or the skeleton can't play clips.
+ */
+export function locoPose(sk: RigSkeleton, inp: RigInput, ctx: LocoContext, info?: LocoInfo): RigPose | null {
+  const step = locoStep(sk, inp, ctx);
+  if (!step) return null;
+  const { samples, ratio, cs } = step;
   if (info) {
     info.clips = samples.length;
     info.phase = ctx.phase === undefined ? 'distance' : 'feet';

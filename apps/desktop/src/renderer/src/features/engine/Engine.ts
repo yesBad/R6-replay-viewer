@@ -37,6 +37,7 @@ import { charCullFlags } from '../characters/cull';
 import { deviceDrawFlags, deviceMergeStats, setDeviceMerge } from '../characters/deviceMerge';
 import { fpItemFlags } from '../characters/fpItems';
 import { CHAR_LOD_PX, charLodFlags } from '../characters/lod';
+import { charCpuState, resetCharCpuFlags, setCharCpuFlags } from '../characters/poseSkip';
 import { vmPass } from '../characters/viewmodel';
 import { vmWarmFlags } from '../characters/vmWarm';
 import { getSceneAt, ScenePool } from '../playback/scene';
@@ -1354,7 +1355,8 @@ export class Engine {
    * the viewmodel's own near plane (`vmNear`), first-person items (`fpItems`, unit 58) and change-only
    * matrix updates (`changeOnlyMatrices`, ./matrixUpdates.ts), character culling as one sphere (`charCull`,
    * characters/cull.ts), character LODs by projected size (`charLod`: boolean or `{ on, px }`,
-   * characters/lod.ts), one outline mesh per character (`outlineMerge`, characters/character.ts), the
+   * characters/lod.ts), the character pose skip (`charPoseCull`, `charAnimRate`, `boneUploadDirty`,
+   * characters/poseSkip.ts), one outline mesh per character (`outlineMerge`, characters/character.ts), the
    * minimap without its live 3D pass (`minimapIcons`, tactical/index.ts) and without its pixel read-back
    * (`minimapDraw`, tactical/minimapRender.ts), minimap tiles re-rendered as the adaptation moves
    * (`tileAdapt`, tactical/index.ts), opaque draws grouped by program (`programSort`,
@@ -1408,6 +1410,7 @@ export class Engine {
       charCullFlags.on = true;
       charLodFlags.on = true;
       charLodFlags.px = [...CHAR_LOD_PX];
+      resetCharCpuFlags();
       outlineFlags.merge = true;
       programSortFlags.on = true;
       programSortFlags.occluderFirst = false;
@@ -1441,6 +1444,7 @@ export class Engine {
       if (Array.isArray(c.px) && c.px.every((x) => typeof x === 'number')) charLodFlags.px = [...c.px];
     }
     if (typeof o.outlineMerge === 'boolean') outlineFlags.merge = o.outlineMerge;
+    setCharCpuFlags(o); // unit 103: charPoseCull, charAnimRate, boneUploadDirty (characters/poseSkip.ts)
     if (typeof o.programSort === 'boolean') programSortFlags.on = o.programSort;
     if (typeof o.occluderFirst === 'boolean') programSortFlags.occluderFirst = o.occluderFirst;
     if (typeof o.frameReadback === 'boolean') frameReadbackFlags.on = o.frameReadback;
@@ -1527,6 +1531,7 @@ export class Engine {
       fpItems: fpItemFlags.items,
       charCull: charCullFlags.on,
       charLod: { on: charLodFlags.on, px: [...charLodFlags.px] },
+      ...charCpuState(),
       outlineMerge: outlineFlags.merge,
       programSort: programSortFlags.on,
       occluderFirst: programSortFlags.occluderFirst,

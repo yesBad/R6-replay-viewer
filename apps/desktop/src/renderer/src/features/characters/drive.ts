@@ -123,15 +123,20 @@ export function adsFromZoom(times: ArrayLike<number>, zoom: ArrayLike<number>, t
   return aimed < ZOOM_HIP ? clamp((1 - z) / (1 - aimed), 0, 1) : 0;
 }
 
+/** Scratch samples of `velocityAt` (read before it returns). */
+const _va: Vec3 = [0, 0, 0];
+const _vb: Vec3 = [0, 0, 0];
+const GAP_1 = { maxGap: 1 } as const;
+
 /** Planar velocity (replay frame) from the position track over the last 120 ms. */
 export function velocityAt(round: RoundData, player: number, t: number): [number, number] | null {
   const tr = round.tracks[player];
   if (!tr?.t.length) return null;
-  const a: Vec3 = [0, 0, 0];
-  const b: Vec3 = [0, 0, 0];
+  const a = _va;
+  const b = _vb;
   const dt = 0.12;
-  sampleVec3(tr.t, tr.pos, t - dt, a, { maxGap: 1 });
-  sampleVec3(tr.t, tr.pos, t, b, { maxGap: 1 });
+  sampleVec3(tr.t, tr.pos, t - dt, a, GAP_1);
+  sampleVec3(tr.t, tr.pos, t, b, GAP_1);
   const vx = (b[0] - a[0]) / dt;
   const vy = (b[1] - a[1]) / dt;
   return Number.isFinite(vx) && Number.isFinite(vy) && Math.hypot(vx, vy) < 15 ? [vx, vy] : [0, 0];
@@ -207,26 +212,37 @@ export interface DriveOptions {
   weapons: Map<string, WeaponTrack>;
 }
 
-export function drivePlayer(
+/** What `stepDrive` read on the way: the body yaw, stance and planar locomotion of the frame. */
+export interface DriveStep {
+  bodyYaw: number;
+  stance: 0 | 1 | 2;
+  speed: number;
+  /** Body-frame unit direction of travel ([0, 1] when standing still). */
+  moveDir: [number, number];
+}
+
+/**
+ * The state carried between frames advanced to t: the step's dt, the gait phase and the stance / lean
+ * smoothing (`drivePlayer`'s first half, which calls it). Unit 103: a player whose pose is skipped this frame
+ * (off screen, or between its animation-rate frames) runs only this, so the state is where the full drive
+ * would have left it when the player is posed again.
+ */
+export function stepDrive(
   round: RoundData,
-  tl: RoundTimeline,
   p: PlayerSnapshot,
   t: number,
   st: DriveState,
-  o: DriveOptions,
-): DriveResult {
-  const i = p.index;
-  const pt = tl.players[i];
+  o: Pick<DriveOptions, 'dt' | 'snap'>,
+): DriveStep {
   const snap = o.snap || !st.init;
   const dt = snap ? 0 : clamp(o.dt, 0, 0.25);
   st.dt = dt;
   st.init = true;
   const bodyYaw = yawPitchFromQuat(p.bodyQ).yaw;
-  const view = yawPitchFromQuat(p.viewQ);
   const stance = stanceIndex(p.stance);
 
   // locomotion
-  const v = velocityAt(round, i, t);
+  const v = velocityAt(round, p.index, t);
   const speed = v ? Math.hypot(v[0], v[1]) : Math.max(0, p.speed || 0);
   const local = v ? unrotateYaw([v[0], v[1], 0], bodyYaw) : ([0, 1, 0] as Vec3);
   const ll = Math.hypot(local[0], local[1]);
@@ -238,6 +254,21 @@ export function drivePlayer(
   st.crouch = approach(st.crouch, stance >= 1 ? 1 : 0, dt, 9, snap);
   st.prone = approach(st.prone, stance === 2 ? 1 : 0, dt, 7, snap);
   st.lean = approach(st.lean, leanSide(p.lean), dt, 10, snap);
+  return { bodyYaw, stance, speed, moveDir };
+}
+
+export function drivePlayer(
+  round: RoundData,
+  tl: RoundTimeline,
+  p: PlayerSnapshot,
+  t: number,
+  st: DriveState,
+  o: DriveOptions,
+): DriveResult {
+  const i = p.index;
+  const pt = tl.players[i];
+  const { bodyYaw, speed, moveDir } = stepDrive(round, p, t, st, o);
+  const view = yawPitchFromQuat(p.viewQ);
 
   // DBNO in / revive out blends from event times
   let dbno = 0;
