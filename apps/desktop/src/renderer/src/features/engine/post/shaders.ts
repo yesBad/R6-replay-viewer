@@ -235,6 +235,7 @@ uniform sampler2D tAo;
 uniform sampler2D tBloom;
 uniform float useAo;
 uniform float aoStrength;
+uniform float aoPower;
 uniform float useBloom;
 uniform float bloomStrength;
 uniform float exposure;
@@ -290,7 +291,8 @@ float hash( vec2 p ) { return fract( sin( dot( p, vec2( 12.9898, 78.233 ) ) ) * 
 
 void main() {
 	vec3 c = texture2D( tColor, vUv ).rgb;
-	if ( useAo > 0.5 ) c *= mix( 1.0, texture2D( tAo, vUv ).r, aoStrength );
+	// AO = lerp(1, ssao^p, strength), the game's world-resolve form (p = 1 shipped; engine.tune aoPower)
+	if ( useAo > 0.5 ) c *= mix( 1.0, pow( max( texture2D( tAo, vUv ).r, 1e-4 ), aoPower ), aoStrength );
 	c *= exposure;
 	if ( useBloom > 0.5 ) c += texture2D( tBloom, vUv ).rgb * bloomStrength;
 	vec2 q = vUv - 0.5;

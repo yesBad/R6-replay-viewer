@@ -136,6 +136,10 @@ export interface MapSceneBuildReport {
   /** Instances dropped because all their materials are engine helper volumes (never drawn). */
   helperInstances: number;
   instancedGroups: number;
+  /** Instanced groups that carry the game's LOD switch distances (`lodDistances`). */
+  gameLodGroups: number;
+  /** Instanced groups whose instances have different LOD selectors (the first one is used). */
+  gameLodConflicts: number;
   mergedParts: number;
   mergedChunks: number;
   materials: number;

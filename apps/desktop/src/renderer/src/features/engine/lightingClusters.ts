@@ -23,6 +23,7 @@
  *
  * Texture layout (texel index t → (t mod TEX_W, t div TEX_W)):
  *  - [0, 192): the GI volume table, 6 texels per volume (lightingData.ts);
+ *  - [192, 256): per volume its world box (min, max), where its blend weight can be above 0 (`GI_BOUNDS_BASE`);
  *  - [LIGHT_BASE, +5·n): light records: view-space position + range; colour × intensity + source radius;
  *    view-space spot direction + cos(outer) (−2 = point); clip min (replay frame) + cos(inner); clip max;
  *  - [HEAD_BASE, +clusters/2): cluster headers, two per texel: (offset, count) in index units;
@@ -45,6 +46,8 @@ const TEX_W = 2048;
 const TEX_H = 16;
 const TEX_SHIFT = 11;
 export const VOL_TEXELS = 6;
+/** First texel of the GI volumes' world boxes (2 per volume: min, max), after the volume table. */
+export const GI_BOUNDS_BASE = 192;
 const LIGHT_BASE = 256;
 const LIGHT_TEXELS = 5;
 const HEAD_BASE = LIGHT_BASE + MAX_FRAME_LIGHTS * LIGHT_TEXELS;
@@ -116,6 +119,30 @@ vec4 r6LtFetch( int t ) { return texelFetch( r6LightTex, ivec2( t & ${TEX_W - 1}
 
 /** GLSL: the GI volume table row `k` of volume `v`, read from the light texture (`giFunctions` fetch). */
 export const VOL_FETCH = `r6LtFetch( ${VOL_TEXELS} * (V) + (K) )`;
+
+/** GLSL: volume `v`'s world box corner (0 = min, 1 = max), read from the light texture. */
+export const VOL_BOUNDS = (k: 0 | 1) => `r6LtFetch( ${GI_BOUNDS_BASE} + 2 * v + ${k} )`;
+
+/**
+ * World box of every point a GI volume blends into (weight > 0: the grid coordinate within half a probe of
+ * the extent, lightingShader.ts `r6SampleVolume`), from its table rows (origin; replay → local rows +
+ * spacing; counts) at `o` in `tbl`: writes min (xyz) and max (xyz) to `out` at `oo` and `oo + 4`.
+ */
+export function giVolumeBox(tbl: ArrayLike<number>, o: number, out: Float32Array, oo: number): void {
+  const cnt = [tbl[o + 16], tbl[o + 17], tbl[o + 18]];
+  // local half extent: counts / 2 probes (grid coordinate in (−0.5, counts − 0.5) around the centred grid)
+  const h = [0, 1, 2].map((k) => (cnt[k] / 2) * tbl[o + 4 + k * 4 + 3]);
+  for (let j = 0; j < 3; j++) {
+    // replay axis j: |toLocal[k][j]| · h_k (toLocal rows at texels 1..3)
+    let e = 0;
+    for (let k = 0; k < 3; k++) e += Math.abs(tbl[o + 4 + k * 4 + j]) * h[k];
+    e = e * 1.001 + 1e-3;
+    out[oo + j] = tbl[o + j] - e;
+    out[oo + 4 + j] = tbl[o + j] + e;
+  }
+  out[oo + 3] = 0;
+  out[oo + 7] = 0;
+}
 
 /**
  * GLSL (inside unit 38's lighting body, after `r6Pos` is set): the fragment's cluster, then its lights through
@@ -284,9 +311,19 @@ export class LightClusters {
     this.volSrc = v;
     this.volVersion = version;
     const src = (v?.image as { data?: ArrayLike<number> } | undefined)?.data;
-    const n = Math.min(LIGHT_BASE * 4, src?.length ?? 0);
+    const n = Math.min(GI_BOUNDS_BASE * 4, src?.length ?? 0);
     this.data.fill(0, 0, LIGHT_BASE * 4);
     if (src) for (let i = 0; i < n; i++) this.data[i] = src[i];
+    // each volume's world box after the table (unused volumes: an empty box)
+    for (let v = 0; v < (LIGHT_BASE - GI_BOUNDS_BASE) / 2; v++) {
+      const o = (GI_BOUNDS_BASE + 2 * v) * 4;
+      if ((v + 1) * VOL_TEXELS * 4 <= n && this.data[v * VOL_TEXELS * 4 + 16] > 0)
+        giVolumeBox(this.data, v * VOL_TEXELS * 4, this.data, o);
+      else {
+        this.data.fill(Number.POSITIVE_INFINITY, o, o + 4);
+        this.data.fill(Number.NEGATIVE_INFINITY, o + 4, o + 8);
+      }
+    }
     this.tex.addUpdateRange(0, LIGHT_BASE * 4);
     this.tex.needsUpdate = true;
   }

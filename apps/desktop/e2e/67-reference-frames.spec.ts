@@ -7,9 +7,10 @@
  *
  * Each frame is a hub video of the game install (`videos\ui`, read-only) at a fixed time, registered to a
  * viewer pose (docs/units/67-reference-frames.md: method and reprojection error). The game frames are not
- * in the repo; extract them once, offline, into R6_67_FRAMES (never commit them):
- *
- *   ffmpeg -ss <timeS> -i "<install>\videos\ui\<video>" -frames:v 1 <R6_67_FRAMES>\<id>.png
+ * in the repo (never commit them): a frame missing from R6_67_FRAMES is decoded from the install's video
+ * (R6_GAME_DIR) in the page and written there, full range (`hubFrame.ts`). The videos are full-range VP8; a
+ * decode that takes them as limited range (as the frames of units 62–70 were) stretches the game's contrast
+ * about 1.5× (docs/research/lighting.md § Contrast), so frames extracted that way must be replaced.
  *
  * Per frame the spec loads the world, sets the registered pose and the near plane (the hub cameras stand
  * behind walls or props the hub removes), waits for the eye adaptation, and saves `<id>-cur.png` (canvas
@@ -22,6 +23,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { expect, type Page, test } from '@playwright/test';
 import { canvasNonBlank, launchApp } from './helpers';
+import { decodeHubFrame } from './hubFrame';
 
 const REAL = process.env.R6_REAL === '1';
 const ROUND = process.env.R6_67_ROUND ?? '';
@@ -307,6 +309,11 @@ test('interiors against every registered game reference frame', async () => {
       );
       const row: Record<string, unknown> = { loadMs, adapt, ev: lighting.lighting.ev };
       const game = framesDir ? path.join(framesDir, `${f.id}.png`) : '';
+      const video = path.join(process.env.R6_GAME_DIR ?? '', 'videos', 'ui', f.video);
+      if (game && !fs.existsSync(game) && process.env.R6_GAME_DIR && fs.existsSync(video)) {
+        fs.mkdirSync(framesDir, { recursive: true });
+        fs.writeFileSync(game, await decodeHubFrame(page, video, f.timeS));
+      }
       if (game && fs.existsSync(game)) {
         const table = await regionTable(page, game, shot, f.regions);
         fs.writeFileSync(path.join(out, `${f.id}-regions.json`), JSON.stringify(table, null, 1));
@@ -317,7 +324,7 @@ test('interiors against every registered game reference frame', async () => {
           expect(Number.isFinite(r.logMean)).toBe(true);
           expect(Math.abs(r.logMean)).toBeLessThan(6);
         }
-        // the whole frame stays within the gaps measured at registration (+0.14 / +0.11 / +0.82 EV)
+        // the whole frame stays within the gaps measured on the full-range frames (+0.92 / +1.25 / +0.96 EV)
         expect(Math.abs(table.frame.logMean)).toBeLessThan(1.5);
       }
       expect(await canvasNonBlank(page)).toBe(true);

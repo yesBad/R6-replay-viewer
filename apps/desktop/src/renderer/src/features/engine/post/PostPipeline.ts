@@ -134,6 +134,12 @@ export class PostPipeline {
   bloomStrength = 0.06;
   bloomThreshold = 1.0;
   aoStrength = 0.55;
+  /**
+   * Power on the SSAO term: the composite's AO is lerp(1, ssao^power, aoStrength), the game's world-resolve form
+   * (`SSAOProvider[4]`; its strengths and power are CPU constants, docs/research/lighting.md § Contrast). Research
+   * only (engine.tune `aoPower`): the registered hub frames fit no other value.
+   */
+  aoPower = 1;
   aoRadius = 0.6;
   /**
    * Unit 60: SSAO radius (m) on the arms and weapon (their own depth layer). A rendering choice, not game
@@ -252,6 +258,7 @@ export class PostPipeline {
       tBloom: { value: this.black },
       useAo: { value: 0 },
       aoStrength: { value: 0.55 },
+      aoPower: { value: 1 },
       useBloom: { value: 0 },
       bloomStrength: { value: 0.06 },
       exposure: { value: 1 },
@@ -607,6 +614,7 @@ export class PostPipeline {
     c.useAo.value = aoTex === this.white ? 0 : 1;
 
     c.aoStrength.value = this.aoStrength;
+    c.aoPower.value = this.aoPower;
     c.tBloom.value = bloomTex;
     c.useBloom.value = bloomTex === this.black ? 0 : 1;
     c.bloomStrength.value = this.bloomStrength;
@@ -642,7 +650,7 @@ export class PostPipeline {
   }
 
   /**
-   * Look-dev overrides: bloom, bloomThreshold, ao, aoRadius, aoRadiusVm (unit 60), saturation, contrast, vignette (unit-38 grade),
+   * Look-dev overrides: bloom, bloomThreshold, ao, aoPower, aoRadius, aoRadiusVm (unit 60), saturation, contrast, vignette (unit-38 grade),
    * dataTone / dataLut (0 = ignore the map's tone curve / grading LUT).
    */
   setTune(p: Record<string, number>): void {
@@ -651,6 +659,7 @@ export class PostPipeline {
         bloomStrength: 0.06,
         bloomThreshold: 1,
         aoStrength: 0.55,
+        aoPower: 1,
         aoRadius: 0.6,
         aoRadiusVm: 0.08,
       });
@@ -662,6 +671,7 @@ export class PostPipeline {
     this.bloomStrength = n('bloom') ?? this.bloomStrength;
     this.bloomThreshold = n('bloomThreshold') ?? this.bloomThreshold;
     this.aoStrength = n('ao') ?? this.aoStrength;
+    this.aoPower = n('aoPower') ?? this.aoPower;
     this.aoRadius = n('aoRadius') ?? this.aoRadius;
     this.aoRadiusVm = n('aoRadiusVm') ?? this.aoRadiusVm;
     this.grade.saturation = n('saturation') ?? this.grade.saturation;

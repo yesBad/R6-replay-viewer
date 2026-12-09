@@ -37,6 +37,11 @@ Owned: `packages/forge/src/mapscene/**`. Branch: `worktree-agent-a058470f7cadfd6
    - **Backdrop cull.** Anything > 600 m from the playable bounds is dropped.
    - Static or prop instances > 80 m away become `backdrop`, and backdrop meshes start at the first LOD that can ever be visible from that distance.
 4. **LOD distances.** LOD k is used up to `max(10·(k+1), radius·12·2^k)` m. The values increase strictly, and the last LOD has no `maxDistance`.
+   - **The game's own switch distances** (build version 10). The wrapper's LOD selector (`0x150C9436`, unit 09) gives the
+     game's distance per LOD in bounding radii. The builder maps it onto the kept (pruned) LODs as `lodDistances` on each
+     placement group: LOD k is used while `distance / radius ≤ lodDistances[k]`, where radius is the instance's scaled
+     half diagonal. A merged chunk gets the same in chunk radii, `max over parts(d·r + |c − C|) / R`.
+     The app uses these instead of `maxDistance` while the `gameLod` switch is on (see unit 46). `maxDistance` is unchanged.
 5. **Materials and textures.**
    - Every material and texture uid is read once, at the tier cap `ctx.textureTier` (settings `assets.textureTier`, default 2).
    - Textures are sanitised: longest valid prefix of the mip chain, top mips trimmed to the tier cap, BCn level 0 a multiple of 4 (a WebGL requirement), compacted.
@@ -69,7 +74,7 @@ MapScene `uv0` uses the **D3D / glTF convention**: v = 0 is the first texel row 
 
 ### Cache
 
-- **Key:** `MAPSCENE_BUILD_VERSION` (now 2: D3D UVs and material render state), `source.version` (`FORGE_SOURCE_VERSION = 'forge-1'` for the forge source), the options hash, the install's forge-set hash, and the **size + mtime of every forge that holds a uid the build looked up**. That includes resolved and unresolved meshes, materials and textures, plus the placements' forges.
+- **Key:** `MAPSCENE_BUILD_VERSION` (now 10; 10 added the game's LOD switch distances), `source.version` (`FORGE_SOURCE_VERSION = 'forge-1'` for the forge source), the options hash, the install's forge-set hash, and the **size + mtime of every forge that holds a uid the build looked up**. That includes resolved and unresolved meshes, materials and textures, plus the placements' forges.
 - **Fresh** = all of these match, the manifest stamp matches, and a shallow validation passes. A fresh scene is returned without calling the source; `ctx.force` bypasses this.
 - **Never cached:** empty scenes and _degraded_ scenes (every material unresolved, e.g. unit 11 still a stub).
 

@@ -12,7 +12,7 @@
  * destruction system calls `invalidate()` when it changes visibility).
  */
 import * as THREE from 'three';
-import type { Category } from './batching';
+import type { Category, ChunkLodData } from './batching';
 
 export interface CellRt {
   min: [number, number, number];
@@ -23,6 +23,13 @@ export interface CellRt {
 export interface LodRt {
   /** Max effective distance for this LOD (Infinity for the last). */
   maxDistance: number;
+  /**
+   * The game's switch distance for this LOD (MapPlacementGroup.lodDistances), in instance bounding radii from
+   * the instance centre; Infinity for the last LOD; absent when the placement has no LOD selector.
+   */
+  game?: number;
+  /** LOD triangles per instance (diagnostics). */
+  tris?: number;
   attr: THREE.InstancedBufferAttribute;
   meshes: THREE.InstancedMesh[];
   count: number;
@@ -49,10 +56,26 @@ export interface InstancedGroupRt {
   elems?: Int32Array;
   /** Shared element visibility (1 = drawn), indexed by element id. */
   elemVisible?: Uint8Array;
+  /** Per instance: bounding radius for the game's LOD distances (mesh half diagonal × largest scale). */
+  lodR?: Float32Array;
+}
+
+/** Per-item LODs of a merged chunk (batching.ts ChunkLodData) and its dynamic index. */
+export interface ChunkLodRt {
+  data: ChunkLodData;
+  /** Per LOD item: level in the dynamic index (255 = not built yet). */
+  level: Uint8Array;
+  /** The chunk's own LOD0 index (drawn while per-item levels are off, and in the `all` pass). */
+  lod0: THREE.BufferAttribute;
+  /** `fixed` + each LOD item's chosen range; `len` indices in use. */
+  dyn: THREE.BufferAttribute;
+  len: number;
 }
 
 export interface ChunkRt {
   mesh: THREE.Mesh;
+  /** Per-item LODs (absent: the chunk is always drawn at LOD0). */
+  lod?: ChunkLodRt;
   category: Category;
   cell: number;
   sphere: [number, number, number, number];
@@ -89,9 +112,24 @@ export interface CullStats {
   lodCounts: number[];
   updates: number;
   uploads: number;
+  /** Merged chunks whose per-item LOD index was rebuilt. */
+  chunkRebuilds: number;
 }
 
 const REF_TAN = Math.tan(THREE.MathUtils.degToRad(35));
+
+/**
+ * LOD switches (A/B through `engine.experiment({ gameLod })`).
+ * `game` > 0: placements with the game's LOD selector switch at its distances (in bounding radii, scaled by
+ * `game`, the FOV and the quality LOD bias); 0: the builder's heuristic distances (`maxDistance`), as before.
+ * `ortho` scales them again for an ortho view (the top-down overhead), which is picked by on-screen size: its
+ * view height as the distance of a 70° camera that shows the same height. Off (0) by default: the game's coarse
+ * LODs are made for the side view and look different from straight above (tree cards thin out, grates turn
+ * solid, some props change colour with their LOD's vertex paint) even at 8×, so the overhead keeps the
+ * builder's distances and every merged chunk's LOD0.
+ */
+export const LOD_TUNING = { game: 1, ortho: 0 };
+export const lodTuning = { ...LOD_TUNING };
 
 /** Effective-distance multiplier for a camera (narrow FOV / zoom → finer LODs further away). */
 export function cameraLodScale(camera: THREE.Camera): number {
@@ -116,6 +154,77 @@ const _frustum = new THREE.Frustum();
 const _v = new THREE.Vector3();
 const _box = new THREE.Box3();
 
+/**
+ * Per-item LOD state of a merged chunk: a dynamic index sized for the largest level of every item, starting
+ * as LOD0 (`fixed` + each item's LOD0 range; the culler rebuilds it on its first pass).
+ */
+export function chunkLod(d: ChunkLodData, lod0: THREE.BufferAttribute): ChunkLodRt {
+  const L = d.levels;
+  let cap = d.fixed.length;
+  for (let i = 0; i < d.items; i++) {
+    let m = 0;
+    for (let k = 0; k < L; k++) m = Math.max(m, d.count[i * L + k]);
+    cap += m;
+  }
+  const arr = d.fixed instanceof Uint32Array ? new Uint32Array(cap) : new Uint16Array(cap);
+  arr.set(d.fixed);
+  let o = d.fixed.length;
+  for (let i = 0; i < d.items; i++) {
+    const st = d.start[i * L];
+    const n = d.count[i * L];
+    arr.set(d.ranges.subarray(st, st + n), o);
+    o += n;
+  }
+  const dyn = new THREE.BufferAttribute(arr, 1);
+  dyn.setUsage(THREE.DynamicDrawUsage);
+  return { data: d, level: new Uint8Array(d.items).fill(255), lod0, dyn, len: o };
+}
+
+/**
+ * Pick each LOD item's level (the game's distances: `k` = effective metres per metre; `orthoD` > 0 = the ortho
+ * view's distance × k for every item). Returns true when any level changed.
+ */
+function chunkLevels(cl: ChunkLodRt, cx: number, cy: number, cz: number, k: number, orthoD: number): boolean {
+  const d = cl.data;
+  const L = d.levels;
+  const sp = d.sphere;
+  let changed = false;
+  for (let i = 0; i < d.items; i++) {
+    const r = Math.max(1e-3, sp[i * 4 + 3]);
+    const de =
+      (orthoD > 0 ? orthoD : Math.hypot(sp[i * 4] - cx, sp[i * 4 + 1] - cy, sp[i * 4 + 2] - cz) * k) / r;
+    let li = 0;
+    const o = i * (L - 1);
+    while (li < L - 1 && de > d.dist[o + li]) li++;
+    // past the item's last LOD the distance is Infinity: li stops there
+    if (cl.level[i] !== li) {
+      cl.level[i] = li;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** Write the dynamic index for the current levels and point the geometry at it. */
+function rebuildChunk(cl: ChunkLodRt, geo: THREE.BufferGeometry): void {
+  const d = cl.data;
+  const L = d.levels;
+  const out = cl.dyn.array as Uint16Array | Uint32Array;
+  let o = d.fixed.length;
+  for (let i = 0; i < d.items; i++) {
+    const s = d.start[i * L + cl.level[i]];
+    const n = d.count[i * L + cl.level[i]];
+    out.set(d.ranges.subarray(s, s + n), o);
+    o += n;
+  }
+  cl.len = o;
+  cl.dyn.clearUpdateRanges();
+  cl.dyn.addUpdateRange(d.fixed.length, o - d.fixed.length);
+  cl.dyn.needsUpdate = true;
+  if (geo.index !== cl.dyn) geo.setIndex(cl.dyn);
+  geo.setDrawRange(0, o);
+}
+
 function sphereIn(planes: THREE.Plane[], x: number, y: number, z: number, r: number): boolean {
   for (let k = 0; k < 6; k++) {
     const p = planes[k];
@@ -133,8 +242,9 @@ export class MapCuller {
     lodCounts: [],
     updates: 0,
     uploads: 0,
+    chunkRebuilds: 0,
   };
-  private last = new Float64Array(16 + 16 + 7);
+  private last = new Float64Array(16 + 16 + 9);
   private dirty = true;
 
   constructor(
@@ -166,8 +276,24 @@ export class MapCuller {
     put(36, view.all ? 1 : 0);
     put(37, (view.camera as THREE.PerspectiveCamera).zoom ?? 1);
     put(38, view.hideBackdrop ? 1 : 0);
+    put(39, lodTuning.game);
+    put(40, lodTuning.ortho);
     this.dirty = false;
     return diff;
+  }
+
+  /** Diagnostics: instanced groups by visible triangles at their current LODs (top `n`). */
+  topGroups(
+    n = 20,
+  ): { placement: number; category: Category; counts: number[]; tris: number; game: boolean }[] {
+    const rows = this.groups.map((g) => ({
+      placement: g.placement,
+      category: g.category,
+      counts: g.lods.map((l) => l.count),
+      tris: g.lods.reduce((s, l) => s + l.count * (l.tris ?? 0), 0),
+      game: g.lods[0].game !== undefined,
+    }));
+    return rows.sort((a, b) => b.tris - a.tris).slice(0, n);
   }
 
   /** Returns true when visibility was recomputed. */
@@ -193,7 +319,13 @@ export class MapCuller {
     // height: the draw distance is horizontal (its eye sits above the map's top bound, which a tall
     // backdrop can put hundreds of metres up: the unclipped roof view culled the whole map)
     const kz = ortho === null ? 1 : 0;
-    const lodK = cameraLodScale(camera) / Math.max(0.05, view.lodBias);
+    const camK = cameraLodScale(camera);
+    const lodK = camK / Math.max(0.05, view.lodBias);
+    // the game's distances: effective distance per bounding radius (ortho: by view height, like a camera at
+    // the distance that shows the same height)
+    const gameScale = lodTuning.game * (ortho === null ? 1 : lodTuning.ortho);
+    const gameK = gameScale > 0 ? 1 / (Math.max(0.05, view.lodBias) * gameScale) : 0;
+    const gameD = ortho ?? 0;
     const st = this.stats;
     st.updates++;
     st.visibleInstances = 0;
@@ -224,6 +356,7 @@ export class MapCuller {
       const groupOk =
         !hidden && (all || (cellOk && g.groupMinZ <= clip && gd <= maxD && sphereIn(planes, sx, sy, sz, sr)));
       for (const l of g.lods) l.count = 0;
+      const lr = gameK > 0 && g.lods[0].game !== undefined ? g.lodR : undefined;
       if (groupOk) {
         const sp = g.spheres;
         const src = g.matrices;
@@ -244,8 +377,14 @@ export class MapCuller {
             if (g.minZ[i] > clip) continue;
             const d = Math.max(0, Math.hypot(x - cx, y - cy, (z - cz) * kz) - r);
             if (d > maxD || !sphereIn(planes, x, y, z, r)) continue;
-            const de = ortho ?? d * lodK;
-            while (li < nl - 1 && de > g.lods[li].maxDistance) li++;
+            if (lr) {
+              const dc = ortho === null ? Math.hypot(x - cx, y - cy, z - cz) * camK : gameD;
+              const de = (dc * gameK) / Math.max(1e-3, lr[i]);
+              while (li < nl - 1 && de > (g.lods[li].game as number)) li++;
+            } else {
+              const de = ortho ?? d * lodK;
+              while (li < nl - 1 && de > g.lods[li].maxDistance) li++;
+            }
           }
           const lod = g.lods[li];
           const dst = lod.attr.array as Float32Array;
@@ -293,6 +432,22 @@ export class MapCuller {
       }
       c.mesh.visible = vis;
       if (vis) st.visibleChunks++;
+      const cl = c.lod;
+      if (cl) {
+        const geo = c.mesh.geometry;
+        if (all || gameK <= 0) {
+          if (geo.index !== cl.lod0) {
+            geo.setIndex(cl.lod0);
+            geo.setDrawRange(0, Number.POSITIVE_INFINITY);
+          }
+        } else if (vis && chunkLevels(cl, cx, cy, cz, camK * gameK, ortho === null ? 0 : gameD * gameK)) {
+          rebuildChunk(cl, geo);
+          st.chunkRebuilds++;
+        } else if (vis && geo.index !== cl.dyn) {
+          geo.setIndex(cl.dyn);
+          geo.setDrawRange(0, cl.len);
+        }
+      }
     }
     return true;
   }

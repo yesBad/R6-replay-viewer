@@ -229,6 +229,13 @@ export interface MapPlacementGroup {
   entityUids?: U64[];
   bounds: Box3; // world-space bounds of all instances
   cell?: number;
+  /**
+   * The game's LOD switch distances (from the wrapper's LOD selector): LOD k of the mesh is drawn while the
+   * camera is within `lodDistances[k]` × the instance's bounding radius (mesh bounds half diagonal × its
+   * largest axis scale) of the instance's bounds centre; the last LOD has no entry. Merged chunks (identity
+   * instances) carry distances that keep every part at or finer than its own LOD. Absent: no selector.
+   */
+  lodDistances?: number[];
 }
 
 export interface MapCell {
