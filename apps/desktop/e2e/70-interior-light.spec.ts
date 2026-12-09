@@ -8,8 +8,8 @@
  * Real (R6_REAL=1 + R6_70_ROUND=<.rec> [+ R6_70_CACHE=<copy of an asset cache>] [+ R6_70_FRAMES=<dir>]):
  * per registered hub frame (unit 62 / 67 poses), the shipped settings (`cur`), unit 69's ones (`legacy`:
  * `giBias: 0, specRough: 0.6`) and R at every roughness (`specR`) are rendered at the frame's pose after the eye adaptation settles. With the
- * game frame present (`<id>.png` in R6_70_FRAMES, extracted offline from the install's hub videos:
- * docs/units/67-reference-frames.md) it writes `<id>-regions.json`: per region and variant, log2(game / viewer)
+ * game frame present (`<id>.png` in R6_70_FRAMES; a missing one is decoded full range from the install's hub
+ * video, `hubFrame.ts`) it writes `<id>-regions.json`: per region and variant, log2(game / viewer)
  * of the exposed luminance (the inverse of the game's SDR chain on both displays, 640 × 360).
  * Output: R6_70_OUT or %TEMP%\r6-e2e\70\spec\ (never commit it).
  */
@@ -18,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { expect, type Page, test } from '@playwright/test';
 import { canvasNonBlank, expectNoConsoleErrors, launchApp, shot, waitForFeature } from './helpers';
+import { decodeHubFrame, HUB_VIDEOS } from './hubFrame';
 
 const REAL = process.env.R6_REAL === '1';
 const ROUND = process.env.R6_70_ROUND ?? '';
@@ -328,6 +329,12 @@ test('registered hub frames: shipped vs legacy probe lookups', async () => {
       }
       await hook(page, 'engine.tune', { reset: 1 });
       const game = framesDir ? path.join(framesDir, `${f.id}.png`) : '';
+      const hub = HUB_VIDEOS[f.id];
+      const video = path.join(process.env.R6_GAME_DIR ?? '', 'videos', 'ui', hub?.video ?? '');
+      if (game && hub && !fs.existsSync(game) && process.env.R6_GAME_DIR && fs.existsSync(video)) {
+        fs.mkdirSync(framesDir, { recursive: true });
+        fs.writeFileSync(game, await decodeHubFrame(page, video, hub.timeS));
+      }
       if (game && fs.existsSync(game)) {
         const table = await regionLog2(page, game, shots, f.regions);
         fs.writeFileSync(path.join(out, `${f.id}-regions.json`), JSON.stringify(table, null, 1));
