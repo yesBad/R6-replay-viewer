@@ -181,16 +181,21 @@ export function prefetchMatch(matchId: string): Promise<MatchDetail | null> {
 export function prefetchRound(ref: RoundRef): Promise<RoundData> {
   initLoadSignals();
   const key = roundKey(ref);
-  return cached(`round:${key}`, () =>
-    loadRound(ref).catch((e) => {
-      // a failed background load leaves no error signal behind: opening the round later loads it afresh
-      useLoadSignals.setState((s) => {
-        const { [key]: _, ...rounds } = s.rounds;
-        return { rounds };
-      });
-      throw e;
-    }),
-  );
+  return cached(`round:${key}`, () => {
+    // unit 97 releases a request no view holds; a prefetch (unit 101's next-round warm-up) wants its round
+    // until it arrives, so it holds the key while pending (a finished request stays cached, nothing to release)
+    const unhold = roundHolds.hold(key);
+    return loadRound(ref)
+      .catch((e) => {
+        // a failed background load leaves no error signal behind: opening the round later loads it afresh
+        useLoadSignals.setState((s) => {
+          const { [key]: _, ...rounds } = s.rounds;
+          return { rounds };
+        });
+        throw e;
+      })
+      .finally(unhold);
+  });
 }
 
 /** Replay data as the renderer shows it: player names hidden when the setting says so (./playerNames). */
