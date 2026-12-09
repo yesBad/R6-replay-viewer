@@ -18,9 +18,12 @@
  * measured the same way. They are marketing stills, not registered to a pose: they bound the level and
  * contrast of each map's interiors and exteriors, they do not give per-region errors.
  * Output: R6_86_OUT or %TEMP%\r6-e2e\86\spec\ (`<map>-<view>-<variant>.png`, `stats.json`, `refs.json`).
+ * Frames are clean by default (no aim indicators, x-ray outlines or name tags; `R6_86_CLEAN=0` keeps them): the
+ * free camera stands on the followed player's aim ray, and its indicator tinted the whole view in the team colour. `R6_86_PICK=1` records what covers each view's corner (`pickCorner`).
  *
  * `R6_86_EXP={"<name>":{<engine.experiment opts>},…}`: compare other switches instead of the look flips. Each view
- * is shot as shipped (`after`) and once per entry on top of the shipped look (an A/B for image diffs).
+ * is shot as shipped (`after`) and once per entry on top of the shipped look (an A/B for image diffs). An entry's
+ * `tune` object goes to `engine.tune` (look-dev scales such as `ao`, `lamps`, `specRough`), reset between entries.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -342,8 +345,15 @@ test('real maps: interior and exterior views, before / after, against the refere
   let refStats: Record<string, LumStats> | null = null;
   for (const round of ROUNDS) {
     const ud = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-86-'));
+    // clean frames (R6_86_CLEAN=0 keeps the defaults): the free camera stands on the followed player's aim ray,
+    // inside its aim indicator, which tints the whole frame in the team colour; no x-ray outlines, name tags or
+    // player names either
+    const clean = process.env.R6_86_CLEAN !== '0';
     const settings: Record<string, unknown> = {
-      ui: { firstRunCompleted: true, showIntroVideo: false },
+      ui: { firstRunCompleted: true, showIntroVideo: false, ...(clean ? { hidePlayerNames: true } : {}) },
+      ...(clean
+        ? { render: { outlines: false }, hud: { elements: { nameTags: false, aimIndicators: false } } }
+        : {}),
       assets: {
         textureTier: 2,
         autoExtract: true,
@@ -405,6 +415,10 @@ test('real maps: interior and exterior views, before / after, against the refere
         await page.waitForTimeout(2500);
         const shots: Record<string, string> = {};
         const row: Record<string, unknown> = { pose: v };
+        // what covers the frame's corner (a stray model in front of the free camera shows up here)
+        const box = await page.locator('[data-testid="engine-canvas"]').boundingBox();
+        if (box && process.env.R6_86_PICK === '1')
+          row.pickCorner = await hook(page, 'engine.pick', box.x + 40, box.y + 40).catch((e) => String(e));
         const runs: [string, Record<string, unknown>][] = [
           ...Object.entries(variants).map(([vn, look]): [string, Record<string, unknown>] => [vn, { look }]),
           ...Object.entries(EXP ?? {}).map(([vn, o]): [string, Record<string, unknown>] => [
@@ -412,8 +426,14 @@ test('real maps: interior and exterior views, before / after, against the refere
             { look: def, ...o },
           ]),
         ];
-        for (const [vn, opts] of runs) {
-          if (EXP) await hook(page, 'engine.experiment', { reset: true });
+        for (const [vn, o] of runs) {
+          // an EXP entry's `tune` goes to engine.tune (look-dev scales), the rest to engine.experiment
+          const { tune, ...opts } = o as { tune?: Record<string, number> };
+          if (EXP) {
+            await hook(page, 'engine.experiment', { reset: true });
+            await hook(page, 'engine.tune', { reset: 1 });
+          }
+          if (tune) await hook(page, 'engine.tune', tune);
           await hook(page, 'engine.experiment', opts);
           const adapt = await settle(page, 1500);
           shots[vn] = path.join(out, `${mapName}-${v.name}-${vn}.png`);
@@ -432,6 +452,7 @@ test('real maps: interior and exterior views, before / after, against the refere
         fs.writeFileSync(path.join(out, 'stats.json'), JSON.stringify(stats, null, 1));
       }
       await hook(page, 'engine.experiment', { reset: true });
+      if (EXP) await hook(page, 'engine.tune', { reset: 1 });
       await hook(page, 'engine.setCamera', null);
       stats[mapName] = { round: path.basename(round), views: mapStats };
       fs.writeFileSync(path.join(out, 'stats.json'), JSON.stringify(stats, null, 1));
