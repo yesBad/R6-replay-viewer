@@ -81,6 +81,7 @@ import {
   programKeyCalls,
   setLightingShaderConfig,
 } from './lightingShader';
+import { LOD_TUNING, lodTuning, type MapCuller } from './map/culling';
 import { MAP_LOAD_TUNING, mapLoadTuning } from './mapTuning';
 import { cameraPoseFlags, changeOnlyMatricesInstalled, installChangeOnlyMatrices } from './matrixUpdates';
 import { memoryFlags, setMemoryFlags } from './memoryFlags';
@@ -563,6 +564,13 @@ export class Engine {
         this.tune(p)) as unknown as () => unknown),
       // scene graph size per subtree: what every scene render's updateMatrixWorld walks (unit 46 follow-up)
       registerTestHook('engine.sceneStats', () => sceneStats(this.ctx.scene)),
+      // instanced map groups by visible triangles at their current LODs (map/culling.ts)
+      registerTestHook(
+        'engine.lodTop',
+        ((n?: number) =>
+          (this.ctx.map?.root.userData.culler as MapCuller | undefined)?.topGroups(n) ??
+          null) as unknown as () => unknown,
+      ),
       // draws / triangles / GPU ms per render target and scene subtree (EngineDrawStats.ts)
       registerTestHook('engine.drawStats', ((o?: { frames?: number; gpu?: boolean }) =>
         drawStats(this.ctx.renderer, () => this.post.sceneTarget(), o)) as unknown as () => unknown),
@@ -1092,7 +1100,9 @@ export class Engine {
    * ./EngineSort.ts), the exposure meter read back at the start of a frame (`frameReadback`,
    * ./frameReadback.ts), other views' own GI transform (`auxView`), camera poses that update only the
    * world root (`cameraRootOnly`, ./matrixUpdates.ts), the look-parity switches (`look: { meter,
-   * diffuseEnergy }`, ./lightingLook.ts); `reset`
+   * diffuseEnergy }`, ./lightingLook.ts), the game's LOD switch distances (`gameLod`: scale, 0 = the builder's
+   * heuristic; `gameLodOrtho`: extra scale in the ortho overhead / minimap; map/culling.ts), the GI volumes' world-box test (`giBounds`, lightingShader.ts), the overhead's
+   * near-plane floor cut (`overheadNearCut`, tactical/index.ts); `reset`
 
    * restores all. Returns the resulting state.
    */
@@ -1105,6 +1115,8 @@ export class Engine {
       this.variantsOn = true;
       this.gate.enabled = true;
       Object.assign(mapLoadTuning, MAP_LOAD_TUNING);
+      Object.assign(lodTuning, LOD_TUNING);
+      lightingUniforms.r6GiBounds.value = 0;
       this.clipUseOn = true;
       this.auxOn = true;
       this.auxViewOn = true;
@@ -1131,6 +1143,7 @@ export class Engine {
     if (post) this.post.configure({ ...q.post, ...post });
     if (typeof o.minimap === 'number') minimapTuning.interval = o.minimap;
     if (typeof o.nearCut === 'boolean') minimapTuning.nearCut = o.nearCut;
+    if (typeof o.overheadNearCut === 'boolean') minimapTuning.overheadNearCut = o.overheadNearCut;
     if (typeof o.minimapTiles === 'boolean') minimapTuning.tiles = o.minimapTiles;
     if (typeof o.minimapIcons === 'boolean') minimapTuning.icons = o.minimapIcons;
     if (typeof o.minimapDraw === 'boolean') minimapTuning.draw = o.minimapDraw;
@@ -1153,6 +1166,9 @@ export class Engine {
     if (typeof o.variants === 'boolean') this.variantsOn = o.variants;
     if (typeof o.programGate === 'boolean') this.gate.enabled = o.programGate;
     if (o.mapLoad && typeof o.mapLoad === 'object') Object.assign(mapLoadTuning, o.mapLoad);
+    if (typeof o.gameLod === 'number') lodTuning.game = o.gameLod;
+    if (typeof o.gameLodOrtho === 'number') lodTuning.ortho = o.gameLodOrtho;
+    if (typeof o.giBounds === 'boolean') lightingUniforms.r6GiBounds.value = o.giBounds ? 1 : 0;
     if (typeof o.aux === 'boolean') this.auxOn = o.aux;
     if (typeof o.auxView === 'boolean') this.auxViewOn = o.auxView;
     if (typeof o.env === 'boolean') {
@@ -1186,6 +1202,9 @@ export class Engine {
       variants: this.variantsOn,
       programGate: this.gate.enabled,
       mapLoad: { ...mapLoadTuning },
+      gameLod: lodTuning.game,
+      gameLodOrtho: lodTuning.ortho,
+      giBounds: lightingUniforms.r6GiBounds.value > 0.5,
       aux: this.auxOn,
       auxView: this.auxViewOn,
       env: !!this.ctx.scene.environment,

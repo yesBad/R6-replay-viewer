@@ -79,6 +79,8 @@ export interface PackedLod {
   parts: PackedPart[];
   triangles: number;
   maxDistance?: number;
+  /** Index of the decoded (game) LOD this one came from (LODs too close to the previous are pruned). */
+  src?: number;
 }
 
 export interface PackedMesh {
@@ -98,6 +100,8 @@ export interface PackedMesh {
   slotCount: number;
   /** Vertex views once emitted (shared by every variant of this content). */
   views?: MapMesh['attributes'];
+  /** Merged chunks: the game's LOD switch distances per chunk LOD (see `MapPlacementGroup.lodDistances`). */
+  gameLod?: number[];
 }
 
 export interface PackOptions {
@@ -176,6 +180,40 @@ export function assignLodDistances(lods: PackedLod[], bounds: Box3, o: PackOptio
   }
 }
 
+/**
+ * The game's LOD switch distances for the LODs of `pm` from `baseLod` (MapPlacementGroup.lodDistances):
+ * entry k ends LOD k, in bounding radii, taken from the wrapper's LOD selector (`sel`, one distance per
+ * authored LOD). A kept LOD ends where the last authored LOD before the next kept one ends (pruned LODs are
+ * folded into the LOD before them). Undefined when the selector does not cover the mesh or has no distance.
+ */
+export function gameLodFactors(
+  pm: PackedMesh,
+  sel: readonly number[] | undefined,
+  baseLod: number,
+): number[] | undefined {
+  const lods = pm.lods.slice(Math.min(baseLod, pm.lods.length - 1));
+  if (lods.length < 2 || !sel?.length) return undefined;
+  const out: number[] = [];
+  for (let k = 0; k < lods.length - 1; k++) {
+    const next = lods[k + 1].src;
+    if (next === undefined || next < 1 || next > sel.length) return undefined;
+    const d = sel[next - 1];
+    if (!(d > 0)) return undefined;
+    out.push(Math.max(d, out[k - 1] ?? 0));
+  }
+  return out;
+}
+
+/** Bounding radius of a mesh-local box under `m` (half diagonal × the largest axis scale). */
+export function scaledRadius(b: Box3, m: ArrayLike<number>): number {
+  const s = Math.max(
+    Math.hypot(m[0], m[1], m[2]),
+    Math.hypot(m[4], m[5], m[6]),
+    Math.hypot(m[8], m[9], m[10]),
+  );
+  return (Math.hypot(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]) / 2) * s;
+}
+
 /** Filter one index range into triangles: drops degenerates and out-of-range indices. */
 function cleanTriangles(
   idx: Uint32Array,
@@ -227,7 +265,7 @@ export function packDecodedMesh(m: DecodedMesh, o: PackOptions, stats: PackStats
   const srcLods = m.lods?.length ? m.lods : [{ submeshes: [{ start: 0, count: m.indices.length, slot: 0 }] }];
   const lods: PackedLod[] = [];
   let slotCount = 0;
-  for (const lod of srcLods) {
+  for (const [src, lod] of srcLods.entries()) {
     const bySlot = new Map<number, number[]>();
     for (const sm of lod.submeshes) {
       const slot = Math.max(0, Math.floor(sm.slot ?? 0));
@@ -250,7 +288,7 @@ export function packDecodedMesh(m: DecodedMesh, o: PackOptions, stats: PackStats
       if (lods.length) stats.prunedLods++;
       continue;
     }
-    lods.push({ parts, triangles });
+    lods.push({ parts, triangles, src });
   }
   if (!lods.length) return undefined;
   if (lods.length > o.maxLods) {

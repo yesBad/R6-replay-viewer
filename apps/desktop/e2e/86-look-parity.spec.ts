@@ -18,6 +18,9 @@
  * measured the same way. They are marketing stills, not registered to a pose: they bound the level and
  * contrast of each map's interiors and exteriors, they do not give per-region errors.
  * Output: R6_86_OUT or %TEMP%\r6-e2e\86\spec\ (`<map>-<view>-<variant>.png`, `stats.json`, `refs.json`).
+ *
+ * `R6_86_EXP={"<name>":{<engine.experiment opts>},…}`: compare other switches instead of the look flips. Each view
+ * is shot as shipped (`after`) and once per entry on top of the shipped look (an A/B for image diffs).
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -29,6 +32,9 @@ const REAL = process.env.R6_REAL === '1';
 // a real run takes 20–60 min on software GL: a retry would only repeat it
 test.describe.configure({ retries: 0 });
 const ROUNDS = (process.env.R6_86_ROUNDS ?? '').split(';').filter(Boolean);
+const EXP = process.env.R6_86_EXP
+  ? (JSON.parse(process.env.R6_86_EXP) as Record<string, Record<string, unknown>>)
+  : undefined;
 
 /** Ubisoft's map pages (www.ubisoft.com/en-gb/game/rainbow-six/siege/game-info/maps/<map>), 2026-12-08. */
 export const REFS: { map: string; kind: 'int' | 'ext' | 'art'; url: string }[] = [
@@ -380,12 +386,9 @@ test('real maps: interior and exterior views, before / after, against the refere
       const def = await lookOf(page);
       const keys = Object.keys(def);
       const off = Object.fromEntries(keys.map((k) => [k, false]));
-      const variants: Record<string, Look> = {
-        before: off,
-        after: def,
-      };
+      const variants: Record<string, Look> = EXP ? { after: def } : { before: off, after: def };
       // each switch flipped from the shipped state (`no-<key>` / `plus-<key>`), unless that repeats a variant
-      for (const k of keys) {
+      for (const k of EXP ? [] : keys) {
         const v = { ...def, [k]: !def[k] };
         if (!Object.values(variants).some((x) => JSON.stringify(x) === JSON.stringify(v)))
           variants[`${def[k] ? 'no' : 'plus'}-${k}`] = v;
@@ -402,8 +405,16 @@ test('real maps: interior and exterior views, before / after, against the refere
         await page.waitForTimeout(2500);
         const shots: Record<string, string> = {};
         const row: Record<string, unknown> = { pose: v };
-        for (const [vn, look] of Object.entries(variants)) {
-          await hook(page, 'engine.experiment', { look });
+        const runs: [string, Record<string, unknown>][] = [
+          ...Object.entries(variants).map(([vn, look]): [string, Record<string, unknown>] => [vn, { look }]),
+          ...Object.entries(EXP ?? {}).map(([vn, o]): [string, Record<string, unknown>] => [
+            vn,
+            { look: def, ...o },
+          ]),
+        ];
+        for (const [vn, opts] of runs) {
+          if (EXP) await hook(page, 'engine.experiment', { reset: true });
+          await hook(page, 'engine.experiment', opts);
           const adapt = await settle(page, 1500);
           shots[vn] = path.join(out, `${mapName}-${v.name}-${vn}.png`);
           await canvasShot(page, shots[vn]);

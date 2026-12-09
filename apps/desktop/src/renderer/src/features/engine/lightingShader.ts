@@ -24,7 +24,7 @@
  * visibility, irradiance gamma, ×2π). Atlas layout: docs/research/lighting.md / MapGiVolume.
  */
 import * as THREE from 'three';
-import { CLUSTER_LOOP, CLUSTER_PARS, clusterUniforms, VOL_FETCH } from './lightingClusters';
+import { CLUSTER_LOOP, CLUSTER_PARS, clusterUniforms, VOL_BOUNDS, VOL_FETCH } from './lightingClusters';
 
 /** Max volumes the shader loops over (more are dropped, coarsest last). */
 export const MAX_GI_VOLUMES = 32;
@@ -93,6 +93,15 @@ export const lightingUniforms = {
    * them), 0 = unit 38's fixed 0.25 × spacing split 0.2 normal / 0.8 view.
    */
   r6GiBiasData: { value: 1 },
+  /**
+   * 1: before testing a volume, the fragment is checked against the volume's world box (the light texture's
+   * volume bounds, lightingClusters.ts `GI_BOUNDS_BASE`): 1–2 fetches instead of the 5 rows the blend test
+   * reads. The box is meant to hold every point the volume blends into (`engine.experiment({ giBounds })`).
+   * Off by default: on two Chalet exterior views (spec 86 `chalet-ext1` / `-int2`) the frame came out
+   * brighter with it on, sky included, reproducibly, which the box alone does not explain yet; the GPU
+   * saving was within noise (±1 ms). 0: every volume's rows are read, as before.
+   */
+  r6GiBounds: { value: 0 },
   /**
    * Unit 70: surfaces rougher than this read the probes along the normal instead of the reflection vector
    * (unit 38: 0.6, half the fetches). The game reflects along R at every roughness; above 1 every surface does.
@@ -179,6 +188,7 @@ uniform vec4 r6GiAtlas;
 uniform vec2 r6GiTexels;
 uniform float r6GiScale;
 uniform float r6GiBiasData;
+uniform float r6GiBounds;
 
 vec2 r6OctEncode( vec3 d ) {
 	d /= ( abs( d.x ) + abs( d.y ) + abs( d.z ) );
@@ -281,6 +291,7 @@ float r6SampleGI__S__( vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out vec3 ir
 	int sampled = 0;
 	for ( int v = 0; v < ${MAX_GI_VOLUMES}; v ++ ) {
 		if ( v >= r6GiCount || remaining < 0.01 || sampled >= 2 ) break;
+		__VOLSKIP__
 		vec3 en; vec3 er; float b;
 		r6SampleVolume__S__( v, pos, n, r, V, wantR, en, er, b );
 		if ( b <= 0.0 ) continue;
@@ -301,12 +312,23 @@ float r6SampleGI__S__( vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out vec3 ir
  * sun-bounce atlas (lightingBounce.ts). `volFetch` (unit 65) reads row K of volume V some other way (GLSL with
  * the tokens K and V): the materials read the table from the light texture (`VOL_FETCH`).
  */
-export function giFunctions(irr: string, vol: string, s: string, volFetch?: string): string {
+export function giFunctions(
+  irr: string,
+  vol: string,
+  s: string,
+  volFetch?: string,
+  volBounds?: (k: 0 | 1) => string,
+): string {
   const row = (k: number) =>
     volFetch
       ? volFetch.replaceAll('(K)', `(${k})`).replaceAll('(V)', '(v)')
       : `texelFetch( ${vol}, ivec2( ${k}, v ), 0 )`;
+  // the light texture also holds each volume's world box: skip volumes the fragment is outside of
+  const skip = volBounds
+    ? `if ( r6GiBounds > 0.5 ) { vec4 bl = ${volBounds(0)}; if ( any( lessThan( pos, bl.xyz ) ) ) continue; vec4 bh = ${volBounds(1)}; if ( any( greaterThan( pos, bh.xyz ) ) ) continue; }`
+    : '';
   return GI_FUNCS.replace(/__VOLROW_([0-5])__/g, (_, k: string) => row(Number(k)))
+    .replace('__VOLSKIP__', skip)
     .replaceAll('__IRR__', irr)
     .replaceAll('__S__', s);
 }
@@ -506,7 +528,7 @@ ${CLUSTER_PARS}
 #endif
 #if R6_GI > 0
 ${GI_COMMON}
-${giFunctions('r6GiIrr', 'r6GiVol', '', VOL_FETCH)}
+${giFunctions('r6GiIrr', 'r6GiVol', '', VOL_FETCH, VOL_BOUNDS)}
 #endif
 ${FX_PARS}
 #endif

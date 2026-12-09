@@ -6,7 +6,7 @@
  */
 import type { Box3 } from '@r6/shared';
 import { addPoint, emptyBox, finiteBox, type Mat4, normalMatrix } from './math';
-import { type PackedLod, type PackedMesh, snorm8 } from './pack';
+import { gameLodFactors, type PackedLod, type PackedMesh, scaledRadius, snorm8 } from './pack';
 
 export interface MergePart {
   mesh: PackedMesh;
@@ -14,6 +14,8 @@ export interface MergePart {
   det: number;
   slot: number;
   baseLod: number;
+  /** The wrapper's LOD selector distances (PlacementInstance.lodDistances). */
+  lodDistances?: readonly number[];
 }
 
 interface SlotGeometry {
@@ -121,6 +123,9 @@ interface ChunkPart {
   lods: Uint32Array[];
   maxDistance: (number | undefined)[];
   flip: boolean;
+  /** The game's switch distance per part LOD in metres from the part's centre `c` (absent: no selector). */
+  game?: number[];
+  c: [number, number, number];
 }
 
 class ChunkBuilder {
@@ -221,7 +226,25 @@ class ChunkBuilder {
       }
     }
     this.vertexCount += n;
-    this.parts.push({ base, lods: g.lods, maxDistance: g.maxDistance, flip: p.det < 0 });
+    const f = gameLodFactors(mesh, p.lodDistances, p.baseLod);
+    const r = scaledRadius(mesh.bounds, m);
+    const lb = mesh.bounds;
+    const lx = (lb.min[0] + lb.max[0]) / 2;
+    const ly = (lb.min[1] + lb.max[1]) / 2;
+    const lz = (lb.min[2] + lb.max[2]) / 2;
+    const c: [number, number, number] = [
+      m[0] * lx + m[4] * ly + m[8] * lz + m[12],
+      m[1] * lx + m[5] * ly + m[9] * lz + m[13],
+      m[2] * lx + m[6] * ly + m[10] * lz + m[14],
+    ];
+    this.parts.push({
+      base,
+      lods: g.lods,
+      maxDistance: g.maxDistance,
+      flip: p.det < 0,
+      game: f?.map((x) => x * r),
+      c,
+    });
   }
 
   finish(key: string): PackedMesh {
@@ -249,6 +272,26 @@ class ChunkBuilder {
       if (k === 0 || total > 0)
         lods.push({ parts: [{ slot: 0, indices: idx }], triangles: total / 3, maxDistance: maxD });
     }
+    // the game's distances, in chunk radii from the chunk centre: chunk LOD k ends once every part that still
+    // has a coarser LOD is past its own switch (part switch distance + its offset from the chunk centre)
+    const b = finiteBox(this.bounds);
+    const cc = [(b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2, (b.min[2] + b.max[2]) / 2];
+    const R = Math.hypot(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]) / 2;
+    let gameLod: number[] | undefined = R > 0 && lods.length === L ? [] : undefined;
+    for (let k = 0; gameLod && k < lods.length - 1; k++) {
+      let far = 0;
+      for (const p of this.parts) {
+        const li = Math.min(k, p.lods.length - 1);
+        if (li >= p.lods.length - 1) continue;
+        const d = p.game?.[li];
+        if (d === undefined) {
+          gameLod = undefined;
+          break;
+        }
+        far = Math.max(far, d + Math.hypot(p.c[0] - cc[0], p.c[1] - cc[1], p.c[2] - cc[2]));
+      }
+      if (gameLod) gameLod.push(Math.max(far / R, gameLod[k - 1] ?? 0));
+    }
     // keep distances monotonic; the last LOD is unbounded
     let prev = 0;
     for (let k = 0; k < lods.length; k++) {
@@ -268,8 +311,9 @@ class ChunkBuilder {
       uv0: this.hasUv ? this.uv.result() : undefined,
       color: this.hasColor ? this.col.result() : undefined,
       lods,
-      bounds: finiteBox(this.bounds),
+      bounds: b,
       slotCount: 1,
+      ...(gameLod?.length ? { gameLod } : {}),
     };
   }
 }

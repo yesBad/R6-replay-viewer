@@ -23,6 +23,12 @@ export const KIND = {
   MESH: 0xabeb2dfb,
   /** Material. */
   MATERIAL: 0x505a2021,
+  /**
+   * LOD selector, referenced by a wrapper (u64 at +12): `u32 kind, u32 count`, then `count` 24-byte records
+   * `u16 index, u16 0xFBF8, u32 0, u32 type, f32 triangle ratio, f32 switch distance, f32 ?` (see
+   * `parseLodSelector`). Shared by many wrappers (one per authoring preset).
+   */
+  LOD_SELECTOR: 0x150c9436,
 } as const;
 
 /** Component class ids (u32) seen inside entities / wrappers. */

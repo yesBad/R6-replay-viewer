@@ -49,9 +49,17 @@ import {
   type PlanOptions,
   planBatches,
   splitParts,
+  validLodDistances,
 } from './map/batching';
 import { type BreakableIndex, buildBreakableIndex, placementIsProcedural } from './map/batchingBreakables';
-import { type CellRt, type ChunkRt, type InstancedGroupRt, type LodRt, MapCuller } from './map/culling';
+import {
+  type CellRt,
+  type ChunkRt,
+  chunkLod,
+  type InstancedGroupRt,
+  type LodRt,
+  MapCuller,
+} from './map/culling';
 import {
   buildMapMaterial,
   fallbackMaterial,
@@ -68,6 +76,7 @@ import {
   type TextureCaps,
   type TexturePath,
 } from './map/textures';
+import { mapLoadTuning } from './mapTuning';
 
 export interface MapLoadOptions {
   baseUrl: string;
@@ -443,6 +452,7 @@ export async function loadMapSceneGroup(
         category: categoryOf(p.kind),
         materials,
         cell: typeof p.cell === 'number' ? p.cell : undefined,
+        lodDistances: validLodDistances(p.lodDistances, pm.analysis.lods.length),
       });
       instanceCount += p.count;
       instancedTris += p.count * pm.shape.lod0Tris;
@@ -666,6 +676,24 @@ export async function loadMapSceneGroup(
           new THREE.Vector3(mirrored ? -gmax[0] : gmin[0], gmin[1], gmin[2]),
           new THREE.Vector3(mirrored ? -gmin[0] : gmax[0], gmax[1], gmax[2]),
         );
+        // the game's LOD distances are in bounding radii: mesh half diagonal × the instance's largest scale
+        const ld = p.lodDistances;
+        let lodR: Float32Array | undefined;
+        if (ld) {
+          lodR = new Float32Array(n);
+          const hd = Math.hypot(...p.mesh.half);
+          for (let k = 0; k < n; k++) {
+            const o = list[k] * 16;
+            const m = p.matrices;
+            lodR[k] =
+              hd *
+              Math.max(
+                Math.hypot(m[o], m[o + 1], m[o + 2]),
+                Math.hypot(m[o + 4], m[o + 5], m[o + 6]),
+                Math.hypot(m[o + 8], m[o + 9], m[o + 10]),
+              );
+          }
+        }
         const lods: LodRt[] = pm.analysis.lods.map((lod, li) => {
           const attr = new THREE.InstancedBufferAttribute(new Float32Array(n * 16), 16);
           attr.setUsage(THREE.DynamicDrawUsage);
@@ -703,7 +731,9 @@ export async function loadMapSceneGroup(
             li < pm.analysis.lods.length - 1
               ? (lod.maxDistance ?? Number.POSITIVE_INFINITY)
               : Number.POSITIVE_INFINITY;
-          return { maxDistance, attr, meshes: meshesOut, count: 0, sig: 0 };
+          const rt: LodRt = { maxDistance, attr, meshes: meshesOut, count: 0, sig: 0, tris: lod.tris };
+          if (ld) rt.game = li < pm.analysis.lods.length - 1 ? ld[li] : Number.POSITIVE_INFINITY;
+          return rt;
         });
         const g: InstancedGroupRt = {
           placement: p.index,
@@ -717,6 +747,7 @@ export async function loadMapSceneGroup(
           lods,
           cell,
         };
+        if (lodR) g.lodR = lodR;
         const pe = p.elems;
         if (pe) {
           g.elems = Int32Array.from(list, (i) => pe[i]);
@@ -738,7 +769,13 @@ export async function loadMapSceneGroup(
       for (const [part, items] of splitParts(g.items).entries()) {
         await step();
         const meta = { material: g.material, category: g.category, cell: g.cell };
-        const data: MergedChunkData = mergeItems(`${key}#${part}`, meta, items, decode);
+        const data: MergedChunkData = mergeItems(
+          `${key}#${part}`,
+          meta,
+          items,
+          decode,
+          mapLoadTuning.chunkItemLods,
+        );
         const geom = new THREE.BufferGeometry();
         geom.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
         geom.setAttribute('normal', new THREE.BufferAttribute(data.normals, 4, true));
@@ -786,6 +823,7 @@ export async function loadMapSceneGroup(
           sphere: [s.center.x, s.center.y, s.center.z, s.radius],
           minZ: data.min[2],
         };
+        if (data.lod) rt.lod = chunkLod(data.lod, geom.index as THREE.BufferAttribute);
         chunks.push(rt);
         if (data.elemIds)
           destructionChunks.push({

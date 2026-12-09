@@ -20,6 +20,7 @@ import {
   isPlacementMatrix,
   linearDet,
   parseLayer,
+  parseLodSelector,
   parseMaterialSwaps,
   parseScatterLists,
   parseVisualList,
@@ -103,6 +104,11 @@ declare module '../contracts' {
      * `materialUids` (which always holds the materials this instance actually uses).
      */
     wrapperMaterialUids?: bigint[];
+    /**
+     * The wrapper's LOD selector (KIND.LOD_SELECTOR): the game's switch distance per authored LOD, in units
+     * of the mesh's bounding radius (`parseLodSelector`). Absent when the wrapper has none.
+     */
+    lodDistances?: number[];
   }
   interface MapPlacements {
     /** Breakable object instances; `PlacementInstance.breakableGroup` indexes this array. */
@@ -117,7 +123,7 @@ declare module '../contracts' {
  * Version of the placement walker's output. Bump it whenever the same forge data would yield different
  * placements, so caches keyed on it (unit 12's MapScene) are rebuilt.
  */
-export const MAP_PLACEMENTS_VERSION = 3; // 3: BreakableInfo surfaces / surfaceTypes / bodies (unit 34)
+export const MAP_PLACEMENTS_VERSION = 4; // 3: BreakableInfo surfaces / surfaceTypes / bodies (unit 34); 4: lodDistances
 
 export interface ReadPlacementsOptions {
   /**
@@ -227,6 +233,16 @@ export function buildPlacements(
     }
     return w ?? undefined;
   };
+  const selectorCache = new Map<bigint, number[] | null>();
+  const lodDistancesOf = (uid: bigint): number[] | undefined => {
+    let v = selectorCache.get(uid);
+    if (v === undefined) {
+      const r = src.read(uid);
+      v = (r && parseLodSelector(r.payload)?.map((x) => x.distance)) || null;
+      selectorCache.set(uid, v);
+    }
+    return v ?? undefined;
+  };
   const listCache = new Map<bigint, bigint[]>();
   const groupCache = new Map<bigint, (WrapperInfo & { at: number })[]>();
   const evidenceCache = new Map<bigint, BreakableGroupEvidence>();
@@ -280,6 +296,8 @@ export function buildPlacements(
       if (t.size) inst.tints = t;
     }
     if (w.localBounds) inst.localBounds = { min: [...w.localBounds.min], max: [...w.localBounds.max] };
+    const lodDistances = w.lodSelector !== undefined ? lodDistancesOf(w.lodSelector) : undefined;
+    if (lodDistances) inst.lodDistances = lodDistances;
     if (linearDet(matrix) < 0) inst.mirrored = true;
     instances.push(inst);
     forgeInstances[forge] = (forgeInstances[forge] ?? 0) + 1;

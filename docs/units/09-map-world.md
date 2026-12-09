@@ -25,6 +25,10 @@ Branch `worktree-agent-a9ab9eb6f6995f60e`. Owned code is in `packages/forge/src/
    Components start at `+68`, and the uids found there are classified by their resource kind:
    - **Wrapper** `0x7DFEB735`: mesh uid at `+21`, material count at `+29`, material uids at `+33`, then an AABB
      component `0x6B2336E6` (6 × f32). The result is a `static`, `prop` or `backdrop` instance.
+     The u64 at `+12` is the **LOD selector** `0x150C9436`: `u32 n`, then n records of 24 bytes
+     (`u16 index, u16 0xFBF8, u32 0, u32 0x587758AB, f32 ratio, f32 distance, f32 ?`). `distance` is where that LOD
+     ends, in bounding radii from the instance centre (for example, Chalet trees: 4, 8, 16; props: 3, 6, 10, 15).
+     `parseLodSelector` (`world/scan.ts`) reads it, and placements carry it as `lodDistances` (placements version 4).
    - **Visual list** `0x49191185`: `u32 kind, u32 ?, u32 count, u64[]` of wrappers. This is the intact visual of a
      breakable and produces `breakable` instances.
    - **Breakable group** `0xADBF7FFE`: inline wrappers (same layout) holding the pre-fractured pieces. These produce `breakable`
