@@ -11,7 +11,8 @@
  *    MinorGC / MajorGC and V8.GC* events);
  *  - rAF gaps over 20 ms (dropped frames at 60 Hz) and the engine tick p50 / p90 (`engine.trace`).
  * R6_104_WINDOWS (default `30,60,90`: start times, s), R6_104_SECONDS (default 10 per window),
- * R6_104_VIEWS (default `fpv,follow3p`), R6_104_RAW=1 (the raw heap profile per window). Output:
+ * R6_104_VIEWS (default `fpv,follow3p`), R6_104_WARM (default 120: drawn frames of unmeasured warm-up per view),
+ * R6_104_RAW=1 (the raw heap profile per window). Output:
  * %TEMP%\r6-e2e\104\<R6_104_TAG|run>-alloc.json.
  */
 import fs from 'node:fs';
@@ -22,6 +23,7 @@ import { scratchDir } from '@r6/shared/node';
 import { launchApp } from './helpers';
 
 const OUT = scratchDir('104');
+const WARM_FRAMES = Number(process.env.R6_104_WARM ?? 120);
 const TAG = process.env.R6_104_TAG ?? 'run';
 const REAL = process.env.R6_REAL === '1';
 const ROUND = process.env.R6_SHOTS_ROUND ?? '';
@@ -146,6 +148,27 @@ async function startTrace(cdp: CDPSession): Promise<() => Promise<TraceEvent[]>>
     cdp.off('Tracing.dataCollected', onData);
     return events;
   };
+}
+
+/** Play the first window in `view` until WARM_FRAMES frames are drawn (at most 60 s), unmeasured. */
+async function warm(page: Page, view: string): Promise<void> {
+  await control(page, 'setCameraMode', view);
+  await control(page, 'seek', WINDOWS[0]);
+  await control(page, 'play');
+  await page.evaluate(
+    (n) =>
+      new Promise<void>((done) => {
+        let k = 0;
+        const t0 = performance.now();
+        const loop = () => {
+          if (++k >= n || performance.now() - t0 > 60_000) done();
+          else requestAnimationFrame(loop);
+        };
+        requestAnimationFrame(loop);
+      }),
+    WARM_FRAMES,
+  );
+  await control(page, 'pause');
 }
 
 async function measureWindow(
@@ -292,11 +315,9 @@ test('real round: allocations and GC while playing', async () => {
     await page.waitForTimeout(3000);
     const cdp = await page.context().newCDPSession(page);
     await cdp.send('HeapProfiler.enable');
-    // one unmeasured warm-up window: programs, decals and fx of the first windows
-    await control(page, 'seek', WINDOWS[0]);
-    await control(page, 'play');
-    await page.waitForTimeout(4000);
-    await control(page, 'pause');
+    // unmeasured warm-up per view (programs, decals and fx of the first window), counted in drawn frames: on a
+    // slow machine a fixed wall time draws too few frames, and the first measured window takes the compiles
+    for (const view of VIEWS) await warm(page, view);
     const names = Object.keys(EXP);
     let flip = false;
     for (const view of VIEWS)
@@ -353,6 +374,21 @@ test('real round: allocations and GC while playing', async () => {
       };
     }
     results.summary = summary;
+    // KB per drawn frame of the top 200 functions per variant: a function that runs once per tick costs the same
+    // per frame at any frame rate, so these compare across variants (and runs) better than the totals
+    results.perFrameKB = Object.fromEntries(
+      names.map((v) => {
+        const frames = Math.max(
+          1,
+          windows.filter((w) => w.variant === v).reduce((a, w) => a + w.rafFrames, 0),
+        );
+        const fns = [...(totals.get(v) ?? new Map<string, number>()).entries()]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 200)
+          .map(([k, b]) => [k, Math.round((b / 1e3 / frames) * 10) / 10]);
+        return [v, Object.fromEntries(fns)];
+      }),
+    );
     console.log('[104] summary', JSON.stringify(summary, null, 1));
   } finally {
     fs.writeFileSync(path.join(OUT, `${TAG}-alloc.json`), JSON.stringify(results, null, 1));
