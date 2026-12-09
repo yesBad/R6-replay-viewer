@@ -295,8 +295,65 @@ async function mapSceneFailure(worldId: string, buildKey?: string): Promise<stri
 }
 
 /**
+ * Unit 98: the last parsed map scene manifest of this session, by URL. A reload of the same map (quality
+ * change, context restore, `engine.reloadMap`) skips the fetch and the parse of the ~10 MB JSON. It is
+ * checked with a ranged read of the file's first bytes, which hold `builtAt` and the source stamp: a rebuild
+ * (here or by another instance sharing the cache) changes them, or the size. A finished `mapScene` job drops
+ * it too. Held weakly: the open round's map keeps it alive, a closed one lets it go.
+ */
+const MEMO_PREFIX = 512;
+let manifestMemo: { url: string; bytes: number; prefix: string; ref: WeakRef<MapSceneManifest> } | null =
+  null;
+let manifestMemoInit = false;
+
+async function fetchManifest(url: string): Promise<MapSceneManifest> {
+  if (!manifestMemoInit) {
+    manifestMemoInit = true;
+    subscribe('assets:progress', (p) => {
+      if (p.kind === 'mapScene' && p.state === 'done') manifestMemo = null;
+    });
+  }
+  const memo = manifestMemo?.url === url ? manifestMemo : null;
+  const kept = memo?.ref.deref();
+  manifestMemo = null;
+  if (memo && kept) {
+    const res = await fetch(url, { headers: { Range: `bytes=0-${MEMO_PREFIX - 1}` } }).catch(() => null);
+    if (res?.status === 206) {
+      const total = Number(res.headers.get('content-range')?.split('/')[1]);
+      const prefix = await res.text().catch(() => null);
+      if (total === memo.bytes && prefix === memo.prefix) {
+        manifestMemo = memo;
+        return kept;
+      }
+    } else if (res?.ok) return remember(url, res); // no range support: that was the whole file
+  }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`mapscene manifest ${res.status}`);
+  return remember(url, res);
+}
+
+async function remember(url: string, res: Response): Promise<MapSceneManifest> {
+  const text = await res.text();
+  const manifest = JSON.parse(text) as MapSceneManifest;
+  // the file's byte length (the manifest is ASCII JSON; a multi-byte character would only cost a re-fetch)
+  manifestMemo = {
+    url,
+    bytes: Number(res.headers.get('content-length')) || text.length,
+    prefix: text.slice(0, MEMO_PREFIX),
+    ref: new WeakRef(manifest),
+  };
+  return manifest;
+}
+
+/** Drop the memoized manifest (tests). */
+export function clearManifestMemo(): void {
+  manifestMemo = null;
+}
+
+/**
  * Ensure (build if needed) and fetch a map scene manifest; null when no scene is available. `buildKey` = the game
- * build to take it from (default: the current round's, see assetBuild.ts).
+ * build to take it from (default: the current round's, see assetBuild.ts). The manifest is memoized (see
+ * `fetchManifest`).
  */
 export async function loadMapScene(
   worldId: string,
@@ -321,9 +378,7 @@ export async function loadMapScene(
       return null;
     }
     trackMapScene(worldId, 'manifest');
-    const res = await fetch(ref.manifestUrl);
-    if (!res.ok) throw new Error(`mapscene manifest ${res.status}`);
-    const manifest = (await res.json()) as MapSceneManifest;
+    const manifest = await fetchManifest(ref.manifestUrl);
     trackMapScene(worldId, 'ready');
     return { manifestUrl: ref.manifestUrl, baseUrl: ref.manifestUrl.replace(/[^/]+$/, ''), manifest };
   } catch (e) {

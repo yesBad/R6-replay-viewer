@@ -210,7 +210,7 @@ None.
 - **Operator models:** GLB load progress is indeterminate (no per-model progress from the characters system).
 - **Mock mode** always serves a cached map scene, so the build stage shows only in real runs. It is covered by the stage-model unit tests and the real cold run.
 - **Readiness for map, operators and sound** comes through the test API's readiness flags. They are always installed, and their meaning is unchanged.
-- **Map load (warm):** the first ~2.4 s after the map load starts has no counter (buffers download before the first texture completes). The stage says "Fetching map scene" at 0 % for that time.
+- **Map load (warm):** the first ~2.4 s after the map load starts has no counter (buffers download before the first texture completes). The stage says "Fetching map scene" at 0 % for that time. _Fixed by [unit 98](98-map-load.md): the map stage counts the bytes of the geometry buffers and textures from the first chunk ("Map data 40 / 940 MB")._
 - **No ETA.** Elapsed time is shown per stage and overall, but no estimate of the time left.
 - **Renderer stalls freeze the overlay too.** The loading screen cannot animate while the main thread is blocked: on a same-map switch it sits at 6 % on "Preparing the scene" for 3.7 s. The Renderer gate only makes sure the screen does not fade out into such a stall. The fix is asynchronous program compilation (Integration needs).
 - **Round note without a source.** When the round reply arrives without any cache or parse event for it (e.g. a request answered from the renderer's request cache), the replay-data note is a plain "Ready".

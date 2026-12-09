@@ -16,6 +16,7 @@ import type { EngineContext } from './context';
 import { buildGhost } from './ghost';
 import { getLightingRig } from './lighting';
 import { prefetchMapLighting } from './lightingData';
+import { prewarmMapWorker } from './map/mapPrepClient';
 import { buildMapMaterial } from './map/materials';
 import { loadMapSceneGroup, type MapLoadOptions, type MapSceneHandle } from './mapLoader';
 import { mapLoadTuning } from './mapTuning';
@@ -25,6 +26,8 @@ import { registerSystem } from './registry';
 export interface SceneSource {
   manifest: MapSceneManifest;
   baseUrl: string;
+  /** The manifest's URL (the map worker fetches it itself; unit 98). */
+  manifestUrl?: string;
   fetchBytes?: MapLoadOptions['fetchBytes'];
 }
 
@@ -136,6 +139,7 @@ export function register(): void {
       showBreakables,
       signal: ac.signal,
       fetchBytes: src.fetchBytes,
+      manifestUrl: src.fetchBytes ? undefined : src.manifestUrl,
       anisotropy: q.anisotropy,
       maxTextureSize: q.maxTextureSize,
       aoStrength: q.ao,
@@ -201,6 +205,7 @@ export function register(): void {
     loadedWorld = worldId;
     markReady('map', false);
     mapLoadProgress.begin(worldId);
+    if (worldId && mapLoadTuning.worker) prewarmMapWorker(); // unit 98: started while the manifest loads
     const ac = new AbortController();
     abort = ac;
     const run = (async () => {
@@ -315,7 +320,7 @@ export function register(): void {
         // replay, e.g. the game's own videos); null returns to the round's world
         registerTestHook('engine.loadWorld', ((worldId: string | null) =>
           (worldId ? loadMapScene(worldId) : Promise.resolve(null)).then(async (s) => {
-            override = s ? { manifest: s.manifest, baseUrl: s.baseUrl } : null;
+            override = s ? { manifest: s.manifest, baseUrl: s.baseUrl, manifestUrl: s.manifestUrl } : null;
             await load(ctx, true);
             return current?.stats ?? null;
           })) as unknown as () => unknown),

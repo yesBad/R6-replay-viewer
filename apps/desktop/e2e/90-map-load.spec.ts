@@ -5,6 +5,8 @@
  *   - the map's `phases` (engine.map: ensure, manifest, fetchBuffers, meshes, textures, merge, raycast, compile…);
  *   - programs at ready and 10 s later, the programs compiled in between (names);
  *   - rAF intervals over the first 10 s after ready: max, count over 50 / 100 ms, the worst ones (time after ready);
+ *   - `loadFrames`: the same over the load itself (start → ready), and each process's peak memory (`memory`);
+ *   - `digest` with R6_ML_EARLY_EXP='{"mapLoad":{"digest":true}}': a hash of the built map (unit 98);
  *   - R6_ML_RELOAD=1: the same map loaded again (`engine.reloadMap`) and a seek, timed the same way.
  * Settings as spec 46 (R6_SHOTS_CACHE: the asset cache dir). R6_ML_EXP='{"name": {experiment}, …}' reloads the map
  * once per experiment after `engine.experiment(x)` and times it the same way. R6_ML_EARLY_EXP='{…}' applies one
@@ -226,14 +228,31 @@ test('real round: map load and first 10 s', async () => {
     results.stages = Object.fromEntries(
       loading.stages.map((s) => [s.id, `${s.state} ${s.elapsedMs ?? '-'}`]),
     );
+    // unit 98: frame gaps while the loading screen is up (the overlay animates only between them), and the
+    // processes' peak working sets (Windows peak since launch: the load's peak)
+    results.loadFrames = await window10(page, loading.startedAt, loading.readyAt - loading.startedAt);
+    results.memory = await app.app.evaluate(({ app: a }) =>
+      a.getAppMetrics().map((m) => ({
+        type: m.type,
+        peakMB: Math.round(m.memory.peakWorkingSetSize / 1024),
+        workingSetMB: Math.round(m.memory.workingSetSize / 1024),
+      })),
+    );
+    console.log('[ml] load frames', JSON.stringify(results.loadFrames), JSON.stringify(results.memory));
     const map = (await page.evaluate(() => window.__r6test?.call('engine.map'))) as {
       phases: Record<string, number>;
       loadMs: number;
       textures: unknown;
       textureBytes: number;
       materialsDeduped: number;
+      digest?: unknown;
     } | null;
     results.phases = map?.phases;
+    // R6_ML_EARLY_EXP='{"mapLoad":{"digest":true}}': a hash of the built map (unit 98, worker on / off)
+    if (map?.digest) {
+      results.digest = map.digest;
+      console.log('[ml] digest', JSON.stringify(map.digest));
+    }
     results.loadMs = map?.loadMs;
     results.textures = map?.textures;
     results.materials = map?.materialsDeduped;
