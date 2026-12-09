@@ -11,9 +11,10 @@
  *     outside the main camera's frustum, widened on screen by the name tag's size, is not posed. The root
  *     still moves (the draw cull tests the same sphere, a bit smaller, so the stale bones never draw in the
  *     main view).
- *   - `charAnimRate` (default off; a low-end lever, also for the adaptive quality controller): a small
- *     player is posed every 2nd frame below 64 px and every 4th below 32 px (projected standing height,
- *     ./lod.ts), staggered by player index. In between, the root follows the replay with the last pose.
+ *   - `charAnimRate` (default off; a low-end lever): a small player is posed every 2nd frame below 64 px and
+ *     every 4th below 32 px (projected standing height, ./lod.ts), staggered by player index. In between, the
+ *     root follows the replay with the last pose. Target 60 fps (unit 102) engages it as a CPU step
+ *     (`ANIM_RATE_STEP`) when the CPU tick is over budget.
  *   - `boneUploadDirty` (default on, ./character.ts `SkinnedRig.apply`): bones are written, and their skin
  *     matrices recomputed and uploaded, only when the pose changed (paused frames, settled bodies).
  *
@@ -23,6 +24,7 @@
  * `dyingFor` of death (their clips blend the live locomotion pose, which advances the cycle phase).
  */
 import * as THREE from 'three';
+import { type QualityStep, qualityOverrides } from '../engine/AdaptiveQuality';
 import { CULL_SPHERE } from './cull';
 
 export interface CharCpuFlags {
@@ -108,6 +110,30 @@ export function charCpuState(): Record<string, unknown> {
     charAnimRate: { on: f.animRate, px: [...f.ratePx], every: [...f.rateEvery] },
     boneUploadDirty: f.boneDirty,
   };
+}
+
+/**
+ * Target 60 fps (unit 102): the animation rate as a CPU step of the ladder, after the minimap refresh (the
+ * characters register it). Engaged, it sets `extra.charAnimRate`, which `animRateOn` reads; the
+ * `engine.experiment` switch is left alone. Not verified: the saving depends on how many players are small on
+ * screen, and the look change (a pose up to 3 frames old under 64 px) is small enough to keep.
+ */
+export const ANIM_RATE_STEP: QualityStep = {
+  id: 'charAnimRate',
+  kind: 'cpu',
+  label: 'Anim rate (small)',
+  factor: 0.95,
+  verify: false,
+  // the switch is on already: the step would change nothing
+  available: () => !charCpuFlags.animRate,
+  apply: (o) => {
+    o.extra.charAnimRate = 1;
+  },
+};
+
+/** The animation rate is in effect: the `charAnimRate` switch, or Target 60 fps's step. */
+export function animRateOn(f: Pick<CharCpuFlags, 'animRate'> = charCpuFlags): boolean {
+  return f.animRate || (qualityOverrides.current.extra.charAnimRate ?? 0) > 0;
 }
 
 /** Frame interval for a player of this projected height (px): 1 = every frame. */

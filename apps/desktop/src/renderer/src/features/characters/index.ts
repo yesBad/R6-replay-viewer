@@ -31,6 +31,7 @@ import * as THREE from 'three';
 import { assetBuildKey } from '../../data/assetBuild';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { eyeHeight, sampleView } from '../camera';
+import { registerQualityStep } from '../engine/AdaptiveQuality';
 import type { EngineContext } from '../engine/context';
 import { minimapTuning, profileMark } from '../engine/EngineProfile';
 import { registerSystem } from '../engine/registry';
@@ -119,7 +120,10 @@ import { clamp, qrot } from './math3';
 import { isMockRound, mockMeleeEvents } from './mockMelee';
 import { isBodyVisible, isSelfHidden, selectPoseKind, selectTier, stanceIndex, type Tier } from './pose';
 import {
+  ANIM_RATE_STEP,
   animRateEvery,
+  animRateOn,
+  type CharCpuFlags,
   charCpuFlags,
   charCpuStats,
   DYING_S,
@@ -227,6 +231,8 @@ export interface CharactersStats {
 interface SkipFrame {
   /** Either skip switch is on. */
   on: boolean;
+  /** The switches in effect this frame (the animation rate: the switch or Target 60 fps's step). */
+  flags: Pick<CharCpuFlags, 'poseCull' | 'animRate'>;
   /** Another view draws the characters this frame. */
   otherViews: boolean;
   /** Seconds after death a body is always posed. */
@@ -287,6 +293,7 @@ class CharacterSystem {
   private poseFrame = 0;
   private readonly skipFrame: SkipFrame = {
     on: false,
+    flags: { poseCull: true, animRate: false },
     otherViews: true,
     dyingFor: DYING_S,
     frame: 0,
@@ -396,6 +403,8 @@ class CharacterSystem {
     });
     this.offs.push(() => setFlashSpriteProvider(null));
     this.offs.push(registerWarmup('viewmodels', () => this.viewmodelsPending()));
+    // unit 103's animation rate as a Target 60 fps CPU step (unit 102), after the minimap refresh
+    this.offs.push(registerQualityStep(ANIM_RATE_STEP, { after: 'minimap' }));
     this.offs.push(
       ctx.on('round', (r) => this.setRound(r)),
       ctx.on('seek', () => {
@@ -756,7 +765,9 @@ class CharacterSystem {
         tagsOn ? TAG_MARGIN_PX : EDGE_MARGIN_PX,
       );
     const skip = this.skipFrame;
-    skip.on = charCpuFlags.poseCull || charCpuFlags.animRate;
+    skip.flags.poseCull = charCpuFlags.poseCull;
+    skip.flags.animRate = animRateOn();
+    skip.on = skip.flags.poseCull || skip.flags.animRate;
     // the minimap draws the whole scene without a map (no tiles) or with its live 3D pass
     skip.otherViews =
       ctx.renderer.shadowMap.needsUpdate || !ctx.map || !(minimapTuning.icons && minimapTuning.tiles);
@@ -1056,13 +1067,14 @@ class CharacterSystem {
         dyingFor: f.dyingFor,
       },
       {
-        outside: charCpuFlags.poseCull && this.poseCuller.outside(p.pos, yaw),
-        every: charCpuFlags.animRate ? animRateEvery(this.lodPicker.height(p.pos)) : 1,
+        outside: f.flags.poseCull && this.poseCuller.outside(p.pos, yaw),
+        every: f.flags.animRate ? animRateEvery(this.lodPicker.height(p.pos)) : 1,
         frame: f.frame,
         index: p.index,
         fresh: view.pose !== null && view.shownAt === f.frame - 1,
         snap: f.drive.snap || !st.init,
       },
+      f.flags,
     );
     if (!kind) return false;
     const step = stepDrive(round, p, t, st, f.drive);

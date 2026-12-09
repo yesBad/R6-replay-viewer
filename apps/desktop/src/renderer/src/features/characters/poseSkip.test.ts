@@ -16,6 +16,13 @@ import {
 } from '@r6/shared';
 import * as THREE from 'three';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  baseOverrides,
+  type QualityEnv,
+  qualityLadder,
+  qualityOverrides,
+  registerQualityStep,
+} from '../engine/AdaptiveQuality';
 import { getSceneAt } from '../playback/scene';
 import { AnimLibraryStore } from './anim';
 import { advanceLocoPhase, animatePose, footMarks, footPhase } from './animLoco';
@@ -24,7 +31,9 @@ import { CULL_SPHERE } from './cull';
 import { type DriveState, drivePlayer, newDriveState, stepDrive, velocityAt, weaponIndex } from './drive';
 import { qx } from './math3';
 import {
+  ANIM_RATE_STEP,
   animRateEvery,
+  animRateOn,
   CHAR_CPU_DEFAULTS,
   charCpuFlags,
   charCpuState,
@@ -139,6 +148,45 @@ describe('switches', () => {
     expect(CHAR_CPU_DEFAULTS.poseCull).toBe(true);
     expect(CHAR_CPU_DEFAULTS.animRate).toBe(false);
     expect(CHAR_CPU_DEFAULTS.boneDirty).toBe(true);
+  });
+});
+
+describe('Target 60 fps step (unit 102)', () => {
+  afterEach(() => {
+    qualityOverrides.current = baseOverrides();
+  });
+
+  it('sits after the minimap refresh in the ladder while registered', () => {
+    const off = registerQualityStep(ANIM_RATE_STEP, { after: 'minimap' });
+    try {
+      const ids = qualityLadder().map((s) => s.id);
+      expect(ids[ids.indexOf('minimap') + 1]).toBe('charAnimRate');
+      expect(ANIM_RATE_STEP.kind).toBe('cpu');
+    } finally {
+      off();
+    }
+    expect(qualityLadder().map((s) => s.id)).not.toContain('charAnimRate');
+  });
+
+  it('turns the rate on through the overrides, leaving the experiment switch alone', () => {
+    expect(animRateOn()).toBe(false);
+    const o = baseOverrides();
+    ANIM_RATE_STEP.apply(o);
+    qualityOverrides.current = o;
+    expect(animRateOn()).toBe(true);
+    expect(charCpuFlags.animRate).toBe(false);
+    const s = { outside: false, every: 2, frame: 1, index: 0, fresh: true, snap: false };
+    expect(poseSkipOf(needs(), s, { poseCull: true, animRate: animRateOn() })).toBe('rate');
+    qualityOverrides.current = baseOverrides();
+    expect(animRateOn()).toBe(false);
+  });
+
+  it('is not offered when the switch is on already', () => {
+    const env = {} as QualityEnv;
+    expect(ANIM_RATE_STEP.available?.(env, [])).toBe(true);
+    setAnimRate(true);
+    expect(ANIM_RATE_STEP.available?.(env, [])).toBe(false);
+    expect(animRateOn()).toBe(true);
   });
 });
 

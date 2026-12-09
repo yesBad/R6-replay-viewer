@@ -45,11 +45,11 @@ test sweeps positions and yaws to check that a skipped character is never one th
 still moves with the replay, so the stale bones sit inside the draw cull's sphere and are not drawn.
 
 **Animation rate (`charAnimRate`, off).** This is a low-end lever, and it is the switch unit 102's adaptive quality
-controller can use (`setAnimRate(on, { px, every })`). Below 64 px of projected standing height (`lod.ts`), a
-player is posed every 2nd frame; below 32 px, every 4th. The frames are staggered by player index, so each frame
-poses a share of the small players. Between its frames a player keeps its last pose while the root follows the
-replay. A player is posed anyway after a seek, and when it has no pose yet. It stays off by default because it
-changes the image, by up to 3 frames of pose lag on characters under 64 px.
+controller engages as a CPU step (`ANIM_RATE_STEP`; see unit 102's ladder). Below 64 px of projected standing
+height (`lod.ts`), a player is posed every 2nd frame; below 32 px, every 4th. The frames are staggered by player
+index, so each frame poses a share of the small players. Between its frames a player keeps its last pose while the
+root follows the replay. A player is posed anyway after a seek, and when it has no pose yet. It stays off by
+default because it changes the image, by up to 3 frames of pose lag on characters under 64 px.
 
 ### Change-only bone writes (`boneUploadDirty`, on; `characters/character.ts`)
 
@@ -186,8 +186,9 @@ be stable. Neither asserts anything about characters.
 - **No real-round numbers yet.** The real A/B (spec 103 and spec 46 on Chalet R04 and Clubhouse R03) and spec 86
   on the real maps could not run on the shared GPU (see Measurements). The defaults rest on the unit tests and
   the mock image A/B.
-- **The animation rate is not wired to a controller.** `setAnimRate` is the entry point for unit 102's adaptive
-  quality. Nothing turns it on by itself, and adaptive quality stays off by default.
+- **The animation rate is wired to Target 60 fps only.** Since the integration batch, unit 102's controller engages
+  it as a CPU step after the minimap refresh (`ANIM_RATE_STEP`, `extra.charAnimRate`). Target 60 fps stays off by
+  default, so nothing turns it on by itself.
 - **Paused screenshots cannot show the animation rate.** A paused pose does not change, so the image A/B (and
   spec 86) shows only that the pose skip and the change-only writes leave the image alone. The rate's pose lag (up to 3 frames under
   64 px) shows only in motion, which is why it is off.

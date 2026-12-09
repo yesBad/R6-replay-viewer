@@ -71,20 +71,21 @@ helps), an expected factor (the share of that kind's ms left after it) and an `a
 `QualityOverrides`. Under GPU pressure the controller engages the first free GPU step; under CPU pressure, the
 first free CPU step.
 
-| Order | Step      | Kind | Changes                                                             | Factor   | Gain check |
-| ----- | --------- | ---- | ------------------------------------------------------------------- | -------- | ---------- |
-| 1     | `scale11` | GPU  | 3D render scale 11/12 (the FSR1 RCAS upscale of unit 46)            | (11/12)² | yes        |
-| 2     | `scale10` | GPU  | 10/12                                                               | (10/11)² | yes        |
-| 3     | `msaa`    | GPU  | MSAA off (×4 costs 4–5 ms on real maps, unit 46)                    | 0.8      | yes        |
-| 4     | `scale9`  | GPU  | 9/12                                                                | (9/10)²  | yes        |
-| 5     | `ssao`    | GPU  | SSAO off                                                            | 0.95     | no         |
-| 6     | `scale8`  | GPU  | 8/12 (two thirds, the floor)                                        | (8/9)²   | yes        |
-| 7     | `gi`      | GPU  | Light-probe GI off in the main view                                 | 0.8      | yes        |
-| 8     | `minimap` | CPU  | Minimap refresh 33 → 66 ms                                          | 0.97     | no         |
-| 9     | `prepass` | CPU  | Foliage / chunk depth pre-pass off (−130–600 draws; no look change) | 0.9      | yes        |
-| 10    | `draw300` | CPU  | Draw distance capped at 300 m (the setting's own value when lower)  | 0.9      | yes        |
-| 11    | `draw200` | CPU  | 200 m                                                               | 0.9      | yes        |
-| —     | `shadow`  | GPU  | Shadow map 2048 (registered, not in the default ladder)             | 0.97     | no         |
+| Order | Step           | Kind | Changes                                                                                                        | Factor   | Gain check |
+| ----- | -------------- | ---- | -------------------------------------------------------------------------------------------------------------- | -------- | ---------- |
+| 1     | `scale11`      | GPU  | 3D render scale 11/12 (the FSR1 RCAS upscale of unit 46)                                                       | (11/12)² | yes        |
+| 2     | `scale10`      | GPU  | 10/12                                                                                                          | (10/11)² | yes        |
+| 3     | `msaa`         | GPU  | MSAA off (×4 costs 4–5 ms on real maps, unit 46)                                                               | 0.8      | yes        |
+| 4     | `scale9`       | GPU  | 9/12                                                                                                           | (9/10)²  | yes        |
+| 5     | `ssao`         | GPU  | SSAO off                                                                                                       | 0.95     | no         |
+| 6     | `scale8`       | GPU  | 8/12 (two thirds, the floor)                                                                                   | (8/9)²   | yes        |
+| 7     | `gi`           | GPU  | Light-probe GI off in the main view                                                                            | 0.8      | yes        |
+| 8     | `minimap`      | CPU  | Minimap refresh 33 → 66 ms                                                                                     | 0.97     | no         |
+| 9     | `charAnimRate` | CPU  | Unit 103's animation rate: players under 64 / 32 px posed every 2nd / 4th frame (registered by the characters) | 0.95     | no         |
+| 10    | `prepass`      | CPU  | Foliage / chunk depth pre-pass off (−130–600 draws; no look change)                                            | 0.9      | yes        |
+| 11    | `draw300`      | CPU  | Draw distance capped at 300 m (the setting's own value when lower)                                             | 0.9      | yes        |
+| 12    | `draw200`      | CPU  | 200 m                                                                                                          | 0.9      | yes        |
+| —     | `shadow`       | GPU  | Shadow map 2048 (registered, not in the default ladder)                                                        | 0.97     | no         |
 
 - A step the preset does not have is skipped (`available`). The scale steps and MSAA need the post chain (medium
   and up), SSAO a preset with SSAO (high, ultra). On low, only GI and the CPU steps remain.
@@ -96,6 +97,10 @@ first free CPU step.
 - **Shadow map** is registered but not in the default ladder. The sun's shadow map is static (rendered once per
   map), so a smaller map saves next to nothing per frame and costs a re-render hitch on each change.
   `experiment({ adaptive: { ladder: [...] } })` can add it.
+- **Animation rate** (`charAnimRate`, integration batch): the characters register unit 103's switch with
+  `registerQualityStep(ANIM_RATE_STEP, { after: 'minimap' })`. Engaged, it sets `extra.charAnimRate`, which the pose
+  skip reads (`animRateOn`); the `engine.experiment` switch is left alone, and the step is not offered while that
+  switch is on. No gain check: the saving depends on how many players are small on screen.
 - **Pre-pass off** saves CPU (draws) and costs GPU: it is a CPU step and has a gain check, so when the frame turns
   GPU-bound after it, the GPU steps follow and the CPU headroom releases it.
 
