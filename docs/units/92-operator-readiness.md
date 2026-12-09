@@ -169,11 +169,17 @@ Up to 16 workers shared the VM (76 vCPU, one Quadro P2200), so absolute times ar
   - `loading/session.test.ts`: the previous round's flag never finishes the stage.
   - `main/assets/anim.test.ts`: reasons, and a cached library without an install.
 - **e2e mock:**
-  - `92-operator-readiness.spec.ts`: 2 tests.
-  - `32-loading`: 2 mock tests.
-  - `26-characters`: 2 tests.
-  - `45-animations`: mock test.
-  - All pass.
+  - `92-operator-readiness.spec.ts`: 2 tests, pass. The stage is sampled in the page on a 100 ms timer and after every
+    characters job event. The timer alone missed the extraction on a loaded machine: Chromium throttles an occluded
+    window's timers (one run had a 14 s gap while job events kept arriving). Main's throttled job events can also
+    arrive after `ensureCharacters` answered; the stage has then moved on and does not go back.
+  - `45-animations` mock test: pass.
+  - Before the review fixes, `32-loading` (2 mock tests) and `26-characters` (2 tests) passed as well.
+  - After them the machine was saturated (60–80 Electron processes from parallel workers, CPU 85–100 %). Under that
+    load, spec 32's round-switch bound (< 3 s after the round arrived) failed at 4–13 s and `26-characters` test 2 failed
+    its 500 ms 3P check. On a master build run back to back, spec 26 failed both tests (`waitForFeature` timeouts) and
+    spec 32 failed on a `page.screenshot` timeout. Spec 32 test 2 passes. A mock round switch finishes the operators
+    stage at attach (no missing heroes, library in), so the switch time is the scene gate waiting for smooth frames.
 - **e2e real:** spec 92's real test, warm and cold (the second cold run), passes.
   - Spec 32's real test cannot finish on this machine right now. Its `page.screenshot` times out after 30 s at the first
     or third shot, on this branch and on a master build alike, with about 60 Electron processes from parallel workers
