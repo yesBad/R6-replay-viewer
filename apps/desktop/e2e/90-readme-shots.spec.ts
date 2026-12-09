@@ -238,6 +238,9 @@ test('README screenshots', async () => {
     console.log(`[90] library: ${(await row.count()) ? 'this match' : 'default selection'}`);
     await page.locator('[data-testid="match-detail"]').waitFor({ timeout: 300_000 });
     await page.waitForTimeout(5000);
+    // the default selection may be another match: check its names too
+    const shownId = await page.locator('[data-testid="match-detail"]').getAttribute('data-match-id');
+    if (shownId && shownId !== matchId) await collectRealNames(page, shownId);
     await save(page, 'library.jpg');
 
     const season = /^Y\d+S\d+/.exec(facts.version)?.[0] ?? facts.version;
