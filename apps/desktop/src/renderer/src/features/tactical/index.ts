@@ -21,6 +21,7 @@ import { markReady, registerTestHook } from '../../test/r6test';
 import { sampleView } from '../camera';
 import { destructionEpoch } from '../destruction';
 import type { CameraModeController, EngineContext } from '../engine/context';
+import { experimentEpoch, minimapTuning } from '../engine/EngineProfile';
 import { programGateEpoch } from '../engine/EngineProgramGate';
 import { getLightingRig } from '../engine/lighting';
 import { registerSystem } from '../engine/registry';
@@ -38,7 +39,7 @@ import {
 } from './floors';
 import { MarkerLayer, type MarkerView } from './markers';
 import { activeMinimapSink, MinimapRenderer, type MinimapSink, minimapHost } from './minimapRender';
-import { type TileFrame, tilePixels } from './minimapTiles';
+import { TILE_M, type TileFrame, tilePixels } from './minimapTiles';
 import { OverheadOverlay } from './overlay';
 import {
   clampHalfHeight,
@@ -84,6 +85,15 @@ type Bounds = MapSceneManifest['bounds'];
 /** −1 when the world root is mirrored (WORLD_ROOT_SCALE), else 1. */
 function mirrorSign(ctx: EngineContext): number {
   return Math.sign(ctx.world.scale.x) || 1;
+}
+
+/**
+ * The main view's adaptation in quarter stops (0 with `minimapTuning.tileAdapt` off): tiles are lit at the
+ * adaptation of the frame they were drawn in, so a tile re-renders once it is off by a quarter stop.
+ */
+function adaptEpoch(ctx: EngineContext): number {
+  const a = minimapTuning.tileAdapt ? getLightingRig(ctx.scene)?.adapt : undefined;
+  return a && a > 0 ? Math.round(Math.log2(a) * 4) * 15_485_863 : 0;
 }
 
 /** Map bounds when a MapScene is loaded. */
@@ -254,12 +264,65 @@ export function register(): void {
     const hidden: THREE.Object3D[] = [];
     const keepWorld = (o: THREE.Object3D) =>
       o === ctx.map?.root || o === caps?.group || o.userData.minimapStatic === true || hasLight(o);
-    for (const o of ctx.world.children) if (o.visible && !keepWorld(o)) hidden.push(o);
+    // icon mode: the placed gadgets are part of the tiles (fixtures), the rest of their layer is not
+    const devices = minimapTuning.icons ? findDevices(ctx) : null;
+    const overlayRoot = devices?.parent ?? null;
+    for (const o of ctx.world.children) {
+      if (!o.visible || keepWorld(o)) continue;
+      if (o !== overlayRoot || !devices) {
+        hidden.push(o);
+        continue;
+      }
+      for (const c of o.children) if (c.visible && c !== devices) hidden.push(c);
+      for (const c of devices.children) if (c.visible && !isFixture(c)) hidden.push(c);
+    }
     for (const o of ctx.scene.children)
       if (o.visible && o !== ctx.world && !hasLight(o) && o.userData.minimapStatic !== true) hidden.push(o);
     for (const o of hidden) o.visible = false;
     return () => {
       for (const o of hidden) o.visible = true;
+    };
+  };
+
+  /** The `devices` group of the characters' overlay layer (cached while it stays in the world). */
+  const findDevices = (ctx: EngineContext): THREE.Object3D | null => {
+    if (devicesGroup?.parent?.parent !== ctx.world) devicesGroup = devicesOf(ctx.world);
+    return devicesGroup;
+  };
+
+  /**
+   * Icon mode: per-tile signature of the fixtures (placed gadgets) baked into the tiles, so the tile a gadget
+   * appears, moves or breaks in re-renders (./minimapTiles.ts `tileEpoch`). Built once per minimap refresh.
+   */
+  const fixtureSigs = new Map<string, number>();
+  const fixtureEpochs = (ctx: EngineContext): ((ix: number, iy: number) => number) | undefined => {
+    if (!minimapTuning.icons) return undefined;
+    fixtureSigs.clear();
+    const devices = findDevices(ctx);
+    const add = (o: THREE.Object3D, h: number) => {
+      const p = o.position;
+      // a fixture near a tile edge shows in the neighbour too
+      const x0 = Math.floor((p.x - FIXTURE_MARGIN) / TILE_M);
+      const x1 = Math.floor((p.x + FIXTURE_MARGIN) / TILE_M);
+      const y0 = Math.floor((p.y - FIXTURE_MARGIN) / TILE_M);
+      const y1 = Math.floor((p.y + FIXTURE_MARGIN) / TILE_M);
+      for (let ix = x0; ix <= x1; ix++)
+        for (let iy = y0; iy <= y1; iy++) {
+          const k = `${ix},${iy}`;
+          fixtureSigs.set(k, ((fixtureSigs.get(k) ?? 0) * 31 + h) % 1_000_000_007);
+        }
+    };
+    for (const c of devices?.children ?? []) {
+      if (!c.visible || !isFixture(c)) continue;
+      if (c.name === 'barricades') {
+        for (const b of c.children) if (b.visible) add(b, fixtureHash(b));
+      } else add(c, fixtureHash(c));
+    }
+    if (!fixtureSigs.size) return undefined;
+    // offset by a large constant so "no fixtures" and a signature never compare equal by accident
+    return (ix, iy) => {
+      const h = fixtureSigs.get(`${ix},${iy}`);
+      return h === undefined ? 0 : 1e10 + h;
     };
   };
 
@@ -270,8 +333,7 @@ export function register(): void {
     // 1,298) for nothing visible; the markers show what matters
     if (mpp > 0) {
       const minR = 1.5 * mpp;
-      if (devicesGroup?.parent?.parent !== ctx.world) devicesGroup = devicesOf(ctx.world);
-      for (const o of devicesGroup?.children ?? []) if (o.visible && radiusOf(o) < minR) hidden.push(o);
+      for (const o of findDevices(ctx)?.children ?? []) if (o.visible && radiusOf(o) < minR) hidden.push(o);
     }
     for (const o of ctx.world.children)
       if (o.visible && (o === ctx.map?.root || o === caps?.group || o.userData.minimapStatic === true))
@@ -314,7 +376,13 @@ export function register(): void {
     return {
       key: `${ctx.map?.root.uuid ?? 'none'}|${rid}|${floor ?? '-'}|${clipZ}|${px}|${mirrorSign(ctx)}`,
       // programGateEpoch: content the program gate held back while its programs linked is drawable now
-      epoch: destructionEpoch.value * 1_000_003 + content + programGateEpoch.value * 7_919,
+      epoch:
+        destructionEpoch.value * 1_000_003 +
+        content +
+        programGateEpoch.value * 7_919 +
+        experimentEpoch.value * 104_729 +
+        adaptEpoch(ctx),
+      tileEpoch: fixtureEpochs(ctx),
       px,
       eyeZ,
       quadZ,
@@ -608,6 +676,28 @@ function hasLight(o: THREE.Object3D): boolean {
   });
   lightCache.set(o, found);
   return found;
+}
+
+/** Metres around a fixture's origin it may cover (a reinforcement panel, a barricade). */
+const FIXTURE_MARGIN = 2.5;
+
+/**
+ * Placed gadgets drawn into the minimap tiles in icon mode (devices layer children): gadgets of kind
+ * `gadget` (reinforcements, traps, shields, …: they stay where they were placed) and the replay barricades.
+ * Drones, cameras and projectiles move or have their own marker icon.
+ */
+function isFixture(o: THREE.Object3D): boolean {
+  return o.name === 'device-gadget' || o.name === 'barricades';
+}
+
+/** Identity and placement of a fixture (object id, position on a 5 cm grid, child count: a model arriving). */
+function fixtureHash(o: THREE.Object3D): number {
+  const p = o.position;
+  const q = o.quaternion;
+  let h = o.id;
+  for (const v of [p.x * 20, p.y * 20, p.z * 20, q.z * 100, q.w * 100, o.children.length])
+    h = (h * 31 + Math.round(v)) % 1_000_000_007;
+  return h;
 }
 
 /** The `devices` group of a direct child of the world (the character overlays), if any. */

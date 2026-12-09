@@ -564,6 +564,7 @@ class CharacterSystem {
       const selfHidden = isSelfHidden(p.index, ctx.followed, ctx.cameraMode, ctx.view);
       const visible = isBodyVisible(p, selfHidden);
       view.root.visible = visible;
+      if (visible) view.cull.sync();
       const followed = p.index === ctx.followed;
       const shots = tl.players[p.index]?.shots;
       if (visible && view.tier === 0 && !followed) {

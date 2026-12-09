@@ -83,3 +83,42 @@ export class RigSkinnedMesh extends THREE.SkinnedMesh {
 const _base = new THREE.Vector4();
 const _tmp = new THREE.Vector4();
 const _sum = new THREE.Vector4();
+
+/**
+ * Skin matrices of several `RigFrameSkeleton`s side by side (bone `k` of part `p` at index offset(p) + k), for
+ * one mesh merged from several parts (the character's outline, `SkinnedRig.mergeOutlines`). Copies the parts'
+ * skin matrices when they changed; the parts compute them as usual.
+ */
+export class MergedRigSkeleton extends RigFrameSkeleton {
+  private readonly seen: number[];
+
+  constructor(private readonly parts: readonly RigFrameSkeleton[]) {
+    super(
+      parts.flatMap((p) => p.bones),
+      parts.flatMap((p) => p.boneInverses),
+    );
+    this.seen = parts.map(() => -1);
+  }
+
+  override update(): void {
+    const out = this.boneMatrices;
+    if (!out) return;
+    let off = 0;
+    let changed = false;
+    for (let i = 0; i < this.parts.length; i++) {
+      const p = this.parts[i];
+      p.update();
+      const n = p.bones.length * 16;
+      if (p.updates !== this.seen[i] && p.boneMatrices) {
+        this.seen[i] = p.updates;
+        out.set(p.boneMatrices.subarray(0, n), off);
+        changed = true;
+      }
+      off += n;
+    }
+    if (changed) {
+      this.updates++;
+      if (this.boneTexture !== null) this.boneTexture.needsUpdate = true;
+    }
+  }
+}

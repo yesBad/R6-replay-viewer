@@ -101,6 +101,9 @@ async function measure(page: Page, label: string, frames = 240) {
     triangles: prof.triangles,
     programKeysPerFrame: prof.programKeysPerFrame,
     keyNames: (prof as unknown as { keyNames: string[] }).keyNames,
+    drawNames: (prof as unknown as { drawNames?: string[] }).drawNames,
+    programSwitchesPerFrame: (prof as unknown as { programSwitchesPerFrame?: number })
+      .programSwitchesPerFrame,
     aux: (prof as unknown as { aux: unknown }).aux,
     clipWarm: (prof as unknown as { clipWarm: unknown }).clipWarm,
     minimapTiles: tiles,
@@ -111,12 +114,26 @@ async function measure(page: Page, label: string, frames = 240) {
   return { ...row, profile: prof };
 }
 
+/**
+ * R6_46_SHOTS=1: the HUD minimap (and the whole view) as PNGs in the scratch dir. Real rounds show player
+ * names: these stay in %TEMP%, never in the repo.
+ */
+async function shots(page: Page, label: string) {
+  if (process.env.R6_46_SHOTS !== '1') return;
+  const base = path.join(OUT, `${TAG}-${label.replace(/[^\w.+-]/g, '_')}`);
+  const mini = page.locator('[data-testid="minimap-canvas"]').first();
+  if (await mini.isVisible().catch(() => false)) await mini.screenshot({ path: `${base}-minimap.png` });
+  await page.screenshot({ path: `${base}-view.png` });
+}
+
 async function measureAll(page: Page, label: string, results: Record<string, unknown>) {
   results[label] = await measure(page, label);
+  await shots(page, label);
   for (const [name, x] of Object.entries(EXP)) {
     const state = await hook(page, 'engine.experiment', x);
     await page.waitForTimeout(1500); // recompiles / reallocations
     results[`${label}+${name}`] = { experiment: state, ...(await measure(page, `${label}+${name}`)) };
+    await shots(page, `${label}+${name}`);
     await hook(page, 'engine.experiment', { reset: true });
     await page.waitForTimeout(1500);
   }
