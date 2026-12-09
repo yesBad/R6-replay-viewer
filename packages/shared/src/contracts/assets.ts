@@ -248,3 +248,28 @@ export interface AssetBuildOptions {
    */
   demand?: string;
 }
+
+/**
+ * `assets:diagnostics` (unit 108): a plain-text report about the game files a map is built from, for support
+ * requests. Every field is optional; give what the screen knows about the round.
+ */
+export interface AssetDiagnosticsQuery {
+  worldId?: U64;
+  /** Build the assets were read from (`RoundData.build.buildKey` when available; omitted = the live install). */
+  buildKey?: string;
+  /** The replay header's `version` and build `code`. */
+  version?: string;
+  code?: number;
+  /** Also put the text on the clipboard. */
+  copy?: boolean;
+}
+
+export interface AssetDiagnostics {
+  /**
+   * The report. The Windows user folder is redacted in paths (`C:/Users/<user>/…`); it holds no player, account
+   * or Steam names.
+   */
+  text: string;
+  /** The text is on the clipboard. */
+  copied?: boolean;
+}

@@ -202,46 +202,68 @@ export function fingerprintOf(forges: ForgeStat[]): string {
 
 const INDEX_MAGIC = 0x49463652;
 
+/** One forge as the index header lists it (`ForgeFileInfo` without its path). */
+export interface IndexForge {
+  name: string;
+  size: number;
+  mtimeMs: number;
+  /** World id named by the forge's package trailer (map forges). */
+  packageWorldId?: string;
+  /** Asset TOCs the walk could not decode (their resources are not in the index). */
+  skipped?: number;
+  skipError?: string;
+}
+
 export interface IndexHeader {
   version: number;
   assets: number;
   entries: number;
   gameDir: string;
   builtAt: string;
-  forges: { name: string; size: number; mtimeMs: number }[];
+  forges: IndexForge[];
+  /** Oodle DLL file name, recorded only when some forge has skipped TOCs. */
+  oodle?: string;
+  /** Byte offset of the sorted u64 uid section. */
+  uidsAt: number;
   fileBytes: number;
 }
 
-/** Reads only the header + metadata JSON of a persistent index (no 80 MB load, no Oodle). */
-export function readIndexHeader(file: string): IndexHeader | undefined {
+function readHeaderFd(fd: number): IndexHeader | undefined {
+  const fileBytes = fs.fstatSync(fd).size;
+  const head = Buffer.alloc(24);
+  if (fs.readSync(fd, head, 0, 24, 0) !== 24) return undefined;
+  if (head.readUInt32LE(0) !== INDEX_MAGIC) return undefined;
+  const version = head.readUInt32LE(4);
+  const assets = head.readUInt32LE(8);
+  const entries = head.readUInt32LE(12);
+  const metaLen = head.readUInt32LE(16);
+  if (metaLen <= 0 || metaLen > 64 * 1024 * 1024 || 24 + metaLen > fileBytes) return undefined;
+  const meta = Buffer.alloc(metaLen);
+  if (fs.readSync(fd, meta, 0, metaLen, 24) !== metaLen) return undefined;
+  const m = JSON.parse(meta.toString('utf8')) as {
+    gameDir: string;
+    builtAt: string;
+    oodle?: string;
+    forges: IndexForge[];
+  };
+  return {
+    version,
+    assets,
+    entries,
+    gameDir: m.gameDir,
+    builtAt: m.builtAt,
+    forges: m.forges ?? [],
+    ...(typeof m.oodle === 'string' ? { oodle: m.oodle } : {}),
+    uidsAt: (24 + metaLen + 7) & ~7,
+    fileBytes,
+  };
+}
+
+function withIndexFd<T>(file: string, f: (fd: number) => T): T | undefined {
   let fd: number | undefined;
   try {
     fd = fs.openSync(file, 'r');
-    const fileBytes = fs.fstatSync(fd).size;
-    const head = Buffer.alloc(24);
-    if (fs.readSync(fd, head, 0, 24, 0) !== 24) return undefined;
-    if (head.readUInt32LE(0) !== INDEX_MAGIC) return undefined;
-    const version = head.readUInt32LE(4);
-    const assets = head.readUInt32LE(8);
-    const entries = head.readUInt32LE(12);
-    const metaLen = head.readUInt32LE(16);
-    if (metaLen <= 0 || metaLen > 64 * 1024 * 1024 || 24 + metaLen > fileBytes) return undefined;
-    const meta = Buffer.alloc(metaLen);
-    if (fs.readSync(fd, meta, 0, metaLen, 24) !== metaLen) return undefined;
-    const m = JSON.parse(meta.toString('utf8')) as {
-      gameDir: string;
-      builtAt: string;
-      forges: { name: string; size: number; mtimeMs: number }[];
-    };
-    return {
-      version,
-      assets,
-      entries,
-      gameDir: m.gameDir,
-      builtAt: m.builtAt,
-      forges: m.forges ?? [],
-      fileBytes,
-    };
+    return f(fd);
   } catch {
     return undefined;
   } finally {
@@ -249,7 +271,53 @@ export function readIndexHeader(file: string): IndexHeader | undefined {
   }
 }
 
-/** Forge names that are new, removed or changed relative to the index (same rule as forge `staleForges`). */
+/** Reads only the header + metadata JSON of a persistent index (no 80 MB load, no Oodle). */
+export function readIndexHeader(file: string): IndexHeader | undefined {
+  return withIndexFd(file, readHeaderFd);
+}
+
+/**
+ * A persistent index's header, and whether `uid` is in it: a binary search over its sorted uid section with 8-byte
+ * reads (~23 reads for the 4.5 M entries of a full install), so main can check a map's World without loading the
+ * index. Header and uids are read through one descriptor, so an index another thread replaces meanwhile (tmp +
+ * rename) is never read half old, half new. `has` is undefined when the file is not a readable index.
+ */
+export function lookupIndexUid(file: string, uid: bigint): { header?: IndexHeader; has?: boolean } {
+  return (
+    withIndexFd(file, (fd) => {
+      const header = readHeaderFd(fd);
+      if (!header || header.uidsAt + header.entries * 8 > header.fileBytes) return { header };
+      const b = Buffer.alloc(8);
+      let lo = 0;
+      let hi = header.entries;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (fs.readSync(fd, b, 0, 8, header.uidsAt + mid * 8) !== 8) return { header };
+        const v = b.readBigUInt64LE(0);
+        if (v === uid) return { header, has: true };
+        if (v < uid) lo = mid + 1;
+        else hi = mid;
+      }
+      return { header, has: false };
+    }) ?? {}
+  );
+}
+
+/** Whether a uid is in a persistent index (`lookupIndexUid`); undefined when the file is not a readable index. */
+export function indexHasUid(file: string, uid: bigint): boolean | undefined {
+  return lookupIndexUid(file, uid).has;
+}
+
+/** Forges of an index whose walk left assets out, and how many TOCs in all. */
+export function incompleteIndexForges(header: IndexHeader): { forges: IndexForge[]; tables: number } {
+  const forges = header.forges.filter((f) => (f.skipped ?? 0) > 0);
+  return { forges, tables: forges.reduce((s, f) => s + (f.skipped ?? 0), 0) };
+}
+
+/**
+ * Forge names that are new, removed or changed relative to the index (same rule as forge `staleForges`, without
+ * its retry of forges with skipped TOCs: the service decides about those, see `AssetService.indexInfo`).
+ */
 export function staleForgeNames(header: IndexHeader, current: ForgeStat[]): string[] {
   const known = new Map(header.forges.map((f) => [f.name.toLowerCase(), f]));
   const stale: string[] = [];

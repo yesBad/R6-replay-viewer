@@ -238,6 +238,14 @@ describe('computeStages', () => {
       input({ ...base, jobs: { 'index:': job({ kind: 'index', phase: 'index', done: 50, total: 314 }) } }),
     );
     expect(byId(idx).build.detail).toBe('Indexing game files 50 / 314');
+    // unit 108: the map job walks forges again when the index left the map's World out
+    const rewalk = computeStages(
+      input({
+        ...base,
+        jobs: { [`mapScene:${W}`]: job({ kind: 'mapScene', key: W, phase: 'index', done: 1, total: 3 }) },
+      }),
+    );
+    expect(byId(rewalk).build.detail).toBe('Updating the game file index 1 / 3');
     const queued = computeStages(
       input({
         ...base,

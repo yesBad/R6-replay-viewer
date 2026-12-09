@@ -1,0 +1,188 @@
+/**
+ * Diagnostics report (unit 108, `assets:diagnostics`): a plain-text block a user can paste into a support
+ * request when a map does not load. It says which game build the replay needs and which one the assets were read
+ * from, the install (source, Steam build id, depot manifests, season, code), the Oodle DLL, the forge index (state,
+ * age, entries, forges it could not fully read) and whether the map's World is in it.
+ *
+ * Privacy: the report never contains player, account or Steam names (none of its inputs carry them), every path
+ * has the Windows user folder replaced (`C:\Users\<user>\…`, the home folder → `%USERPROFILE%`), and the OS
+ * account name is replaced wherever else it appears.
+ */
+import type { AssetDiagnosticsQuery, InstallInfo, ReplayBuildNeed } from '@r6/shared';
+import type { AssetDiagnosis } from './service';
+import { mapLabel } from './world';
+
+export interface DiagnosticsInput {
+  appVersion: string;
+  platform: string;
+  query: AssetDiagnosticsQuery;
+  install?: InstallInfo;
+  /** Install identity as the build resolver sees it (code / season / manifests). */
+  installIdentity?: { code?: number; season?: string; codeFrom?: string; manifests?: Record<string, string> };
+  /** How the replay's build resolves (`builds.resolve`), when the query names its version. */
+  need?: ReplayBuildNeed;
+  assets: AssetDiagnosis;
+  now: number;
+}
+
+const GB = 1024 ** 3;
+
+function ago(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 90) return `${s} s ago`;
+  const m = Math.round(s / 60);
+  if (m < 90) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `${h} h ago`;
+  return `${Math.round(h / 24)} days ago`;
+}
+
+const yes = (v: boolean | undefined) => (v === undefined ? 'unknown' : v ? 'yes' : 'no');
+const join = (parts: (string | false | undefined | null)[]) => parts.filter(Boolean).join(' · ');
+
+/** The report, unredacted (`redactUserPaths` runs on the result). */
+export function formatDiagnostics(d: DiagnosticsInput): string {
+  const q = d.query;
+  const a = d.assets;
+  const lines: string[] = [];
+  const add = (label: string, value: string | undefined) => {
+    if (value) lines.push(`${label}: ${value}`);
+  };
+  lines.push(`R6 Replay Viewer diagnostics (${new Date(d.now).toISOString()})`);
+  add('App', `${d.appVersion} · ${d.platform}`);
+  if (q.version || q.code || q.worldId)
+    add(
+      'Replay',
+      join([
+        q.version,
+        q.code ? `code ${q.code}` : '',
+        q.worldId ? `${mapLabel(q.worldId)} (world ${q.worldId})` : '',
+      ]),
+    );
+  if (d.need)
+    add(
+      'Replay build',
+      join([
+        d.need.available
+          ? `available as ${d.need.buildKey ?? 'live'}`
+          : `not on this PC (missing: ${d.need.missing ?? '?'})`,
+        d.need.reason,
+      ]),
+    );
+  add(
+    'Assets read from',
+    join([a.buildKey, a.label, a.error ? `error: ${a.error}` : '', a.mock ? 'mock mode' : '']),
+  );
+  if (d.install) {
+    const i = d.install;
+    const id = d.installIdentity;
+    const manifests = Object.entries(id?.manifests ?? {})
+      .map(([depot, m]) => `${depot}:${m}`)
+      .join(', ');
+    add(
+      'Game install',
+      i.exists
+        ? join([
+            i.source ?? 'unknown source',
+            i.buildId ? `Steam build id ${i.buildId}` : 'no Steam build id',
+            manifests ? `depots ${manifests}` : 'no depot manifests',
+            id?.season ? `season ${id.season}` : '',
+            id?.code ? `code ${id.code}${id.codeFrom ? ` (from ${id.codeFrom})` : ''}` : 'code unknown',
+            i.version ? `newest replay ${i.version}` : '',
+          ])
+        : 'not found',
+    );
+    add('Game folder', i.gameDir);
+  }
+  if (a.gameDir && a.gameDir !== d.install?.gameDir) add('Build folder', a.gameDir);
+  if (a.forges) add('Forge files', `${a.forges.count} (${(a.forges.bytes / GB).toFixed(1)} GB)`);
+  if (a.scopes?.length) add('Build scopes', a.scopes.join(', '));
+  const others = a.builds.filter((b) => b.key !== a.buildKey);
+  add(
+    'Other builds',
+    others.length
+      ? others
+          .map(
+            (b) =>
+              `${b.key} (${join([b.label, b.scopes?.join('+'), b.complete === false ? 'partial' : ''])})`,
+          )
+          .join('; ')
+      : 'none',
+  );
+  if (a.oodle)
+    add(
+      'Oodle',
+      a.oodle.ok
+        ? join([a.oodle.file, a.oodle.version ? `v${a.oodle.version}` : '', a.oodle.source, 'ok'])
+        : `not usable: ${a.oodle.error ?? 'none found'}${a.oodle.file ? ` (${a.oodle.file})` : ''}`,
+    );
+  if (a.index) {
+    const x = a.index;
+    add(
+      'Forge index',
+      join([
+        x.state,
+        x.builtAt ? `built ${x.builtAt} (${ago(d.now - Date.parse(x.builtAt))})` : 'never built',
+        x.entries !== undefined ? `${x.entries.toLocaleString('en-US')} entries` : '',
+        x.forges !== undefined ? `${x.forges} forges` : '',
+        x.staleForges ? `${x.staleForges} forges changed since` : '',
+      ]),
+    );
+    if (x.incomplete)
+      add(
+        'Forge index gaps',
+        join([
+          `${x.incomplete.tables} tables in ${x.incomplete.forges} forges could not be read`,
+          x.incomplete.oodle ? `with ${x.incomplete.oodle}` : '',
+          x.incomplete.error,
+        ]),
+      );
+  }
+  if (a.world) {
+    const w = a.world;
+    add(
+      'World in index',
+      join([
+        yes(w.inIndex),
+        w.packageForges.length
+          ? `package ${w.packageForges.join(', ')}`
+          : 'no package forge for this map in the index',
+      ]),
+    );
+    add('Pre-check', w.precheck);
+    add(
+      'Map scene',
+      join([
+        w.cache ? `cache ${w.cache}` : '',
+        w.job ? `last job ${w.job.state}${w.job.error ? `: ${w.job.error}` : ''}` : 'no job this session',
+      ]),
+    );
+  }
+  return lines.join('\n');
+}
+
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Replace the user's home folder with `%USERPROFILE%` and any other `<drive>:\Users\<name>` (or `/Users/<name>`,
+ * `/home/<name>`) with `<user>`, in either slash style. Public folders (`C:\Users\Public`, `Default`, `Shared`)
+ * stay. `userName` (the OS account name) is replaced wherever else it appears as a word, e.g. in a game folder
+ * like `D:\Games-<name>\Siege` or a OneDrive path.
+ */
+export function redactUserPaths(text: string, home?: string, userName?: string): string {
+  let out = text;
+  if (home && home.length > 3) {
+    const variants = new Set([home, home.replace(/\\/g, '/'), home.replace(/\//g, '\\')]);
+    for (const v of variants) out = out.replace(new RegExp(escapeRe(v), 'gi'), '%USERPROFILE%');
+  }
+  out = out.replace(/([A-Za-z]:[\\/]+Users[\\/]+)(?!Public\b|Default\b|<user>)[^\\/\r\n]+/gi, '$1<user>');
+  out = out.replace(/(\/(?:Users|home)\/)(?!Public\b|Default\b|Shared\b|<user>)[^/\r\n]+/gi, '$1<user>');
+  if (userName && userName.trim().length >= 3)
+    out = out.replace(
+      new RegExp(`(?<![A-Za-z0-9])${escapeRe(userName.trim())}(?![A-Za-z0-9])`, 'gi'),
+      '<user>',
+    );
+  return out;
+}

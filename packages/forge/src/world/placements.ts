@@ -14,6 +14,7 @@ import type { MapPlacements, PlacementInstance } from '../contracts';
 import { parseMaterialTints, type TintSet } from '../material/tints';
 import { type BreakableGroupEvidence, type BreakableSurfaceInfo, parseBreakableGroup } from './breakables';
 import { COMPONENT, ENTITY_COMPONENTS_AT, KIND } from './kinds';
+import { WorldNotFoundError } from './missing';
 import {
   type Box,
   inlineWrappers,
@@ -173,10 +174,31 @@ export interface CollectedEntities {
   groupEntities: number;
 }
 
+/**
+ * The World resource of a map, or a `WorldNotFoundError` that says why there is none: not in the index, not a
+ * World (an unknown class-id dialect), or unreadable.
+ */
+export function readWorld(src: WorldSource, worldUid: bigint): WorldResource {
+  const id = worldUid.toString();
+  if (!src.has(worldUid)) throw new WorldNotFoundError(id, 'not-indexed');
+  let world: WorldResource | undefined;
+  try {
+    world = src.read(worldUid);
+  } catch (e) {
+    throw new WorldNotFoundError(id, 'unreadable', {
+      forge: src.forgeOf(worldUid),
+      cause: e instanceof Error ? e.message.split('\n')[0] : String(e),
+    });
+  }
+  if (!world) throw new WorldNotFoundError(id, 'unreadable', { forge: src.forgeOf(worldUid) });
+  if (world.kind !== KIND.WORLD)
+    throw new WorldNotFoundError(id, 'wrong-kind', { kind: world.kind, forge: world.forge });
+  return world;
+}
+
 /** Entities reachable from the World's layers (deduplicated, children of group entities included). */
 export function collectEntities(src: WorldSource, worldUid: bigint): CollectedEntities {
-  const world = src.read(worldUid);
-  if (!world || world.kind !== KIND.WORLD) throw new Error(`world ${worldUid} not found (kind 0xB4F9751B)`);
+  const world = readWorld(src, worldUid);
   const work = scanUids(src, world.payload, { from: 4, exclude: worldUid })
     .map((r) => r.uid)
     .filter((u) => src.kindOf(u) === KIND.LAYER);

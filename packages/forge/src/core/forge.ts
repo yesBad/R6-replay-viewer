@@ -26,6 +26,11 @@ export interface OpenForgeOptions {
   oodlePath?: string;
   /** Rebuild stale forges (default true). False = use the index as-is even if stale. */
   refresh?: boolean;
+  /**
+   * Forge names to walk again even when unchanged (refresh only), e.g. the package forge of a World the index
+   * should hold but does not. Unknown names are ignored.
+   */
+  rewalk?: readonly string[];
   onIndexProgress?: BuildIndexOptions['onProgress'];
   cacheBytes?: number;
 }
@@ -52,12 +57,16 @@ export async function openForge(opts: OpenForgeOptions): Promise<Forge> {
   const oodle = await loadOodle(opts.oodlePath);
   let index = opts.indexPath ? loadIndex(opts.indexPath, opts.gameDir) : undefined;
   if (index && path.resolve(index.gameDir) !== path.resolve(opts.gameDir)) index = undefined;
+  const rewalk =
+    opts.refresh !== false ? (opts.rewalk ?? []).filter((n) => index?.forgeIndexOf(n) !== -1) : [];
   const needBuild =
     !index ||
     (opts.refresh !== false &&
-      ((index.d.infoVersion ?? 1) < FORGE_INFO_VERSION || staleForges(index, opts.gameDir).length > 0));
+      ((index.d.infoVersion ?? 1) < FORGE_INFO_VERSION ||
+        rewalk.length > 0 ||
+        staleForges(index, opts.gameDir, path.basename(oodle.path)).length > 0));
   if (needBuild) {
-    index = buildIndex(opts.gameDir, { oodle, previous: index, onProgress: opts.onIndexProgress });
+    index = buildIndex(opts.gameDir, { oodle, previous: index, rewalk, onProgress: opts.onIndexProgress });
     if (opts.indexPath) saveIndex(index, opts.indexPath);
   }
   const idx = index as ForgeIndex;

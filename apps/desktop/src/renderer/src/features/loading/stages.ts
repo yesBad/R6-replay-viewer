@@ -408,7 +408,13 @@ function buildStage(i: StageInput): Stage {
         ? { progress: 1 }
         : phaseSpan(BUILD_PHASES, job.phase, job.done, job.total);
     const counts = job.total > 1 ? ` ${job.done} / ${job.total}` : '';
-    const detail = job.phase === 'cached' ? 'Map scene cached' : `Building map scene: ${job.phase}${counts}`;
+    const detail =
+      job.phase === 'cached'
+        ? 'Map scene cached'
+        : job.phase === 'index'
+          ? // unit 108: the worker walks the map's package forge (or every forge) again before building
+            `Updating the game file index${counts}`
+          : `Building map scene: ${job.phase}${counts}`;
     const scale = (f: number) => idxShare + (1 - idxShare) * f;
     if (!span) {
       // a phase without a share: hold where the stage was

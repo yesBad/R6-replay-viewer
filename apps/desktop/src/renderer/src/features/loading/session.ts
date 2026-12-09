@@ -252,14 +252,20 @@ export function resetLoadingEnv(): void {
   env = defaultEnv;
 }
 
+// every optional field is listed: `setState` merges, and a round must not inherit the last one's (a held
+// `continueAt` would keep the next degraded load from ever continuing by itself)
 const idle = (): LoadingState => ({
   key: null,
   startedAt: 0,
   active: false,
   ready: false,
+  readyAt: undefined,
   overall: 0,
   stages: [],
   phaseText: '',
+  fatal: undefined,
+  degraded: undefined,
+  continueAt: undefined,
   log: [],
 });
 
@@ -269,6 +275,8 @@ let feed: RoundFeed = { loaded: false };
 let timer: ReturnType<typeof setInterval> | undefined;
 let unsubSignals: (() => void) | undefined;
 let dismissed = false;
+/** The user asked to keep a degraded load on screen (reading the failure, copying diagnostics; unit 108). */
+let held = false;
 /** The scene gate's result once reached (kept for the session). */
 let settled: StageInput['settle'];
 /** The scene sweep was asked for in this session (unit 94). */
@@ -410,6 +418,7 @@ export function beginLoading(key: string): void {
   if (cur.key === key && (cur.active || cur.ready)) return;
   feed = { loaded: false };
   dismissed = false;
+  held = false;
   settled = undefined;
   resetSessionState();
   swept = false;
@@ -431,6 +440,15 @@ export function beginLoading(key: string): void {
 export function feedLoading(key: string, f: RoundFeed): void {
   if (useLoading.getState().key !== key) return;
   feed = { ...feed, ...f };
+  update();
+}
+
+/**
+ * Keep a degraded load on screen until the user continues ("Watch without map"): stops the countdown, e.g. while
+ * they read the failure or copy its diagnostics.
+ */
+export function holdLoading(): void {
+  held = true;
   update();
 }
 
@@ -604,6 +622,7 @@ export function update(): void {
   const readyAt = ready ? (cur.readyAt ?? t) : undefined;
   let continueAt = cur.continueAt;
   if (ready && degraded && continueAt === undefined) continueAt = t + DEGRADED_CONTINUE_MS;
+  if (held && degraded) continueAt = Number.POSITIVE_INFINITY;
   const holdForDegraded =
     !completed && !!degraded && !dismissed && (continueAt === undefined || t < continueAt);
   const active = !completed && (!!fatal || !ready || holdForDegraded);

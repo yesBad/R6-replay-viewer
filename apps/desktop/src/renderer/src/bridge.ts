@@ -65,6 +65,7 @@ function createMockBridge(): R6Bridge {
     'assets:ensureCharacters': () => ({}),
     'assets:ensureAnimLibrary': () => ({ ready: false, reason: 'no asset service' }),
     'assets:getSoundMap': () => createMockSoundMap(),
+    'assets:diagnostics': () => ({ text: 'R6 Replay Viewer diagnostics (browser preview: no game files)' }),
     'sound:catalog': () => ({ items: [], total: 0 }),
   };
   return {

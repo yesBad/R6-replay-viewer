@@ -27,6 +27,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { oodleTooOld, parseWorldMissing, retrySkipped, worldPackageForges } from '@r6/forge';
 import {
   type AssetBuildOptions,
   type AssetBuildStatus,
@@ -45,6 +46,7 @@ import {
   type JobKind,
   type JobRequest,
   type JobState,
+  LIVE_BUILD_KEY,
   type MapSceneRef,
   MOCK_WORLD_ID,
   type OodleCandidate,
@@ -86,9 +88,11 @@ import {
   fingerprintOf,
   forgeEntries,
   INDEX_REL,
+  incompleteIndexForges,
   isU64,
   listForgeStats,
   listKeys,
+  lookupIndexUid,
   mtimeOf,
   readIndexHeader,
   removeDir,
@@ -110,6 +114,7 @@ import {
 } from './jobRunner';
 import { writeMockCharacter, writeMockGadget, writeMockMapScene } from './mock';
 import type { OodleBackend, OodleProbe } from './oodle';
+import { oodleVersionOf, precheckWorld, worldFailureMessage } from './world';
 
 export const PRIORITY = { demand: 20, user: 10, warmup: 0 } as const;
 /**
@@ -224,6 +229,13 @@ export interface IndexInfo {
   entries?: number;
   builtAt?: string;
   staleForges?: number;
+  /**
+   * Forges whose walk could not decode some TOCs (unit 108): their resources are missing from the index. Such an
+   * index is `stale` when the DLL jobs use now differs from the one that walked it (it may read them); with the
+   * same DLL it stays `fresh` (re-walking would fail the same way); a map whose World is missing still has its
+   * package forge walked again by the worker (`ensureWorldIndexed`), and its failure explains the gaps.
+   */
+  incomplete?: { forges: number; tables: number; oodle?: string; error?: string };
 }
 
 type ExtractCheck = { ok: true; env: JobEnv } | { ok: false; reason: string };
@@ -246,6 +258,31 @@ export interface BuildScope {
    * they were built from are unchanged (`Freshness.forges`), instead of the whole-install fingerprint.
    */
   additive: boolean;
+}
+
+/** `AssetService.diagnose`: the asset side of the diagnostics report (unit 108). */
+export interface AssetDiagnosis {
+  /** `live` or a downloaded build's key. */
+  buildKey?: string;
+  label: string;
+  gameDir?: string;
+  /** Why the build cannot be read (unknown key, folder missing). */
+  error?: string;
+  scopes?: string[];
+  forges?: { count: number; bytes: number };
+  oodle?: { file?: string; version?: number; source?: string; ok: boolean; error?: string };
+  index?: IndexInfo & { forges?: number };
+  world?: {
+    worldId: string;
+    inIndex?: boolean;
+    /** Forges of the index that hold the map's package. */
+    packageForges: string[];
+    precheck?: string;
+    cache?: 'fresh' | 'stale' | 'missing';
+    job?: { state: string; error?: string; message?: string };
+  };
+  builds: { key: string; label?: string; source?: string; scopes?: string[]; complete?: boolean }[];
+  mock?: boolean;
 }
 
 /** What `onBuildChanged` did. */
@@ -437,16 +474,35 @@ export class AssetService {
     if (!h) return { state: 'missing', path: file };
     const cur = await this.forgeStats(scope.gameDir);
     const stale = cur ? staleForgeNames(h, cur.forges).length : 0;
+    const inc = incompleteIndexForges(h);
+    const incomplete = inc.tables
+      ? {
+          forges: inc.forges.length,
+          tables: inc.tables,
+          oodle: h.oodle,
+          error: inc.forges.find((f) => f.skipError)?.skipError,
+        }
+      : undefined;
+    // a lossy index walked with another DLL than the current one: walk it again (the same rule as forge's
+    // `staleForges`; with the same DLL it stays fresh, its gaps are explained when a map needs them)
+    const otherDll = !!incomplete && retrySkipped(h.oodle, this.currentOodleName());
     return {
-      state: stale ? 'stale' : 'fresh',
+      state: stale || otherDll ? 'stale' : 'fresh',
       path: file,
       entries: h.entries,
       builtAt: h.builtAt,
       staleForges: stale || undefined,
+      ...(incomplete ? { incomplete } : {}),
     };
   }
 
   // ───────────────────────── Oodle ─────────────────────────
+
+  /** File name of the DLL jobs use now (resolved earlier; undefined before that or when there is none). */
+  private currentOodleName(): string | undefined {
+    const r = this.oodleState?.result;
+    return r?.ok && r.path ? path.basename(r.path) : undefined;
+  }
 
   private explicitOodle(): string | undefined {
     return this.d.settings.get().assets.oodlePath || undefined;
@@ -483,6 +539,19 @@ export class AssetService {
       for (const deep of [false, true]) {
         const cands = await this.d.oodle.find({ explicit, deep });
         for (const c of cands.slice(0, 8)) {
+          // unit 108: a DLL older than Oodle 2.6 loads fine but cannot decode a single Leviathan chunk
+          const tooOld = oodleTooOld(c.version);
+          if (tooOld) {
+            firstBad ??= {
+              path: c.path,
+              source: c.source,
+              version: c.version,
+              size: c.size,
+              ok: false,
+              error: tooOld,
+            };
+            continue;
+          }
           // probe = static PE check first (no load when that fails), then koffi load
           const p = await this.probe(c.path);
           if (p.ok) {
@@ -545,6 +614,8 @@ export class AssetService {
   async setOodlePath(p: string | null): Promise<AssetStatus> {
     const file = p?.trim() || '';
     if (file && !this.d.mock) {
+      const tooOld = oodleTooOld(oodleVersionOf(file));
+      if (tooOld) throw new Error(`Not a usable Oodle DLL (${tooOld}): ${file}`);
       this.probes.delete(file.toLowerCase());
       const probe = await this.probe(file);
       if (!probe.ok) throw new Error(`Not a usable Oodle DLL (${probe.error ?? 'unknown error'}): ${file}`);
@@ -812,6 +883,21 @@ export class AssetService {
       return { cached: true };
     }
 
+    // unit 108: a map the build does not have fails here, in words, before any output is touched (its stamp
+    // stays); one whose package forge is in the build is indexed again by the worker (`ensureWorldIndexed`)
+    const isMap = effective.kind === 'mapScene' && !!effective.key;
+    const label = isMap ? await this.buildLabel(scope) : '';
+    if (isMap && (await this.indexInfoOf(scope)).state === 'fresh') {
+      const pre = precheckWorld(env.indexPath, effective.key as string, { buildLabel: label });
+      if (pre.state === 'absent') {
+        this.d.log(
+          `mapScene ${effective.key}${scope.buildKey ? ` (build ${scope.buildKey})` : ''}: ${pre.message}`,
+        );
+        throw new Error(pre.message);
+      }
+    }
+    live();
+
     // outputs of this job: (key, dir, main file, main file's mtime before the run)
     const keys: (string | undefined)[] = MULTI_KEY.has(effective.kind)
       ? (effective.key ?? '').split(',')
@@ -864,8 +950,21 @@ export class AssetService {
       return n;
     };
     live();
+    const runOnce = () => this.d.executor.run({ ...run, req: effective }, env, onProgress);
     try {
-      const result = await this.d.executor.run({ ...run, req: effective }, env, onProgress);
+      let result: unknown;
+      try {
+        result = await runOnce();
+      } catch (e) {
+        // the forges changed under the worker's open index (a game update while the app runs): reopen, build again
+        if (!isMap || signal.aborted || parseWorldMissing(errorText(e))?.reason !== 'unreadable') throw e;
+        this.d.log(
+          `mapScene ${effective.key}: ${errorText(e).split('\n')[0]}; reopening the game files once`,
+        );
+        await this.d.executor.reset();
+        live();
+        result = await runOnce();
+      }
       live();
       if (stampWritten() < outputs.length && !MULTI_KEY.has(effective.kind))
         throw new Error(`${effective.kind} job finished without writing its output`);
@@ -875,8 +974,28 @@ export class AssetService {
       if (MULTI_KEY.has(effective.kind) && !signal.aborted && !(e instanceof JobCancelledError))
         stampWritten();
       else relocateWritten();
-      throw partialBuildHint(e, scope);
+      throw partialBuildHint(isMap ? this.worldError(e, label, env.indexPath) : e, scope);
     }
+  }
+
+  /** Words for a build in messages: its builds-list label (`Steam install · Y11S3 · 10048442`). */
+  private async buildLabel(scope: BuildScope): Promise<string> {
+    if (scope.build?.label) return scope.build.label;
+    if (scope.buildKey) return `game build ${scope.buildKey}`;
+    const live = (await this.listBuilds()).find((b) => b.key === LIVE_BUILD_KEY);
+    return live?.label ?? 'the game install';
+  }
+
+  /**
+   * A map scene job's `WorldNotFoundError` from the worker, in words (the job error shows the first line; the
+   * technical detail stays in the log). Any other error is returned as it is.
+   */
+  private worldError(e: unknown, label: string, indexPath: string): unknown {
+    if (!(e instanceof Error) || e instanceof JobCancelledError) return e;
+    const words = worldFailureMessage(e.message, label, readIndexHeader(indexPath));
+    if (!words) return e;
+    this.d.log(`mapScene: ${e.message.split('\n').slice(0, 2).join(' ')}`);
+    return new Error(words);
   }
 
   private onJobState(job: JobRecord): void {
@@ -1337,6 +1456,73 @@ export class AssetService {
     return { state: 'idle' };
   }
 
+  /**
+   * Facts about the game files a map is built from, for the diagnostics report (unit 108, ./diagnostics.ts):
+   * the build, its folder, the Oodle DLL, the forge index and whether the World is in it. Paths are absolute
+   * here; the report redacts them. Never throws.
+   */
+  async diagnose(q: { worldId?: string; buildKey?: string } = {}): Promise<AssetDiagnosis> {
+    let scope: BuildScope;
+    try {
+      scope = await this.scope(q.buildKey);
+    } catch (e) {
+      return { buildKey: q.buildKey, label: q.buildKey ?? LIVE_BUILD_KEY, error: errorText(e), builds: [] };
+    }
+    const builds = (await this.listBuilds()).map((b) => ({
+      key: b.key,
+      label: b.label,
+      source: b.source,
+      scopes: b.scopes,
+      complete: b.complete,
+    }));
+    const out: AssetDiagnosis = {
+      buildKey: scope.buildKey ?? LIVE_BUILD_KEY,
+      label: await this.buildLabel(scope),
+      gameDir: scope.gameDir,
+      error: scope.error,
+      scopes: scope.build?.scopes,
+      builds,
+    };
+    if (this.d.mock) return { ...out, mock: true };
+    const stats = await this.forgeStats(scope.gameDir).catch(() => undefined);
+    if (stats)
+      out.forges = { count: stats.forges.length, bytes: stats.forges.reduce((a, f) => a + f.size, 0) };
+    const oodle = await this.resolveOodle().catch(
+      (e) => ({ ok: false, error: errorText(e) }) as ResolvedOodle,
+    );
+    out.oodle = {
+      file: oodle.path ? path.basename(oodle.path) : undefined,
+      version: oodle.version,
+      source: oodle.source,
+      ok: oodle.ok,
+      error: oodle.error,
+    };
+    const info = await this.indexInfoOf(scope).catch(() => undefined);
+    const look =
+      info && q.worldId && isU64(q.worldId)
+        ? lookupIndexUid(info.path, BigInt(q.worldId))
+        : { header: info ? readIndexHeader(info.path) : undefined, has: undefined };
+    const header = look.header;
+    if (info) out.index = { ...info, forges: header?.forges.length };
+    if (q.worldId && isU64(q.worldId)) {
+      const world: NonNullable<AssetDiagnosis['world']> = {
+        worldId: q.worldId,
+        inIndex: look.has,
+        packageForges: header ? worldPackageForges(header.forges, q.worldId) : [],
+      };
+      if (info?.state === 'fresh') {
+        const pre = precheckWorld(info.path, q.worldId, { buildLabel: out.label });
+        world.precheck = pre.state === 'proceed' ? `proceed (${pre.why})` : `${pre.state}: ${pre.message}`;
+      }
+      const job = this.runner.latest('mapScene', q.worldId, scope.buildKey);
+      const want = await this.freshness('mapScene', scope);
+      world.cache = assetState(scope.cacheDir, 'mapScene', q.worldId, want);
+      if (job) world.job = { state: job.state, error: job.error, message: job.message };
+      out.world = world;
+    }
+    return out;
+  }
+
   async status(): Promise<AssetStatus> {
     const cacheDir = this.cacheDir();
     const gameDir = this.d.mock ? this.d.settings.get().core.gameDir : await this.d.detectGameDir();
@@ -1530,6 +1716,10 @@ export class AssetService {
     const j = this.runner.get(jobId);
     return j ? this.runner.toProgress(j) : undefined;
   }
+}
+
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }
 
 /**

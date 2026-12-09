@@ -88,4 +88,13 @@ export {
 } from './sound/media';
 export { buildSoundMap } from './sound/soundmap';
 export { loadNames, parseBank, resolveEvent } from './sound/wwise';
-export { catalogueMapForges, type MapForgeInfo, readMapPlacements } from './world';
+export {
+  catalogueMapForges,
+  ensureWorldIndexed,
+  type MapForgeInfo,
+  parseWorldMissing,
+  readMapPlacements,
+  type WorldMissingReason,
+  WorldNotFoundError,
+  worldPackageForges,
+} from './world';
