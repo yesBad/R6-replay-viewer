@@ -58,6 +58,7 @@ import { type MergePart, mergeParts } from './merge';
 import {
   BufferSet,
   emitMeshVariant,
+  gameLodFactors,
   lodTriangles,
   type PackedMesh,
   type PackStats,
@@ -164,6 +165,12 @@ export function derivePlayableBounds(insts: { aabb: Box3; kind: Kind }[], margin
 }
 
 /** First LOD that can be visible from distance `d` (earlier LODs end before it). */
+function sameList(a: readonly number[] | undefined, b: readonly number[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((x, i) => x === b[i]);
+}
+
 export function baseLodFor(mesh: { lods: { maxDistance?: number }[] }, d: number): number {
   let k = 0;
   while (k < mesh.lods.length - 1 && (mesh.lods[k].maxDistance ?? Infinity) < d) k++;
@@ -205,6 +212,8 @@ function newReport(worldId: string): MapSceneBuildReport {
     backdropLodReduced: 0,
     helperInstances: 0,
     instancedGroups: 0,
+    gameLodGroups: 0,
+    gameLodConflicts: 0,
     mergedParts: 0,
     mergedChunks: 0,
     materials: 0,
@@ -556,7 +565,14 @@ export async function buildSceneData(
           b = { cellKey: g.cellKey, kind: g.kind, material, parts: [] };
           buckets.set(bk, b);
         }
-        b.parts.push({ mesh: g.mesh, matrix: it.matrix, det: it.det, slot: s, baseLod: it.baseLod });
+        b.parts.push({
+          mesh: g.mesh,
+          matrix: it.matrix,
+          det: it.det,
+          slot: s,
+          baseLod: it.baseLod,
+          lodDistances: it.src.lodDistances,
+        });
         report.mergedParts++;
       }
     }
@@ -605,6 +621,14 @@ export async function buildSceneData(
       bounds: finiteBox(bounds),
     };
     if (g.fragment) p.fragment = true;
+    // the game's LOD switch distances (the first instance's selector; a group shares mesh and wrapper)
+    const sel = g.insts[0].src.lodDistances;
+    const lodDistances = gameLodFactors(g.mesh, sel, g.baseLod);
+    if (lodDistances) {
+      p.lodDistances = lodDistances;
+      report.gameLodGroups++;
+    }
+    if (g.insts.some((it) => !sameList(it.src.lodDistances, sel))) report.gameLodConflicts++;
     if (o.entityUids) p.entityUids = g.insts.map((it) => it.src.entityUid.toString());
     pending.push({ p, cellKey: g.cellKey, insts: g.kind === 'breakable' ? g.insts : undefined });
     report.instancedGroups++;
@@ -626,6 +650,7 @@ export async function buildSceneData(
           count: 1,
           kind: b.kind,
           bounds: { min: [...chunk.bounds.min], max: [...chunk.bounds.max] },
+          ...(chunk.gameLod ? { lodDistances: chunk.gameLod } : {}),
         },
         cellKey: b.cellKey,
       });

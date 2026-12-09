@@ -70,10 +70,15 @@ function summary(v: number[]): { mean: number; p10: number; p50: number; max: nu
  * `tileAdapt`: a tile is lit at the main view's adaptation when it is drawn, and the resolve rescales by the
  * current one, so tiles drawn while it settled (just after a seek or view switch) stayed dark or bright until
  * the map changed. The tile epoch takes the adaptation in quarter stops, so they re-render as it moves.
+ * `overheadNearCut`: the tactical overhead (main view) cuts the floor with its camera's near plane too, not
+ * with a clipping plane: the hardware clips what lies above the cut before it is shaded, the lit programs keep
+ * early depth testing (a clipping plane's `discard` turns it off, so every floor under the view was shaded),
+ * and the overhead draws the plain programs (no clipped variants to compile on the first switch).
  */
 export const MINIMAP_TUNING = {
   interval: 33,
   nearCut: true,
+  overheadNearCut: true,
   clipNext: true,
   tiles: true,
   icons: true,
@@ -83,6 +88,7 @@ export const MINIMAP_TUNING = {
 export const minimapTuning: {
   interval: number;
   nearCut: boolean;
+  overheadNearCut: boolean;
   clipNext: boolean;
   tiles: boolean;
   icons: boolean;

@@ -657,3 +657,141 @@ The remaining cost is the lit forward shader run on sub-pixel triangles. These w
   - Merged chunks dominate Clubhouse (3.5–4.4 M). Per-item LOD inside chunks would save about
     0.3–0.5 M on Chalet (offline estimate), so a different chunk scheme would be needed: split by distance
     band, or keep far items instanced.
+
+## The game's own LOD distances, GI volume bounds, the overhead's near cut (follow-up 2)
+
+Goal as above: less GPU time on real replays without visible change. Measured with spec 46 "real round",
+`R6_46_DRAWS=1 R6_46_SHOTS=1`, 1600×900, high preset, on a MapScene build at version 10 in a separate cache.
+
+### Why props and chunks drew at full detail
+
+- **Instanced props.** The builder's LOD distances were a heuristic, `max(10·(k+1), radius·12·2^k)` m.
+  That keeps LOD0 to about 12 bounding radii, and LOD1 to 24. The game switches much earlier. On Chalet
+  at 60 s in first person, 1.93 M of the instanced-prop triangles were at LOD0.
+- **Merged chunks.** The earlier `chunkLod` attempt (branch `t3/bcdbda98`) cut only 3.18 → 3.07 M, for
+  three reasons:
+  - Most multi-LOD meshes are in chunks only because the 900 instanced-draw budget (`planBatches`)
+    demotes small groups into chunks, and a merged item lost its LODs there.
+  - Its distances used the same generous heuristic.
+  - It switched whole chunks. A chunk is about a 32 m cell, so it always holds a near item, and its
+    switch distance was set by that item.
+
+### What changed
+
+- **The game's LOD selector is read** (forge, unit 09):
+  - The wrapper's u64 at `+12` points to a record of kind `0x150C9436` that gives each LOD's end
+    distance in bounding radii.
+  - Chalet examples: trees 4 / 8 / 16, props 3 / 6 / 10 / 15.
+  - The MapScene builder maps those onto the kept LODs as `lodDistances` (version 10, unit 12). That covers
+    1,110 of Chalet's 7,338 placement groups and 1,323 of Clubhouse's 6,920. The build reports instances of
+    one group that disagree on the selector (`gameLodConflicts`); there are none on either map.
+- **Instanced groups** (`map/culling.ts`, switch `gameLod`, scale, default 1):
+  - Each instance picks the LOD from its distance divided by its own bounding radius (scaled half diagonal).
+  - The distance is scaled by the FOV (`cameraLodScale`) and the quality LOD bias, like before.
+- **Merged chunks keep their items' LODs** (`map/batching.ts` `mergeItems(…, itemLods)`,
+  `MAP_LOAD_TUNING.chunkItemLods`, on):
+  - Coarser LOD ranges are baked after all LOD0 vertices, so the LOD0 vertex and index buffers are unchanged.
+  - Per frame, the culler picks a level per item and, only when a level changed, rewrites a dynamic index
+    (items without LODs first, then each item's chosen range).
+  - The static-shadow pass (`all`) and `gameLod: 0` swap back to the chunk's own LOD0 index.
+  - Chalet: chunk triangles in the main view drop from 1.99–2.10 M to 1.12–1.35 M. Clubhouse: from
+    3.4–4.2 M to 1.95–2.4 M.
+- **Overhead and minimap** (ortho, switch `gameLodOrtho`, default 0 = off):
+  - An ortho view picks LOD by on-screen size: its view height as the distance of a 70° camera that shows
+    the same height.
+  - It stays off because the game's coarse LODs are made for the side view. From straight above they look
+    different even at 8× the distance:
+    - tree cards thin out;
+    - grates turn into solid hatching;
+    - some props change colour with their LOD's vertex paint.
+  - The overhead therefore keeps the builder's distances and every chunk's LOD0. Factor 4: mean difference
+    0.36, −0.47 M triangles. Factor 8: 0.2, −0.23 M.
+- **GI volume bounds** (`lightingShader.ts`, `lightingClusters.ts`, switch `giBounds`, on):
+  - Every DDGI volume's world AABB of its blend region is packed into the light texture (texels 192–255).
+  - `r6SampleGI` skips a volume when the fragment is outside that box, before the 5 row fetches of its
+    transform.
+  - It is exact: screenshots are pixel-identical (max difference ≤ 2) wherever the run has no animation
+    noise.
+  - The GPU saving is within noise (±1 ms): fragments that reach the probe sampling are the cost, and this
+    only trims the volume loop.
+- **Overhead floor cut by the near plane** (`tactical/index.ts`, `MINIMAP_TUNING.overheadNearCut`, on):
+  - The overhead cut the floor with `renderer.clippingPlanes`, a fragment `discard` that disables early-z
+    and draws everything above the cut. It now moves the ortho camera's near plane to the cut, like the
+    minimap already did.
+  - Everything above the cut is frustum-culled: 100–900 fewer draws.
+  - On Clubhouse, GPU p10 drops 7–8 ms at 60 s and 90 s.
+  - The image differs slightly along foliage and rock edges: mean 0.13–0.29 on Chalet, 0.04–0.06 on
+    Clubhouse. This is likely the different depth range (precision in SSAO), not geometry.
+
+### Before and after
+
+Each map in one session, interleaved: `R6_46_EXP={"old":{"gameLod":0,"giBounds":false,"overheadNearCut":false},
+"lod0":{"gameLod":0},"nogib":{"giBounds":false},"clip":{"overheadNearCut":false}}`.
+
+- "Before" is `old` (all off).
+- "After" is the shipped state. For the overhead that is the `lod0` variant, since `gameLodOrtho` is 0 there.
+
+Main view only. Chalet's GPU numbers swing with other load on the shared GPU (for example, follow3p at 60 s);
+Clubhouse ran quiet.
+
+**Chalet R04:**
+
+| Time  | View     | fps         | GPU p50     | GPU p10     | Triangles (M) | Draws         |
+| ----- | -------- | ----------- | ----------- | ----------- | ------------- | ------------- |
+| 30.04 | fpv      | 44.3 → 44.1 | 22.0 → 21.9 | 19.9 → 19.9 | 2.91 → 2.21   | 540 → 540     |
+| 30.04 | follow3p | 34.8 → 30.6 | 30.4 → 31.8 | 17.8 → 28.1 | 3.24 → 2.51   | 696 → 696     |
+| 30.04 | overhead | 29.4 → 29.2 | 36.1 → 33.6 | 19.3 → 31.1 | 6.36 → 6.21   | 1,687 → 1,320 |
+| 60    | fpv      | 14.4 → 19.6 | 68.2 → 54.0 | 65.8 → 34.8 | 5.46 → 3.35   | 841 → 859     |
+| 60    | follow3p | 28.3 → 19.0 | 34.7 → 54.7 | 34.0 → 41.4 | 5.69 → 3.62   | 936 → 954     |
+| 60    | overhead | 36.0 → 44.3 | 28.1 → 21.4 | 23.3 → 20.4 | 6.95 → 6.63   | 1,771 → 1,361 |
+| 90    | fpv      | 54.6 → 51.6 | 17.6 → 17.4 | 15.6 → 15.4 | 2.66 → 2.06   | 412 → 412     |
+| 90    | follow3p | 51.4 → 54.7 | 17.4 → 16.9 | 16.4 → 15.5 | 2.91 → 2.32   | 520 → 518     |
+| 90    | overhead | 39.7 → 41.3 | 23.6 → 22.3 | 23.5 → 21.4 | 6.95 → 6.72   | 1,772 → 1,385 |
+
+**Clubhouse R03:**
+
+| Time  | View     | fps         | GPU p50     | GPU p10     | Triangles (M) | Draws         |
+| ----- | -------- | ----------- | ----------- | ----------- | ------------- | ------------- |
+| 30.04 | fpv      | 24.6 → 23.9 | 40.6 → 37.5 | 39.6 → 37.2 | 5.73 → 3.80   | 1,078 → 1,064 |
+| 30.04 | follow3p | 24.0 → 26.1 | 41.1 → 37.8 | 40.5 → 37.6 | 5.98 → 4.07   | 1,121 → 1,104 |
+| 30.04 | overhead | 26.8 → 26.4 | 36.1 → 36.9 | 34.1 → 35.6 | 10.11 → 10.10 | 2,303 → 2,200 |
+| 60    | fpv      | 33.0 → 36.2 | 29.9 → 26.7 | 29.6 → 26.5 | 4.83 → 3.18   | 710 → 716     |
+| 60    | follow3p | 34.4 → 34.5 | 28.8 → 27.2 | 28.6 → 26.7 | 5.27 → 3.53   | 775 → 768     |
+| 60    | overhead | 24.0 → 29.0 | 40.5 → 32.7 | 39.0 → 32.1 | 10.52 → 10.08 | 2,614 → 1,936 |
+| 90    | fpv      | 20.7 → 20.9 | 46.7 → 46.1 | 45.1 → 44.1 | 7.73 → 5.66   | 2,285 → 2,237 |
+| 90    | follow3p | 19.7 → 19.9 | 49.3 → 45.9 | 46.7 → 45.0 | 8.06 → 5.86   | 2,426 → 2,372 |
+| 90    | overhead | 23.2 → 31.2 | 41.2 → 30.3 | 37.9 → 29.7 | 10.42 → 9.62  | 2,704 → 1,825 |
+
+How to read these:
+
+- **Perspective views.** The game's distances cut main-view triangles by 20–40 % (0.6–2.2 M). On quiet
+  Clubhouse that buys 1–3 ms of GPU p10, about 5–10 %. The scene pass is not bound by triangles alone: the
+  lit shader on the remaining sub-pixel triangles still dominates (see "What would reach 16 ms").
+- **Overhead.** The near cut is the win: 7–8 ms GPU p10 on Clubhouse at 60 s and 90 s.
+
+### Same look
+
+Image diffs of the `-view.png` screenshots (`%TEMP%/r6-e2e/46/ab2-*`; they show player names, never commit
+them). Mean absolute difference, 0–255:
+
+- **`gameLod` in perspective:** 0.01–0.15 against a noise floor of 0.00–0.07 between identical renders.
+  The differences are faint edges of props switching LOD. No popping or holes are visible at normal size.
+- **`giBounds`:** pixel-identical (max ≤ 2) where nothing animates.
+- **`overheadNearCut`:** see above.
+
+### Tests and switches
+
+- Unit tests:
+  - `packages/forge/src/mapscene/gameLod.test.ts`: the selector parsed from real bytes, the mapping onto
+    pruned LODs, and a chunk's factor.
+  - `engine/map/gameLod.test.ts`:
+    - `validLodDistances`;
+    - per-instance selection in perspective and ortho, and the `gameLodOrtho` scale;
+    - chunk items' LOD ranges, including two instances of one mesh, each with its own vertices;
+    - the dynamic index swapping against LOD0 in the `all` pass and with `gameLod` 0;
+    - the GI volume box holding the blend region.
+- A/B switches: `engine.experiment({ gameLod, gameLodOrtho, giBounds, overheadNearCut })`. `reset` restores
+  the defaults.
+- `R6_46_DRAWS` also logs the 12 costliest instanced groups (`engine.lodTop`: per-LOD counts and triangles).
+- Spec 91 takes `R6_91_EXP` for a per-floor A/B. Spec 86 takes `R6_86_EXP` to shoot other switches against
+  the shipped look.

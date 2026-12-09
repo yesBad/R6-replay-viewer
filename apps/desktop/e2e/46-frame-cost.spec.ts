@@ -99,6 +99,12 @@ async function measure(page: Page, label: string, frames = 240) {
       ? await hook<Record<string, unknown>>(page, 'engine.drawStats', { frames: 30 }).catch((e) => String(e))
       : undefined;
   if (draws) console.log(`[46] draws ${label}`, JSON.stringify(draws, null, 1));
+  // instanced map groups by visible triangles at their current LODs
+  const lodTop =
+    process.env.R6_46_DRAWS === '1'
+      ? await hook(page, 'engine.lodTop', 12).catch((e) => String(e))
+      : undefined;
+  if (lodTop) console.log(`[46] lodTop ${label}`, JSON.stringify(lodTop));
   const { cull, eye } = (await page.evaluate(() => window.__r6test?.call('engine'))) as {
     cull?: unknown;
     eye?: number[];
@@ -125,6 +131,7 @@ async function measure(page: Page, label: string, frames = 240) {
     cull,
     eye,
     draws,
+    lodTop,
     sections: compact(prof),
   };
   console.log(`[46] ${label}`, JSON.stringify(row, null, 1));

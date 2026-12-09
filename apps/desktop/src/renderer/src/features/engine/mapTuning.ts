@@ -22,6 +22,12 @@ export interface MapLoadTuning {
    * instead of every frame (0: every frame, as before).
    */
   holdMs: number;
+  /**
+   * Merged chunks keep the LODs of the items that carry the game's LOD distances, so the culler can draw each
+   * item at its own LOD (map/batching.ts ChunkLodData; drawn only while `engine.experiment({ gameLod })` > 0).
+   * Costs the coarser LODs' vertices and a CPU copy of the chunks' indices (false: LOD0 only, as before).
+   */
+  chunkItemLods: boolean;
 }
 
 export const MAP_LOAD_TUNING: Readonly<MapLoadTuning> = {
@@ -30,6 +36,7 @@ export const MAP_LOAD_TUNING: Readonly<MapLoadTuning> = {
   finishLinked: true,
   clipDelayMs: 15_000,
   holdMs: 250,
+  chunkItemLods: true,
 };
 
 export const mapLoadTuning: MapLoadTuning = { ...MAP_LOAD_TUNING };

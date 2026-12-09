@@ -105,6 +105,8 @@ export interface WrapperInfo {
   mesh: bigint;
   materials: bigint[];
   localBounds?: Box;
+  /** LOD selector resource (KIND.LOD_SELECTOR) at +12, when the wrapper has one. */
+  lodSelector?: bigint;
 }
 
 /**
@@ -129,7 +131,36 @@ export function parseWrapperAt(
   const afterMats = at + 33 + materials.length * 8;
   // the AABB component follows within a few hundred bytes; `end` stops it before the next inline wrapper
   const localBounds = findAabb(payload, afterMats, Math.min(end, payload.length, afterMats + 256));
-  return { mesh, materials, localBounds };
+  const out: WrapperInfo = { mesh, materials, localBounds };
+  const sel = d.getBigUint64(at + 12, true);
+  if (sel && src.kindOf(sel) === KIND.LOD_SELECTOR) out.lodSelector = sel;
+  return out;
+}
+
+/** Bytes per LOD selector record. */
+export const LOD_SELECTOR_RECORD = 24;
+
+/**
+ * LOD selector payload → one entry per authored LOD: `ratio` is the LOD's triangle count relative to LOD0
+ * (1, 0.5, 0.25, … — it matches the mesh's own LOD triangle counts), `distance` the switch threshold that
+ * ends this LOD. The threshold is size-relative: one preset (e.g. 3 / 6 / 10 / 15) is shared by meshes from
+ * 0.2 m to 8 m across, and single-LOD presets carry 0. Undefined for an unknown layout.
+ */
+export function parseLodSelector(payload: Uint8Array): { ratio: number; distance: number }[] | undefined {
+  if (payload.length < 8) return undefined;
+  const d = dv(payload);
+  const n = d.getUint32(4, true);
+  if (n < 1 || n > 16 || 8 + n * LOD_SELECTOR_RECORD > payload.length) return undefined;
+  const out: { ratio: number; distance: number }[] = [];
+  for (let i = 0; i < n; i++) {
+    const o = 8 + i * LOD_SELECTOR_RECORD;
+    if (d.getUint16(o, true) !== i || d.getUint16(o + 2, true) !== 0xfbf8) return undefined;
+    const ratio = d.getFloat32(o + 12, true);
+    const distance = d.getFloat32(o + 16, true);
+    if (!Number.isFinite(ratio) || !Number.isFinite(distance) || ratio <= 0 || distance < 0) return undefined;
+    out.push({ ratio, distance });
+  }
+  return out;
 }
 
 /** Wrapper resource → mesh + materials. Falls back to a reference scan for the rare other layouts. */

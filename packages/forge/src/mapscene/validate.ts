@@ -356,6 +356,15 @@ export function validateMapScene(
     else if (finiteBox(m.bounds) && !boxContains(m.bounds, p.bounds, 0.01)) err(`${w}: bounds outside scene`);
     if (p.cell !== undefined && !(m.cells ?? []).some((c) => c.id === p.cell))
       err(`${w}: cell ${p.cell} unknown`);
+    if (p.lodDistances !== undefined) {
+      const ld = p.lodDistances;
+      if (!Array.isArray(ld) || ld.length !== (mesh?.lods.length ?? 1) - 1)
+        err(
+          `${w}.lodDistances: ${Array.isArray(ld) ? ld.length : 'not an array'} for ${mesh?.lods.length} LODs`,
+        );
+      else if (ld.some((d, i) => !Number.isFinite(d) || d <= 0 || d < (ld[i - 1] ?? 0)))
+        err(`${w}.lodDistances: not positive and increasing`);
+    }
     if (!checkView(p.instances, `${w}.instances`, 4)) return;
     if (p.instances.byteLength < p.count * 64)
       err(`${w}.instances: ${p.instances.byteLength} B < ${p.count} × 64`);
