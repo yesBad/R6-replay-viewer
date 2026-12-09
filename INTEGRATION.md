@@ -649,6 +649,8 @@ From phase 5 on, work landed as pull requests into `master` (merge commits, type
 | #39 | Minimap tiles share one material                                                                                    | [Hitches](#hitches-38-39)                                                                                                      |
 | #40 | Release 0.2.0-beta.4                                                                                                | [Releases](#releases-32-40)                                                                                                    |
 | #41 | README shots without x-ray, aim indicators or name tags; `CLAUDE.md`                                                | [Releases](#releases-32-40)                                                                                                    |
+| #42 | Top-level docs brought up to date with #32–#41                                                                      | —                                                                                                                              |
+| #43 | Exposure key fitted to the registered hub frames (`hubKey`, +0.93 EV)                                               | [Exposure level](#exposure-level-43)                                                                                           |
 
 ### Per-frame CPU and GPU attribution (#30, #31)
 
@@ -675,6 +677,10 @@ Details: [unit 46 § the game's own LOD distances](docs/units/46-frame-cost.md#t
 ### Interior contrast (#36)
 
 The interior contrast gap was in the measurements, not the renderer. Spec 86's free camera stood inside the followed player's aim indicator, a team-tinted veil that squeezed the measured spread, so spec 86 now renders clean frames by default (`R6_86_CLEAN=0` restores aim indicators, outlines and name tags; `R6_86_PICK=1` names what covers each view's corner). The registered hub frames of units 62–70 were decoded as limited range although the videos are full range; `e2e/hubFrame.ts` now decodes them at full range in the page, which takes the game's spread from 6.4 / 10.3 / 4.2 to 4.3 / 6.0 / 3.4 EV. At full range the game is flatter than the viewer at block scale and about 1 EV brighter, so no shading switch was turned on. The post composite takes the game's AO form, with `engine.tune({ aoPower })` (1 = unchanged), and `R6_86_EXP` entries can carry `tune` values. Findings: [lighting.md § Contrast](docs/research/lighting.md#contrast-2026-12-spec-86-and-the-registered-hub-frames).
+
+### Exposure level (#43)
+
+The remaining look gap after #36 was level: four registered in-game hub frames (spec 67 gained Calypso's court) were 0.5–1.25 EV brighter than the viewer. A higher radiance scale cannot close it (the meter takes it back inside a map's EV range) and no single display transform fits all four, but one offset on the exposure key does: `hubKey` (on) adds 0.93 EV, taking the frames to +0.05 / +0.44 / −0.06 / −0.41 EV. Spec 86 interiors move to a median −4.67 (published stills −5.6 … −2.3) and exteriors about 1 EV closer to the aerial art. Room fills follow the key in use. Findings: [lighting.md § Level](docs/research/lighting.md#level-2026-12-the-registered-hub-frames-and-spec-86).
 
 ### Overhead ground caps (#37)
 
