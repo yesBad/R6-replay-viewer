@@ -23,6 +23,7 @@ import { loadMapSceneGroup, type MapLoadOptions, type MapSceneHandle } from './m
 import { mapLoadTuning } from './mapTuning';
 import { qualityOf } from './quality';
 import { registerSystem } from './registry';
+import { mapMipSkip } from './textureBudget';
 import { warmFlags } from './warmFlags';
 
 export interface SceneSource {
@@ -95,9 +96,11 @@ export function register(): void {
   let firstFrames: { left: number; last: number } | null = null;
   /** Quality parameters baked into the loaded scene (textures, anisotropy, AO); a change reloads it. */
   let loadedQuality = '';
+  /** Map scenes attached so far (the `engine.map` hook: unit 107 checks a single load at the tier's preset). */
+  let attaches = 0;
   const loadQualityKey = (ctx: EngineContext) => {
     const q = qualityOf(ctx.settings);
-    return `${q.maxTextureSize ?? 0}|${q.anisotropy}|${q.ao}`;
+    return `${q.maxTextureSize ?? 0}|${q.anisotropy}|${q.ao}|${mapMipSkip(ctx.settings.render?.reducedTextures)}`;
   };
 
   const unload = (ctx: EngineContext) => {
@@ -137,6 +140,7 @@ export function register(): void {
   const attach = async (ctx: EngineContext, src: SceneSource, ac: AbortController) => {
     const q = qualityOf(ctx.settings);
     loadedQuality = loadQualityKey(ctx);
+    attaches++;
     // the lighting files stream alongside the textures (unit 38 takes them when the map event fires)
     prefetchMapLighting(src.manifest, src.baseUrl);
     const res = await loadMapSceneGroup(src.manifest, {
@@ -148,6 +152,7 @@ export function register(): void {
       manifestUrl: src.fetchBytes ? undefined : src.manifestUrl,
       anisotropy: q.anisotropy,
       maxTextureSize: q.maxTextureSize,
+      mipSkip: mapMipSkip(ctx.settings.render?.reducedTextures),
       aoStrength: q.ao,
       msaa: true,
       onProgress: mapLoadProgress.progress,
@@ -309,7 +314,15 @@ export function register(): void {
 
       const hooks = [
         registerTestHook('engine.map', () =>
-          current ? { ...current.stats, cull: current.culler.stats, baseUrl: ctx.map?.baseUrl } : null,
+          current
+            ? {
+                ...current.stats,
+                cull: current.culler.stats,
+                baseUrl: ctx.map?.baseUrl,
+                attaches,
+                quality: loadedQuality,
+              }
+            : null,
         ),
         registerTestHook('engine.ghost', () => {
           override = null;

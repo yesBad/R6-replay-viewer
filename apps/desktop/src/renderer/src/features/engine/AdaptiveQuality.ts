@@ -96,9 +96,12 @@ export interface QualityEnv {
   prepass: boolean;
   /** Settings › Graphics › Draw distance (m). */
   maxDrawDistance: number;
-  /** The minimap is drawn. */
+  /** The minimap is drawn, refreshing more often than the minimap step's MINIMAP_STEP_MS (Low: 10 Hz already). */
   minimap: boolean;
 }
+
+/** The minimap step's refresh interval (ms): 15 Hz. */
+export const MINIMAP_STEP_MS = 66;
 
 export interface QualityStep {
   id: string;
@@ -206,7 +209,7 @@ export const QUALITY_STEPS: Record<string, QualityStep> = {
     verify: false,
     available: (e) => e.minimap,
     apply: (o) => {
-      o.minimapMs = 66;
+      o.minimapMs = MINIMAP_STEP_MS;
     },
   },
   // 130–600 draws and 1–3 ms of CPU per frame; it saves GPU time, which the gain check weighs

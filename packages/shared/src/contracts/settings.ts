@@ -12,6 +12,22 @@ export type HudElementKey =
   | 'nameTags'
   | 'crosshair';
 
+/** Unit 107: the hardware class the first-run detection puts a PC in. */
+export type HardwareTier = 'low' | 'medium' | 'high';
+
+/** Unit 107: the hardware detection's decision for this PC (`Settings.render.autoQuality`). */
+export interface AutoQualityRecord {
+  tier: HardwareTier;
+  /** GPU the decision was made for (the WebGL renderer string); another GPU runs the detection again. */
+  gpu: string;
+  /** Epoch ms of the decision. */
+  at: number;
+  /** Why, in short words ("integrated GPU", "4 GB memory"); empty when nothing held it back. */
+  reasons: string[];
+  /** The values it set. A setting changed since then is the user's and is never touched again. */
+  applied: { quality: Settings['render']['quality']; maxDrawDistance?: number; reducedTextures?: boolean };
+}
+
 export interface Settings {
   core: {
     /** Siege install dir; auto-detected when undefined. */
@@ -91,6 +107,19 @@ export interface Settings {
      * the session only).
      */
     targetFpsPrompt?: 'enabled' | 'never';
+    /**
+     * Unit 107: skip each map texture's largest mip level at upload (about a quarter of the map's texture
+     * memory, slightly softer surfaces up close). Undefined = off; the hardware detection turns it on for
+     * devices with little video memory (integrated GPUs).
+     */
+    reducedTextures?: boolean;
+    /**
+     * Unit 107: the user picked a render quality in Settings. The hardware detection never changes the
+     * quality (or anything else it set) after that. Undefined = never picked.
+     */
+    qualityChosen?: boolean;
+    /** Unit 107: what the hardware detection chose for this PC (Settings › Graphics shows it). */
+    autoQuality?: AutoQualityRecord;
   };
   audio: {
     master: number; // 0..1

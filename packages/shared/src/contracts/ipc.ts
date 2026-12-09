@@ -26,7 +26,7 @@ import type {
   RoundLoadProgress,
 } from './library';
 import type { RoundData } from './replay';
-import type { Settings } from './settings';
+import type { HardwareTier, Settings } from './settings';
 import type { SoundCatalogPage, SoundCatalogQuery, SoundMap, SoundTagPatch } from './sound';
 
 export type ScreenId = 'library' | 'player' | 'settings' | 'firstRun' | 'soundlab';
@@ -42,6 +42,11 @@ export interface LaunchOptions {
   mock: boolean;
   /** e2e: engine switches applied before the first load (R6_EXPERIMENT=<json>, e.g. {"memory":{…}}). */
   experiment?: Record<string, unknown>;
+  /**
+   * Unit 107: hardware tier forced by R6_HW_TIER (low / medium / high) instead of the detected one. The
+   * only way the detection runs under e2e or mock.
+   */
+  hwTier?: HardwareTier;
 }
 
 export interface AppInfo {

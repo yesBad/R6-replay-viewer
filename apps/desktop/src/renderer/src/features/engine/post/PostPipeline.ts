@@ -6,7 +6,9 @@
  *   bloom (optional): soft-knee prefilter at ½ res → 5-level down / up chain
  *   meter: centre-weighted log-average luminance (64×32 mip chain → 1×1, async read-back, ~2 frames late)
  *   composite: AO, exposure, bloom, tone curve (the map's Hable curve, else ACES + grade), vignette, sRGB,
- *   the map's grading LUT, dither → canvas (map look: post/look.ts).
+ *   the map's grading LUT, dither → canvas (map look: post/look.ts)
+ *   edge smoothing (unit 107, presets with `fxaa`, the Low preset): composite → 8-bit target → EDGE_AA_FRAG →
+ *     canvas, at full render scale (below it the upscale pass runs instead).
  * Materials render untone-mapped into the target (three only tone-maps the default framebuffer), so
  * exposure and the curve live here. Disabled presets render straight to the canvas instead.
  */
@@ -22,6 +24,7 @@ import {
   BLUR_FRAG,
   COMPOSITE_FRAG,
   DOWN_FRAG,
+  EDGE_AA_FRAG,
   FS_VERT,
   LUM_FRAG,
   METER_FRAG,
@@ -44,6 +47,8 @@ export interface PostStats {
   msaa: number;
   ssao: number;
   bloom: boolean;
+  /** Unit 107: the edge-smoothing pass ran (Low preset, full render scale). */
+  fxaa: boolean;
   size: [number, number];
   /** Dynamic resolution: the 3D frame's size (the scene, SSAO, bloom) as a share of `size` (1 = full). */
   renderScale: number;
@@ -177,6 +182,8 @@ export class PostPipeline {
   private rh = 1;
   /** The display-encoded composite at the render size, upscaled to the canvas (scale < 1 only). */
   private ldr: THREE.WebGLRenderTarget | null = null;
+  /** Unit 107: the display-encoded composite the edge-smoothing pass reads (`fxaa` presets, scale 1 only). */
+  private aa: THREE.WebGLRenderTarget | null = null;
   /** RCAS strength of the upscale (exp2(−stops)). */
   sharpness = 0.5;
   private hdr: THREE.WebGLRenderTarget | null = null;
@@ -201,6 +208,7 @@ export class PostPipeline {
   private readonly lumMat: THREE.ShaderMaterial;
   private readonly meterMat: THREE.ShaderMaterial;
   private readonly upscaleMat: THREE.ShaderMaterial;
+  private readonly aaMat: THREE.ShaderMaterial;
   private lumRT: THREE.WebGLRenderTarget | null = null;
   private meterRT: THREE.WebGLRenderTarget | null = null;
   private meterBuf = new Float32Array(4);
@@ -296,6 +304,7 @@ export class PostPipeline {
       outTexel: { value: new THREE.Vector2() },
       sharpness: { value: 0.5 },
     });
+    this.aaMat = pass(EDGE_AA_FRAG, { tSrc: { value: null }, texel: { value: new THREE.Vector2() } });
     this.readMat = pass(READBACK_FRAG, {
       tColor: { value: null },
       cell: { value: new THREE.Vector2() },
@@ -373,7 +382,8 @@ export class PostPipeline {
       p.enabled !== this.preset.enabled ||
       p.msaa !== this.preset.msaa ||
       p.bloom !== this.preset.bloom ||
-      p.ssao !== this.preset.ssao;
+      p.ssao !== this.preset.ssao ||
+      !!p.fxaa !== !!this.preset.fxaa;
     const keepMeter = !!opts?.keepMeter && p.enabled && this.preset.enabled;
     this.preset = { ...p };
     this.enabled = p.enabled;
@@ -414,6 +424,8 @@ export class PostPipeline {
     this.aoBlur?.dispose();
     this.ldr?.dispose();
     this.ldr = null;
+    this.aa?.dispose();
+    this.aa = null;
     this.worldDepth?.depthTexture?.dispose();
     this.worldDepth?.dispose();
     this.worldDepth = null;
@@ -439,6 +451,8 @@ export class PostPipeline {
     const w = this.rw;
     const h = this.rh;
     if (!full) this.ldr = rt(w, h, THREE.HalfFloatType);
+    // unit 107: 8 bits are enough, the composite dithers before it (linear filtering: the pass samples between pixels)
+    else if (this.preset.fxaa && !this.preset.msaa) this.aa = rt(w, h, THREE.UnsignedByteType);
     const hdr = new THREE.WebGLRenderTarget(w, h, {
       type: THREE.HalfFloatType,
       samples: this.preset.msaa,
@@ -691,6 +705,15 @@ export class PostPipeline {
       u.outTexel.value.set(1 / this.w, 1 / this.h);
       u.sharpness.value = this.sharpness;
       this.draw(this.upscaleMat, null);
+    } else if (this.aa) {
+      // unit 107: composite (dithered) into the 8-bit target, then edge smoothing to the canvas
+      c.dither.value = 1;
+      this.draw(this.compMat, this.aa);
+      prof?.mark('post:aa');
+      const a = this.aaMat.uniforms;
+      a.tSrc.value = this.aa.texture;
+      a.texel.value.set(1 / this.w, 1 / this.h);
+      this.draw(this.aaMat, null);
     } else {
       c.dither.value = 1;
       this.draw(this.compMat, null);
@@ -755,6 +778,7 @@ export class PostPipeline {
       msaa: this.preset.msaa,
       ssao: this.ao ? this.preset.ssao : 0,
       bloom: this.bloom.length > 0,
+      fxaa: !!this.aa,
       size: [this.w, this.h],
       renderScale: Math.round(this.scale * 1e3) / 1e3,
       renderSize: [this.rw, this.rh],
@@ -792,6 +816,7 @@ export class PostPipeline {
       this.lumMat,
       this.meterMat,
       this.upscaleMat,
+      this.aaMat,
     ])
       m.dispose();
     this.quad.geometry.dispose();

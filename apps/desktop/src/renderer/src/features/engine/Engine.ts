@@ -36,19 +36,19 @@ import { outlineFlags } from '../characters/character';
 import { charCullFlags } from '../characters/cull';
 import { deviceDrawFlags, deviceMergeStats, setDeviceMerge } from '../characters/deviceMerge';
 import { fpItemFlags } from '../characters/fpItems';
-import { CHAR_LOD_PX, charLodFlags } from '../characters/lod';
+import { CHAR_LOD_PX, charLodFlags, charLodQuality } from '../characters/lod';
 import { charCpuState, resetCharCpuFlags, setCharCpuFlags } from '../characters/poseSkip';
 import { vmPass } from '../characters/viewmodel';
 import { vmWarmFlags } from '../characters/vmWarm';
 import { getSceneAt, ScenePool } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
-import { allocFlags, setAllocFlags } from './allocFlags';
 import {
   ADAPTIVE_TUNING,
   AdaptiveQuality,
   type AdaptiveStats,
   adaptiveTuning,
   baseOverrides,
+  MINIMAP_STEP_MS,
   type PerfSummary,
   type PerfWindowSummary,
   type QualityEnv,
@@ -56,6 +56,7 @@ import {
   qualityOverrides,
   setQualityLadder,
 } from './AdaptiveQuality';
+import { allocFlags, setAllocFlags } from './allocFlags';
 import {
   applyCameraPose,
   type CameraModeController,
@@ -328,6 +329,8 @@ export class Engine {
   private contextRestores = 0;
   private dprQuery: { mq: MediaQueryList; onChange: () => void } | null = null;
   private appliedQuality = '';
+  /** `engine.experiment({ minimap })` set the minimap interval: a quality change keeps it (unit 107). */
+  private minimapOverride = false;
   private appliedShadows: boolean | null = null;
   /** 1×1 linear target: compiles programs for linear targets when the post chain is off. */
   private linearKey: THREE.WebGLRenderTarget | null = null;
@@ -904,6 +907,9 @@ export class Engine {
       this.adaptive.reset();
       this.lighting.setQuality(q);
       this.post.configure(q.post);
+      // unit 107: the preset's character LOD scale and minimap refresh (Low: lower levels sooner, 10 Hz)
+      charLodQuality.scale = q.charLod ?? 1;
+      if (!this.minimapOverride) minimapTuning.interval = q.minimapInterval ?? MINIMAP_TUNING.interval;
       this.ctx.renderer.toneMappingExposure = 1;
       if (this.resizeObs) this.resize();
       this.syncPostSize();
@@ -943,7 +949,11 @@ export class Engine {
       gi: lightingUniforms.r6GiCount.value > 0 && lightingShaderConfig().gi > 0,
       prepass: (this.prepassSaved ?? foliagePrepassFlags.mode) !== 0 && prepassCount() > 0,
       maxDrawDistance: s.render?.maxDrawDistance ?? 600,
-      minimap: s.hud?.elements?.minimap !== false && this.ctx.cameraMode !== 'overhead',
+      // unit 107: Low already refreshes the minimap at 10 Hz, slower than the step
+      minimap:
+        s.hud?.elements?.minimap !== false &&
+        this.ctx.cameraMode !== 'overhead' &&
+        (this.minimapSaved ?? minimapTuning.interval) < MINIMAP_STEP_MS,
     };
   }
 
@@ -972,7 +982,8 @@ export class Engine {
     if (o.minimapMs !== prev.minimapMs) {
       if (o.minimapMs > 0) {
         this.minimapSaved ??= minimapTuning.interval;
-        minimapTuning.interval = o.minimapMs;
+        // never faster than the base rate (unit 107: Low's minimap refreshes at 10 Hz)
+        minimapTuning.interval = Math.max(this.minimapSaved, o.minimapMs);
       } else if (this.minimapSaved !== null) {
         minimapTuning.interval = this.minimapSaved;
         this.minimapSaved = null;
@@ -1559,6 +1570,8 @@ export class Engine {
       this.post.configure(q.post);
       this.post.setRenderScale(1);
       Object.assign(minimapTuning, MINIMAP_TUNING);
+      minimapTuning.interval = q.minimapInterval ?? MINIMAP_TUNING.interval; // the preset's (unit 107)
+      this.minimapOverride = false;
       this.variantsOn = true;
       this.gate.enabled = true;
       Object.assign(mapLoadTuning, MAP_LOAD_TUNING);
@@ -1619,7 +1632,10 @@ export class Engine {
       this.adaptive.reset();
     }
     if (typeof o.renderScale === 'number') this.post.setRenderScale(o.renderScale);
-    if (typeof o.minimap === 'number') minimapTuning.interval = o.minimap;
+    if (typeof o.minimap === 'number') {
+      minimapTuning.interval = o.minimap;
+      this.minimapOverride = true;
+    }
     if (typeof o.nearCut === 'boolean') minimapTuning.nearCut = o.nearCut;
     if (typeof o.overheadNearCut === 'boolean') minimapTuning.overheadNearCut = o.overheadNearCut;
     if (typeof o.minimapTiles === 'boolean') minimapTuning.tiles = o.minimapTiles;

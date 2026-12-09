@@ -66,6 +66,7 @@ import {
   type TexturePath,
 } from './map/textures';
 import { mapLoadTuning } from './mapTuning';
+import { skipTopMips } from './textureBudget';
 
 export { chunkOpenEdges } from './map/prepare';
 
@@ -85,6 +86,8 @@ export interface MapLoadOptions {
   anisotropy?: number;
   /** Skip mips larger than this many pixels on their longest side (default: keep all). */
   maxTextureSize?: number;
+  /** Unit 107: top mip levels to skip on top of `maxTextureSize` (Reduced texture memory; ./textureBudget.ts). */
+  mipSkip?: number;
   /** Decode BCn on the CPU even when the GPU supports it (fallback verification). */
   forceCpuTextures?: boolean;
   /** MSAA is on (alpha-to-coverage for cut-outs; default true). */
@@ -420,7 +423,7 @@ export async function loadMapSceneGroup(
     let built: BuiltTexture | null = null;
     try {
       const bytes = await fetchBytes(t.uri, signal);
-      built = await buildMapTexture(capMips(t, opts.maxTextureSize), bytes, {
+      built = await buildMapTexture(skipTopMips(capMips(t, opts.maxTextureSize), opts.mipSkip ?? 0), bytes, {
         caps,
         anisotropy: opts.anisotropy ?? 8,
         forceCpu: opts.forceCpuTextures,

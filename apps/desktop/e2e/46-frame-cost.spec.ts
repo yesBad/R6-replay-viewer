@@ -14,6 +14,8 @@
  * R6_46_PLAY=1 measures the real views while playing from each time (every variant from the same time).
  * R6_46_VIEWS / R6_46_TIMES pick the views and times; R6_46_TIMEOUT_MS raises the real test's limit in ms;
  * R6_46_BENCH=0 skips `engine.bench` (GPU-synced frames that take minutes on a loaded machine).
+ * R6_46_SETTINGS='{"render":{"quality":"low"}}' merges into the settings the real rounds start with (unit 107:
+ * one preset per run; the round loads at it).
  * Output: %TEMP%\r6-e2e\46\<R6_46_TAG|run>-{stress,real}.json.
  */
 import fs from 'node:fs';
@@ -61,6 +63,16 @@ interface Bench {
 const OUT = scratchDir('46');
 const TAG = process.env.R6_46_TAG ?? 'run';
 const EXP: Record<string, Record<string, unknown>> = JSON.parse(process.env.R6_46_EXP ?? '{}');
+/** R6_46_SETTINGS (JSON), merged one level deep per section into the real rounds' settings file. */
+const SETTINGS_EXTRA: Record<string, Record<string, unknown>> = JSON.parse(
+  process.env.R6_46_SETTINGS ?? '{}',
+);
+function withExtra(settings: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...settings };
+  for (const [k, v] of Object.entries(SETTINGS_EXTRA))
+    out[k] = { ...((out[k] as Record<string, unknown> | undefined) ?? {}), ...v };
+  return out;
+}
 
 async function hook<T = unknown>(page: Page, name: string, ...args: unknown[]): Promise<T> {
   return page.evaluate(
@@ -402,7 +414,10 @@ test('real round: per-pass frame cost', async () => {
       ...(process.env.R6_SHOTS_CACHE ? { cacheDir: process.env.R6_SHOTS_CACHE } : {}),
     },
   };
-  fs.writeFileSync(path.join(ud, 'settings.json'), JSON.stringify({ schemaVersion: 1, settings }));
+  fs.writeFileSync(
+    path.join(ud, 'settings.json'),
+    JSON.stringify({ schemaVersion: 1, settings: withExtra(settings) }),
+  );
   const app = await launchApp({
     mock: false,
     paused: true,
@@ -885,7 +900,10 @@ test('real round: hitches', async () => {
       ...(process.env.R6_SHOTS_CACHE ? { cacheDir: process.env.R6_SHOTS_CACHE } : {}),
     },
   };
-  fs.writeFileSync(path.join(ud, 'settings.json'), JSON.stringify({ schemaVersion: 1, settings }));
+  fs.writeFileSync(
+    path.join(ud, 'settings.json'),
+    JSON.stringify({ schemaVersion: 1, settings: withExtra(settings) }),
+  );
   const app = await launchApp({
     mock: false,
     paused: true,

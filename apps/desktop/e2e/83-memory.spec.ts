@@ -143,9 +143,20 @@ async function processMetrics(app: ElectronApplication) {
   }));
 }
 
+/**
+ * R6_83_SETTINGS='{"<variant>":{"render":{"quality":"low"}}}' (unit 107): settings merged one level deep per
+ * section into that variant's settings file (memory and load time per preset). A variant missing from
+ * VARIANTS runs with `{ trackGl: true }`. R6_83_VIEWS (default `fpv,follow3p`; empty = none) picks the
+ * screenshot views, so a loaded machine can measure memory without them.
+ */
+const VIEWS = (process.env.R6_83_VIEWS ?? 'fpv,follow3p').split(',').filter(Boolean);
+const VARIANT_SETTINGS: Record<string, Record<string, Record<string, unknown>>> = JSON.parse(
+  process.env.R6_83_SETTINGS ?? '{}',
+);
+
 async function runVariant(name: string, exp: Record<string, unknown>) {
   const ud = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-83-'));
-  const settings: Record<string, unknown> = {
+  const settings: Record<string, Record<string, unknown>> = {
     ui: { firstRunCompleted: true, showIntroVideo: false },
     assets: {
       textureTier: 2,
@@ -153,6 +164,8 @@ async function runVariant(name: string, exp: Record<string, unknown>) {
       ...(process.env.R6_SHOTS_CACHE ? { cacheDir: process.env.R6_SHOTS_CACHE } : {}),
     },
   };
+  for (const [k, v] of Object.entries(VARIANT_SETTINGS[name] ?? {}))
+    settings[k] = { ...(settings[k] ?? {}), ...v };
   fs.writeFileSync(path.join(ud, 'settings.json'), JSON.stringify({ schemaVersion: 1, settings }));
   const app = await launchApp({
     mock: false,
@@ -185,7 +198,7 @@ async function runVariant(name: string, exp: Record<string, unknown>) {
       .waitForFunction(() => window.__r6test?.isReady('characters') ?? false, undefined, { timeout: 600_000 })
       .catch(() => undefined);
     out.readyMs = Date.now() - t0;
-    for (const view of ['fpv', 'follow3p']) {
+    for (const view of VIEWS) {
       await page.evaluate(
         ([tt, vv]) => {
           const c = window.__r6test?.call('playbackControl') as Record<string, (...a: unknown[]) => void>;
