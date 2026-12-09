@@ -2,11 +2,13 @@
  * The player screen's full key map: one entry per HotkeyAction (the mapped type makes a missing action a
  * compile error). Defaults (docs/research/ux-style.md): Space play/pause, K speed, L rewind 5 s,
  * ←/→ seek ∓5 s, Q/E previous/next player, 1–5 / 6–0 follow team 0 / team 1, C overhead, F free cam,
- * T third person, V device, H HUD, Tab scoreboard (hold), R control bar, U rounds, PgUp/PgDn zoom,
- * [ / ] / \ floor down / up / auto, Esc back; unit 100: , / . frame step, ↑ / ↓ previous / next event,
- * − / = slower / faster. Held seek keys repeat through the per-frame seek coalescer (./transport.ts).
+ * T third person, V device, H HUD, Tab scoreboard (hold), F3 performance overlay (unit 102), R control bar,
+ * U rounds, PgUp/PgDn zoom, [ / ] / \ floor down / up / auto, Esc back; unit 100: , / . frame step,
+ * ↑ / ↓ previous / next event, − / = slower / faster. Held seek keys repeat through the per-frame seek
+ * coalescer (./transport.ts).
  */
 import type { HotkeyAction } from '@r6/shared';
+import { getSettings, updateSettings } from '../../data';
 import { bindHotkey } from '../../input/keymap';
 import { goBack } from '../../screens';
 import { type PlaybackState, playback, usePlayback } from '../playback/store';
@@ -65,6 +67,10 @@ export const GAME_HOTKEYS: { [A in HotkeyAction]: HotkeySpec } = {
     down: () => playback.setScoreboard(true),
     up: () => playback.setScoreboard(false),
     label: 'Scoreboard (hold)',
+  },
+  'hud.perf': {
+    down: () => void updateSettings({ render: { perfOverlay: !getSettings().render.perfOverlay } }),
+    label: 'Performance overlay',
   },
   'controls.toggle': { down: () => playback.toggleControls(), label: 'Show / hide controls' },
   'round.select': { down: () => playback.toggleRoundMenu(), label: 'Rounds' },

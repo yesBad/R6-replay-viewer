@@ -411,12 +411,22 @@ export function GraphicsSection({ settings, update }: SectionProps) {
         </SettingRow>
         <SettingRow
           label="Target 60 fps"
-          description="Lowers the 3D resolution (to 67 % at most) while the GPU can't keep up, and sharpens it back to full size. The HUD stays sharp. Off: always full resolution."
+          description="While playback runs below 60 fps, lowers the 3D resolution (to 67 % at most), then MSAA, ambient occlusion and bounce light when the graphics card is the limit, or the minimap refresh, the depth pre-pass and the draw distance when the processor is. Each step goes back as soon as there is room again. The HUD stays sharp. Off: always the preset's quality."
         >
           <Toggle
             checked={r.dynamicResolution}
             onChange={(v) => void update({ render: { dynamicResolution: v } })}
             testId="setting-render-dynres"
+          />
+        </SettingRow>
+        <SettingRow
+          label="Performance overlay"
+          description="Shows fps, frame time, CPU and GPU time, draw calls and what Target 60 fps changed, in the player's corner. Hotkey: F3."
+        >
+          <Toggle
+            checked={!!r.perfOverlay}
+            onChange={(v) => void update({ render: { perfOverlay: v } })}
+            testId="setting-render-perf-overlay"
           />
         </SettingRow>
         <SettingRow label="Draw distance" description="Maximum distance at which map geometry is drawn.">

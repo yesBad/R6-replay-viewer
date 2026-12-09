@@ -1335,6 +1335,8 @@ chunks):
 **Dynamic resolution**, Settings › Graphics › **Target 60 fps** (`render.dynamicResolution`, off by
 default; `engine/DynamicResolution.ts`, `post/PostPipeline.ts`):
 
+- Unit 102 replaced the controller below with a CPU + GPU ladder (`engine/AdaptiveQuality.ts`; the render scale is
+  its first GPU steps). See [unit 102](102-adaptive-quality.md). This section describes the unit 46 version.
 - The 3D frame renders at a scale of 1, 11/12, 10/12, 9/12 or 8/12 (0.67) of the canvas. The HUD, the
   minimap and the canvas size do not change.
 - The scene, SSAO, bloom and meter targets are reallocated at the render size; the composite (tone, LUT)
