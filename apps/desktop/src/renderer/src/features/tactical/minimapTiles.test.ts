@@ -117,6 +117,29 @@ describe('MinimapTileCache', () => {
     dispose.mockRestore();
   });
 
+  it('shares one material across tiles and across a key change (no shader rebuild per follow switch)', () => {
+    const c = new MinimapTileCache();
+    c.prepare(frame(), 10, 10, TILE_M * 1.5, 0);
+    const quads = c.scene.children as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>[];
+    expect(quads.length).toBeGreaterThan(1);
+    const mat = quads[0].material;
+    expect(quads.every((q) => q.material === mat)).toBe(true);
+    // each quad binds its own tile texture just before it draws, and asks for the upload
+    const bind = (q: THREE.Mesh) => (q.onBeforeRender as unknown as () => void)();
+    bind(quads[0]);
+    const t0 = mat.uniforms.tTile.value;
+    bind(quads[1]);
+    expect(mat.uniforms.tTile.value).not.toBe(t0);
+    expect(mat.uniformsNeedUpdate).toBe(true);
+    // dropping every tile keeps the material (and so its program) alive
+    const disposeMat = vi.spyOn(mat, 'dispose');
+    c.prepare(frame({ key: 'map|1|F2|6|128|1' }), 10, 10, 5, 1);
+    expect(disposeMat).not.toHaveBeenCalled();
+    expect((c.scene.children[0] as THREE.Mesh).material).toBe(mat);
+    c.dispose();
+    expect(disposeMat).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps at most MAX_TILES (least recently used dropped)', () => {
     const c = new MinimapTileCache();
     const f = frame();
