@@ -83,9 +83,10 @@ Once every other gate stage is done, the Renderer stage:
    saw the lighting in (the lighting wait has its own 30 s from the start of the stage). Both caps leave out
    main-thread stalls (a gap of 1 s or more between two updates, as in the registry). Lighting and warm-ups
    together stop at 120 s of wall time from the start of the stage (`COMPILE_WALL_CAP_MS`, stalls
-   included), so a slow machine still gets in; a frame that is running then still has to end. The first frame with the map's lighting can hold the main thread for a long
-   time (known gaps): counted from the stage start, or with that frame counted in, the cap ran out during
-   it and the round was let through without a sweep (real runs `new4`–`new6`).
+   included), so a slow machine still gets in; a frame that is running then still has to end. The first
+   frame with the map's lighting can hold the main thread for a long time (known gaps): counted from the
+   stage start, or with that frame counted in, the cap ran out during it and the round was let through
+   without a sweep (real runs `new4`–`new6`).
    **On slow frames the engine draws a few frames a second meanwhile** behind the overlay (the map load's
    render hold, `mapLoad.holdMs`, 250 ms between ticks), while a frame over 250 ms is less than 2 s old. The
    sweep and the other warm-ups then get the main thread between two frames. Without it the engine drew
@@ -133,13 +134,13 @@ A sweep asked for while one runs runs once more after it. When the overlay goes 
 still running stops where it is: what it did not reach compiles on its first draw through the program gate,
 as before, and nothing of the sweep competes with play.
 
-**The frame after the lighting.** About 90 of the map's programs are built a second time once the lighting
-is in (real Chalet R04, with and without this unit: `mat594`, `mat615:emissive`, …, same names, new cache
-keys), in one frame. The sun bounce (unit 60, `engine/lightingBounce.ts`) renders the whole scene into its
-own target once the GI is on the GPU. That render does not go through the program gate, so three builds
-every program for that target synchronously, in the frame that runs it. The sweep cannot take that frame
-over (it compiles for the main view and the clipped key); the scene gate makes it fall behind the loading
-screen instead of into play (known gaps).
+**The frame after the lighting.** Once the lighting is in, map programs are built a second time (real
+Chalet R04, with and without this unit: same names, new cache keys), 38 of them in one frame (23 s in
+`new9`) and a few more in the next ones. The sun bounce (unit 60, `engine/lightingBounce.ts`) renders the
+whole scene into its own target once the GI is on the GPU. That render does not go through the program
+gate, so three builds every program for that target synchronously, in the frame that runs it. The sweep
+cannot take that frame over (it compiles for the main view and the clipped key); the scene gate makes it
+fall behind the loading screen instead of into play (known gaps).
 
 ### Clipped programs during the load (`mapSystem.ts`, `Engine.ts`, `EngineSceneWarm.ts`)
 
@@ -190,8 +191,8 @@ is the same. So it is on by default without a spec 86 diff.
 - `loading/session.test.ts` ("scene gate: lighting and warm-ups"): the lighting first, one sweep, counts in
   the detail, a determinate bar, the loading flag, a lighting failure noted, the cap on a lighting or a
   warm-up that never finishes, the cap counted from a late lighting and without a main-thread stall, the
-  wall-time cap, the frame pacing counted from when the warm-ups were done, the render hold while the
-  warm-ups run.
+  wall-time cap from the stage start, the frame pacing counted from when the warm-ups were done, the render
+  hold on slow frames only, and master's caps with `sceneWarm` off.
 - `apps/desktop/e2e/94-scene-gate.spec.ts`:
   - mock (always): the reveal waits for the lighting and every warm-up. No program is built after the
     reveal, in 5 s of play or on the first switch into each camera mode, except the mock's placeholder
@@ -199,8 +200,95 @@ is the same. So it is on by default without a spec 86 diff.
   - real (`R6_REAL=1`, `R6_94_ROUND`, `R6_94_CACHE`, `R6_94_EXP`, `R6_94_TAG`, `R6_94_SHOTS`): the same
     phases, reported to `%TEMP%\r6-e2e\94\<tag>.json` with the load-time compile log.
 
-<!-- RESULTS -->
+## Results (real Chalet R04, spec 94)
+
+`off` is `R6_94_EXP='{"sceneWarm":false}'` (master behaviour). `off8`, `new8` and `new9` are the same build,
+run back to back; `off3` is the first control. Programs built after the reveal, longest frame in brackets:
+
+| Phase                             | off3          | off8          | new8          | new9         |
+| --------------------------------- | ------------- | ------------- | ------------- | ------------ |
+| Reveal (first ~3 s)               | 4 (721 ms)    | 17 (1,180 ms) | 1 (5,427 ms)  | 0 (368 ms)   |
+| First 10 s of play                | 56 (1,400 ms) | 66 (553 ms)   | 2 (3,900 ms)  | 2 (900 ms)   |
+| First switch to third person      | 10 (9,462 ms) | 0 (1,556 ms)  | 2 (26,412 ms) | 0 (1,360 ms) |
+| First switch to free camera       | 4 (669 ms)    | 1 (617 ms)    | 2 (5,210 ms)  | 0 (294 ms)   |
+| First switch to overhead          | 5 (864 ms)    | 3 (227 ms)    | 0 (16,979 ms) | 0 (243 ms)   |
+| First switch to first person      | 4 (700 ms)    | 0 (587 ms)    | 0 (0 ms)      | 0 (419 ms)   |
+| Follow players 1–3 (fpv, then 3P) | 4 (2,030 ms)  | 8 (1,641 ms)  | 0 (7,439 ms)  | 6 (650 ms)   |
+| **Total**                         | **87**        | **95**        | **7**         | **8**        |
+| Map stage / Renderer stage        | 101 / 30 s    | 57 / 31 s     | 65 / 274 s    | 65 / 65 s    |
+| Renderer stage note               | Still busy    | Still busy    | Still busy    | Smooth       |
+
+- **What is still built after the reveal** (`new9`): the weapon `w246545405387…` in play (twice: two
+  keys) and the gadget `g382651791603` (three meshes, twice) when following a player. Both load after
+  the reveal (known gaps). `new8` also built `+holes` variants of three gadgets, made when a gadget is
+  first hit.
+- **`new8` vs `new9`.** The same build; the machine was busier during `new8`. Its sweep finished steps
+  1–3 but reached only 592 of 1,703 clipped representatives before the wall cap; the rest went to the
+  program gate's queue and compiled in play. Their work in the GPU process is what made `new8`'s long
+  frames (the overhead switch waited 17 s in a shader call without building a program).
+- **Earlier builds** (`new4`–`new7`, not in the table): the sweep never ran or was cut in its first step,
+  first by the cap counting the frame after the lighting, then by frames of 18–38 s that left it one
+  compile slice per frame (this unit's stall-aware caps and render hold).
+
+**Load-time cost.** The Renderer stage goes from the 30 s cap (`off`: it timed out in every real run, and
+the rest compiled in play) to 65 s in `new9`. The map stage was the same in `off8`, `new8` and `new9`
+(57–65 s). In `new9` the 65 s are:
+
+| Step                                                              |                        Time |
+| ----------------------------------------------------------------- | --------------------------: |
+| Lighting in (1.7 s), the frame after it (sun bounce, 38 programs) |                        24 s |
+| Sweep step 1: 400 representatives of the world and viewmodel      | 12.0 s (55 new with step 3) |
+| Sweep step 2: 167 textures                                        |                      12.7 s |
+| Sweep step 3: 1,212 representatives of the map                    |              74 ms (cached) |
+| Sweep step 4: 1,703 clipped representatives                       |             15.7 s (81 new) |
+| Smooth frames                                                     |                       0.5 s |
+
+On this machine the sweep costs about 40 s for 136 new programs (55 main view, 81 clipped) and 167
+texture uploads. With `off` they build on first use: in play (95 programs in `off8`'s phases), or never
+for a view that is not opened. A quiet machine should be several times faster (all times here are 2–3×
+or more); the 30 s work cap and the 120 s wall cap bound it on a slow one.
+
+**Mock round** (spec 94, every run on the final build): no program built after the reveal in any phase.
+The sweep takes 1.9 s (main view), 0.9 s (map) and 2.1 s (149 clipped); the Renderer stage is "Smooth
+after 5.6–9.3 s".
+
+**Spec 46 hitches** (real Chalet R04, flows `play,camera,follow`, `R6_EXPERIMENT` for `off`, back to
+back). `off` ran while the machine was busier (the round was ready after 303 s against 114 s), so its frame
+gaps are inflated; the program counts are not:
+
+| Flow   | Programs on / off | Slow first uses on / off | Frame gap p50 / p90 / max, on | off                        |
+| ------ | ----------------: | -----------------------: | ----------------------------- | -------------------------- |
+| play   |           18 / 78 |                   7 / 18 | 167 / 658 / 11,842 ms         | 1,215 / 9,120 / 40,205 ms  |
+| camera |             1 / 1 |                    0 / 1 | 166 / 845 / 3,544 ms          | 1,046 / 12,174 / 14,298 ms |
+| follow |             5 / 7 |                    1 / 6 | 130 / 351 / 1,002 ms          | 3,093 / 10,506 / 21,319 ms |
 
 ## Known gaps
 
-<!-- GAPS -->
+- **The frame after the lighting.** The sun bounce's first pass (`engine/lightingBounce.ts`, unit 60)
+  renders the whole scene into its own target once the GI is on the GPU, outside the program gate, so
+  three builds about 38 programs synchronously in that frame: 11–220 s on this loaded machine, in every
+  run with and without this unit (23 s in `new9`). This unit only keeps it behind the loading screen.
+  With it off it lands wherever the lighting comes in: under the overlay in `off8`, in a 12.8 s frame
+  of the reveal phase in `off6`. Fix for the lighting owner: compile that pass's programs
+  ahead (`compileAsync` with its target bound), or gate its render.
+- **Equipment loaded after the reveal.** Weapons (`w246545405387`) and gadgets (`g382651791603`,
+  `g407956311025`, `g238373642425`, `g311807951223`) of a followed player load when first shown, so their
+  programs build then. Unit 93 can register its loads with the registry (above).
+- **Variants made in play.** A gadget's `+holes` material and destruction variants made on a first hit,
+  and the particle material on the first effect (`fx-particles`, also on the mock), build when they first
+  draw.
+- **The caps.** On a slow machine the sweep can still be cut: what it did not reach goes to the program
+  gate's queue and compiles in play, as before (`new8`). A long frame overshoots the caps by its own
+  length: the gate only checks between frames.
+- **The clipped step costs load time** for views that may never be opened (minimap, overhead, floor
+  cuts): 15.7 s of the 65 s in `new9`. `mapLoad: { clipDuringLoad: false }` turns it back to `later`.
+- **The loading screen freezes in long frames,** as before (unit 32): the frame after the lighting and a
+  frame waiting for the GPU process's queue block the main thread, bar included.
+- **A same-map round switch waits for the new round's warm-ups** (its operators' viewmodels and decals)
+  and a sweep (cached: fast). Spec 32's 3 s budget for that switch failed here with and without this unit
+  (on: 3.2–5.5 s, off: 4.4 s, single runs on the loaded machine).
+- **The machine.** Every real run shared the machine with 15 other workers' builds and e2e runs: times
+  swing between runs by 2–5×. Spec 24's stress fps check (5.9 fps against 58) and spec 32's real round (a
+  load screenshot timed out after 30 s in the map stage, before the Renderer gate) fail here with and
+  without this unit; spec 38's low-vs-high frame-time check flaked once, then passed. Nothing was measured
+  on a quiet machine.
