@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { WorldNotFoundError } from '@r6/forge';
 import {
   type AssetStatus,
   characterUrl,
@@ -14,12 +15,12 @@ import {
   type Settings,
 } from '@r6/shared';
 import { afterEach, describe, expect, it } from 'vitest';
-import { STAMP_FILE } from './cache';
+import { listForgeStats, STAMP_FILE } from './cache';
 import { type ExtractExecutor, type JobEnv, mockExecutor } from './executors';
 import type { RunnableJob, WorkerProgress } from './jobRunner';
 import type { OodleBackend } from './oodle';
 import { AssetService, type AssetServiceDeps } from './service';
-import { makeGameDir, writeTestIndex } from './testing';
+import { makeGameDir, writeTestIndex, writeUidIndex } from './testing';
 
 const W = '407193663917';
 const W2 = '409325881472';
@@ -642,6 +643,150 @@ describe('AssetService Oodle', () => {
     await svc.status(); // resolves + probes the best candidate
     const c = await svc.findOodle();
     expect(c[0]).toMatchObject({ path: DLL, version: 8, size: 1234, ok: true, source: 'steam' });
+  });
+});
+
+describe('AssetService: map world not in the game files (unit 108)', () => {
+  /** A fresh index of the fake install that holds `uids`, with a map package forge that names world 1. */
+  function indexWith(
+    svc: AssetService,
+    gameDir: string,
+    uids: bigint[],
+    extra: Record<string, unknown> = {},
+  ) {
+    fs.writeFileSync(path.join(gameDir, 'datapc64_pvp02_bank.forge'), 'bank');
+    writeUidIndex(svc.indexPath(), {
+      uids,
+      forges: listForgeStats(gameDir).map((f) => ({
+        ...f,
+        ...(f.name.includes('bank') ? { packageWorldId: '1' } : {}),
+        ...((extra[f.name] as object) ?? {}),
+      })),
+      oodle: extra.oodle as string | undefined,
+    });
+  }
+
+  it('a map the build does not have fails before the worker, in words', async () => {
+    const { svc, exec, gameDir, logs } = setup();
+    indexWith(svc, gameDir, [1n]);
+    expect((await svc.indexInfo()).state).toBe('fresh');
+    expect(await svc.ensureMapScene(W)).toBeNull();
+    expect(exec.tags()).toEqual([]);
+    const err = (await svc.status()).mapScenes[W].error ?? '';
+    expect(err).toMatch(/^Clubhouse is not in the game files of /);
+    expect(err).not.toMatch(/0x|kind/i);
+    expect(logs.some((l) => l.startsWith(`mapScene ${W}: Clubhouse is not in the game files`))).toBe(true);
+    // the World in the index: built as before
+    indexWith(svc, gameDir, [1n, BigInt(W)]);
+    const { jobId } = await svc.startJob({ kind: 'mapScene', key: W });
+    await svc.runner.idle();
+    expect(svc.runner.get(jobId)?.state).toBe('done');
+    expect(exec.tags()).toEqual([`mapScene:${W}`]);
+  });
+
+  it("the worker's World errors reach the user as words, never as a type id", async () => {
+    const { svc, exec } = setup();
+    exec.fail.set(`mapScene:${W}`, new WorldNotFoundError(W, 'wrong-kind', { kind: 0xb4f9751b }).message);
+    expect(await svc.ensureMapScene(W)).toBeNull();
+    const err = (await svc.status()).mapScenes[W].error ?? '';
+    expect(err).toMatch(/^Clubhouse is stored in a format this version of the app cannot read: .* Update R6/);
+    expect(err).not.toMatch(/0x/i);
+    // any other error passes through as before
+    exec.fail.set(`mapScene:${W2}`, 'ENOSPC: no space left on device');
+    expect(await svc.ensureMapScene(W2)).toBeNull();
+    expect((await svc.status()).mapScenes[W2].error).toBe('ENOSPC: no space left on device');
+  });
+
+  it('an unreadable World (forges changed under the worker) reopens the game files and builds once more', async () => {
+    const { svc, exec } = setup();
+    await svc.ensureMapScene(W2); // the index (its build resets the worker too)
+    const resets = exec.resets;
+    exec.fail.set(`mapScene:${W}`, new WorldNotFoundError(W, 'unreadable', { cause: 'bad TOC' }).message);
+    exec.reset = async () => {
+      exec.resets++;
+      exec.fail.clear();
+    };
+    expect(await svc.ensureMapScene(W)).toEqual({ worldId: W, manifestUrl: mapSceneUrl(W) });
+    expect(exec.tags()).toEqual(['index', `mapScene:${W2}`, `mapScene:${W}`, `mapScene:${W}`]);
+    expect(exec.resets).toBe(resets + 1);
+  });
+
+  it('an index that left tables out with another DLL is stale; with the same DLL it is explained', async () => {
+    const { svc, gameDir } = setup();
+    await svc.status(); // resolves the DLL jobs use (oo2core_8_win64.dll)
+    const gaps = { 'datapc64.forge': { skipped: 4, skipError: 'Oodle: chunk 0 decompressed 0 of 28' } };
+    indexWith(svc, gameDir, [1n], { ...gaps, oodle: 'oo2core_5_win64.dll' });
+    expect(await svc.indexInfo()).toMatchObject({
+      state: 'stale',
+      incomplete: {
+        forges: 1,
+        tables: 4,
+        oodle: 'oo2core_5_win64.dll',
+        error: 'Oodle: chunk 0 decompressed 0 of 28',
+      },
+    });
+    indexWith(svc, gameDir, [1n], { ...gaps, oodle: 'oo2core_8_win64.dll' });
+    expect((await svc.indexInfo()).state).toBe('fresh');
+    expect(await svc.ensureMapScene(W)).toBeNull();
+    expect((await svc.status()).mapScenes[W].error).toBe(
+      'Clubhouse is missing from the game file index: 4 tables in 1 game file could not be read with oo2core_8_win64.dll. Rebuild the game file index in Settings › Assets; if this stays, choose another Oodle DLL there',
+    );
+  });
+
+  it('diagnose reports the build, the DLL, the index gaps and the World', async () => {
+    const { svc, gameDir } = setup();
+    indexWith(svc, gameDir, [1n, BigInt(W)]);
+    const d = await svc.diagnose({ worldId: W });
+    expect(d).toMatchObject({
+      buildKey: 'live',
+      oodle: { file: 'oo2core_8_win64.dll', version: 8, ok: true },
+      index: { state: 'fresh', entries: 2, forges: 3 },
+      world: {
+        worldId: W,
+        inIndex: true,
+        packageForges: [],
+        precheck: 'proceed (indexed)',
+        cache: 'missing',
+      },
+    });
+    expect((await svc.diagnose({ buildKey: 'nope' })).error).toBeTruthy();
+  });
+});
+
+describe('AssetService Oodle floor (unit 108)', () => {
+  const OLD = 'C:\\Games\\Old\\oo2core_5_win64.dll';
+  it('never picks or saves a DLL older than Oodle 2.6', async () => {
+    const backend: OodleBackend & { probes: string[] } = {
+      probes: [],
+      find: async () => [
+        { path: OLD, source: 'steam', version: 5, size: 1 },
+        { path: DLL, source: 'steam', version: 8, size: 1234 },
+      ],
+      probe: async (p) => {
+        backend.probes.push(p);
+        return { path: p, ok: true, version: 8, size: 1234 };
+      },
+    };
+    const { svc, settings } = setup({ oodle: backend });
+    expect((await svc.status()).oodle).toMatchObject({ path: DLL, ok: true });
+    expect(backend.probes).not.toContain(OLD);
+    await expect(svc.setOodlePath(OLD)).rejects.toThrow(
+      /Not a usable Oodle DLL \(Oodle v5 \(oo2core_5\) is too old/,
+    );
+    expect(settings().assets.oodlePath).toBeUndefined();
+  });
+
+  it('only a too-old DLL: no extraction, and the reason says so', async () => {
+    const backend: OodleBackend = {
+      find: async () => [{ path: OLD, source: 'steam', version: 5, size: 1 }],
+      probe: async (p) => ({ path: p, ok: true, version: 5, size: 1 }),
+    };
+    const { svc, exec } = setup({ oodle: backend });
+    const st = await svc.status();
+    expect(st.oodle.ok).toBe(false);
+    expect(st.oodle.error).toMatch(/too old for Siege X/);
+    expect(await svc.ensureMapScene(W)).toBeNull();
+    expect(exec.runs).toEqual([]);
   });
 });
 

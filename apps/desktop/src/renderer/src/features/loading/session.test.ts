@@ -9,6 +9,7 @@ import {
   dismissLoading,
   endLoading,
   feedLoading,
+  holdLoading,
   loadingTestState,
   resetLoadingEnv,
   setLoadingEnv,
@@ -184,6 +185,34 @@ describe('loading session', () => {
     mapLoadProgress.end(true);
     dismissLoading();
     expect(useLoading.getState().active).toBe(false);
+  });
+
+  it('a held degraded load stays until the user continues, and the hold ends with the round (unit 108)', () => {
+    const degrade = (key: string) => {
+      const round = createMockRound(1);
+      feedLoading(key, { loaded: true, round, worldId: round.header.worldId, heroes: [] });
+      attach(round);
+      ready.characters = true;
+      trackMapScene(round.header.worldId, 'ready');
+      mapLoadProgress.fail(new Error('boom'));
+      mapLoadProgress.end(true);
+    };
+    beginLoading(KEY);
+    degrade(KEY);
+    holdLoading(); // e.g. "Copy diagnostics"
+    expect(useLoading.getState().continueAt).toBe(Number.POSITIVE_INFINITY);
+    t += DEGRADED_CONTINUE_MS * 10;
+    update();
+    expect(useLoading.getState().active).toBe(true);
+    dismissLoading();
+    expect(useLoading.getState().active).toBe(false);
+    // the next round counts down again
+    endLoading();
+    resetLoadSignals();
+    beginLoading('mock:2');
+    degrade('mock:2');
+    expect(useLoading.getState()).toMatchObject({ key: 'mock:2', ready: true, active: true });
+    expect(Number.isFinite(useLoading.getState().continueAt)).toBe(true);
   });
 
   it('ignores feeds for another key and restarts on a new key', () => {

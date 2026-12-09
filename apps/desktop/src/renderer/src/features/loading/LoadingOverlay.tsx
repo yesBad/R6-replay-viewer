@@ -8,12 +8,14 @@
 import type { MatchDetail, RoundData, RoundRef } from '@r6/shared';
 import { clsx } from 'clsx';
 import { type ReactNode, useEffect, useState } from 'react';
+import { invoke } from '../../bridge';
 import { useSettings } from '../../data';
 import { Button, DateChip, Kbd, Spinner } from '../../ui';
 import { teamVar } from '../hud/team';
 import { MapArt } from '../library/MapArt';
 import { type LoadInfo, loadInfo } from './info';
-import { dismissLoading, type StageView, useLoading } from './session';
+import { diagnosticsQuery, replayBuildHint } from './mapFailure';
+import { dismissLoading, holdLoading, type StageView, useLoading } from './session';
 
 export const FADE_MS = 350;
 
@@ -163,14 +165,53 @@ function Teams({ info }: { info: LoadInfo }) {
   );
 }
 
-function Failure({ title, message, children }: { title: string; message: string; children: ReactNode }) {
+function Failure({
+  title,
+  message,
+  hint,
+  children,
+}: {
+  title: string;
+  message: string;
+  /** A second line: what the replay needs and how to get it (unit 108). */
+  hint?: string;
+  children: ReactNode;
+}) {
   return (
     <div className="relative border border-accent/60 bg-bg/85 p-4" role="alert" data-testid="loading-failure">
       <span className="absolute inset-x-0 bottom-0 h-1 bg-accent" aria-hidden />
       <div className="font-display text-xl font-bold uppercase tracking-[0.06em] text-accent">{title}</div>
       <p className="mt-1 break-words font-mono text-xs text-muted">{message}</p>
+      {hint && (
+        <p className="mt-2 break-words font-mono text-xs text-white/80" data-testid="loading-failure-hint">
+          {hint}
+        </p>
+      )}
       <div className="mt-3 flex flex-wrap gap-2">{children}</div>
     </div>
+  );
+}
+
+/**
+ * "Copy diagnostics" (unit 108): a redacted report on the game files behind the map, for a support request. Copying
+ * holds the screen (no auto-continue) so the user can paste it before watching on.
+ */
+function CopyDiagnostics({ round, worldId }: { round?: RoundData; worldId?: string }) {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const copy = async () => {
+    holdLoading();
+    try {
+      const r = await invoke('assets:diagnostics', { ...diagnosticsQuery(round, worldId), copy: true });
+      if (r.copied === false && navigator.clipboard) await navigator.clipboard.writeText(r.text);
+      setState('copied');
+    } catch {
+      setState('failed');
+    }
+  };
+  return (
+    <Button size="sm" onClick={() => void copy()} data-testid="loading-copy-diagnostics">
+      {state === 'copied' ? 'Diagnostics copied' : state === 'failed' ? 'Copy failed' : 'Copy diagnostics'}
+    </Button>
   );
 }
 
@@ -211,7 +252,7 @@ export function LoadingOverlay({ roundKey, roundRef, round, match, onBack, onRet
   const degraded = current && st.ready ? st.degraded : undefined;
   const state = fatal ? 'fatal' : degraded ? 'degraded' : active ? 'loading' : 'ready';
   const continueIn =
-    degraded && st.continueAt !== undefined
+    degraded && st.continueAt !== undefined && Number.isFinite(st.continueAt)
       ? Math.max(0, Math.ceil((st.continueAt - now) / 1000))
       : undefined;
   const phase = current ? st.phaseText : 'Opening replay';
@@ -313,10 +354,15 @@ export function LoadingOverlay({ roundKey, roundRef, round, match, onBack, onRet
             )}
           </Failure>
         ) : degraded ? (
-          <Failure title="Map unavailable" message={degraded.message}>
+          <Failure
+            title="Map unavailable"
+            message={degraded.message}
+            hint={degraded.stage === 'build' ? replayBuildHint(round?.build) : undefined}
+          >
             <Button variant="primary" size="sm" onClick={dismissLoading} data-testid="loading-continue">
               Watch without map{continueIn !== undefined ? ` (${continueIn})` : ''}
             </Button>
+            <CopyDiagnostics round={round} worldId={info.worldId} />
             <Button size="sm" sound="back" onClick={onBack} data-testid="loading-fail-back">
               Back to library
             </Button>

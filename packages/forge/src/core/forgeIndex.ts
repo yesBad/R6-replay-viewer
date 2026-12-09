@@ -35,6 +35,11 @@ export interface ForgeIndexData {
   forges: ForgeFileInfo[];
   /** `FORGE_INFO_VERSION` the forge infos were read with (1 = before the field existed). */
   infoVersion?: number;
+  /**
+   * File name of the Oodle DLL the index was built with. Recorded only when some forge has `skipped` TOCs, so a
+   * later run can tell whether another DLL might read them (an index without skips stays byte-for-byte as before).
+   */
+  oodle?: string;
   assetForge: Uint16Array;
   assetPage: Uint32Array;
   entryUid: BigUint64Array;
@@ -127,6 +132,8 @@ export interface BuildIndexOptions {
   oodle?: Oodle;
   previous?: ForgeIndex;
   filter?: (forgeName: string) => boolean;
+  /** Forge names to walk again even when unchanged (e.g. the package of a World the index should hold). */
+  rewalk?: readonly string[];
   onProgress?: (p: { forge: string; done: number; total: number; bytes: number; totalBytes: number }) => void;
   signal?: AbortSignal;
 }
@@ -170,19 +177,32 @@ function partFromPrevious(prev: ForgeIndex, fi: number, info: ForgeFileInfo): Fo
 export function buildIndex(gameDir: string, opts: BuildIndexOptions = {}): ForgeIndex {
   const names = listForges(gameDir).filter((n) => !opts.filter || opts.filter(n));
   const infos = names.map((n) => readForgeInfo(path.join(gameDir, n)));
+  const rewalk = new Set((opts.rewalk ?? []).map((n) => n.toLowerCase()));
   const totalBytes = infos.reduce((s, f) => s + f.size, 0);
   let doneBytes = 0;
   const parts: ForgePart[] = [];
   infos.forEach((info, i) => {
     const prevIdx = opts.previous?.forgeIndexOf(info.name) ?? -1;
     const prevInfo = prevIdx >= 0 ? opts.previous?.forges[prevIdx] : undefined;
-    if (opts.previous && prevInfo && prevInfo.size === info.size && prevInfo.mtimeMs === info.mtimeMs) {
+    // an unchanged forge is reused, unless its last walk left assets out (`skipped`) or it is asked for again
+    if (
+      opts.previous &&
+      prevInfo &&
+      prevInfo.size === info.size &&
+      prevInfo.mtimeMs === info.mtimeMs &&
+      !prevInfo.skipped &&
+      !rewalk.has(info.name.toLowerCase())
+    ) {
       parts.push(partFromPrevious(opts.previous, prevIdx, info));
     } else {
       const part: ForgePart = { info, pages: [], uids: [], subs: [], sizes: [], assetOf: [] };
       walkForge(info.path, {
         oodle: opts.oodle,
         signal: opts.signal,
+        onSkip: (s) => {
+          info.skipped = (info.skipped ?? 0) + 1;
+          info.skipError ??= `${s.error} (asset at ${s.offset})`;
+        },
         onAsset: (a) => {
           const local = part.pages.length;
           part.pages.push(a.offset / PAGE);
@@ -242,11 +262,14 @@ export function buildIndex(gameDir: string, opts: BuildIndexOptions = {}): Forge
   const perm = new Uint32Array(nEntries);
   for (let i = 0; i < nEntries; i++) perm[i] = i;
   perm.sort((a, b) => hi[a] - hi[b] || lo[a] - lo[b] || a - b);
+  const forges = parts.map((p) => p.info);
   const d: ForgeIndexData = {
     gameDir,
     builtAt: new Date().toISOString(),
-    forges: parts.map((p) => p.info),
+    forges,
     infoVersion: FORGE_INFO_VERSION,
+    oodle:
+      opts.oodle && forges.some((f) => f.skipped) ? path.basename(opts.oodle.path) || undefined : undefined,
     assetForge,
     assetPage,
     entryUid: new BigUint64Array(nEntries),
@@ -278,6 +301,8 @@ export function serializeIndex(idx: ForgeIndex): Uint8Array {
       gameDir: d.gameDir,
       builtAt: d.builtAt,
       infoVersion: d.infoVersion,
+      // only an index with skipped TOCs records its DLL (JSON drops the undefined key otherwise)
+      oodle: d.oodle,
       forges: d.forges.map(({ path: _p, ...f }) => f),
     }),
   );
@@ -323,6 +348,7 @@ export function deserializeIndex(buf: Uint8Array, gameDirOverride?: string): For
     gameDir: string;
     builtAt: string;
     infoVersion?: number;
+    oodle?: string;
     forges: Omit<ForgeFileInfo, 'path'>[];
   };
   const gameDir = gameDirOverride ?? meta.gameDir;
@@ -347,6 +373,7 @@ export function deserializeIndex(buf: Uint8Array, gameDirOverride?: string): For
     gameDir,
     builtAt: meta.builtAt,
     infoVersion: meta.infoVersion ?? 1,
+    oodle: meta.oodle,
     forges: meta.forges.map((f) => ({ ...f, path: path.join(gameDir, f.name) })),
     assetForge,
     assetPage,
@@ -373,7 +400,10 @@ export function loadIndex(file: string, gameDirOverride?: string): ForgeIndex | 
   }
 }
 
-/** Names of forges that are new, removed or changed (size/mtime) relative to the index. */
+/**
+ * Names of forges that are new, removed or changed (size/mtime) relative to the index, plus forges whose last
+ * walk left assets out (`skipped`): those are retried by the next refresh instead of staying missing for good.
+ */
 export function staleForges(idx: ForgeIndex, gameDir = idx.gameDir): string[] {
   const cur = listForges(gameDir);
   const stale: string[] = [];
@@ -381,9 +411,14 @@ export function staleForges(idx: ForgeIndex, gameDir = idx.gameDir): string[] {
   for (const n of cur) {
     const f = known.get(n.toLowerCase());
     const st = fs.statSync(path.join(gameDir, n));
-    if (!f || f.size !== st.size || f.mtimeMs !== st.mtimeMs) stale.push(n);
+    if (!f || f.size !== st.size || f.mtimeMs !== st.mtimeMs || f.skipped) stale.push(n);
     known.delete(n.toLowerCase());
   }
   for (const f of known.values()) stale.push(f.name);
   return stale;
+}
+
+/** Forges of an index whose walk left assets out (TOCs that could not be decoded). */
+export function incompleteForges(idx: ForgeIndex): ForgeFileInfo[] {
+  return idx.forges.filter((f) => (f.skipped ?? 0) > 0);
 }

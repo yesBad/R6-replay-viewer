@@ -7,6 +7,8 @@
 
 import type {
   AssetBuildOptions,
+  AssetDiagnostics,
+  AssetDiagnosticsQuery,
   AssetManifest,
   AssetStatus,
   CharacterRef,
@@ -98,6 +100,8 @@ export interface IpcInvokeMap {
   /** Resolves when character assets for the given heroName uids are available. */
   'assets:ensureCharacters': { args: [U64[], AssetBuildOptions?]; result: Record<U64, CharacterRef | null> };
   'assets:getSoundMap': { args: []; result: SoundMap | null };
+  /** Unit 108: a redacted plain-text report on the game files behind a map (optionally copied to the clipboard). */
+  'assets:diagnostics': { args: [AssetDiagnosticsQuery]; result: AssetDiagnostics };
   /**
    * `opts.buildKey` (phase 5, unit 77): clear that build's cache (`<cacheDir>/builds/<key>/…`); default = the live
    * install. `all` on a build that no longer exists removes its whole cache folder, forge index included.

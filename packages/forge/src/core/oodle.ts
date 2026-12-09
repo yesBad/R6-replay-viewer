@@ -29,6 +29,19 @@ const STEAM_ROOTS = [
 
 const DLL_RE = /^oo2core_(\d+)_win64\.dll$/i;
 
+/**
+ * Oldest Oodle core that reads Siege X: every compressed chunk of its forges is Leviathan (block decoder type 12,
+ * measured on the Y11S3 and Y11S4 builds, docs/units/108-world-not-found.md), which Oodle added in 2.6
+ * (`oo2core_6`). Older DLLs load and export OodleLZ_Decompress, but return 0 on every Leviathan chunk.
+ */
+export const MIN_OODLE_VERSION = 6;
+
+/** Why a DLL of this core version cannot read Siege X; undefined when it can (or the version is unknown). */
+export function oodleTooOld(version: number | undefined): string | undefined {
+  if (!version || version >= MIN_OODLE_VERSION) return undefined;
+  return `Oodle v${version} (oo2core_${version}) is too old for Siege X: its data needs Oodle 2.6 or newer (oo2core_${MIN_OODLE_VERSION} … oo2core_9)`;
+}
+
 function exists(p: string): boolean {
   try {
     fs.accessSync(p);
@@ -104,9 +117,16 @@ export function findOodleCandidates(opts: { explicit?: string; deep?: boolean } 
     seen.add(k);
     return true;
   });
+  // a DLL too old for Leviathan goes last, below unknown versions
   const rank = (c: OodleCandidate) =>
     (c.source === 'settings' ? 1000 : c.source === 'env' ? 900 : 0) +
-    (c.version === 8 ? 90 : c.version === 9 ? 80 : (c.version ?? 0) * 5);
+    (oodleTooOld(c.version)
+      ? -100 + (c.version ?? 0)
+      : c.version === 8
+        ? 90
+        : c.version === 9
+          ? 80
+          : (c.version ?? 0) * 5);
   return uniq.sort((a, b) => rank(b) - rank(a));
 }
 

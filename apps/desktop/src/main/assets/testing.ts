@@ -26,6 +26,46 @@ export function writeTestIndex(file: string, gameDir: string, entries = 3): void
   fs.writeFileSync(file, serializeIndex(idx));
 }
 
+/** An index holding exactly `uids`, listing `forges` (unit 108: World pre-check, lossy indexes). */
+export function writeUidIndex(
+  file: string,
+  o: {
+    uids: bigint[];
+    forges?: {
+      name: string;
+      size?: number;
+      mtimeMs?: number;
+      packageWorldId?: string;
+      skipped?: number;
+      skipError?: string;
+    }[];
+    oodle?: string;
+  },
+): void {
+  const uids = [...o.uids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const n = uids.length;
+  const idx = new ForgeIndex({
+    gameDir: 'C:/Games/R6',
+    builtAt: '2026-11-01T00:00:00.000Z',
+    forges: (o.forges ?? [{ name: 'datapc64.forge' }]).map((f) => ({
+      size: 1,
+      mtimeMs: 1,
+      version: 34,
+      path: `C:/Games/R6/${f.name}`,
+      ...f,
+    })),
+    ...(o.oodle ? { oodle: o.oodle } : {}),
+    assetForge: new Uint16Array(1),
+    assetPage: new Uint32Array(1),
+    entryUid: BigUint64Array.from(uids),
+    entryAsset: new Uint32Array(n),
+    entrySub: new Uint32Array(n),
+    entrySize: new Uint32Array(n),
+  });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, serializeIndex(idx));
+}
+
 /** A fake install dir with two tiny `.forge` files. */
 export function makeGameDir(root: string): string {
   const g = path.join(root, 'game');

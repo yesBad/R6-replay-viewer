@@ -310,7 +310,13 @@ function buildStage(i: StageInput): Stage {
       ...s,
       state: 'running',
       progress: idxShare + (1 - idxShare) * f,
-      detail: job.phase === 'cached' ? 'Map scene cached' : `Building map scene: ${job.phase}${counts}`,
+      detail:
+        job.phase === 'cached'
+          ? 'Map scene cached'
+          : job.phase === 'index'
+            ? // unit 108: the worker walks the map's package forge (or every forge) again before building
+              `Updating the game file index${counts}`
+            : `Building map scene: ${job.phase}${counts}`,
     };
   }
   if (job && job.state === 'queued') {

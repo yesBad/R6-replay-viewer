@@ -7,9 +7,17 @@
  * mock executor that reports progress.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { assetCodeVersion } from '@r6/forge';
-import { ANIM_LIBRARY_DIR, type AssetBuildOptions } from '@r6/shared';
+import {
+  ANIM_LIBRARY_DIR,
+  type AssetBuildOptions,
+  type AssetDiagnostics,
+  type AssetDiagnosticsQuery,
+  LIVE_BUILD_KEY,
+} from '@r6/shared';
+import { app, clipboard } from 'electron';
 import type { MainContext } from '../context';
 import { WorkerClient } from '../workers/client';
 import { AnimLibraryService } from './anim';
@@ -17,6 +25,7 @@ import createAnimWorker from './anim.worker?nodeWorker';
 import { buildCacheDir, perBuild } from './builds';
 import { DecalLibraryService, installFingerprint } from './decals';
 import createDecalWorker from './decals.worker?nodeWorker';
+import { type DiagnosticsInput, formatDiagnostics, redactUserPaths } from './diagnostics';
 import { mockExecutor, workerExecutor } from './executors';
 import { createFxLibrary } from './fx';
 import createFxWorker from './fx.worker?nodeWorker';
@@ -123,8 +132,64 @@ export function registerAssets(ctx: MainContext): void {
       return null; // malformed key: the service call returns null refs and logs it
     }
   };
+  /** Unit 108: the diagnostics report (redacted), optionally copied to the clipboard. */
+  const diagnostics = async (q: AssetDiagnosticsQuery = {}): Promise<AssetDiagnostics> => {
+    const query: AssetDiagnosticsQuery = q && typeof q === 'object' ? q : {};
+    const safe = async <T>(f: () => Promise<T>): Promise<T | undefined> => {
+      try {
+        return await f();
+      } catch {
+        return undefined;
+      }
+    };
+    const install = ctx.mock ? undefined : await safe(() => ctx.use('install').detect());
+    const builds = await safe(() => ctx.use('builds').list());
+    const live = builds?.find((b) => b.key === LIVE_BUILD_KEY);
+    const need =
+      query.version !== undefined
+        ? await safe(
+            async () =>
+              (
+                await ctx.use('builds').resolve({
+                  version: query.version ?? '',
+                  ...(query.code ? { code: query.code } : {}),
+                  ...(query.worldId ? { worldId: query.worldId } : {}),
+                })
+              ).need,
+          )
+        : undefined;
+    const input: DiagnosticsInput = {
+      appVersion: app.getVersion(),
+      platform: `${process.platform} ${process.arch}`,
+      query,
+      install,
+      installIdentity: live
+        ? { code: live.codes?.[0], season: live.season, manifests: live.manifests }
+        : undefined,
+      need,
+      assets: await service.diagnose({ worldId: query.worldId, buildKey: query.buildKey }),
+      now: Date.now(),
+    };
+    const text = redactUserPaths(formatDiagnostics(input), os.homedir());
+    let copied: boolean | undefined;
+    if (query.copy) {
+      try {
+        clipboard.writeText(text);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    return copied === undefined ? { text } : { text, copied };
+  };
+
   const ensureMapScene = async (worldId: string, opts?: AssetBuildOptions) => {
     const ref = await service.ensureMapScene(worldId, opts);
+    // unit 108: what a support request needs when a map cannot be provided (the packaged app logs to its console)
+    if (!ref && !ctx.mock)
+      void diagnostics({ worldId, buildKey: opts?.buildKey })
+        .then((d) => ctx.log('assets', `map ${worldId} unavailable\n${d.text}`))
+        .catch(() => undefined);
     const key = await buildOf(opts);
     if (key !== null) {
       const libs = libraries(key);
@@ -154,6 +219,7 @@ export function registerAssets(ctx: MainContext): void {
     'assets:ensureAttachments': (uids, opts) => service.ensureAttachments(uids, opts),
     'assets:fxMuzzles': (req) => live.fx.muzzles(req), // unit 59 (live install)
     'assets:getSoundMap': () => service.getSoundMap(),
+    'assets:diagnostics': (q) => diagnostics(q),
     'assets:clearCache': async (what, opts) => {
       const root = await service.clearCache(what, opts);
       // the animation library is character data: clearing characters rebuilds it too

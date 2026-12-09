@@ -4,7 +4,16 @@
  *   runJob(req: JobRequest, opts: ExtractWorkerOptions) → job result; posts ExtractionProgress-like progress
  */
 
-import { buildAttachments, buildGadgets, type Forge, type JobContext, openForge, runJob } from '@r6/forge';
+import fs from 'node:fs';
+import {
+  buildAttachments,
+  buildGadgets,
+  ensureWorldIndexed,
+  type Forge,
+  type JobContext,
+  openForge,
+  runJob,
+} from '@r6/forge';
 import type { JobRequest } from '@r6/shared';
 import { serveWorker } from './serve';
 
@@ -15,23 +24,47 @@ export interface ExtractWorkerOptions {
   cacheDir: string;
   textureTier: number;
   jobId: string;
+  /** Forges to walk again before this job (unit 108: the package of a World the index left out). */
+  rewalk?: string[];
 }
 
 let forge: Forge | undefined;
 let forgeKey = '';
+/** Size + mtime of the index file when `forge` was opened: another opener (the sound backend) may rebuild it. */
+let forgeIndexStamp = '';
 
-async function getForge(o: ExtractWorkerOptions, progress: (p: unknown) => void): Promise<Forge> {
+function indexStamp(file: string): string {
+  try {
+    const st = fs.statSync(file);
+    return `${st.size}:${st.mtimeMs}`;
+  } catch {
+    return 'none';
+  }
+}
+
+async function getForge(
+  o: ExtractWorkerOptions,
+  progress: (p: unknown) => void,
+  rewalk: readonly string[] = [],
+): Promise<Forge> {
   const key = `${o.gameDir}|${o.indexPath}|${o.oodlePath ?? ''}`;
-  if (forge && forgeKey === key) return forge;
+  // a cached Forge is reused only while its index file is the one it read: an index rebuilt on disk after a game
+  // update (by another opener) would otherwise be read at the old forges' offsets
+  if (forge && forgeKey === key && !rewalk.length && forgeIndexStamp === indexStamp(o.indexPath))
+    return forge;
   forge?.close();
-  forge = await openForge({
+  forge = undefined;
+  const opened = await openForge({
     gameDir: o.gameDir,
     indexPath: o.indexPath,
     oodlePath: o.oodlePath,
+    rewalk,
     onIndexProgress: (p) => progress({ phase: 'index', done: p.done, total: p.total, message: p.forge }),
   });
+  forge = opened;
   forgeKey = key;
-  return forge;
+  forgeIndexStamp = indexStamp(o.indexPath); // after the open, which may have saved a refreshed index
+  return opened;
 }
 
 serveWorker({
@@ -39,7 +72,11 @@ serveWorker({
   runJob: async ([req, opts], progress) => {
     const o = opts as ExtractWorkerOptions;
     const r = req as JobRequest;
-    const f = await getForge(o, progress);
+    let f = await getForge(o, progress, o.rewalk);
+    const log = (msg: string) => progress({ phase: 'log', done: 0, total: 0, message: msg });
+    // unit 108: a World the index left out (its package forge is in the build) is indexed again first
+    if (r.kind === 'mapScene' && r.key)
+      f = await ensureWorldIndexed(f, r.key, (rewalk) => getForge(o, progress, rewalk), log);
     const ctx: JobContext = {
       forge: f,
       cacheDir: o.cacheDir,
@@ -49,7 +86,7 @@ serveWorker({
       force: r.force,
       textureTier: o.textureTier,
       progress: (p) => progress(p),
-      log: (msg) => progress({ phase: 'log', done: 0, total: 0, message: msg }),
+      log,
     };
     // unit 36: gadget models (key = comma-separated spawn resource uids); core/jobs.ts is frozen
     if (r.kind === 'gadgets') {

@@ -64,6 +64,7 @@ function createMockBridge(): R6Bridge {
     'assets:ensureMapScene': () => ({ worldId: MOCK_WORLD_ID, manifestUrl: mapSceneUrl(MOCK_WORLD_ID) }),
     'assets:ensureCharacters': () => ({}),
     'assets:getSoundMap': () => createMockSoundMap(),
+    'assets:diagnostics': () => ({ text: 'R6 Replay Viewer diagnostics (browser preview: no game files)' }),
     'sound:catalog': () => ({ items: [], total: 0 }),
   };
   return {
