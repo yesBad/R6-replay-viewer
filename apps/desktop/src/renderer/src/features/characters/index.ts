@@ -32,14 +32,24 @@ import { assetBuildKey } from '../../data/assetBuild';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { eyeHeight, sampleView } from '../camera';
 import type { EngineContext } from '../engine/context';
-import { profileMark } from '../engine/EngineProfile';
+import { minimapTuning, profileMark } from '../engine/EngineProfile';
 import { registerSystem } from '../engine/registry';
 import { setFlashSpriteProvider } from '../fx/muzzle';
 import { OpticsLibrary } from '../optics';
 import { adsPolish, adsPolishHook } from './adsPolish';
 import { animLibrary, clipSkeleton, type MeleePlay, meleeLayer, meleePosture } from './anim';
 import { animActionsHook, deathInfo, downStateAt, reviveTail } from './animActions';
-import { animatePose, animLocoHook, footMarks, footPhase, LocoLibraryPoll } from './animLoco';
+import {
+  advanceLocoPhase,
+  animatePose,
+  animLocoHook,
+  deathClip,
+  footMarks,
+  footPhase,
+  type LocoInfo,
+  type LocoInfoAction,
+  LocoLibraryPoll,
+} from './animLoco';
 import {
   clearGltfCache,
   evictStaleCharacters,
@@ -49,7 +59,15 @@ import {
 } from './assets';
 import { CharacterView, disposeCapsuleGeometry, disposeSharedWeaponResources, showFlash } from './character';
 import { DeviceProxies } from './devices';
-import { type DriveResult, type DriveState, drivePlayer, newDriveState, weaponIndex } from './drive';
+import {
+  type DriveOptions,
+  type DriveResult,
+  type DriveState,
+  drivePlayer,
+  newDriveState,
+  stepDrive,
+  weaponIndex,
+} from './drive';
 import { type AimEntry, AimIndicators, KILL_LINE_S, type KillLine, KillLines, NameTag } from './effects';
 import {
   animFpHook,
@@ -97,6 +115,16 @@ import {
 import { clamp, qrot } from './math3';
 import { isMockRound, mockMeleeEvents } from './mockMelee';
 import { isBodyVisible, isSelfHidden, selectPoseKind, selectTier, stanceIndex, type Tier } from './pose';
+import {
+  animRateEvery,
+  charCpuFlags,
+  charCpuStats,
+  DYING_S,
+  EDGE_MARGIN_PX,
+  PoseCuller,
+  poseSkipOf,
+  TAG_MARGIN_PX,
+} from './poseSkip';
 import { type RigInput, type RigPose, solveRig, solveViewmodel, staticInput } from './rig';
 import {
   clearShieldCache,
@@ -135,6 +163,7 @@ import {
   MIRROR_MIN,
   mirrorAt,
   mirrorPairs,
+  type TpAimInput,
   type TpAimResult,
   type TpSwitchLayer,
   tpAimCategory,
@@ -183,6 +212,24 @@ export interface CharactersStats {
   lods: number[];
   /** Unit 46: viewmodel warm-up (./vmWarm.ts). */
   vmWarm: WarmStats;
+  /**
+   * Unit 103 (./poseSkip.ts): players posed this frame, pose skipped off screen / by the animation rate, and
+   * the running count of pose writes skipped / done because the pose was unchanged.
+   */
+  cpu: { posed: number; culled: number; rated: number; boneSkips: number; boneWrites: number };
+}
+
+/** Unit 103: what the pose skip of a frame reads (./poseSkip.ts). */
+interface SkipFrame {
+  /** Either skip switch is on. */
+  on: boolean;
+  /** Another view draws the characters this frame. */
+  otherViews: boolean;
+  /** Seconds after death a body is always posed. */
+  dyingFor: number;
+  /** Animation-rate frame counter. */
+  frame: number;
+  drive: Pick<DriveOptions, 'dt' | 'snap'>;
 }
 
 /** The viewmodel's drawn materials (ids), to prepare its programs when they change. */
@@ -227,6 +274,28 @@ class CharacterSystem {
   private lastTime = Number.NaN;
   /** Character LODs: per-frame projection (./lod.ts). */
   private readonly lodPicker = new CharacterLodPicker();
+  /** Unit 103: the main view for the pose skip (./poseSkip.ts), the frame counter of the animation rate. */
+  private readonly poseCuller = new PoseCuller();
+  private poseFrame = 0;
+  private readonly skipFrame: SkipFrame = {
+    on: false,
+    otherViews: true,
+    dyingFor: DYING_S,
+    frame: 0,
+    drive: { dt: 0, snap: true },
+  };
+  /** The library `skipFrame.dyingFor` was read from. */
+  private dyingLib: unknown;
+  /** Unit 103: per-frame scratch (no allocations per player). */
+  private readonly camPos = new THREE.Vector3();
+  private readonly tagPos = new THREE.Vector3();
+  private readonly aims: AimEntry[] = [];
+  private readonly aimPool: AimEntry[] = [];
+  private readonly locoInfo: LocoInfo & LocoInfoAction = { clips: 0, phase: 'feet' };
+  private readonly clipAimInput = {} as RigInput;
+  private readonly meleeInput = {} as RigInput;
+  private readonly meleeWeapon = {} as RigInput['weapon'];
+  private readonly tpAimIn: TpAimInput = { pitch: 0, aimYaw: 0, lean: 0, prone: 0, ads: 0, aim: 0 };
   private seeked = true;
   private fp: { p: PlayerSnapshot; d: DriveResult } | null = null;
   private offs: (() => void)[] = [];
@@ -594,9 +663,35 @@ class CharacterSystem {
     const overhead = ctx.cameraMode === 'overhead';
     for (const tm of this.team) setOutlines(tm, outlines, ctx.size.height);
     const camera = ctx.activeCamera;
-    const camPos = camera.getWorldPosition(new THREE.Vector3());
+    const camPos = camera.getWorldPosition(this.camPos);
     this.lodPicker.begin(camera, ctx.world, ctx.size.height * (ctx.size.dpr || 1));
-    const aims: AimEntry[] = [];
+    // unit 103: whose pose can wait (./poseSkip.ts): the main view widened by the name tag, every other view
+    // that draws characters this frame (the static shadow map's refresh, the minimap's live 3D pass)
+    if (charCpuFlags.poseCull)
+      this.poseCuller.begin(
+        camera,
+        ctx.world,
+        ctx.size.width,
+        ctx.size.height,
+        tagsOn ? TAG_MARGIN_PX : EDGE_MARGIN_PX,
+      );
+    const skip = this.skipFrame;
+    skip.on = charCpuFlags.poseCull || charCpuFlags.animRate;
+    // the minimap draws the whole scene without a map (no tiles) or with its live 3D pass
+    skip.otherViews =
+      ctx.renderer.shadowMap.needsUpdate || !ctx.map || !(minimapTuning.icons && minimapTuning.tiles);
+    if (skip.on && animLibrary.lib !== this.dyingLib) {
+      this.dyingLib = animLibrary.lib;
+      skip.dyingFor = Math.max(DYING_S, deathClip(animLibrary)?.duration ?? 0);
+    }
+    skip.frame = this.poseFrame++;
+    skip.drive.dt = dt;
+    skip.drive.snap = snapState;
+    charCpuStats.posed = 0;
+    charCpuStats.culled = 0;
+    charCpuStats.rated = 0;
+    const aims = this.aims;
+    aims.length = 0;
     this.fp = null;
     this.flashes = 0;
     this.melees = 0;
@@ -641,7 +736,12 @@ class CharacterSystem {
         st.init = false;
         tag?.place([0, 0, 0], camera, ctx.size.height, 0);
         continue;
+      } else if (visible && !followed && view.tier !== 0 && skip.on && this.skipPose(view, p, st, t, skip)) {
+        // unit 103: not posed this frame (off the view, or between its animation-rate frames); the state
+        // carried between frames advanced, the root moved, the bones keep their last pose
       } else {
+        charCpuStats.posed++;
+        view.shownAt = skip.frame;
         const d = drivePlayer(round, tl, p, t, st, { dt, snap: snapState, weapons: this.weapons });
         if (followed) this.fp = { p, d };
         if (!visible) {
@@ -667,7 +767,7 @@ class CharacterSystem {
             );
           // a game melee clip replaces the procedural swing (the rig solves the plain hold under it)
           const play = view.tier === 2 ? this.meleePlay(view.skeleton, p, d, t) : null;
-          const input = play ? { ...d.input, weapon: { ...d.input.weapon, melee: -1 } } : d.input;
+          const input = play ? this.withoutMelee(d.input) : d.input;
           // unit 64: the gun's 3P aim clips replace the procedural aim, lean and hold (alive, upright or
           // prone, not swinging, not down or reviving)
           const down =
@@ -680,20 +780,16 @@ class CharacterSystem {
           if (view.tier === 2 && d.input.flinch) this.flinches++;
           // unit 49: the game's locomotion / death clips on tier 2, else the procedural rig; unit 51: the
           // death machine's clip for the kill, DBNO entry / idle / crawl and revive clips
-          const info: {
-            clips: number;
-            phase: 'feet' | 'distance';
-            action?: 'death' | 'down';
-            sprint?: number;
-          } = {
-            clips: 0,
-            phase: 'feet',
-          };
+          const info = this.locoInfo;
+          info.clips = 0;
+          info.phase = 'feet';
+          info.action = undefined;
+          info.sprint = undefined;
           const clipPose =
             view.tier === 2
               ? animatePose(
                   view.skeleton,
-                  aim3p ? { ...input, clipAim: true } : input,
+                  aim3p ? this.withClipAim(input) : input,
                   {
                     store: animLibrary,
                     time: t,
@@ -720,17 +816,16 @@ class CharacterSystem {
                 ? this.switch3p(pt, aim3p, t, input.weapon.ads)
                 : null;
             const lower = sw ? (p.viewing ? 1 : 0) : clamp(input.weapon.lower, 0, 1);
-            const a = {
-              pitch: input.aimPitch,
-              aimYaw: input.aimYaw,
-              lean: leanAt(round, p.index, t),
-              prone: input.prone,
-              ads: input.weapon.ads,
-              aim: (1 - sprint) * (1 - lower),
-              mirror: tpWeaponFlags.mirrorDamp ? mirrorAt(round, p.index, t) : undefined,
-              shield: aim3p.shield,
-              switch: sw ?? undefined,
-            };
+            const a = this.tpAimIn;
+            a.pitch = input.aimPitch;
+            a.aimYaw = input.aimYaw;
+            a.lean = leanAt(round, p.index, t);
+            a.prone = input.prone;
+            a.ads = input.weapon.ads;
+            a.aim = (1 - sprint) * (1 - lower);
+            a.mirror = tpWeaponFlags.mirrorDamp ? mirrorAt(round, p.index, t) : undefined;
+            a.shield = aim3p.shield;
+            a.switch = sw ?? undefined;
             const res = tpAimLayer(view.skeleton, clipPose, aim3p.clips, aim3p.mirror, a, input);
             tpAimStats.ms += performance.now() - a0;
             if (res) {
@@ -804,7 +899,17 @@ class CharacterSystem {
         if (v) {
           const ls = shots ? lastShot(shots, t) : null;
           const shot = ls && ls.age < FLASH_TIME * 2 ? 1 - ls.age / (FLASH_TIME * 2) : 0;
-          aims.push({ index: p.index, eye: v.eye, q: p.viewQ, color: this.team[p.teamIndex].color, shot });
+          let e = this.aimPool[p.index];
+          if (!e) {
+            e = { index: p.index, eye: v.eye, q: p.viewQ, color: this.team[p.teamIndex].color, shot };
+            this.aimPool[p.index] = e;
+          }
+          e.index = p.index;
+          e.eye = v.eye;
+          e.q = p.viewQ;
+          e.color = this.team[p.teamIndex].color;
+          e.shot = shot;
+          aims.push(e);
         }
       }
 
@@ -817,11 +922,11 @@ class CharacterSystem {
             color: ctx.teamColors[p.teamIndex] ?? '#FFFFFF',
             state: p.dbno ? 'dbno' : 'alive',
           });
-          const top = view.headTop();
-          const at: Vec3 = [top[0], top[1], top[2] + 0.28];
+          const at = view.headTop();
+          at[2] += 0.28;
           let opacity = 1;
           if (!overhead) {
-            const w = this.ctx.world.localToWorld(new THREE.Vector3(at[0], at[1], at[2]));
+            const w = this.ctx.world.localToWorld(this.tagPos.set(at[0], at[1], at[2]));
             const dist = w.distanceTo(camPos);
             opacity = 1 - THREE.MathUtils.smoothstep(dist, TAG_FADE_NEAR, TAG_FADE_FAR);
           }
@@ -847,6 +952,75 @@ class CharacterSystem {
       },
       hideDevice,
     );
+  }
+
+  /**
+   * Unit 103 (./poseSkip.ts): skip this player's pose this frame when nothing shows it: off the main view
+   * (widened by the name tag) or between its animation-rate frames, and nothing else reads the pose (see
+   * `mustPose`). The state carried between frames advances as the full pose would advance it (`stepDrive`,
+   * the locomotion phase), the root follows the replay, the bones keep their last pose. False: pose it.
+   */
+  private skipPose(view: CharacterView, p: PlayerSnapshot, st: DriveState, t: number, f: SkipFrame): boolean {
+    const round = this.ctx.round;
+    const tl = this.timeline;
+    if (!round || !tl) return false;
+    const shots = tl.players[p.index]?.shots;
+    const down =
+      view.tier === 2 && p.alive && downStateAt(round, tl, p.index, t, reviveTail(animLibrary.lib)) !== null;
+    const yaw = yawPitchFromQuat(p.bodyQ).yaw;
+    const kind = poseSkipOf(
+      {
+        followed: false,
+        // a shown flash sprite: fx draws the flash mesh and its light at its muzzle
+        flashing: !!shots && p.alive && flashAt(shots, t) !== null,
+        otherViews: f.otherViews,
+        down: down || (p.alive && p.dbno),
+        alive: p.alive,
+        deadFor: p.deadFor,
+        dyingFor: f.dyingFor,
+      },
+      {
+        outside: charCpuFlags.poseCull && this.poseCuller.outside(p.pos, yaw),
+        every: charCpuFlags.animRate ? animRateEvery(this.lodPicker.height(p.pos)) : 1,
+        frame: f.frame,
+        index: p.index,
+        fresh: view.pose !== null && view.shownAt === f.frame - 1,
+        snap: f.drive.snap || !st.init,
+      },
+    );
+    if (!kind) return false;
+    const step = stepDrive(round, p, t, st, f.drive);
+    // the cycle phase of a living player's clip locomotion (`animatePose` → `locoPose`)
+    if (view.tier === 2 && p.alive)
+      advanceLocoPhase(
+        view.skeleton,
+        { crouch: st.crouch, prone: st.prone, speed: step.speed, moveDir: step.moveDir },
+        { store: animLibrary, time: t, phase: footPhase(footMarks(round, p.index), t), st },
+      );
+    view.placeRoot(p.pos, step.bodyYaw);
+    view.flash.visible = false;
+    if (kind === 'rate') {
+      view.shownAt = f.frame;
+      view.setLod(this.lodPicker.level(p.pos));
+      charCpuStats.rated++;
+    } else charCpuStats.culled++;
+    return true;
+  }
+
+  /** Unit 103: the rig input without the procedural melee swing (a game clip plays it), in a scratch object. */
+  private withoutMelee(input: RigInput): RigInput {
+    const w = Object.assign(this.meleeWeapon, input.weapon);
+    w.melee = -1;
+    const out = Object.assign(this.meleeInput, input);
+    out.weapon = w;
+    return out;
+  }
+
+  /** Unit 103: the rig input with `clipAim` (unit 64's aim clips replace the procedural aim), in a scratch object. */
+  private withClipAim(input: RigInput): RigInput {
+    const out = Object.assign(this.clipAimInput, input);
+    out.clipAim = true;
+    return out;
   }
 
   /**
@@ -971,7 +1145,8 @@ class CharacterSystem {
       this.vmLast = {
         path: 'clip',
         weapon: fp.d.weapon,
-        layers: { ...fpStats.layers },
+        // a fresh object per frame (`fpStats.layers = pose.layers`): kept, not copied (unit 103)
+        layers: fpStats.layers,
         hipFrom: this.fpWeaponHipFrom,
         shift: this.fpShift,
       };
@@ -1661,6 +1836,13 @@ class CharacterSystem {
       assets: this.loaded.size,
       lods: this.views.map((v) => (v.root.visible && v.tier > 0 ? v.lod : -1)),
       vmWarm: { ...this.vmWarm.stats },
+      cpu: {
+        posed: charCpuStats.posed,
+        culled: charCpuStats.culled,
+        rated: charCpuStats.rated,
+        boneSkips: charCpuStats.boneSkips,
+        boneWrites: charCpuStats.boneWrites,
+      },
     };
   }
 
