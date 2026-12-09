@@ -55,6 +55,7 @@ import { DynamicResolution } from './DynamicResolution';
 import { AuxCull, type AuxCullStats } from './EngineAuxCull';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
+import { cpuSwitches } from './EngineCpuSwitches';
 import { drawStats, drawStatsActive } from './EngineDrawStats';
 import { FrameTrace, type TraceResult } from './EngineFrameTrace';
 import {
@@ -83,6 +84,12 @@ import {
   sideVariantFlags,
 } from './EngineSideVariants';
 import { programSort, programSortFlags } from './EngineSort';
+import {
+  installUniformCache,
+  resetUniformCacheCounts,
+  type UniformCacheStats,
+  uniformCacheStats,
+} from './EngineUniformCache';
 import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineVariants';
 import { frameReadbackFlags } from './frameReadback';
 import { LightingRig, type LightingStats, setLightingRig } from './lighting';
@@ -97,6 +104,7 @@ import {
   setGiLoop,
   setLightingShaderConfig,
 } from './lightingShader';
+import { cullCheckHook } from './map/cullCompare';
 import { LOD_TUNING, lodTuning, type MapCuller } from './map/culling';
 import { depthBatchStats, prepassBatchFlags, setPrepassBatch } from './map/depthBatch';
 import {
@@ -352,6 +360,8 @@ export class Engine {
     });
     this.compileLog = new CompileLog(renderer);
     this.programKeep = new ProgramKeep(renderer);
+    // array uniforms (effect-light slots, shadow matrices) sent only when they change (unit 106, `lightUniformCache`)
+    installUniformCache(renderer);
     this.clipUse = new ClipUse();
     const render = renderer.render.bind(renderer);
     renderer.render = (obj, cam) => {
@@ -615,6 +625,7 @@ export class Engine {
       this.contextRestores++;
       this.dynres.contextRestored();
       this.lighting.setShadows(shadowsOn(this.ctx.settings) ? qualityOf(this.ctx.settings).shadowMapSize : 0);
+      installUniformCache(this.ctx.renderer); // three made a new program list (unit 106)
       console.warn('[engine] WebGL context restored');
     };
     canvas.addEventListener('webglcontextlost', onLost);
@@ -672,6 +683,9 @@ export class Engine {
         this.tune(p)) as unknown as () => unknown),
       // scene graph size per subtree: what every scene render's updateMatrixWorld walks (unit 46 follow-up)
       registerTestHook('engine.sceneStats', () => sceneStats(this.ctx.scene)),
+      // unit 106: the incremental culler against the full pass, on copies of the map's culler (map/cullCompare.ts)
+      registerTestHook('engine.cullCheck', ((o?: { steps?: number; seed?: number }) =>
+        cullCheckHook(this.ctx.map?.root, o)) as unknown as () => unknown),
       // instanced map groups by visible triangles at their current LODs (map/culling.ts)
       registerTestHook(
         'engine.lodTop',
@@ -1254,6 +1268,7 @@ export class Engine {
       aux: AuxCullStats;
       clipWarm: ClipWarmStats;
       programGate: ProgramGateStats;
+      uniformCache: UniformCacheStats;
     }
   > {
     if (this.prof || this.trace) throw new Error('profile already running');
@@ -1263,6 +1278,7 @@ export class Engine {
     const n = Math.max(1, Math.min(5000, frames));
     const keys0 = programKeyCalls.n;
     programKeyCalls.names = new Map();
+    resetUniformCacheCounts();
     // program switches (every one refreshes all of the program's uniforms in `setProgram`)
     const state = this.ctx.renderer.state;
     const useProgram = state.useProgram;
@@ -1284,6 +1300,8 @@ export class Engine {
       .slice(0, 15)
       .map(([k, v]) => `${k} ×${v}`);
     programKeyCalls.names = null;
+    // unit 106: array-uniform uploads skipped / sent per frame (lightUniformCache), over the profiled frames only
+    const uniformCache = uniformCacheStats(Math.max(1, p.frames));
     const res = await p.finish();
     const info = this.ctx.renderer.info.render;
     return {
@@ -1297,6 +1315,7 @@ export class Engine {
       aux: { ...this.aux.stats },
       clipWarm: { ...this.clipWarm.stats },
       programGate: { ...this.gate.stats, enabled: this.gate.enabled, pending: this.gate.pending },
+      uniformCache,
     };
   }
 
@@ -1354,6 +1373,7 @@ export class Engine {
   experiment(o: Record<string, unknown>): Record<string, unknown> {
     const q = qualityOf(this.ctx.settings);
     experimentEpoch.value++;
+    const cpu = cpuSwitches(o); // unit 106: lightUniformCache, cullGrid, scanEvents (./EngineCpuSwitches.ts)
     if (o.reset) {
       this.post.configure(q.post);
       this.dynres.setEnabled(!!this.ctx.settings.render?.dynamicResolution && q.post.enabled);
@@ -1519,6 +1539,7 @@ export class Engine {
       snapshotPoison: alloc.snapshotPoison,
 
       memory: { ...memoryFlags },
+      ...cpu,
     };
   }
 

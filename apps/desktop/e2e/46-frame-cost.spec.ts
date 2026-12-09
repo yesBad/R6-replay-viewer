@@ -11,6 +11,9 @@
  * R6_46_DRAWS=1 adds per-subtree draw attribution (`engine.drawStats`), R6_46_SHOTS=1 a screenshot per measurement.
  * R6_46_FRAMES (default 240) sets the profiled frames per measurement (the bench runs half as many),
  * R6_46_TIMEOUT_MIN (default 30) the real round's test timeout: both for slow, shared machines.
+ * R6_46_PLAY=1 measures the real views while playing from each time (every variant from the same time).
+ * R6_46_VIEWS / R6_46_TIMES pick the views and times; R6_46_TIMEOUT_MS raises the real test's limit in ms;
+ * R6_46_BENCH=0 skips `engine.bench` (GPU-synced frames that take minutes on a loaded machine).
  * Output: %TEMP%\r6-e2e\46\<R6_46_TAG|run>-{stress,real}.json.
  */
 import fs from 'node:fs';
@@ -102,7 +105,11 @@ async function measure(page: Page, label: string, frames = FRAMES) {
     fpsAvg: number;
     frames: number;
   };
-  const bench = await hook<Bench>(page, 'engine.bench', { frames: Math.max(10, Math.round(frames / 2)) });
+  // R6_46_BENCH=0 skips it: GPU-synced frames in one task, minutes on a loaded machine
+  const bench =
+    process.env.R6_46_BENCH === '0'
+      ? null
+      : await hook<Bench>(page, 'engine.bench', { frames: Math.max(10, Math.round(frames / 2)) });
   // R6_46_DRAWS=1: draws / triangles / GPU ms per render target and scene subtree (EngineDrawStats.ts)
   // R6_46_DRAWS=detail: per material too (the 80 costliest keys)
   const drawsOn = process.env.R6_46_DRAWS === '1' || process.env.R6_46_DRAWS === 'detail';
@@ -144,6 +151,7 @@ async function measure(page: Page, label: string, frames = FRAMES) {
       .programSwitchesPerFrame,
     aux: (prof as unknown as { aux: unknown }).aux,
     clipWarm: (prof as unknown as { clipWarm: unknown }).clipWarm,
+    uniformCache: (prof as unknown as { uniformCache?: unknown }).uniformCache,
     minimapTiles: tiles,
     charLods: chars?.lods,
     bench,
@@ -169,8 +177,20 @@ async function shots(page: Page, label: string) {
   await page.screenshot({ path: `${base}-view.png` });
 }
 
-async function measureAll(page: Page, label: string, results: Record<string, unknown>) {
+/**
+ * `prep` runs before every measurement of a view (base and each R6_46_EXP variant): with R6_46_PLAY=1 it seeks
+ * back to the view's time and plays, so each variant measures the same stretch of the round in motion.
+ */
+async function measureAll(
+  page: Page,
+  label: string,
+  results: Record<string, unknown>,
+  prep?: () => Promise<void>,
+  done?: () => Promise<void>,
+) {
+  await prep?.();
   results[label] = await measure(page, label);
+  await done?.();
   await shots(page, label);
   for (const [name, x] of Object.entries(EXP)) {
     // a `caps` key goes to the overhead's cap look (tactical.capStyle), the rest to engine.experiment
@@ -179,7 +199,9 @@ async function measureAll(page: Page, label: string, results: Record<string, unk
     const state = await hook(page, 'engine.experiment', engineX);
     // recompiles / reallocations; R6_46_EXP_WAIT: longer, e.g. for the dynamic resolution to settle
     await page.waitForTimeout(Number(process.env.R6_46_EXP_WAIT ?? 1500));
+    await prep?.();
     results[`${label}+${name}`] = { experiment: state, ...(await measure(page, `${label}+${name}`)) };
+    await done?.();
     await shots(page, `${label}+${name}`);
     await hook(page, 'engine.experiment', { reset: true });
     if (caps) await hook(page, 'tactical.capStyle', { reset: true });
@@ -219,6 +241,47 @@ test('stress scene: per-pass frame cost', async () => {
     expectNoConsoleErrors(app);
   } finally {
     fs.writeFileSync(path.join(OUT, `${TAG}-stress.json`), JSON.stringify(results, null, 1));
+    await app.close();
+  }
+});
+
+interface CullCheck {
+  steps: number;
+  mismatches: string[];
+  incremental: number;
+  meanGroupsVisited: number;
+  meanChunksVisited: number;
+  slackSkips: number;
+  groups: number;
+  chunks: number;
+  cells: number;
+  gridMs: number;
+  fullMs: number;
+}
+
+/**
+ * Unit 106: the incremental culler (`cullGrid`) draws what the full pass draws, on copies of the loaded map's
+ * culler over a random camera walk (`engine.cullCheck`, map/cullCompare.ts).
+ */
+test('stress scene: incremental culling matches the full pass', async () => {
+  test.setTimeout(300_000);
+  const app = await launchApp({ mock: true, screen: 'player', round: 'mock:1', view: 'free', paused: true });
+  try {
+    await waitForFeature(app.page, 'engine');
+    await waitForFeature(app.page, 'map');
+    const mock = await hook<CullCheck | null>(app.page, 'engine.cullCheck', { steps: 400, seed: 3 });
+    console.log('[46] cullCheck mock map', JSON.stringify(mock));
+    expect(mock, 'the mock map has a culler').not.toBeNull();
+    expect(mock?.mismatches).toEqual([]);
+    await hook(app.page, 'engine.loadStress', { breakables: 1 });
+    const stress = await hook<CullCheck | null>(app.page, 'engine.cullCheck', { steps: 600, seed: 7 });
+    console.log('[46] cullCheck stress', JSON.stringify(stress));
+    if (!stress) throw new Error('engine.cullCheck: no culler on the stress scene');
+    expect(stress.mismatches).toEqual([]);
+    expect(stress.incremental).toBeGreaterThan(100);
+    expect(stress.meanGroupsVisited).toBeLessThan(stress.groups);
+    expectNoConsoleErrors(app);
+  } finally {
     await app.close();
   }
 });
@@ -320,10 +383,14 @@ test('stress scene: CPU profile', async () => {
 });
 
 const REAL = process.env.R6_REAL === '1';
+const PLAY = process.env.R6_46_PLAY === '1';
 const ROUND = process.env.R6_SHOTS_ROUND ?? '';
 
 test('real round: per-pass frame cost', async () => {
-  test.setTimeout(envNumber(process.env.R6_46_TIMEOUT_MIN, 30) * 60_000);
+  // a loaded machine: R6_46_TIMEOUT_MS, or R6_46_TIMEOUT_MIN (default 30)
+  test.setTimeout(
+    Number(process.env.R6_46_TIMEOUT_MS) || envNumber(process.env.R6_46_TIMEOUT_MIN, 30) * 60_000,
+  );
   test.skip(!REAL || !ROUND, 'set R6_REAL=1 and R6_SHOTS_ROUND');
   const ud = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-46-'));
   const settings: Record<string, unknown> = {
@@ -359,6 +426,12 @@ test('real round: per-pass frame cost', async () => {
     await page
       .waitForFunction(() => window.__r6test?.isReady('characters') ?? false, undefined, { timeout: 600_000 })
       .catch(() => undefined);
+    // unit 106: the incremental culler against the full pass on this map (copies; the live map is untouched)
+    const cull = await hook<CullCheck | null>(page, 'engine.cullCheck', { steps: 800, seed: 5 });
+    results.cullCheck = cull;
+    console.log('[46] cullCheck', JSON.stringify(cull));
+    expect(cull, 'the map has a culler').not.toBeNull();
+    expect(cull?.mismatches).toEqual([]);
     results.sceneStats = await hook(page, 'engine.sceneStats').catch(() => null);
     console.log('[46] sceneStats', JSON.stringify(results.sceneStats));
     results.phases = await page.evaluate(
@@ -389,14 +462,37 @@ test('real round: per-pass frame cost', async () => {
           results[`t${t}-overhead-floor`] = tac;
           console.log(`[46] t${t}-overhead floor`, JSON.stringify(tac && { ...tac, markers: undefined }));
         }
-        await measureAll(page, `t${t}-${v}`, results);
+        // R6_46_PLAY=1: measure while playing from t (the camera moves every frame: culling, LOD, camera work)
+        const prep = PLAY
+          ? async () => {
+              await control(page, 'pause');
+              await control(page, 'seek', t);
+              await control(page, 'play');
+              await page.waitForTimeout(1000);
+            }
+          : undefined;
+        const done = PLAY ? () => control(page, 'pause') : undefined;
+        await measureAll(page, `t${t}-${v}`, results, prep, done);
         if (process.env.R6_46_MATRIX === '1') {
           results[`t${t}-${v}-matrix`] = await hook(page, 'engine.matrixCalls', { frames: 10 });
           console.log(`[46] matrix t${t}-${v}`, JSON.stringify(results[`t${t}-${v}-matrix`], null, 1));
         }
         if (process.env.R6_46_CPUPROF === '1') {
-          results[`t${t}-${v}-cpuprofile`] = await cpuProfile(page, 4000);
-          console.log(`[46] cpu t${t}-${v}`, JSON.stringify(results[`t${t}-${v}-cpuprofile`], null, 1));
+          // with R6_46_EXP: one profile per variant, interleaved (`<view>-cpuprofile+<variant>`)
+          for (const [name, x] of [['', null] as const, ...Object.entries(EXP)]) {
+            // as measureAll: a `caps` key goes to the overhead's cap look, the rest to engine.experiment
+            const { caps, ...engineX } = (x ?? {}) as { caps?: Record<string, unknown> };
+            if (x) await hook(page, 'engine.experiment', engineX);
+            if (caps) await hook(page, 'tactical.capStyle', { reset: true, ...caps });
+            if (x) await page.waitForTimeout(1500);
+            await prep?.();
+            const key = `t${t}-${v}-cpuprofile${name ? `+${name}` : ''}`;
+            results[key] = await cpuProfile(page, 4000);
+            await done?.();
+            if (x) await hook(page, 'engine.experiment', { reset: true });
+            if (caps) await hook(page, 'tactical.capStyle', { reset: true });
+            console.log(`[46] cpu ${key}`, JSON.stringify(results[key], null, 1));
+          }
         }
       }
     }

@@ -11,9 +11,13 @@
  * program (see `makeVariant` for the two properties three writes while drawing). The program is shared
  * (same cache key), so nothing compiles, and the uniforms are the same values. Variants exist only
  * inside `renderer.render(scene)`: every other system sees the originals.
- * The scene is rescanned for mixed materials every `RESCAN_MS` (and right after `invalidate()`).
+ * The scene is rescanned for mixed materials every `RESCAN_MS` (and right after `invalidate()`); with unit 106's
+ * `scanEvents` only when an instanced mesh or a mesh using an instanced mesh's material was added or removed
+ * (./sceneScans.ts), at most every `RESCAN_MS` and at least every `SAFETY_SCAN_MS`.
  */
 import * as THREE from 'three';
+import { profileMark, profileResume } from './EngineProfile';
+import { InstancedChangeWatch, SAFETY_SCAN_MS, scanFlags } from './sceneScans';
 
 const RESCAN_MS = 500;
 
@@ -71,8 +75,19 @@ export class InstancingVariants {
   private last = Number.NEGATIVE_INFINITY;
   private active = false;
   readonly stats: VariantStats = { mixed: 0, users: 0, variants: 0, scans: 0, swapped: 0 };
+  /** Unit 106 (`scanEvents`): an add / remove since the last scan can change the mixed set. */
+  private readonly watch: InstancedChangeWatch;
 
-  constructor(private readonly scene: THREE.Scene) {}
+  constructor(private readonly scene: THREE.Scene) {
+    this.watch = new InstancedChangeWatch(scene);
+  }
+
+  /** A rescan is due: every `RESCAN_MS`, or with `scanEvents` when the scene changed (or as a safety net). */
+  private rescanDue(now: number): boolean {
+    const since = now - this.last;
+    if (!scanFlags.events) return since >= RESCAN_MS;
+    return since >= SAFETY_SCAN_MS || (this.watch.dirty && since >= RESCAN_MS);
+  }
 
   /** Rescan on the next render (map loaded / dropped). */
   invalidate(): void {
@@ -108,6 +123,7 @@ export class InstancingVariants {
     this.stats.mixed = mixed;
     this.stats.users = this.users.length;
     this.stats.scans++;
+    this.watch.reset(inst);
   }
 
   private variantOf(m: Mat): Mat {
@@ -139,9 +155,14 @@ export class InstancingVariants {
   /** Swap the instanced users of mixed materials to their variants (call right before rendering). */
   apply(now = performance.now()): void {
     if (this.active) return;
-    if (now - this.last >= RESCAN_MS) {
+    if (this.rescanDue(now)) {
       this.last = now;
-      this.scan();
+      const prev = profileMark('scan:variants');
+      try {
+        this.scan();
+      } finally {
+        profileResume(prev);
+      }
     }
     this.active = true;
     const users = this.users;
@@ -179,6 +200,7 @@ export class InstancingVariants {
 
   dispose(): void {
     this.restore();
+    this.watch.dispose();
     this.users = [];
     this.saved = [];
   }

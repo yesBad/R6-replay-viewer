@@ -42,6 +42,7 @@ import { worldToThree } from '@r6/shared';
 import * as THREE from 'three';
 import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext, LoadedMap } from './context';
+import { profileMark, profileResume } from './EngineProfile';
 import { type BounceFill, roomFills, SunBounce, type SunBounceStats } from './lightingBounce';
 import { loadMapLighting, type MapLightingState, type ProbeSummary } from './lightingData';
 import {
@@ -67,6 +68,7 @@ import { mapEmissiveUniforms } from './map/shaderChunks';
 import { HABLE_TONE_TYPE, hableScale, lutTexture, type PostLook, setPostLook, validHable } from './post/look';
 import type { MeterReading } from './post/PostPipeline';
 import type { QualityPreset } from './quality';
+import { AddedRoots } from './sceneScans';
 
 /** Fallback palette (maps without lighting data, the ghost map): the pre-unit-38 look. */
 export const SKY = {
@@ -514,6 +516,8 @@ export class LightingRig {
   private unsubs: (() => void)[] = [];
   private world: THREE.Object3D | null = null;
   private scanT = 0;
+  /** Unit 106 (`scanEvents`): subtrees added since the last hook scan (./sceneScans.ts). */
+  private readonly added = new AddedRoots();
   private pmrem: THREE.PMREMGenerator | null = null;
   private envRT: THREE.WebGLRenderTarget | null = null;
   private envDirty = true;
@@ -924,7 +928,12 @@ export class LightingRig {
     this.scanT -= dt;
     if (this.scanT <= 0) {
       this.scanT = 0.1;
-      this.scanObjects();
+      const prev = profileMark('scan:lit');
+      try {
+        this.scanObjects();
+      } finally {
+        profileResume(prev);
+      }
     }
     this.sky.visible = !ortho;
     if (this.nearOverride > 0 || this.nearSaved) this.applyNear(camera);
@@ -1122,7 +1131,10 @@ export class LightingRig {
       }
       for (const c of o.children) visit(c);
     };
-    visit(this.scene); // the world and camera-attached objects (first-person viewmodel)
+    // unit 106: only what was added since the last scan (everything else is marked already), or everything
+    const roots = this.added.take(this.scene, [skip, this.group]);
+    if (roots) for (const r of roots) visit(r);
+    else visit(this.scene); // the world and camera-attached objects (first-person viewmodel)
   }
 
   /** Camera cut: the next frames take the new view's exposure at once instead of adapting to it. */
@@ -1267,6 +1279,7 @@ export class LightingRig {
 
   dispose(): void {
     this.abort?.abort();
+    this.added.dispose();
     for (const u of this.unsubs) u();
     this.unsubs = [];
     this.dropState();

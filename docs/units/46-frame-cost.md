@@ -130,7 +130,9 @@ Two pieces put the cost back where it was:
 
 - **Light-pool arrays in a uniform buffer** (`setValueV4fArray` / `flatten` are about 15 % of CPU). In
   interleaved A/B it was within noise (aerial 11.82 vs 12.34 ms, street 13.00 vs 12.28 ms), so it is not
-  committed.
+  committed. Since then unit 65 moved the light records into a data texture (`r6LightTex`), and unit 106
+  caches the remaining array uniforms per program (`lightUniformCache`,
+  [unit 106](106-uniforms-culling.md)).
 - **Clipped minimap every 4th render** instead of ClipUse: 7–10 % fps on the stress scene.
 
 ## Findings (numbers)
@@ -483,7 +485,8 @@ overhead), which is the LOD and simplification work's area.
     50–80 program keys per frame that remain (all glass and decal materials in `keyNames`). A variant
     per side would remove it, but it changes how three orders those two passes, so it needs its own
     visual check.
-  - **Light-pool uniform uploads** per draw (see "Tried and reverted").
+  - **Light-pool uniform uploads** per draw (see "Tried and reverted"). Done: the light records are in a
+    data texture (unit 65) and the remaining array uniforms are cached per program (unit 106).
 - **The first switch into a view still stalls on first-use compiles**, as in base:
   - follow3p, the first view after load: longest frame 2.0 s (base 2.7 s);
   - entering fpv on the mock map: three stalls of 0.4–0.6 s each.
