@@ -409,6 +409,16 @@ export function GraphicsSection({ settings, update }: SectionProps) {
             testId="setting-render-shadows"
           />
         </SettingRow>
+        <SettingRow
+          label="Target 60 fps"
+          description="Lowers the 3D resolution (to 67 % at most) while the GPU can't keep up, and sharpens it back to full size. The HUD stays sharp. Off: always full resolution."
+        >
+          <Toggle
+            checked={r.dynamicResolution}
+            onChange={(v) => void update({ render: { dynamicResolution: v } })}
+            testId="setting-render-dynres"
+          />
+        </SettingRow>
         <SettingRow label="Draw distance" description="Maximum distance at which map geometry is drawn.">
           <SliderSetting
             value={r.maxDrawDistance}

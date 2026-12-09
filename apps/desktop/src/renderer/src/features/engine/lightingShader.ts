@@ -170,7 +170,30 @@ export function setLightingShaderConfig(c: LightingShaderConfig): void {
   }
 }
 
-const cacheKey = () => `r6lit-5|${config.gi}|${config.lights}|${FX_LIGHT_SLOTS}`;
+/**
+ * Unit 46 (`engine.experiment({ giLoop })`): the GI volume loop, 0 = per volume (probe loop inside the volume
+ * loop), 1 = find-then-sample (`R6_GI_LOOP`: the next volume that blends here is found from its header rows
+ * alone, then sampled, at most twice plus retries). Same volumes, same weights, same sums; in a warp whose lanes
+ * blend different volumes (sub-pixel triangles from all over a prop group) the probe loop runs as often as one
+ * lane needs, not once per distinct volume.
+ */
+export const GI_LOOP_DEFAULT = 0;
+export const giShaderFlags = { loop: GI_LOOP_DEFAULT };
+
+/** Switch the GI loop form; hooked materials recompile once. */
+export function setGiLoop(loop: number): void {
+  const next = loop ? 1 : 0;
+  if (next === giShaderFlags.loop) return;
+  giShaderFlags.loop = next;
+  for (const ref of [...hooked]) {
+    const m = ref.deref();
+    if (!m) hooked.delete(ref);
+    else m.needsUpdate = true;
+  }
+}
+
+const cacheKey = () =>
+  `r6lit-5|${config.gi}|${config.lights}|${FX_LIGHT_SLOTS}${giShaderFlags.loop ? '|gl1' : ''}`;
 
 /** Program cache-key derivations of hooked materials (three's getProgram; `engine.profile`). */
 export const programKeyCalls = { n: 0, names: null as Map<string, number> | null };
@@ -283,12 +306,51 @@ void r6SampleVolume__S__( int v, vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, o
 	irrR = irrR * irrR * 6.283185307;
 }
 
+#if defined( R6_GI_LOOP )
+// Volume v's blend weight at pos from its header rows alone (r6SampleVolume's own test, before the probes).
+float r6VolumeBlend__S__( int v, vec3 pos ) {
+	vec4 t0 = __VOLROW_0__;
+	vec4 t1 = __VOLROW_1__;
+	vec4 t2 = __VOLROW_2__;
+	vec4 t3 = __VOLROW_3__;
+	vec4 t4 = __VOLROW_4__;
+	mat3 toLocal = mat3( t1.x, t2.x, t3.x, t1.y, t2.y, t3.y, t1.z, t2.z, t3.z );
+	vec3 spacing = vec3( t1.w, t2.w, t3.w );
+	vec3 counts = t4.xyz;
+	vec3 g = ( toLocal * ( pos - t0.xyz ) ) / spacing + 0.5 * ( counts - 1.0 );
+	vec3 edge = min( g + 0.5, counts - 0.5 - g );
+	return clamp( 2.0 * min( edge.x, min( edge.y, edge.z ) ), 0.0, 1.0 );
+}
+#endif
+
 // All volumes (finest first): at most two are sampled per fragment.
 float r6SampleGI__S__( vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out vec3 irrN, out vec3 irrR ) {
 	irrN = vec3( 0.0 );
 	irrR = vec3( 0.0 );
 	float remaining = 1.0;
 	int sampled = 0;
+#if defined( R6_GI_LOOP )
+	// find, then sample: the probe loop runs once per volume this lane samples, whichever volumes its warp's
+	// other lanes need (the per-volume form runs it for every volume any lane of the warp samples)
+	int v = 0;
+	for ( int k = 0; k < ${MAX_GI_VOLUMES}; k ++ ) {
+		if ( remaining < 0.01 || sampled >= 2 ) break;
+		for ( ; v < ${MAX_GI_VOLUMES}; v ++ ) {
+			if ( v >= r6GiCount ) break;
+			__VOLSKIP__
+			if ( r6VolumeBlend__S__( v, pos ) > 0.0 ) break;
+		}
+		if ( v >= r6GiCount || v >= ${MAX_GI_VOLUMES} ) break;
+		vec3 en; vec3 er; float b;
+		r6SampleVolume__S__( v, pos, n, r, V, wantR, en, er, b );
+		v ++;
+		if ( b <= 0.0 ) continue;
+		sampled ++;
+		irrN += remaining * b * en;
+		irrR += remaining * b * er;
+		remaining *= 1.0 - b;
+	}
+#else
 	for ( int v = 0; v < ${MAX_GI_VOLUMES}; v ++ ) {
 		if ( v >= r6GiCount || remaining < 0.01 || sampled >= 2 ) break;
 		__VOLSKIP__
@@ -300,6 +362,7 @@ float r6SampleGI__S__( vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, out vec3 ir
 		irrR += remaining * b * er;
 		remaining *= 1.0 - b;
 	}
+#endif
 	float w = 1.0 - remaining;
 	if ( w > 0.0 ) { irrN /= w; irrR /= w; }
 	return w;
@@ -328,7 +391,7 @@ export function giFunctions(
     ? `if ( r6GiBounds > 0.5 ) { vec4 bl = ${volBounds(0)}; if ( any( lessThan( pos, bl.xyz ) ) ) continue; vec4 bh = ${volBounds(1)}; if ( any( greaterThan( pos, bh.xyz ) ) ) continue; }`
     : '';
   return GI_FUNCS.replace(/__VOLROW_([0-5])__/g, (_, k: string) => row(Number(k)))
-    .replace('__VOLSKIP__', skip)
+    .replaceAll('__VOLSKIP__', skip)
     .replaceAll('__IRR__', irr)
     .replaceAll('__S__', s);
 }
@@ -604,7 +667,7 @@ export function patchLightingShader(shader: {
   const fs = shader.fragmentShader;
   if (!fs.includes('#include <lights_fragment_maps>') || !fs.includes('void main()')) return false;
   if (fs.includes('R6_LIGHTING_PARS')) return true;
-  const defines = `#define R6_LIGHTING\n#define R6_GI ${config.gi}\n#define R6_LIGHTS ${config.lights}\n#define R6_FX ${FX_LIGHT_SLOTS}\n`;
+  const defines = `#define R6_LIGHTING\n#define R6_GI ${config.gi}\n#define R6_LIGHTS ${config.lights}\n#define R6_FX ${FX_LIGHT_SLOTS}\n${giShaderFlags.loop ? '#define R6_GI_LOOP\n' : ''}`;
   let out = fs
     .replace('void main() {', `${defines}${PARS}\nvoid main() {`)
     .replace('#include <lights_fragment_maps>', `#include <lights_fragment_maps>\n${BODY}`)

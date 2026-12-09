@@ -32,7 +32,9 @@ describe('SectionCaps', () => {
     const canopy = new THREE.Mesh(geo, new THREE.MeshStandardMaterial());
     canopy.userData.openEdges = 0.42;
     wall.userData.openEdges = 0.05;
-    root.add(wall, glass, fence, leaves, sheet, canopy);
+    // a depth-only draw (the map's depth pre-pass child) is no surface
+    const depthOnly = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ colorWrite: false }));
+    root.add(wall, glass, fence, leaves, sheet, canopy, depthOnly);
     w.add(root);
     w.updateMatrixWorld(true);
 

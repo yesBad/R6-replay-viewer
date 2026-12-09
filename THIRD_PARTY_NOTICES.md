@@ -74,6 +74,32 @@ SOFTWARE.
 
 Wwise Vorbis → Ogg Vorbis conversion in `packages/forge/src/sound/codecs` uses [ww2ogg-ts](https://www.npmjs.com/package/ww2ogg-ts), a TypeScript port of [hcs64/ww2ogg](https://github.com/hcs64/ww2ogg) by Adam Gashlin (hcs), including the packed aoTuV 6.03 codebook library (Xiph.Org Foundation). Its BSD-3-Clause licence (which carries the hcs and Xiph.Org notices) is reproduced in section 3.
 
+### AMD FidelityFX Super Resolution 1 — RCAS (MIT)
+
+The sharpening of the dynamic-resolution upscale (`UPSCALE_FRAG` in `apps/desktop/src/renderer/src/features/engine/post/shaders.ts`) is adapted from RCAS (robust contrast-adaptive sharpening) in [GPUOpen-Effects/FidelityFX-FSR](https://github.com/GPUOpen-Effects/FidelityFX-FSR) `ffx_fsr1.h`, © 2021 Advanced Micro Devices, Inc., MIT licence.
+
+```text
+Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ### Learned from, not copied
 
 These projects were read for **facts only** (formats, ids, names); no code was copied: TrueShadow01/R6-Extractor (GPL-3.0), Fialsss/Reliquary (GPL-3.0), powzix/ooz (GPL-3.0), parzivail/RainbowForge (no licence), bnnm/wwiser (no licence), wnc-replay/replay-tool outside its MIT `dissect/` folder (no licence).

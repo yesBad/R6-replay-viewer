@@ -514,6 +514,8 @@ export function buildMapMaterial(m: MapMaterial, opts: MaterialBuildOptions): TH
   }
   mat.name = `mat${m.id}${m.hint ? `:${m.hint}` : ''}`;
   mat.userData.mapMaterialId = m.id;
+  // the main-layer UV transform, for the cut-out depth pre-pass (./foliagePrepass.ts)
+  mat.userData.r6UvA = extra.r6UvA;
   mat.userData.r6Samplers = {
     units: samplers.units,
     keep: { ...plan },

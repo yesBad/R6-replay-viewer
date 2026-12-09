@@ -7,7 +7,7 @@
  *
  * Keys: `<target>|<subtree>`; target = canvas / hdr (the post chain's scene target) / shadow (three's shadow
  * pass draws with a null scene) / prepass (EngineDepthPrepass.ts) / pass (other non-scene renders: post-chain
- * quads) / rt:<w>x<h> (other targets: minimap, picks, world depth). Subtree = the
+ * quads) / rt:<w>x<h> (other targets: minimap, picks, world depth); `+tr` marks transparent draws. Subtree = the
  * world child (`world/mapscene`, `world/characters`, …) or scene child (`viewmodel`, `lighting`), refined
  * for the map (inst:l<lod> / chunk / pieces, `+destr` for destruction variants) and characters (pawn).
  */
@@ -37,6 +37,9 @@ export interface DrawStatsResult {
 }
 
 type RBD = THREE.WebGLRenderer['renderBufferDirect'];
+
+/** True while `drawStats` runs its timer queries (other timer-query users stand aside: DynamicResolution). */
+export const drawStatsActive = { on: false };
 
 const keyCache = new WeakMap<THREE.Object3D, string>();
 
@@ -89,12 +92,26 @@ function targetKey(
 }
 
 /**
+ * `detail`: the material too (name, and the features that change what a fragment costs: alpha test / alpha to
+ * coverage, double-sided, instanced).
+ */
+function materialKey(m: THREE.Material, o: THREE.Object3D): string {
+  const f = [
+    m.alphaTest > 0 ? 'at' : '',
+    m.alphaToCoverage ? 'a2c' : '',
+    m.side === 2 ? '2s' : '',
+    (o as THREE.InstancedMesh).isInstancedMesh ? 'inst' : '',
+  ].filter(Boolean);
+  return `${m.name || m.type}${f.length ? `[${f.join(',')}]` : ''}`;
+}
+
+/**
  * Tally draws over `frames` animation frames. `hdr()` returns the main scene target (post chain).
  */
 export async function drawStats(
   renderer: THREE.WebGLRenderer,
   hdr: () => THREE.WebGLRenderTarget | null,
-  opts: { frames?: number; gpu?: boolean } = {},
+  opts: { frames?: number; gpu?: boolean; detail?: boolean } = {},
 ): Promise<DrawStatsResult> {
   const frames = Math.max(1, Math.min(120, opts.frames ?? 20));
   const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -112,6 +129,7 @@ export async function drawStats(
   };
   let n = 0;
   const orig: RBD = renderer.renderBufferDirect;
+  drawStatsActive.on = !!ext;
   const info = renderer.info.render;
   renderer.renderBufferDirect = function (
     this: THREE.WebGLRenderer,
@@ -124,7 +142,7 @@ export async function drawStats(
   ) {
     const key = `${targetKey(renderer, scene as THREE.Scene | null, material, hdr())}|${subtreeKey(object, scene as THREE.Scene | null)}${
       material.name.includes('+destr') ? '+destr' : ''
-    }`;
+    }${material.transparent && scene ? '+tr' : ''}${opts.detail ? `|${materialKey(material, object)}` : ''}`;
     if (ext && open?.key !== key) {
       closeQ();
       const q = gl.createQuery();
@@ -155,6 +173,7 @@ export async function drawStats(
   } finally {
     renderer.renderBufferDirect = orig;
     closeQ();
+    drawStatsActive.on = false;
   }
   let disjoint = false;
   if (ext) {
@@ -199,7 +218,7 @@ export async function drawStats(
     }
     return out;
   };
-  const byKey: Record<string, DrawRow> = {};
+  let byKey: Record<string, DrawRow> = {};
   const byTarget: Record<string, DrawRow> = {};
   const total: DrawRow = { draws: 0, triangles: 0, gpuMs: 0 };
   for (const [k, r] of [...rows.entries()].sort((a, b) => b[1].triangles - a[1].triangles)) {
@@ -214,6 +233,13 @@ export async function drawStats(
     total.triangles += r.triangles;
     total.gpuMs = (total.gpuMs ?? 0) + (r.gpuMs ?? 0);
   }
+  // detail: the 80 costliest keys (by GPU ms, else triangles)
+  if (opts.detail)
+    byKey = Object.fromEntries(
+      Object.entries(byKey)
+        .sort((a, b) => (b[1].gpuMs ?? 0) - (a[1].gpuMs ?? 0) || b[1].triangles - a[1].triangles)
+        .slice(0, 80),
+    );
   const keys = [...rows.keys()];
   for (const t of Object.keys(byTarget))
     byTarget[t] = per(byTarget[t], sumFrames(keys.filter((k) => k.split('|')[0] === t)));
