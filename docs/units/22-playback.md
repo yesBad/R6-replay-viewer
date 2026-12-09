@@ -13,7 +13,7 @@ All frozen names are kept: `usePlayback`, `playback.*`, `playbackClock`, `onSeek
   - `play()` after the end, or within 50 ms of it, restarts from 0.
 - **Seek and scrub.** `seek` and `seekBy` notify `onSeek(t, from)`.
   - `beginScrub`, `scrubTo` and `endScrub` set the additive `scrubbing` flag and pause during the drag. Playback resumes afterwards, unless the drag was released at the end.
-- **Speed.** `setSpeed` validates and clamps to 0.1–8. `cycleSpeed` steps through 0.5, 1, 1.5, 2 (K), using the next entry above the current speed.
+- **Speed.** `setSpeed` validates and clamps to 0.1–8. `cycleSpeed` steps through 0.5, 1, 1.5, 2 (K), using the next entry above the current speed. `stepSpeed(±1)` (unit 100, − / =) steps through `SPEED_LADDER` 0.25, 0.5, 1, 1.5, 2, 4 and stays at the ends.
 - **Following.**
   - `follow(i)` and `followSlot(slot)` (1–5 attackers/team 0, 6–0 team 1).
   - `nextPlayer(±1)` (Q/E) uses slot order and skips dead players while anyone is still alive.
@@ -68,7 +68,8 @@ Frozen names are kept: `useHotkey`, `bindHotkey`, `isKeyDown`, `setKeymap`, `key
 
 `GAME_HOTKEYS` maps every `HotkeyAction`; a test checks this against `DEFAULT_HOTKEYS`. `bindGameHotkeys()` binds them all.
 
-- **Repeat:** L, the arrow keys and PgUp/PgDn repeat.
+- **Repeat:** L, the arrow keys, `,` / `.` and PgUp/PgDn repeat. Since unit 100, held seek keys go through the per-frame seek coalescer: the press seeks at once, the auto-repeats at most once per frame, adding up so no step is lost ([unit 100](100-scrub.md)).
+- **Unit 100 additions:** `,` / `.` frame step (1/60 s, pauses), ↑ / ↓ previous / next event, − / = slower / faster.
 - **Esc:** closes the round menu, then the scoreboard, then goes back.
 - **Q/E:** disabled in free camera so they can serve as down/up there.
 
@@ -76,11 +77,11 @@ Frozen names are kept: `useHotkey`, `bindHotkey`, `isKeyDown`, `setKeymap`, `key
 
 - **Row 1:** elapsed time · scrubber · duration.
   - **Phase bands:** prep in info blue, post-plant in accent, after round end darkened.
-  - **Markers:** kill ticks in the killer's team colour (headshot cap), plant/defuse/detonate diamonds and the action-start tick.
-  - **Tooltip:** shows the nearest marker within 7 px (for example "KILL · MockFoxtrot → MockBravo · MPX · headshot · 1:10").
-  - Drag uses pointer capture and the scrub API.
+  - **Markers:** kill ticks in the killer's team colour (headshot cap), plant/defuse/detonate diamonds and the action-start tick; since unit 100 also DBNO ticks and gadget-deploy dots in a low lane.
+  - **Tooltip:** shows the nearest marker within 7 px (for example "KILL · MockFoxtrot → MockBravo · MPX · headshot · 1:10 · click: from 1:08"). A click on that marker jumps 2 s before it (unit 100).
+  - Drag uses pointer capture and the scrub API. Since unit 100 the seeks are coalesced to one per frame, and the playhead, the progress and the elapsed time follow the exact clock at frame rate through refs instead of the 10 Hz store time ([unit 100](100-scrub.md)).
 - **Row 2:**
-  - transport: rewind 5 s, play/pause, speed (`2×`)
+  - transport: rewind 5 s, play/pause, speed (`2×`); unit 100 adds previous / next event buttons around them (xl and up) and the wheel over the speed button
   - round clock (accent while the defuser is planted) and phase label
   - **player selector** (`PlayerSelector.tsx`): operator icon, team-colour strip (accent when DBNO), digit key badge, a skull and greyed-out icon when dead, and a ring on the followed player
   - **camera mode buttons:** full labels with key hints at 2xl and up, short labels below. Device is dimmed when the followed player is not on a camera.
@@ -112,7 +113,7 @@ Frozen names are kept: `useHotkey`, `bindHotkey`, `isKeyDown`, `setKeymap`, `key
 ### Small helpers
 
 - `slots.ts`: slot order, team slots and key labels.
-- `markers.ts`: `buildMarkers` (cached per round), `nearestMarker` and `formatElapsed`.
+- `markers.ts`: `buildMarkers` (cached per round), `nearestMarker` and `formatElapsed`; unit 100 adds DBNO and gadget markers, a binary-search `nearestMarker` and the event navigation (`adjacentEventTime`, `markerJumpTime`).
 - `icons.tsx`: original inline SVG glyphs.
 
 ## Key findings and numbers

@@ -43,7 +43,9 @@ Your settings and caches live in `%APPDATA%\R6 Replay Viewer`:
 
 The match **scoreboard** in the library (kills, deaths, assists, headshots and more per player) needs every round of the match read once. The app reads them in the background after the library opens: the scoreboard fills in round by round and its header says **Reading rounds 3/9** until it is done. If a round cannot be read, the scoreboard shows the other rounds and says so (for example **8 of 9 rounds**). Opening a round in the player also reads it.
 
-Open a match in the library and pick a round. The control bar at the bottom has play/pause, rewind, speed, the camera modes, the player buttons and the timeline. Kills, the plant, the defuse and the end of the prep phase are marked on the timeline.
+Open a match in the library and pick a round. The control bar at the bottom has play/pause, rewind, speed, the camera modes, the player buttons and the timeline.
+
+The timeline marks kills (tall ticks in the killer's team colour, a white cap for a headshot), players downed (short ticks), the plant and the defuse (diamonds), the detonation and the end of the prep phase. Gadget deployments (drones, cameras and other placed gadgets) are small dots below the line. Hover a marker to see what happened; **click it** to watch from 2 s before it. Drag anywhere on the timeline to scrub: the view follows the pointer and lands exactly where you let go. **Previous / next event** (the buttons on either side of play in windows 1280 px and wider, or `↑` / `↓`) jumps from one marker to the next in the same way, skipping the gadget dots. `,` and `.` pause and step one frame (1/60 s) back or forward; holding them steps continuously. `-` and `=` step the speed through 0.25×, 0.5×, 1×, 1.5×, 2× and 4×, and so does the mouse wheel over the speed button; `K` keeps the in-game cycle.
 
 **Hide player names** (Settings › HUD & interface) is a streamer mode: every player name in the HUD, kill feed, scoreboard, name tags, timeline and library becomes a neutral label, "Blue 1" … "Blue 5" and "Orange 1" … "Orange 5", numbered in the same order as the follow keys below. This includes the match details the library fills in while it parses in the background, such as the scoreboard and "Recorded by".
 
@@ -55,25 +57,28 @@ The same section turns single HUD elements on and off: top bar, kill feed, playe
 
 Keys follow the in-game Match Replay, with a few additions.
 
-| Key               | Action                                       |
-| ----------------- | -------------------------------------------- |
-| `Space`           | Play / pause                                 |
-| `L`               | Rewind 5 s                                   |
-| `←` / `→`         | Seek −5 s / +5 s                             |
-| `K`               | Cycle speed (0.5× → 1× → 1.5× → 2×)          |
-| `U`               | Round select                                 |
-| `Q` / `E`         | Previous / next player                       |
-| `1`–`5` / `6`–`0` | Follow a blue / orange player                |
-| `C`               | Toggle overhead ↔ first person               |
-| `F`               | Free camera                                  |
-| `T`               | Third-person follow                          |
-| `V`               | View the drone or camera the player is using |
-| `[` / `]` / `\`   | Floor down / up / automatic (overhead view)  |
-| `PgUp` / `PgDn`   | Zoom                                         |
-| `H`               | Hide / show the HUD                          |
-| `R`               | Hide / show the control bar                  |
-| `Tab` (hold)      | Scoreboard                                   |
-| `Esc`             | Release the mouse, or go back to the library |
+| Key               | Action                                                            |
+| ----------------- | ----------------------------------------------------------------- |
+| `Space`           | Play / pause                                                      |
+| `L`               | Rewind 5 s                                                        |
+| `←` / `→`         | Seek −5 s / +5 s                                                  |
+| `K`               | Cycle speed (0.5× → 1× → 1.5× → 2×)                               |
+| `-` / `=`         | Slower / faster: 0.25× to 4× (or the wheel over the speed button) |
+| `↑` / `↓`         | Previous / next event (2 s before it)                             |
+| `,` / `.`         | One frame back / forward (pauses)                                 |
+| `U`               | Round select                                                      |
+| `Q` / `E`         | Previous / next player                                            |
+| `1`–`5` / `6`–`0` | Follow a blue / orange player                                     |
+| `C`               | Toggle overhead ↔ first person                                    |
+| `F`               | Free camera                                                       |
+| `T`               | Third-person follow                                               |
+| `V`               | View the drone or camera the player is using                      |
+| `[` / `]` / `\`   | Floor down / up / automatic (overhead view)                       |
+| `PgUp` / `PgDn`   | Zoom                                                              |
+| `H`               | Hide / show the HUD                                               |
+| `R`               | Hide / show the control bar                                       |
+| `Tab` (hold)      | Scoreboard                                                        |
+| `Esc`             | Release the mouse, or go back to the library                      |
 
 ### Free camera
 
