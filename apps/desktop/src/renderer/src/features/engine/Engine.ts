@@ -51,6 +51,7 @@ import { AuxCull, type AuxCullStats } from './EngineAuxCull';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
 import { drawStats } from './EngineDrawStats';
+import { FrameTrace, type TraceResult } from './EngineFrameTrace';
 import {
   experimentEpoch,
   FrameProfiler,
@@ -227,6 +228,8 @@ export class Engine {
   private linearKey: THREE.WebGLRenderTarget | null = null;
   /** Running `engine.profile` (per-pass timings), else null. */
   private prof: FrameProfiler | null = null;
+  /** Running `engine.trace` (per-frame hitch record, ./EngineFrameTrace.ts), else null. */
+  private trace: FrameTrace | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     // world matrices recomputed only for what moved (./matrixUpdates.ts)
@@ -543,6 +546,9 @@ export class Engine {
       registerTestHook('engine.resetFps', () => this.resetFps()),
       registerTestHook('engine.profile', ((o?: { frames?: number }) =>
         this.profile(o?.frames)) as unknown as () => unknown),
+      // per-frame hitch record over a flow: `{ start: true, longMs? }`, then `{ stop: true }` (EngineFrameTrace.ts)
+      registerTestHook('engine.trace', ((o: { start?: boolean; stop?: boolean; longMs?: number }) =>
+        this.traceHook(o)) as unknown as () => unknown),
       registerTestHook('engine.experiment', ((o: Record<string, unknown>) =>
         this.experiment(o)) as unknown as () => unknown),
       registerTestHook('engine.compileLog', ((o?: { since?: number }) => ({
@@ -928,10 +934,13 @@ export class Engine {
     const ctx = this.ctx;
     const t0 = performance.now();
     this.compileLog.frame(t0, -1);
-    const prof = this.prof;
+    const trace = this.trace;
+    const prof = this.prof ?? trace?.profiler ?? null;
+    if (trace) trace.beginFrame(now);
+    else prof?.beginFrame(now);
     // read-backs whose GPU work is done, before this frame queues anything (./frameReadback.ts)
+    prof?.mark('readback');
     if (!this.contextLost) this.post.pollReadbacks();
-    prof?.beginFrame(now);
     prof?.mark('snapshot');
     ctx.dt = Math.min(0.1, Math.max(0, (now - this.lastWall) / 1000));
     this.lastWall = now;
@@ -969,6 +978,7 @@ export class Engine {
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
     }
     this.frameMs = performance.now() - t0;
+    trace?.endFrame(this.frameMs);
     this.compileLog.frame(performance.now(), this.frameMs);
     const f = this.fpsAcc;
     f.frames++;
@@ -1031,7 +1041,7 @@ export class Engine {
       programGate: ProgramGateStats;
     }
   > {
-    if (this.prof) throw new Error('profile already running');
+    if (this.prof || this.trace) throw new Error('profile already running');
     const p = new FrameProfiler(this.ctx.renderer.getContext() as WebGL2RenderingContext);
     p.start();
     this.prof = p;
@@ -1073,6 +1083,31 @@ export class Engine {
       clipWarm: { ...this.clipWarm.stats },
       programGate: { ...this.gate.stats, enabled: this.gate.enabled, pending: this.gate.pending },
     };
+  }
+
+  /** `engine.trace`: start a per-frame hitch record, or stop it and return it (./EngineFrameTrace.ts). */
+  private traceHook(o: { start?: boolean; stop?: boolean; longMs?: number }): TraceResult | boolean | null {
+    if (o.start) {
+      if (this.prof || this.trace) throw new Error('profile already running');
+      const r = this.ctx.renderer;
+      this.trace = new FrameTrace(
+        r.getContext() as WebGL2RenderingContext,
+        {
+          programs: () => r.info.programs?.length ?? 0,
+          textures: () => r.info.memory.textures,
+          geometries: () => r.info.memory.geometries,
+        },
+        o.longMs ?? 50,
+      );
+      this.trace.start();
+      return true;
+    }
+    if (o.stop) {
+      const t = this.trace;
+      this.trace = null;
+      return t ? t.stop() : null;
+    }
+    return null;
   }
 
   /** Sky env map / lighting shader config switched off by `experiment` (restored by `reset`). */

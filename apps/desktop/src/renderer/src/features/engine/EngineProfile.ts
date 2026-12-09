@@ -21,8 +21,8 @@ interface Pending {
 export interface SectionStats {
   /** Frames in which the section ran. */
   frames: number;
-  cpu: { mean: number; p10?: number; p50: number; max: number };
-  gpu?: { mean: number; p10?: number; p50: number; max: number };
+  cpu: { mean: number; p10?: number; p50: number; p90?: number; max: number };
+  gpu?: { mean: number; p10?: number; p50: number; p90?: number; max: number };
   /** Mean per frame over all profiled frames (0 where it did not run). */
   cpuPerFrame: number;
   gpuPerFrame?: number;
@@ -33,23 +33,24 @@ export interface ProfileResult {
   gpuTimer: boolean;
   disjoint: number;
   /** Wall ms between consecutive frame starts. */
-  interval: { mean: number; p10?: number; p50: number; max: number };
+  interval: { mean: number; p10?: number; p50: number; p90?: number; max: number };
   /** Sum of sections per frame. */
-  cpuTotal: { mean: number; p10?: number; p50: number; max: number };
-  gpuTotal?: { mean: number; p10?: number; p50: number; max: number };
+  cpuTotal: { mean: number; p10?: number; p50: number; p90?: number; max: number };
+  gpuTotal?: { mean: number; p10?: number; p50: number; p90?: number; max: number };
   sections: Record<string, SectionStats>;
 }
 
 const r2 = (v: number) => Math.round(v * 1000) / 1000;
 
 /** `p10`: robust to other GPU clients sharing the device (their work inflates timer queries of some frames). */
-function summary(v: number[]): { mean: number; p10: number; p50: number; max: number } {
-  if (!v.length) return { mean: 0, p10: 0, p50: 0, max: 0 };
+function summary(v: number[]): { mean: number; p10: number; p50: number; p90: number; max: number } {
+  if (!v.length) return { mean: 0, p10: 0, p50: 0, p90: 0, max: 0 };
   const s = [...v].sort((a, b) => a - b);
   return {
     mean: r2(v.reduce((a, b) => a + b, 0) / v.length),
     p10: r2(s[Math.floor(s.length * 0.1)]),
     p50: r2(s[s.length >> 1]),
+    p90: r2(s[Math.floor(s.length * 0.9)]),
     max: r2(s[s.length - 1]),
   };
 }
@@ -119,8 +120,18 @@ export class FrameProfiler {
   private pool: WebGLQuery[] = [];
   private disjoint = 0;
 
-  constructor(private readonly gl: WebGL2RenderingContext) {
-    this.ext = gl.getExtension('EXT_disjoint_timer_query_webgl2') as TimerExt | null;
+  /** `gpu: false`: CPU sections only (no timer queries; the hitch trace runs for minutes). */
+  constructor(
+    private readonly gl: WebGL2RenderingContext,
+    opts?: { gpu?: boolean },
+  ) {
+    this.ext =
+      opts?.gpu === false ? null : (gl.getExtension('EXT_disjoint_timer_query_webgl2') as TimerExt | null);
+  }
+
+  /** CPU ms per section of frame `f` (0-based), or null once it is out of range. */
+  frameSections(f: number): Map<string, number> | null {
+    return this.cpu[f] ?? null;
   }
 
   get frames(): number {

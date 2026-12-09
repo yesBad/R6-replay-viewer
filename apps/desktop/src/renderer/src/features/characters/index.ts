@@ -32,6 +32,7 @@ import { assetBuildKey } from '../../data/assetBuild';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { eyeHeight, sampleView } from '../camera';
 import type { EngineContext } from '../engine/context';
+import { profileMark } from '../engine/EngineProfile';
 import { registerSystem } from '../engine/registry';
 import { setFlashSpriteProvider } from '../fx/muzzle';
 import { OpticsLibrary } from '../optics';
@@ -292,10 +293,14 @@ class CharacterSystem {
       // frame's view and camera (systems update before the controller)
       ctx.on('frame', () => {
         try {
+          profileMark('chars');
           this.update();
+          profileMark('chars:vm');
           this.frame();
         } catch (e) {
           console.error('[characters] frame', e);
+        } finally {
+          profileMark('frame-event');
         }
       }),
       registerTestHook('characters', () => this.stats()),
