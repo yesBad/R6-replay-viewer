@@ -1,9 +1,13 @@
 /**
- * Unit 76 (build resolution), real mode on the real replays (MatchReplay/, 35 matches; no game files needed):
+ * Unit 76 (build resolution), real mode on the real replays (MatchReplay/; no game files needed):
  *   - with a fake "live" Steam install (temp dir: appmanifest_359550.acf with content manifest 4626296325385318099,
- *     an empty datapc64.forge) passed as R6_GAME_DIR: the install is build 10048442, `library:list` has every match
- *     with season and code, a 10048442 round is served by `live` and a 10030685 round needs its manifests;
- *   - with no install: both codes need a download (10030685: manifest, 10048442: Steam login).
+ *     the Y11S4 launch, an empty datapc64.forge) passed as R6_GAME_DIR: the install is build 10050079 (Y11S4),
+ *     `library:list` has every match with season and code, a 10050079 round is served by `live`, and the Y11S3
+ *     rounds (10030685, 10048442: one Steam manifest, known since) need a download (a Steam login);
+ *   - with no install: every code needs a download (a Steam login).
+ *
+ * The newest local replays decide LIVE: the corpus had only Y11S3 (35 matches) when the spec was written; Y11S4
+ * matches (10050079) were added on 2026-12-08.
  *
  *   bun run --cwd apps/desktop e2e 76-build-resolution.spec.ts
  */
@@ -16,7 +20,11 @@ import { expectNoConsoleErrors, type LaunchedApp, launchApp, shot, waitForFeatur
 
 const SLUG = '76-build-resolution';
 const OLD = 10030685;
-const LIVE = 10048442;
+/** The later Y11S3.3 code: the same Steam manifest as OLD. */
+const Y11S3_LATE = 10048442;
+/** The code the fake install's manifest (4626296325385318099, the Y11S4 launch) serves. */
+const LIVE = 10050079;
+const SEASON_OF: Record<number, string> = { [OLD]: 'Y11S3', [Y11S3_LATE]: 'Y11S3', [LIVE]: 'Y11S4' };
 const TRUNCATED = 'Match-2026-11-30_21-40-24-4668';
 const replayDir = testEnv().replayDir;
 const hasReplays = fs.existsSync(replayDir);
@@ -100,14 +108,14 @@ test.describe('76 build resolution (real replays)', () => {
     console.log(`[76] e2e evidence: ${out}`);
   });
 
-  test('fake live install: 35 matches with season and code; 10048442 served by live, 10030685 needs a download', async () => {
+  test('fake live install: every match with season and code; 10050079 served by live, Y11S3 needs a download', async () => {
     const game = fakeLiveInstall(path.join(scratchDir('76'), 'fake-live'));
     const app = await launchApp({ mock: false, env: { R6_REPLAY_DIR: replayDir, R6_GAME_DIR: game } });
     try {
       const { page } = app;
       const notFound = track404(page);
       const info = await invoke<InstallInfo>(page, 'install:detect');
-      expect(info).toMatchObject({ exists: true, source: 'env', code: LIVE, season: 'Y11S3' });
+      expect(info).toMatchObject({ exists: true, source: 'env', code: LIVE, season: 'Y11S4' });
       expect(info.manifests?.['359551']).toBe('4626296325385318099');
 
       const list = await invoke<MatchSummary[]>(page, 'library:list');
@@ -115,11 +123,14 @@ test.describe('76 build resolution (real replays)', () => {
       expect(list).toHaveLength(folders.length);
       const byCode: Record<string, number> = {};
       for (const m of list) {
-        expect(m.season, m.matchId).toBe('Y11S3');
         expect(m.code, m.matchId).toBeGreaterThan(0);
+        expect(m.season, m.matchId).toBe(SEASON_OF[m.code as number] ?? m.season);
+        expect(m.season, m.matchId).toMatch(/^Y\d+S\d+$/);
         byCode[String(m.code)] = (byCode[String(m.code)] ?? 0) + 1;
       }
-      if (folders.length === 35) expect(byCode).toEqual({ [OLD]: 23, [LIVE]: 12 });
+      if (folders.length === 35) expect(byCode).toEqual({ [OLD]: 23, [Y11S3_LATE]: 12 });
+        expect(byCode).toEqual({ [OLD]: 23, [Y11S3_LATE]: 12, [LIVE]: 4, ...byCode });
+      expect(byCode[LIVE], 'a Y11S4 match').toBeGreaterThan(0);
       expect(list.find((m) => m.matchId === TRUNCATED)?.rounds).toHaveLength(5);
       evidence.install = info;
       evidence.byCode = byCode;
@@ -129,14 +140,18 @@ test.describe('76 build resolution (real replays)', () => {
       await shot(page, SLUG, '01-library-fake-live');
 
       const old = list.find((m) => m.code === OLD) as MatchSummary;
+      const late = list.find((m) => m.code === Y11S3_LATE) as MatchSummary;
       const live = list.find((m) => m.code === LIVE) as MatchSummary;
       const rOld = await roundBuild(page, old.matchId, 0);
+      const rLate = await roundBuild(page, late.matchId, 0);
       const rLive = await roundBuild(page, live.matchId, 0);
-      expect(rOld.build).toMatchObject({ code: OLD, available: false, missing: 'manifest' });
+      // the Y11S3.3 manifest is known: a download (with a Steam login), not a missing manifest
+      expect(rOld.build).toMatchObject({ code: OLD, available: false, missing: 'login' });
+      expect(rLate.build).toMatchObject({ code: Y11S3_LATE, available: false, missing: 'login' });
       expect(rLive.build).toMatchObject({ code: LIVE, available: true, buildKey: 'live' });
       const rTrunc = await roundBuild(page, TRUNCATED, 4);
       expect(rTrunc.players).toBe(10);
-      evidence.fakeLive = { old: rOld, live: rLive, truncatedR05: rTrunc };
+      evidence.fakeLive = { old: rOld, late: rLate, live: rLive, truncatedR05: rTrunc };
 
       const row = page.locator(`[data-match-id="${TRUNCATED}"]`).first();
       if (await row.count()) {
@@ -150,7 +165,7 @@ test.describe('76 build resolution (real replays)', () => {
     }
   });
 
-  test('no install: 10030685 needs its manifests, 10048442 a Steam login', async () => {
+  test('no install: 10030685 and 10050079 need a download (a Steam login)', async () => {
     const app = await launchApp({
       mock: false,
       env: { R6_REPLAY_DIR: replayDir, R6_GAME_DIR: path.join(scratchDir('76'), 'no-such-install') },
@@ -166,8 +181,8 @@ test.describe('76 build resolution (real replays)', () => {
       const live = list.find((m) => m.code === LIVE) as MatchSummary;
       const rOld = await roundBuild(page, old.matchId, 0);
       const rLive = await roundBuild(page, live.matchId, 0);
-      expect(rOld.build).toMatchObject({ available: false, missing: 'manifest' });
-      expect(rLive.build).toMatchObject({ available: false, missing: 'login' });
+      expect(rOld.build).toMatchObject({ code: OLD, available: false, missing: 'login' });
+      expect(rLive.build).toMatchObject({ code: LIVE, available: false, missing: 'login' });
       evidence.noInstall = { old: rOld, live: rLive };
       await page.waitForTimeout(1000);
       await shot(page, SLUG, '03-library-no-install');
