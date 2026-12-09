@@ -292,6 +292,19 @@ describe('computeStages', () => {
     expect(at('merge', 10, 20).detail).toBe('Building geometry 10 / 20');
     expect(at('compile', 0, 1).detail).toBe('Compiling shaders');
     expect(phaseFraction(MAP_PHASES, 'compile', 1, 1)).toBeCloseTo(1, 5);
+    // unit 98: the loader's own line wins (byte progress of the downloads)
+    const withDetail = byId(
+      computeStages(
+        input({
+          roundLoaded: true,
+          attached: true,
+          mapScene: scene('ready'),
+          map: map({ phase: 'textures', done: 3, total: 10, detail: 'Map data 3 / 10 MB' }),
+        }),
+      ),
+    ).map;
+    expect(withDetail.detail).toBe('Map data 3 / 10 MB');
+    expect(withDetail.progress).toBeCloseTo(MAP_PHASES[0][1] * 0.3, 5);
   });
 
   it('the ghost map (no scene available) ends loading with a note', () => {

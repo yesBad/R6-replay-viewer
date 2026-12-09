@@ -472,13 +472,14 @@ function mapStage(i: StageInput, build: Stage): Stage {
     return build.state === 'done' ? { ...s, state: 'running', progress: 0, detail: 'Fetching map scene' } : s;
   const span = phaseSpan(MAP_PHASES, m.phase, m.done, m.total);
   const detail =
-    m.phase === 'textures'
+    m.detail ??
+    (m.phase === 'textures'
       ? `Textures ${m.done} / ${m.total}`
       : m.phase === 'merge'
         ? `Building geometry ${m.done} / ${m.total}`
         : m.phase === 'compile'
           ? 'Compiling shaders'
-          : m.phase;
+          : m.phase);
   return {
     ...s,
     state: 'running',

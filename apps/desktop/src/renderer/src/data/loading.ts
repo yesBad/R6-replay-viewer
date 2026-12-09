@@ -57,6 +57,8 @@ export interface MapLoadSignal {
   total: number;
   /** Per-phase progress seen so far (phase → done/total). */
   phases: Record<string, { done: number; total: number }>;
+  /** Readable line from the loader for the current phase (unit 98: bytes, the build step). */
+  detail?: string;
   error?: string;
   startedAt: number;
   at: number;
@@ -209,7 +211,7 @@ export const mapLoadProgress = {
       },
     });
   },
-  progress(p: { phase: string; done: number; total: number }): void {
+  progress(p: { phase: string; done: number; total: number; detail?: string }): void {
     useLoadSignals.setState((s) => {
       const m = s.map;
       if (m?.state !== 'loading') return s;
@@ -219,6 +221,7 @@ export const mapLoadProgress = {
           phase: p.phase,
           done: p.done,
           total: p.total,
+          detail: p.detail,
           phases: { ...m.phases, [p.phase]: { done: p.done, total: p.total } },
           at: now(),
         },

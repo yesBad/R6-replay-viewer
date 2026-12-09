@@ -34,6 +34,16 @@ export interface MapLoadTuning {
    * Costs the coarser LODs' vertices and a CPU copy of the chunks' indices (false: LOD0 only, as before).
    */
   chunkItemLods: boolean;
+  /**
+   * Unit 98: fetch the geometry buffers, merge the static chunks and build every raycast BVH in the map
+   * worker (map/mapPrep.worker.ts) while the main thread loads the textures; the BVHs are complete when the map
+   * is shown (false: all of it on the main thread, BVHs built lazily after the reveal, as before).
+   */
+  worker: boolean;
+  /** Texture fetch / build / upload jobs in flight during a map load. */
+  textureConcurrency: number;
+  /** Test aid (unit 98): `stats.digest`, a hash of the built map and seeded rays (map/mapDigest.ts). */
+  digest: boolean;
 }
 
 export const MAP_LOAD_TUNING: Readonly<MapLoadTuning> = {
@@ -44,6 +54,9 @@ export const MAP_LOAD_TUNING: Readonly<MapLoadTuning> = {
   clipDuringLoad: true,
   holdMs: 250,
   chunkItemLods: true,
+  worker: true,
+  textureConcurrency: 12,
+  digest: false,
 };
 
 export const mapLoadTuning: MapLoadTuning = { ...MAP_LOAD_TUNING };
