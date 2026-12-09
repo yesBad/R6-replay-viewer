@@ -10,6 +10,7 @@ import { useInstall } from '../../shell/install';
 import { markReady } from '../../test/r6test';
 import { Button, Heading, Kbd, Modal, playUiSound, Tabs, toast } from '../../ui';
 import { BuildsSection } from '../builds/BuildsSection';
+import { redetectQuality } from './autoQuality';
 import { SECTION_INTRO, sectionDefaults } from './model';
 import { HintPanel, useHint } from './rows';
 import {
@@ -63,7 +64,9 @@ export function SettingsScreen() {
 
   const resetSection = async () => {
     setConfirmReset(false);
-    await update(sectionDefaults(section));
+    const next = await update(sectionDefaults(section));
+    // unit 107: the graphics defaults are the ones chosen for this PC
+    if (section === 'graphics') await redetectQuality(next);
     toast(`${label} restored to defaults.`, { title: 'Defaults restored', tone: 'ok' });
   };
 

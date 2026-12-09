@@ -5,6 +5,8 @@ import { clsx } from 'clsx';
 import { useEffect, useRef, useState } from 'react';
 import { sameColor, TEAM_SWATCHES } from '../../theme';
 import { Button, ColorSwatch, Icon, playUiSound, Segmented, Select, TeamChip, Toggle } from '../../ui';
+import { autoQualityNote } from './autoQuality';
+import { QUALITY_LABEL } from './hardwareTier';
 import {
   BUS_LABELS,
   BUS_ORDER,
@@ -375,17 +377,41 @@ export function AudioSection({ settings, update }: SectionProps) {
 
 export function GraphicsSection({ settings, update }: SectionProps) {
   const r = settings.render;
+  // unit 107: what the hardware detection chose (or recommends, after an own choice)
+  const note = autoQualityNote(settings);
+  const why = note?.reasons.length ? ` (${note.reasons.join(', ')})` : '';
   return (
     <>
       <SettingGroup title="Quality">
         <SettingRow
           label="Render quality"
-          description="Overall 3D quality preset (resolution scale, effects)."
+          description="Overall 3D quality preset (resolution scale, effects). Low suits integrated graphics and older laptops: no MSAA, ambient occlusion or bloom, a smaller shadow map, simpler characters at a distance."
+          extra={
+            note
+              ? `${note.kind === 'chosen' ? 'Chosen for this PC' : 'Recommended for this PC'}: ${QUALITY_LABEL[note.quality]}${why}.`
+              : undefined
+          }
         >
+          {note && (
+            <span
+              className="truncate font-mono text-[11px] uppercase tracking-[0.08em] text-slate"
+              data-testid="setting-auto-quality"
+              data-kind={note.kind}
+              title={note.reasons.join(', ') || undefined}
+            >
+              {note.kind === 'chosen'
+                ? `Chosen for this PC: ${QUALITY_LABEL[note.quality]} · change any time`
+                : `Recommended for this PC: ${QUALITY_LABEL[note.quality]}`}
+            </span>
+          )}
           <Segmented
             value={r.quality}
             options={QUALITY_OPTIONS}
-            onChange={(v) => void update({ render: { quality: v } })}
+            // an own pick: the hardware detection never changes the graphics settings again (unit 107); the
+            // already selected option is no pick (Segmented reports clicks on it too)
+            onChange={(v) => {
+              if (v !== r.quality) void update({ render: { quality: v, qualityChosen: true } });
+            }}
             testId="setting-render-quality"
             aria-label="Render quality"
           />
@@ -400,6 +426,16 @@ export function GraphicsSection({ settings, update }: SectionProps) {
             onChange={(v) => void update({ assets: { textureTier: v } })}
             testId="setting-texture-tier"
             aria-label="Texture quality"
+          />
+        </SettingRow>
+        <SettingRow
+          label="Reduced texture memory"
+          description="Uploads map textures without their largest size: about a quarter of the video memory and faster map loads, slightly softer surfaces up close. For integrated graphics and cards with 2 GB or less. Reloads the map."
+        >
+          <Toggle
+            checked={r.reducedTextures === true}
+            onChange={(v) => void update({ render: { reducedTextures: v } })}
+            testId="setting-render-reduced-textures"
           />
         </SettingRow>
         <SettingRow label="Shadows" description="Real-time sun shadows.">

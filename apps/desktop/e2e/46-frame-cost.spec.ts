@@ -9,6 +9,8 @@
  * overhead's section-cap look through `tactical.capStyle`). R6_46_CPUPROF=1 adds a
  * sampled JS CPU profile (top self / total functions) per real view.
  * R6_46_DRAWS=1 adds per-subtree draw attribution (`engine.drawStats`), R6_46_SHOTS=1 a screenshot per measurement.
+ * R6_46_SETTINGS='{"render":{"quality":"low"}}' merges into the settings the real rounds start with (unit 107:
+ * one preset per run; the round loads at it).
  * Output: %TEMP%\r6-e2e\46\<R6_46_TAG|run>-{stress,real}.json.
  */
 import fs from 'node:fs';
@@ -55,6 +57,16 @@ interface Bench {
 const OUT = scratchDir('46');
 const TAG = process.env.R6_46_TAG ?? 'run';
 const EXP: Record<string, Record<string, unknown>> = JSON.parse(process.env.R6_46_EXP ?? '{}');
+/** R6_46_SETTINGS (JSON), merged one level deep per section into the real rounds' settings file. */
+const SETTINGS_EXTRA: Record<string, Record<string, unknown>> = JSON.parse(
+  process.env.R6_46_SETTINGS ?? '{}',
+);
+function withExtra(settings: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...settings };
+  for (const [k, v] of Object.entries(SETTINGS_EXTRA))
+    out[k] = { ...((out[k] as Record<string, unknown> | undefined) ?? {}), ...v };
+  return out;
+}
 
 async function hook<T = unknown>(page: Page, name: string, ...args: unknown[]): Promise<T> {
   return page.evaluate(
@@ -325,7 +337,10 @@ test('real round: per-pass frame cost', async () => {
       ...(process.env.R6_SHOTS_CACHE ? { cacheDir: process.env.R6_SHOTS_CACHE } : {}),
     },
   };
-  fs.writeFileSync(path.join(ud, 'settings.json'), JSON.stringify({ schemaVersion: 1, settings }));
+  fs.writeFileSync(
+    path.join(ud, 'settings.json'),
+    JSON.stringify({ schemaVersion: 1, settings: withExtra(settings) }),
+  );
   const app = await launchApp({
     mock: false,
     paused: true,
@@ -730,7 +745,10 @@ test('real round: hitches', async () => {
       ...(process.env.R6_SHOTS_CACHE ? { cacheDir: process.env.R6_SHOTS_CACHE } : {}),
     },
   };
-  fs.writeFileSync(path.join(ud, 'settings.json'), JSON.stringify({ schemaVersion: 1, settings }));
+  fs.writeFileSync(
+    path.join(ud, 'settings.json'),
+    JSON.stringify({ schemaVersion: 1, settings: withExtra(settings) }),
+  );
   const app = await launchApp({
     mock: false,
     paused: true,

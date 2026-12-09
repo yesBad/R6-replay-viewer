@@ -358,3 +358,89 @@ void main() {
 	c += ( hash( gl_FragCoord.xy ) - 0.5 ) / 255.0;
 	gl_FragColor = vec4( c, 1.0 );
 }`;
+
+/**
+ * Unit 107: edge smoothing for the post chain without MSAA (the Low preset), on the display-encoded composite.
+ * The idea of FXAA (Lottes) in a short form written for this pass: the 3×3 luma neighbourhood gives the local
+ * contrast and the edge orientation; along the edge's midline a few bilinear taps find where the step ends on
+ * either side; the pixel is resampled across the edge by how close it is to the nearer end (a long, shallow
+ * staircase blends most in its middle), or by the sub-pixel term for single-pixel detail. Flat areas and weak
+ * edges return the pixel untouched. The composite already dithered the input.
+ */
+export const EDGE_AA_FRAG = /* glsl */ `
+uniform sampler2D tSrc;
+uniform vec2 texel; // 1 / size
+varying vec2 vUv;
+const vec3 LUMA = vec3( 0.299, 0.587, 0.114 );
+float lumaAt( vec2 uv ) { return dot( texture2D( tSrc, uv ).rgb, LUMA ); }
+void main() {
+	vec2 uv = gl_FragCoord.xy * texel;
+	vec4 m = texture2D( tSrc, uv );
+	float lM = dot( m.rgb, LUMA );
+	float lN = lumaAt( uv + vec2( 0.0, texel.y ) );
+	float lS = lumaAt( uv - vec2( 0.0, texel.y ) );
+	float lE = lumaAt( uv + vec2( texel.x, 0.0 ) );
+	float lW = lumaAt( uv - vec2( texel.x, 0.0 ) );
+	float hi = max( lM, max( max( lN, lS ), max( lE, lW ) ) );
+	float lo = min( lM, min( min( lN, lS ), min( lE, lW ) ) );
+	float range = hi - lo;
+	if ( range < max( 0.0625, hi * 0.166 ) ) {
+		gl_FragColor = vec4( m.rgb, 1.0 );
+		return;
+	}
+	float lNE = lumaAt( uv + texel );
+	float lSW = lumaAt( uv - texel );
+	float lNW = lumaAt( uv + vec2( -texel.x, texel.y ) );
+	float lSE = lumaAt( uv + vec2( texel.x, -texel.y ) );
+	// a horizontal edge has its luma step between rows: compare the second differences across rows / columns
+	float acrossRows = 2.0 * abs( lN + lS - 2.0 * lM ) + abs( lNE + lSE - 2.0 * lE ) + abs( lNW + lSW - 2.0 * lW );
+	float acrossCols = 2.0 * abs( lE + lW - 2.0 * lM ) + abs( lNE + lNW - 2.0 * lN ) + abs( lSE + lSW - 2.0 * lS );
+	bool horizontal = acrossRows >= acrossCols;
+	float lPos = horizontal ? lN : lE;
+	float lNeg = horizontal ? lS : lW;
+	float gPos = abs( lPos - lM );
+	float gNeg = abs( lNeg - lM );
+	bool towardPos = gPos >= gNeg;
+	float lOther = towardPos ? lPos : lNeg;
+	float grad = max( gPos, gNeg );
+	vec2 across = horizontal ? vec2( 0.0, texel.y ) : vec2( texel.x, 0.0 );
+	if ( !towardPos ) across = -across;
+	vec2 along = horizontal ? vec2( texel.x, 0.0 ) : vec2( 0.0, texel.y );
+	// walk the midline between this pixel and the one across the edge (bilinear = the pair's average)
+	vec2 mid = uv + across * 0.5;
+	float lEdge = 0.5 * ( lM + lOther );
+	float limit = grad * 0.25;
+	vec2 pA = mid - along;
+	vec2 pB = mid + along;
+	float dA = lumaAt( pA ) - lEdge;
+	float dB = lumaAt( pB ) - lEdge;
+	bool endA = abs( dA ) >= limit;
+	bool endB = abs( dB ) >= limit;
+	for ( int i = 0; i < 6; i++ ) {
+		if ( endA && endB ) break;
+		float stride = i < 2 ? 1.0 : ( i < 4 ? 2.0 : 4.0 );
+		if ( !endA ) {
+			pA -= along * stride;
+			dA = lumaAt( pA ) - lEdge;
+			endA = abs( dA ) >= limit;
+		}
+		if ( !endB ) {
+			pB += along * stride;
+			dB = lumaAt( pB ) - lEdge;
+			endB = abs( dB ) >= limit;
+		}
+	}
+	float distA = horizontal ? uv.x - pA.x : uv.y - pA.y;
+	float distB = horizontal ? pB.x - uv.x : pB.y - uv.y;
+	bool nearA = distA < distB;
+	float dEnd = nearA ? dA : dB;
+	// blend only on the side of the edge the nearer end leans away from (else this pixel is the step itself)
+	bool centreLow = lM < lEdge;
+	float edgeBlend = ( dEnd < 0.0 ) != centreLow ? 0.5 - min( distA, distB ) / ( distA + distB ) : 0.0;
+	// sub-pixel term: how far the centre is from its neighbourhood's average, relative to the local range
+	float avg = ( 2.0 * ( lN + lS + lE + lW ) + lNE + lNW + lSE + lSW ) / 12.0;
+	float sub = clamp( abs( avg - lM ) / range, 0.0, 1.0 );
+	sub = sub * sub * ( 3.0 - 2.0 * sub );
+	float blend = max( edgeBlend, sub * sub * 0.75 );
+	gl_FragColor = vec4( texture2D( tSrc, uv + across * blend ).rgb, 1.0 );
+}`;

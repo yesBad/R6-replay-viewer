@@ -131,4 +131,11 @@ describe('readLaunchOptions', () => {
     expect(m.mock).toBe(true);
     expect(m.round).toEqual({ mock: 1 });
   });
+
+  it('R6_HW_TIER forces a hardware tier (unit 107); anything else is ignored', () => {
+    expect(readLaunchOptions({ R6_HW_TIER: 'low' }, ['app.exe'], ctx).hwTier).toBe('low');
+    expect(readLaunchOptions({ R6_HW_TIER: ' Medium ' }, ['app.exe'], ctx).hwTier).toBe('medium');
+    expect(readLaunchOptions({ R6_HW_TIER: 'potato' }, ['app.exe'], ctx).hwTier).toBeUndefined();
+    expect(readLaunchOptions({}, ['app.exe'], ctx).hwTier).toBeUndefined();
+  });
 });

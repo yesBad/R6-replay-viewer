@@ -51,6 +51,17 @@ The same section turns single HUD elements on and off: top bar, kill feed, playe
 
 **Settings › Graphics › Target 60 fps** (off by default) lowers the 3D view's resolution, down to two thirds, while the graphics card is what holds the frame rate back; the HUD stays sharp and the image is sharpened after upscaling. It cannot help when the processor is the limit.
 
+**Settings › Graphics › Render quality** has four presets:
+
+| Preset | What it renders                                                                                                                                                                                                                                                                                       |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Low    | For integrated graphics and older laptops. The same exposure and colour grading, an edge-smoothing pass instead of multisampling, no ambient occlusion or bloom, a 1024 px shadow map, 4 shaded lights per surface, operators switch to simpler models sooner, the minimap redraws 10 times a second. |
+| Medium | 4× multisampling and bloom, no screen-space ambient occlusion, 2048 px shadows, 8 lights per surface.                                                                                                                                                                                                 |
+| High   | The default on a desktop graphics card: up to 1.5× resolution on high-DPI screens, 4× multisampling, ambient occlusion, bloom, 4096 px shadows, 16 lights per surface.                                                                                                                                |
+| Ultra  | Up to 2× resolution on high-DPI screens, stronger ambient occlusion, finer indirect light, 24 lights per surface and no texture size cap.                                                                                                                                                             |
+
+On the first start the app looks at the graphics card, its texture limit, the number of processor cores and the memory, and picks a preset for this PC: Low on integrated graphics (Intel UHD / Iris Xe, most AMD Radeon Graphics APUs, GeForce MX), Medium on entry cards (GTX 1050–1650, RX 550–6500) and fast APUs (Radeon 780M), High otherwise. Settings › Graphics then says **Chosen for this PC: Medium · change any time**. Low also sets the draw distance to 400 m. On cards with little video memory the app also turns on **Reduced texture memory**, which leaves out the largest size of every map texture (about a quarter of the map's texture memory; textures look slightly softer up close). Your own choice always wins: once you pick a preset, the app never changes it, and the note turns into **Recommended for this PC**. **Restore defaults** in the Graphics section clears your pick and checks the PC again; so does starting the app on a different graphics card, as long as you have not picked a preset.
+
 ### Keys
 
 Keys follow the in-game Match Replay, with a few additions.

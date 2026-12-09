@@ -1,4 +1,9 @@
-/** Render quality presets (Settings.render.quality). */
+/**
+ * Render quality presets (Settings.render.quality). Unit 107 rebuilt Low for low-end PCs (integrated GPUs):
+ * it keeps the post chain (the game's exposure, tone curve and grading LUT, so the look stays the game's, and
+ * Target 60 fps works) without MSAA, SSAO or bloom, with an edge-smoothing pass instead, a small static sun
+ * shadow map, lower character LODs and a slower minimap. Medium, High and Ultra are unchanged.
+ */
 import type { Settings } from '@r6/shared';
 
 export interface PostPreset {
@@ -9,6 +14,8 @@ export interface PostPreset {
   bloom: boolean;
   /** Screen-space AO: 0 = off, 0.5 = half resolution, 1 = full resolution. */
   ssao: 0 | 0.5 | 1;
+  /** Unit 107: edge smoothing after the composite (without MSAA; at full render scale). */
+  fxaa?: boolean;
 }
 
 export interface QualityPreset {
@@ -29,13 +36,22 @@ export interface QualityPreset {
   giDistTexels: 8 | 16;
   /** Local light pool size (nearest N map lights per frame). */
   lights: number;
+  /**
+   * Unit 107: scale on a character's projected height before its LOD is picked (characters/lod.ts; below 1 =
+   * lower levels sooner). Undefined = 1.
+   */
+  charLod?: number;
+  /** Unit 107: minimap refresh interval (ms). Undefined = the engine's default (EngineProfile.ts). */
+  minimapInterval?: number;
   post: PostPreset;
 }
 
 export const QUALITY: Record<Settings['render']['quality'], QualityPreset> = {
   low: {
     dpr: 1,
-    shadowMapSize: 0,
+    // unit 107: a small sun shadow map, rendered only when something changes (load, destruction): without
+    // one the sun reaches interiors (faded by the probes) and the sun bounce relight is off
+    shadowMapSize: 1024,
     anisotropy: 2,
     lodBias: 0.6,
     maxTextureSize: 512,
@@ -45,7 +61,11 @@ export const QUALITY: Record<Settings['render']['quality'], QualityPreset> = {
     gi: 2,
     giDistTexels: 8,
     lights: 4,
-    post: { enabled: false, msaa: 0, bloom: false, ssao: 0 },
+    charLod: 0.6,
+    minimapInterval: 100,
+    // unit 107: the chain without its costly passes (MSAA ×4 was 4–5 ms of GPU on the reference card,
+    // SSAO ~1 ms); before, low drew straight to the canvas with ACES and no auto-exposure or grading
+    post: { enabled: true, msaa: 0, bloom: false, ssao: 0, fxaa: true },
   },
   medium: {
     dpr: 1,

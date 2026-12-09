@@ -79,6 +79,8 @@ bun run --cwd packages/forge cli texture <uid> out.png
 | `R6_PAUSED=1`         | Start paused.                                                                                                                                         |
 | `R6_USER_DATA_DIR`    | Use this folder as Electron `userData` (settings, caches, logs). Tests always set it.                                                                 |
 | `R6_SWGL=1`           | Software GL (SwiftShader) for machines or CI runners without a usable GPU.                                                                            |
+| `R6_HW_TIER`          | `low`, `medium` or `high`: use that tier's graphics defaults, skip detection ([unit 107](units/107-low-end.md)). Detection under e2e/mock needs it.   |
+| `R6_GPU=default`      | Let Windows pick the GPU. Otherwise the app asks for the high-performance one on laptops with two (`force_high_performance_gpu`).                     |
 | `--r6-selftest=<png>` | Command-line flag: opens the mock player, waits until the engine, map and HUD are ready, saves a screenshot to `<png>` and exits 0 (or 1 on timeout). |
 
 **Opening a replay from the OS.** A positional `.rec` path or match folder in argv acts like `R6_OPEN_REPLAY` (which wins when both are set): `R6ReplayViewer.exe C:\…\R01.rec`, or `electron . C:\…\R01.rec` in dev. Switches and, in dev, the app path are skipped, and relative paths resolve against the working directory. This is what double-clicking a `.rec` runs once the NSIS installer has registered the association; the portable build has none. If the app is already running, the new process passes its argv and cwd to the running one through the single-instance lock and exits. Main then focuses the window, starts the parse, and sends `app:openReplay`. The same file also becomes `app:getLaunchOptions().round`, so a renderer that is still loading opens it too. On macOS, `open-file` does the same thing. Under `R6_E2E=1` there is no lock: `31-open-replay.spec.ts` emits `second-instance` itself.
@@ -179,7 +181,8 @@ Look switches (`engine.experiment({ look: {…} })`, `lightingLook.ts`; findings
 
 Real-data specs need `R6_REAL=1`, take their round from `R6_SHOTS_ROUND` or their own variables, and write their reports under `%TEMP%\r6-e2e\`:
 
-- `46-frame-cost`: GPU and CPU frame cost and hitch flows (`R6_46_EXP`, `R6_46_DRAWS`, `R6_46_SHOTS`, `R6_46_FLOWS`, `R6_46_HPROF`). See [unit 46](units/46-frame-cost.md).
+- `46-frame-cost`: GPU and CPU frame cost and hitch flows (`R6_46_EXP`, `R6_46_DRAWS`, `R6_46_SHOTS`, `R6_46_FLOWS`, `R6_46_HPROF`; `R6_46_SETTINGS` merges a settings patch such as `{"render":{"quality":"low"}}` into the real-round runs). See [unit 46](units/46-frame-cost.md).
+- `83-memory`: renderer RAM / VRAM per category and load time, A/B (`R6_83_VARIANTS`; `R6_83_SETTINGS` gives each variant a settings patch, for example one per render quality).
 - `67` / `70`: the registered in-game hub frames against the viewer (`R6_67_EXP`, `R6_67_ONLY`; a `key60` variant renders with `hubKey` off).
 - `86-look-parity`: the viewer against the game's own frames. Frames are clean by default, without aim indicators, x-ray outlines or name tags (`R6_86_CLEAN=0` keeps them); `R6_86_PICK=1` records what covers each view's corner; an `R6_86_EXP` entry may carry a `tune` object for `engine.tune`. Findings: [research/lighting.md](research/lighting.md#contrast-2026-12-spec-86-and-the-registered-hub-frames). The registered hub frames of specs 67 and 70 are decoded at full range (`e2e/hubFrame.ts`).
 - `90-map-load`: time to ready and first-use shader stalls. `90-readme-shots`: the README images ([RELEASING.md](RELEASING.md#readme-screenshots)).

@@ -25,6 +25,7 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import { create } from 'zustand';
 import { invoke } from '../bridge';
+import { withAutoQuality } from '../features/settings/autoQuality';
 import { assetBuildKey, assetBuildOptions, buildTag, roundBuildKey } from './assetBuild';
 import { subscribe } from './events';
 import { finishRound, initLoadSignals, trackMapScene } from './loading';
@@ -195,7 +196,12 @@ function initSettings(): Promise<void> {
   useSettingsStore.subscribe((st) => setPlayerNamesHidden(st.settings.ui.hidePlayerNames === true));
   subscribe('settings:changed', (s) => useSettingsStore.setState({ settings: s, loaded: true }));
   settingsInit = invoke('settings:get').then(
-    (s) => useSettingsStore.setState({ settings: s, loaded: true }),
+    // unit 107: the graphics defaults for this PC go in before anything loads with these settings. A
+    // `settings:changed` that arrived meanwhile (also the one for the detection's own update) is newer than `s`.
+    async (s) => {
+      const next = await withAutoQuality(s);
+      if (!useSettingsStore.getState().loaded) useSettingsStore.setState({ settings: next, loaded: true });
+    },
     (e) => console.warn('[settings] load failed, using defaults', e),
   );
   return settingsInit;

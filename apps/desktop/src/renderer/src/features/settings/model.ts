@@ -146,7 +146,12 @@ export function sectionDefaults(section: SettingsSectionId): DeepPartial<Setting
     case 'audio':
       return { audio: d.audio };
     case 'graphics':
-      return { render: d.render, assets: { textureTier: d.assets.textureTier } };
+      // unit 107: also forget the hardware detection's record and any own quality pick, so the detection
+      // chooses again (SettingsScreen runs it right after)
+      return {
+        render: { ...d.render, reducedTextures: CLEARED, qualityChosen: CLEARED, autoQuality: CLEARED },
+        assets: { textureTier: d.assets.textureTier },
+      };
     case 'hud':
       return {
         hud: d.hud,

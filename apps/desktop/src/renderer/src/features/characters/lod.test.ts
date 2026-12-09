@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import type { LoadedPart, SkinnedSource } from './assets';
 import { outlineFlags, SkinnedRig } from './character';
-import { CHARACTER_HEIGHT, CharacterLodPicker, charLodFlags, lodForHeight } from './lod';
+import { CHARACTER_HEIGHT, CharacterLodPicker, charLodFlags, charLodQuality, lodForHeight } from './lod';
 import { createTeamMaterials } from './materials';
 import { resolveSkeleton } from './skeleton';
 
@@ -132,5 +132,13 @@ describe('character LODs', () => {
     expect(pick.level([0, 10, -0.9])).toBe(0);
     charLodFlags.on = true;
     expect(pick.level([0, 10, -0.9])).toBe(lodForHeight(h));
+    // unit 107: the Low preset's scale picks lower levels sooner
+    charLodQuality.scale = 0.6;
+    try {
+      expect(pick.level([0, 10, -0.9])).toBe(lodForHeight(h * 0.6));
+      expect(pick.level([0, 10, -0.9])).toBeGreaterThan(lodForHeight(h));
+    } finally {
+      charLodQuality.scale = 1;
+    }
   });
 });

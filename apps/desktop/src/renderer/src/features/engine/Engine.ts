@@ -34,7 +34,7 @@ import { markReady, registerTestHook } from '../../test/r6test';
 import { outlineFlags } from '../characters/character';
 import { charCullFlags } from '../characters/cull';
 import { fpItemFlags } from '../characters/fpItems';
-import { CHAR_LOD_PX, charLodFlags } from '../characters/lod';
+import { CHAR_LOD_PX, charLodFlags, charLodQuality } from '../characters/lod';
 import { vmPass } from '../characters/viewmodel';
 import { vmWarmFlags } from '../characters/vmWarm';
 import { getSceneAt } from '../playback/scene';
@@ -261,6 +261,8 @@ export class Engine {
   private contextRestores = 0;
   private dprQuery: { mq: MediaQueryList; onChange: () => void } | null = null;
   private appliedQuality = '';
+  /** `engine.experiment({ minimap })` set the minimap interval: a quality change keeps it (unit 107). */
+  private minimapOverride = false;
   private appliedShadows: boolean | null = null;
   /** 1×1 linear target: compiles programs for linear targets when the post chain is off. */
   private linearKey: THREE.WebGLRenderTarget | null = null;
@@ -745,6 +747,9 @@ export class Engine {
       this.appliedQuality = s.render?.quality ?? 'high';
       this.lighting.setQuality(q);
       this.post.configure(q.post);
+      // unit 107: the preset's character LOD scale and minimap refresh (Low: lower levels sooner, 10 Hz)
+      charLodQuality.scale = q.charLod ?? 1;
+      if (!this.minimapOverride) minimapTuning.interval = q.minimapInterval ?? MINIMAP_TUNING.interval;
       this.ctx.renderer.toneMappingExposure = 1;
       if (this.resizeObs) this.resize();
       this.syncPostSize();
@@ -753,7 +758,7 @@ export class Engine {
       this.appliedShadows = sh;
       this.lighting.setShadows(sh ? q.shadowMapSize : 0);
     }
-    // the render scale needs the post chain (low draws straight to the canvas)
+    // the render scale needs the post chain (every preset has it since unit 107; an experiment can turn it off)
     this.dynres.setEnabled(!!s.render?.dynamicResolution && q.post.enabled);
   }
 
@@ -1249,6 +1254,8 @@ export class Engine {
       this.dynres.reset();
       if (!this.dynres.enabled) this.post.setRenderScale(1);
       Object.assign(minimapTuning, MINIMAP_TUNING);
+      minimapTuning.interval = q.minimapInterval ?? MINIMAP_TUNING.interval; // the preset's (unit 107)
+      this.minimapOverride = false;
       this.variantsOn = true;
       this.gate.enabled = true;
       Object.assign(mapLoadTuning, MAP_LOAD_TUNING);
@@ -1290,7 +1297,10 @@ export class Engine {
     if (post) this.post.configure({ ...q.post, ...post });
     if (typeof o.dynres === 'boolean') this.dynres.setEnabled(o.dynres && q.post.enabled);
     if (typeof o.renderScale === 'number') this.post.setRenderScale(o.renderScale);
-    if (typeof o.minimap === 'number') minimapTuning.interval = o.minimap;
+    if (typeof o.minimap === 'number') {
+      minimapTuning.interval = o.minimap;
+      this.minimapOverride = true;
+    }
     if (typeof o.nearCut === 'boolean') minimapTuning.nearCut = o.nearCut;
     if (typeof o.overheadNearCut === 'boolean') minimapTuning.overheadNearCut = o.overheadNearCut;
     if (typeof o.minimapTiles === 'boolean') minimapTuning.tiles = o.minimapTiles;

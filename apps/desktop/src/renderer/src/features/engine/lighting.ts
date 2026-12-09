@@ -958,7 +958,7 @@ export class LightingRig {
     const fresh = meter && meter.tag > 0 ? meter : null; // the post chain drops stale readings
     const lampE =
       probe && !ortho && world ? this.pool.lampIlluminance(camReplay) * this.lampScale * this.tune.lamps : 0;
-    // game exposure model: the map's curve on the post chain (the low preset has none: ACES + key model)
+    // game exposure model: the map's curve on the post chain (every preset since unit 107; else ACES + key model)
     // (unit 57: the game's display chain needs no Hable curve; `dataTone: 2` = unit 53's curve)
     const hableMode = this.tune.dataTone === 2;
     this.gameExpo =

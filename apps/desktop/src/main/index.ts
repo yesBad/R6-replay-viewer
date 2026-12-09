@@ -36,6 +36,11 @@ if (launch.e2e) {
 if (process.env.R6_SWGL === '1') {
   app.commandLine.appendSwitch('use-angle', 'swiftshader');
   app.commandLine.appendSwitch('enable-unsafe-swiftshader');
+} else if (process.env.R6_GPU !== 'default') {
+  // unit 107: laptops with integrated + dedicated graphics run the GPU process on the dedicated one (the 3D
+  // view's context asks for `high-performance`, which Chromium honours only with this switch on Windows).
+  // No effect with one GPU; R6_GPU=default leaves the choice to Windows (Settings › Display › Graphics).
+  app.commandLine.appendSwitch('force_high_performance_gpu');
 }
 registerSchemesAsPrivileged();
 
