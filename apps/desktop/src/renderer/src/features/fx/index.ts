@@ -28,6 +28,7 @@ import * as THREE from 'three';
 import { invoke } from '../../bridge';
 import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext } from '../engine/context';
+import { profileMark } from '../engine/EngineProfile';
 import { LAMP_GI_PER_LUX } from '../engine/lighting';
 import { lightingUniforms } from '../engine/lightingShader';
 import { registerSystem } from '../engine/registry';
@@ -417,9 +418,12 @@ class FxSystem {
       }),
       ctx.on('frame', () => {
         try {
+          profileMark('fx');
           this.frame();
         } catch (e) {
           console.error('[fx] frame', e);
+        } finally {
+          profileMark('frame-event');
         }
       }),
       registerTestHook('fx', () => this.stats()),

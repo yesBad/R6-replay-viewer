@@ -457,6 +457,7 @@ overhead), which is the LOD and simplification work's area.
    Today that is only the minimap. A new such view (a picture-in-picture, a second minimap) should
    either honour `minimapTuning.clipNext` the way `minimapRender.ts` does, or pass a camera the wrapper
    can tell apart.
+
 3. ~~**`engine/context.ts` `applyCameraPose`** runs a full `world.updateMatrixWorld()` every frame.~~
    Done in the real-replay pass below: it updates the world root only (`cameraRootOnly`).
 4. **Materials changed after their first draw** (`needsUpdate`, the lighting hook) keep counting as
@@ -489,6 +490,7 @@ overhead), which is the LOD and simplification work's area.
 
   Some of these programs are created only when the view first draws: the viewmodel recompiles once the
   lighting hook reaches it, about 0.1 s after it appears.
+
 - **Near-plane cut vs clipping plane at the cut line.** The minimap's depth and MSAA at walls cut by the
   floor plane differ by isolated pixels (see "Same look").
 - **Exposure adaptation and stalls.** Adaptation steps are clamped to 0.25 s per frame, so a shot taken
@@ -500,6 +502,7 @@ overhead), which is the LOD and simplification work's area.
 > **What was merged (PR after #30):** only the attribution tooling: the `engine.drawStats` hook, the profiler's 10th percentile, and `R6_46_DRAWS` / `R6_46_SHOTS` in spec 46.
 >
 > **What was not merged, and why:**
+>
 > - **`pawnCull`:** master's `charCull` (#30) already culls each character as one sphere, per view, including the shadow and minimap views.
 > - **`prepass`, `opaqueSort`, `chunkLod`, `lodScale`:** none of these beat the noise, so they stay on branch `t3/bcdbda98` for reference.
 >
@@ -518,6 +521,7 @@ without visible change. Base on Chalet R04 at 60 s in first person: 23 fps, 41 m
     merged chunks (`chunk`) and pieces, characters split by part, and `+destr` for breakable parts.
 
   With `gpu`, it times each run of same-key draws with a timer query (mean and p10 per frame).
+
 - **`46-frame-cost.spec.ts` environment switches:**
   - `R6_46_DRAWS=1` adds this attribution to every measurement.
   - `R6_46_SHOTS=1` takes a screenshot per measurement into `%TEMP%/r6-e2e/46`. These show real player
@@ -958,3 +962,230 @@ overhead's `tactical-caps` subtree:
   - caps GPU p10 0.63–0.69 ms against 0.57–0.63 ms, about +0.06 ms.
 - **The 46 knob.** Spec 46's `R6_46_EXP` variants take a `caps` key (`{ground, exterior, groundColor}`), sent to
   the `tactical.capStyle` hook, so the cap look can be A/B'd against the engine switches.
+
+## CPU frame time and hitches
+
+Goal: smooth 60 fps playback of real rounds, with CPU per frame well under 16.7 ms and no hitches. On
+this machine the GPU (Quadro P2200) was shared with another worker for every run here; `nvidia-smi`
+showed it at 100 %. GPU time swings by tens of ms between runs, and the CPU sections of a GPU-bound
+frame include back-pressure: `scene` waits in draw calls and `readback` waits in `getBufferSubData`. So
+the numbers below are interleaved A/B runs in one session (CPU) or back-to-back runs (hitches). The
+sections that do no GL work (`camera`, `chars`, `audio`) are the clean CPU signal.
+
+### Tools
+
+- **`engine.trace` hook** (`engine/EngineFrameTrace.ts`). `start({ longMs })` / `stop()` record, for
+  every frame: the rAF gap, the tick time, the profiler sections (no timer queries), and the time spent
+  in GL calls by kind:
+  - `shader`: compile, link and program queries;
+  - `texture`: uploads, storage and mipmaps;
+  - `buffer`: `bufferData` / `bufferSubData`;
+  - `readback`: `readPixels`, `getBufferSubData`, `clientWaitSync`, `finish`.
+
+  It also counts programs, textures and geometries created per frame. Frames over `longMs` are kept
+  with all of that, and `stop()` returns gap and tick p50/p90/p99/max plus counts over 50, 100 and
+  250 ms.
+
+- **Section marks** in the frame listener: `chars`, `chars:vm`, `fx`, `audio` (which used to be one
+  `frame-event`), and `readback` for the start-of-frame read-back poll.
+- **Compile log** (`engine.compileLog`):
+  - It counts `rebuilt` programs: a cache key built before, destroyed with its last material, then
+    built again.
+  - It labels an unnamed program by its shader id and the start of its fragment `main`. For example,
+    `?:39:() { gl_FragColor = texture2D(tTile, vUv); }` is a minimap tile.
+- **Spec 46 › "real round: hitches"** (`R6_REAL=1`, `R6_SHOTS_ROUND`). Flows, picked with
+  `R6_46_FLOWS`:
+  - `play`: the whole round at 1× from 0 (`R6_46_PLAY_S` caps it);
+  - `seek`: eight jumps backwards and forwards while playing;
+  - `camera`: fpv / follow3p / free / overhead switches;
+  - `follow`: every player in fpv, then in follow3p;
+  - `round`: next round from the round menu.
+
+  Each flow records the trace, rAF gaps, long animation frames and the compile log. It labels every
+  long frame by cause: `gl:<kind>` when GL time is most of it, `section:<name>`, or `outside tick`
+  (the wait between frames: GPU process or present). `R6_46_HPROF=1` adds a sampled CPU profile per
+  flow, in ms by category. Output: `%TEMP%/r6-e2e/46/<tag>-hitches.json`, with a summary row per flow
+  in the log.
+
+### Where the hitches came from (Chalet R04, base)
+
+Almost every frame over 250 ms that was not a GPU wait was **a shader program built during play**.
+On D3D, ANGLE translates a lit program for 0.1–3 s in the GPU process. `compileAsync` and the program
+gate keep the main thread free, but every frame after that waits for the GPU process, so the stall
+shows up as long `outside tick`, `scene` or `readback` frames.
+
+- **Follow switches in first person: 2.2–7.7 s per switch.** The viewmodel is a scene child, not under
+  the world, so the gate never held it. The first fpv frame of a newly followed operator built 3–7
+  arms, weapon and sight programs inside the render, blocking. It built them twice: the first draw
+  used the unhooked programs, and the lighting rig's scan (every 0.1 s) then hooked the materials and
+  built the lit ones.
+- **The same programs, built again and again.** `WeaponHolder.clear()` disposes the holder's cloned
+  materials on every weapon swap. three destroys a program with its last material, so a player
+  switching primary ↔ secondary rebuilt the same lit programs. One played round built 138 programs;
+  the same weapon and gadget programs appeared 6–10 times.
+- **First decal / gadget of a kind mid-round.** A 3.0 s frame for the first tinted decal
+  (`decal:tint-luma[lit]`), and 0.1–0.9 s for gadget models.
+- **First overhead frame: six programs, 510–630 ms.** The overhead view keeps
+  `renderer.clippingPlanes = [floor]` for the whole frame, and three applies global planes to every
+  material, including the post chain's full-screen passes. So SSAO, blur, bloom and composite each
+  built a second, clipped program.
+- **Round change: 11–14 destruction variant programs** (`mat…+destrS/H/HF`), 0.9–1.1 s frames.
+
+### What changed
+
+All are on by default. Each has an `engine.experiment` switch.
+
+| Switch        | Where                                          | What                                                                                                                                                                                                                                                                                                                                                                                   |
+| ------------- | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `raycastMemo` | `engine/Engine.ts` `raycast`                   | Every raycast (camera collision, aim indicators, audio occlusion, fx: dozens a frame) ran `world.updateMatrixWorld()` over 6,000+ objects. Now the world root and the targets' subtrees are brought up to date once per frame, by the first raycast after the tick starts or after a target is added. The ray vectors and target list are reused. The matrices are the same.           |
+| `vmGate`      | `engine/Engine.ts` gate predicate              | The program gate also holds the first-person viewmodel's draws (except its depth-clear / projection hook pair) until their programs are linked. An already-linked program (cached) marks the object ready synchronously, so it draws in the same frame.                                                                                                                                |
+| `vmWarm`      | `characters/vmWarm.ts`                         | Once the round's characters and replay weapons have loaded, every player's arms and weapons are built the way the viewmodel builds them, in groups that are never drawn, and compiled one group per 150 ms with `compilePrograms` (main-view key). `litNow` hooks the real viewmodel's materials as soon as they exist, and a changed material set is compiled before the frame draws. |
+| `programKeep` | `engine/EngineProgramKeep.ts`                  | Every new program gets one extra reference: a keeper material that lists it and is released through three's own material dispose path. So a program outlives its materials. Programs only the keeper holds are released oldest-idle first beyond 160 (a map switch leaves the old map's programs idle).                                                                                |
+| `decalWarm`   | `decals/system.ts` `warmStep`                  | The round's decal definitions are known when the round loads. Their materials (textures loaded) are compiled ahead as the flat batch's `InstancedMesh` and the conformed `Mesh`, under the loading screen.                                                                                                                                                                             |
+| `gadgetWarm`  | `characters/devices.ts`, `characters/index.ts` | Each gadget model the round's devices use is compiled when it loads (its template, whose materials the instances share).                                                                                                                                                                                                                                                               |
+| `postNoClip`  | `engine/post/PostPipeline.ts` `draw`           | Full-screen passes draw with `renderer.clippingPlanes` cleared, so the scene's floor clip no longer applies to them.                                                                                                                                                                                                                                                                   |
+
+`compilePrograms` takes `clipped: 'never'` (main-view key only). `optics` exposes `playerWeapons(player)`
+and `ready`.
+
+### Hitches before and after (Chalet R04, spec 46 › hitches, back to back)
+
+`hbase2` is base `d1f92cd`, the trace tooling only, with the same spec. `hafter2` is this branch. The
+GPU was shared with another worker in both runs.
+
+| Flow   | Run   | Frames | Gap p50 | Gap p90 | Max ms |  >50 | >100 | >250 | Tick p50 / p90 | Programs built | Compile frames >250 ms | Longest compile frame (ms) |
+| ------ | ----- | -----: | ------: | ------: | -----: | ---: | ---: | ---: | -------------: | -------------: | ---------------------: | -------------------------: |
+| play   | base  |   4367 |    36.6 |    90.6 |   7772 | 1793 |  253 |   35 |    35.6 / 67.9 |            138 |                     19 |                       7752 |
+| play   | after |   4290 |    36.8 |   109.3 |    444 | 1898 |  541 |   29 |    27.9 / 67.5 |             40 |                      0 |                        201 |
+| seek   | base  |    198 |    71.9 |   149.5 |   1115 |  150 |   44 |    4 |   53.1 / 134.1 |             15 |                      0 |                        219 |
+| seek   | after |    305 |    36.9 |    91.1 |    413 |  137 |   27 |    4 |    27.3 / 71.9 |              2 |                      0 |                          — |
+| camera | base  |    277 |    54.9 |    90.1 |    633 |  181 |   14 |    1 |    46.7 / 72.7 |             29 |                      1 |                        621 |
+| camera | after |    271 |    55.0 |    92.6 |    382 |  165 |   21 |    3 |    36.7 / 67.1 |              3 |                      0 |                          — |
+| follow | base  |    236 |    72.6 |   146.2 |   4863 |  193 |   58 |   11 |   57.3 / 135.5 |             67 |                     10 |                       4861 |
+| follow | after |    292 |    74.5 |   166.7 |    542 |  253 |   85 |   12 |   51.9 / 134.5 |              9 |                      1 |                        267 |
+| round  | base  |    122 |   126.0 |   236.2 |    994 |  107 |   72 |    9 |   54.8 / 167.4 |             25 |                      3 |                        868 |
+| round  | after |     99 |   186.6 |   425.5 |   1021 |   90 |   71 |   29 |   78.0 / 240.1 |             19 |                      1 |                        959 |
+
+How to read it:
+
+- **Compile stalls are gone from play, seek and camera.**
+  - Play built 40 programs instead of 138.
+  - The worst frame fell from 7.8 s to 0.44 s.
+  - GL shader time fell from 5.7 to 0.67 ms per frame.
+- **Follow switches now cost at most 0.27 s, down from 4.9 s.**
+- **The frames over 50/100/250 ms that remain are GPU waits.** Nearly all are `outside tick` or
+  `gl:readback`: 25 of play's 29 over 250 ms. Their number follows the other worker's load:
+  - read-back wait per frame was 1.7 ms in the base run and 6.0 ms in this run;
+  - the round flow's 20 `outside tick` frames over 250 ms were 8 in the base run.
+
+  An earlier run of the first half of these changes (`hafter1`) had 21 frames over 250 ms in play,
+  and 2 in seek.
+
+- **Round change still builds the next round's destruction variants** in one 0.9–1.0 s frame. See
+  "Not done".
+
+### CPU per frame
+
+**While playing** (play flow, mean ms per frame by section):
+
+| Run         | Tick p50 / p90 | scene | chars | audio | minimap | readback | lighting |  fx | GL shader |
+| ----------- | -------------- | ----: | ----: | ----: | ------: | -------: | -------: | --: | --------: |
+| base        | 35.6 / 67.9    |  26.2 |   5.8 |   5.1 |     2.9 |      1.8 |      1.5 | 0.9 |       5.7 |
+| this branch | 27.9 / 67.5    |  20.8 |   3.4 |   0.8 |     3.1 |      6.1 |      1.5 | 0.1 |      0.67 |
+
+- `audio` (occlusion raycasts) fell 5.1 → 0.8 ms.
+- `chars` (aim-indicator raycasts) fell 5.8 → 3.4 ms.
+
+Both are the raycast memo.
+
+**Paused views** (spec 46 › per-pass frame cost, Chalet R04, interleaved in one session; `+old` is
+every switch above off):
+
+| View         | CPU p50 / p90 new | CPU p50 / p90 old | camera new / old (ms) | audio new / old | GPU p50 new / old |
+| ------------ | ----------------- | ----------------- | --------------------- | --------------- | ----------------- |
+| t30 follow3p | 29.7 / 176.3      | 35.8 / 155.9      | 1.18 / 9.74           | 0.07 / 0.27     | 206 / 121         |
+| t60 follow3p | 24.4 / 59.5       | 27.8 / 46.0       | 0.73 / 3.98           | 0.04 / 0.12     | 36 / 35           |
+| t90 follow3p | 27.1 / 51.0       | 26.0 / 197.9      | 1.03 / 5.46           | 0.08 / 0.14     | 29 / 257          |
+| t60 fpv      | 33.8 / 56.7       | 31.0 / 122.9      | 0.06 / 0.04           | 0.07 / 0.14     | 41 / 102          |
+| t90 fpv      | 17.2 / 35.6       | 16.9 / 35.6       | 0.03 / 0.03           | 0.05 / 0.12     | 19 / 19           |
+| t60 overhead | 31.0 / 38.7       | 46.8 / 278.7      | 0.35 / 0.35           | 0.05 / 0.12     | 28 / 107          |
+
+- **The follow3p camera** (3+ collision raycasts per frame) went from 4.0–9.7 ms to 0.7–1.2 ms.
+- **The total CPU p50/p90** follows the GPU: a run of the same switches as a control (`+same`) moved
+  by as much as new vs old. So the totals are only comparable where the GPU p50s match: t60 follow3p
+  and t90 fpv.
+
+**Clubhouse R03** (same spec, new vs `+old` interleaved; no control run):
+
+| View         | CPU p50 / p90 new | CPU p50 / p90 old | camera new / old | chars new / old | camera + chars new / old | GPU p50 new / old |
+| ------------ | ----------------- | ----------------- | ---------------- | --------------- | ------------------------ | ----------------- |
+| t30 follow3p | 35.0 / 113.4      | 33.3 / 90.9       | 1.63 / 4.66      | 2.06 / 1.84     | 3.69 / 6.50              | 89 / 85           |
+| t60 follow3p | 33.1 / 126.2      | 29.8 / 36.6       | 0.95 / 4.67      | 6.42 / 3.34     | 7.37 / 8.01              | 31 / 30           |
+| t90 follow3p | 54.9 / 197.8      | 79.5 / 90.9       | 0.86 / 5.63      | 5.41 / 3.80     | 6.27 / 9.43              | 53 / 81           |
+| t60 fpv      | 28.9 / 39.8       | 26.4 / 40.6       | 0.43 / 1.97      | 3.63 / 2.94     | 4.06 / 4.91              | 30 / 30           |
+| t90 fpv      | 80.3 / 87.5       | 43.3 / 84.5       | 0.30 / 1.69      | 3.10 / 2.74     | 3.40 / 4.43              | 82 / 44           |
+
+Camera collision is 3–5 times cheaper here too. On Clubhouse part of the saving reappears in `chars`
+(+0.4 to +3 ms). The camera's raycasts used to refresh every world matrix as a side effect. Now the
+characters' frame listener brings its own matrices up to date. `scene.updateMatrixWorld` in the render
+did that work anyway. `camera + chars` is still lower in every view. The totals again follow the GPU.
+
+**Where the CPU goes now.** At t90 fpv, the least GPU-bound view, CPU p50 is 17.2 ms:
+
+| Section  | Mean ms | Notes                                                                                                           |
+| -------- | ------: | --------------------------------------------------------------------------------------------------------------- |
+| scene    |    11.6 | three's per-draw path for about 400 draws (`setProgram`, uniform upload, `projectObject`) plus waiting in draws |
+| readback |     3.5 | the exposure meter's `getBufferSubData`: a sync wait for the GPU process                                        |
+| chars    |     2.8 | animation sampling and skinning for ten players                                                                 |
+| lighting |     0.9 | off-limits here (`engine/lighting*`)                                                                            |
+| minimap  |     0.7 | off-limits here (`tactical/**`)                                                                                 |
+
+### Same look
+
+`R6_46_SHOTS=1`, Chalet R04, at 30, 60 and 90 s in fpv, follow3p and overhead, all in one session.
+`+old` is every switch off; `+same` is a control repeat with the same switches.
+
+| View     | new vs `+old`: pixels > 8 levels, max | new vs `+same` (noise floor) |
+| -------- | ------------------------------------- | ---------------------------- |
+| overhead | 0 %, max 1                            | 0 %, max 1                   |
+| fpv      | 0.003–0.011 %, max 72–96              | 0–0.008 %, max 4–87          |
+| follow3p | 0.009–0.082 %, max 72–194             | the same, to the pixel       |
+
+Clubhouse R03, new vs `+old`: overhead max 1 level; fpv and follow3p ≤ 0.015 % of pixels over 8
+levels, max 36–94.
+
+The switches change nothing beyond the run-to-run noise (animated HUD and minimap speckles). In
+particular, the post passes without the clip plane give a pixel-identical overhead view. Screenshots
+stay in `%TEMP%/r6-e2e/46` (`abchalet-*`, `abclub-*`): they show player names.
+
+### Off-limits costs (reported, not changed)
+
+- **Minimap tiles rebuild their program on every follow switch.** This is `tactical/minimapTiles.ts`
+  `quadMaterial`, at 0.27–0.58 s per switch: the largest compile hitch left in the follow flow.
+  - Each tile gets its own `ShaderMaterial`. When a recentre disposes every old tile, three's shader
+    cache drops the source, and the next tile gets a new shader id (`?:39`, `?:41`, `?:43`…). That is a
+    new program key, so it is a full compile. The program keep-alive cannot help, because the key
+    differs.
+  - Fix: share one tile material and set the tile texture per draw, or keep one tile material alive
+    for the session.
+- **Minimap render:** 0.7–10 ms per frame (`minimap` section). It is GPU-bound in follow and round.
+- **Lighting:**
+  - the update (`lighting` section, `engine/lighting*`) is 0.9–2.9 ms per frame;
+  - the exposure meter's read-back (`readback`, 0.5–41 ms when the GPU is loaded) waits on the GPU
+    process. `lighting.ts` `CUT_SNAP_FRAMES` depends on the meter's cadence, so reading it less often
+    was not tried here.
+- **Map draws:** `scene` is mostly three's per-draw path for the map instances and device gadgets
+  (786 draws for 15 devices in overhead; see "GPU frame time on real replays").
+
+### Not done
+
+- **Round change.** The next round's destruction variants (11–14 lit programs) are built when it
+  starts, in one 0.9–1.0 s frame. Compiling every round's variants at map load would cost hundreds of
+  programs; building them through the gate in batches would show unbroken walls for a few frames.
+  Neither was tried.
+- **Gadget programs not covered by the warm-up.** A few gadget programs are still built mid-round,
+  0.06–0.25 s each. Some have no `[lit]` tag (for example `g382651791603_1_m0_…`, also built lit).
+  Their source was not traced; likely candidates are held items (first-person `fpItems`, third-person
+  items) and barricades, which `gadgetWarm` does not compile.
+- **Readback wait.** Reading the meter less often, or a frame later, would remove most `gl:readback`
+  long frames, but it changes exposure adaptation timing (`lighting.ts`, off-limits).

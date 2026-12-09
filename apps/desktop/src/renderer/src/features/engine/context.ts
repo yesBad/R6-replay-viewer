@@ -112,7 +112,8 @@ export interface EngineContext {
   compilePrograms?(
     root: THREE.Object3D,
     camera: THREE.Camera,
-    opts?: { clipped?: 'now' | 'later' },
+    /** `never`: the main view's key only (objects no clipped view draws: the first-person viewmodel). */
+    opts?: { clipped?: 'now' | 'later' | 'never' },
   ): Promise<unknown>;
 }
 

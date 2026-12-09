@@ -97,6 +97,19 @@ export class OpticsLibrary {
     return this.weapons.get(weaponKey(player, slot));
   }
 
+  /** Every loaded replay weapon of a player (all slots; the viewmodel warm-up compiles them ahead). */
+  playerWeapons(player: number): LoadedWeapon[] {
+    if (!this.enabled) return [];
+    const out: LoadedWeapon[] = [];
+    for (const [k, w] of this.weapons) if (k.startsWith(`${player}:`)) out.push(w);
+    return out;
+  }
+
+  /** Loading done (or nothing to load). */
+  get ready(): boolean {
+    return this.state === 'ready' || this.state === 'none';
+  }
+
   /** A weapon part's loaded asset: its skinned build, else the default-skin build. */
   private part(w: WeaponLoadout, uid: string): LoadedAttachment | null | undefined {
     const a = this.assets.get(partKey(w, uid, this.skins));

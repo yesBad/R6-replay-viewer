@@ -36,6 +36,7 @@ import { charCullFlags } from '../characters/cull';
 import { fpItemFlags } from '../characters/fpItems';
 import { CHAR_LOD_PX, charLodFlags } from '../characters/lod';
 import { vmPass } from '../characters/viewmodel';
+import { vmWarmFlags } from '../characters/vmWarm';
 import { getSceneAt } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
 import {
@@ -51,6 +52,7 @@ import { AuxCull, type AuxCullStats } from './EngineAuxCull';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
 import { drawStats } from './EngineDrawStats';
+import { FrameTrace, type TraceResult } from './EngineFrameTrace';
 import {
   experimentEpoch,
   FrameProfiler,
@@ -69,6 +71,7 @@ import {
   setFinishLinked,
   whenLinked,
 } from './EngineProgramGate';
+import { ProgramKeep } from './EngineProgramKeep';
 import { programSort, programSortFlags } from './EngineSort';
 import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineVariants';
 import { frameReadbackFlags } from './frameReadback';
@@ -86,10 +89,11 @@ import { MAP_LOAD_TUNING, mapLoadTuning } from './mapTuning';
 import { cameraPoseFlags, changeOnlyMatricesInstalled, installChangeOnlyMatrices } from './matrixUpdates';
 import { memoryFlags, setMemoryFlags } from './memoryFlags';
 import { installMemoryHooks } from './memoryStats';
-import { PostPipeline, type PostStats } from './post/PostPipeline';
+import { PostPipeline, type PostStats, postFlags } from './post/PostPipeline';
 import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
 import { registerAllSystems } from './systems';
+import { warmFlags } from './warmFlags';
 
 type Listener = (payload: never) => void;
 
@@ -131,6 +135,7 @@ export interface EngineStatsExt extends EngineStats {
   /** Clip-plane programs compiled ahead for objects outside the map (EngineClipWarm.ts). */
   clipWarm?: ClipWarmStats;
   programGate?: ProgramGateStats;
+  programKeep?: ProgramKeep['stats'] & { enabled: boolean };
 }
 
 export interface BenchResult {
@@ -198,6 +203,8 @@ export class Engine {
   /** Compiles the clip-plane programs of objects outside the map ahead of the overhead view (EngineClipWarm.ts). */
   private readonly clipWarm: ClipWarm;
   private readonly compileLog: CompileLog;
+  /** Programs outlive their materials (weapon / gadget swaps rebuilt them): EngineProgramKeep.ts. */
+  private readonly programKeep: ProgramKeep;
   private readonly gate: ProgramGate;
   private loadingHold = false;
   private lastTickAt = Number.NEGATIVE_INFINITY;
@@ -213,6 +220,24 @@ export class Engine {
   private listeners = new Map<keyof EngineEvents, Set<Listener>>();
   private raycaster = new THREE.Raycaster();
   private targets = new Set<THREE.Object3D>();
+  /**
+   * Raycasts (camera collision, aim indicators, audio occlusion, fx placement: up to dozens a frame) each
+   * walked the whole world with `world.updateMatrixWorld()` (6,000+ objects on a real map: characters' bones,
+   * section caps). Only the world root and the targets' subtrees (map, barricade debris) are read, and they
+   * change only in the systems' update: they are brought up to date once per frame, by the first raycast after
+   * the tick starts or a target is added. Same matrices. Switch: `engine.experiment({ raycastMemo: false })`.
+   */
+  private raycastFresh = false;
+  private raycastMemoOn = true;
+  /**
+   * The program gate also holds back the first-person viewmodel's draws whose programs are not linked (a newly
+   * followed operator's arms and weapon: up to 7.7 s frames on real Chalet), instead of blocking the frame.
+   * Switch: `engine.experiment({ vmGate: false })`.
+   */
+  private vmGateOn = true;
+  private readonly rayO = new THREE.Vector3();
+  private readonly rayD = new THREE.Vector3();
+  private readonly rayTargets: THREE.Object3D[] = [];
   private resizeObs: ResizeObserver;
   private unsubs: (() => void)[] = [];
   private fpsAcc = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
@@ -228,6 +253,8 @@ export class Engine {
   private linearKey: THREE.WebGLRenderTarget | null = null;
   /** Running `engine.profile` (per-pass timings), else null. */
   private prof: FrameProfiler | null = null;
+  /** Running `engine.trace` (per-frame hitch record, ./EngineFrameTrace.ts), else null. */
+  private trace: FrameTrace | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     // world matrices recomputed only for what moved (./matrixUpdates.ts)
@@ -272,6 +299,7 @@ export class Engine {
       return true;
     });
     this.compileLog = new CompileLog(renderer);
+    this.programKeep = new ProgramKeep(renderer);
     this.clipUse = new ClipUse();
     const render = renderer.render.bind(renderer);
     renderer.render = (obj, cam) => {
@@ -351,6 +379,9 @@ export class Engine {
         const p = (renderer.properties.get(m) as { currentProgram?: LinkingProgram }).currentProgram;
         if (p) wait.add(p);
       }
+      // every program already linked (cached, e.g. compiled ahead by the viewmodel warm-up): no wait, so the
+      // gate lets the objects draw in this very frame
+      if (this.vmGateOn && [...wait].every((p) => p.isReady())) return null;
       return whenLinked(wait);
     };
     const clipKey = [new THREE.Plane(new THREE.Vector3(0, 0, -1), 0)];
@@ -371,13 +402,17 @@ export class Engine {
           renderer.setRenderTarget(main);
           renderer.clippingPlanes = [];
           const bits = main ? 0 : GATE_CANVAS;
-          out.push(compileNow(obj, cam, target).then(() => this.gate.markReady(obj, bits)));
+          const linking = compileNow(obj, cam, target);
+          if (linking) out.push(linking.then(() => this.gate.markReady(obj, bits)));
+          else this.gate.markReady(obj, bits);
         }
         if (which !== 'plain') {
           this.linearKey ??= new THREE.WebGLRenderTarget(1, 1);
           renderer.setRenderTarget(main ?? this.linearKey);
           renderer.clippingPlanes = clipKey;
-          out.push(compileNow(obj, cam, target).then(() => this.gate.markReady(obj, GATE_CLIP)));
+          const linking = compileNow(obj, cam, target);
+          if (linking) out.push(linking.then(() => this.gate.markReady(obj, GATE_CLIP)));
+          else this.gate.markReady(obj, GATE_CLIP);
         }
       } finally {
         renderer.clippingPlanes = prevClip;
@@ -399,7 +434,13 @@ export class Engine {
     // (compiled in parallel) instead of blocking the frame on their first draw
     this.gate = new ProgramGate(
       (o) => {
-        for (let p = o.parent; p; p = p.parent) if (p === this.ctx.world) return true;
+        for (let p = o.parent; p; p = p.parent) {
+          if (p === this.ctx.world) return true;
+          // the first-person viewmodel (camera-attached, a scene child), but not its depth-clear /
+          // projection-swap hook meshes, which must draw as a pair
+          if (p.parent === scene && p.name === 'viewmodel')
+            return this.vmGateOn && o.onBeforeRender === THREE.Object3D.prototype.onBeforeRender;
+        }
         return false;
       },
       (root, which) => Promise.all(compileKeys(root, this.ctx.activeCamera, scene, which)),
@@ -479,6 +520,8 @@ export class Engine {
         // one object per program input: three prepares ~200 objects instead of every map mesh
         const reps = batchRoot(representatives(root), () => new THREE.Object3D());
         hookTree(root);
+        if (opts?.clipped === 'never')
+          return Promise.all(compileKeys(reps, cam, scene, 'plain')).then(() => root);
         if (opts?.clipped !== 'later' || !this.gate.enabled)
           return Promise.all(compileKeys(reps, cam, scene, 'both')).then(() => root);
         return Promise.all(compileKeys(reps, cam, scene, 'plain')).then(() => {
@@ -488,7 +531,10 @@ export class Engine {
         });
       },
       raycast: (o, d, m) => this.raycast(o, d, m),
-      addRaycastTarget: (obj) => void this.targets.add(obj),
+      addRaycastTarget: (obj) => {
+        this.targets.add(obj);
+        this.raycastFresh = false;
+      },
       removeRaycastTarget: (obj) => void this.targets.delete(obj),
       listenerPose: () => this.listenerPose(),
       on: (ev, cb) => this.on(ev, cb),
@@ -544,10 +590,14 @@ export class Engine {
       registerTestHook('engine.resetFps', () => this.resetFps()),
       registerTestHook('engine.profile', ((o?: { frames?: number }) =>
         this.profile(o?.frames)) as unknown as () => unknown),
+      // per-frame hitch record over a flow: `{ start: true, longMs? }`, then `{ stop: true }` (EngineFrameTrace.ts)
+      registerTestHook('engine.trace', ((o: { start?: boolean; stop?: boolean; longMs?: number }) =>
+        this.traceHook(o)) as unknown as () => unknown),
       registerTestHook('engine.experiment', ((o: Record<string, unknown>) =>
         this.experiment(o)) as unknown as () => unknown),
       registerTestHook('engine.compileLog', ((o?: { since?: number }) => ({
         created: this.compileLog.created,
+        rebuilt: this.compileLog.rebuilt,
         entries: this.compileLog.since(o?.since),
         firstUses: this.compileLog.firstUses.filter((e) => e.at >= (o?.since ?? Number.NEGATIVE_INFINITY)),
       })) as unknown as () => unknown),
@@ -776,13 +826,29 @@ export class Engine {
   private raycast(origin: Vec3, dir: Vec3, maxDist = 500): RaycastHit | null {
     if (!this.targets.size) return null;
     const w = this.ctx.world;
-    w.updateMatrixWorld();
-    const o = new THREE.Vector3(...origin).applyMatrix4(w.matrixWorld);
-    const d = new THREE.Vector3(...dir).transformDirection(w.matrixWorld);
+    if (!this.raycastMemoOn) w.updateMatrixWorld();
+    else if (!this.raycastFresh) {
+      // the world root and the targets' subtrees, once per frame: what the rays read (see raycastFresh)
+      this.raycastFresh = true;
+      w.updateWorldMatrix(true, false);
+      for (const t of this.targets) {
+        // the map root raycasts its own BVH from its own matrix (mapLoader.ts root.raycast) and stops three's
+        // recursion: its 2,700 children are never read
+        if (t.userData.raycaster) t.updateWorldMatrix(true, false);
+        else {
+          t.parent?.updateWorldMatrix(true, false);
+          t.updateMatrixWorld();
+        }
+      }
+    }
+    const o = this.rayO.set(origin[0], origin[1], origin[2]).applyMatrix4(w.matrixWorld);
+    const d = this.rayD.set(dir[0], dir[1], dir[2]).transformDirection(w.matrixWorld);
     this.raycaster.set(o, d);
     this.raycaster.far = maxDist;
     this.raycaster.firstHitOnly = true;
-    const hits = this.raycaster.intersectObjects([...this.targets], true);
+    this.rayTargets.length = 0;
+    for (const t of this.targets) this.rayTargets.push(t);
+    const hits = this.raycaster.intersectObjects(this.rayTargets, true);
     const h = hits[0];
     if (!h) return null;
     const local = w.worldToLocal(h.point.clone());
@@ -935,11 +1001,15 @@ export class Engine {
   private tick(now: number, sync = false) {
     const ctx = this.ctx;
     const t0 = performance.now();
+    this.raycastFresh = false;
     this.compileLog.frame(t0, -1);
-    const prof = this.prof;
+    const trace = this.trace;
+    const prof = this.prof ?? trace?.profiler ?? null;
+    if (trace) trace.beginFrame(now);
+    else prof?.beginFrame(now);
     // read-backs whose GPU work is done, before this frame queues anything (./frameReadback.ts)
+    prof?.mark('readback');
     if (!this.contextLost) this.post.pollReadbacks();
-    prof?.beginFrame(now);
     prof?.mark('snapshot');
     ctx.dt = Math.min(0.1, Math.max(0, (now - this.lastWall) / 1000));
     this.lastWall = now;
@@ -977,7 +1047,9 @@ export class Engine {
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
     }
     this.frameMs = performance.now() - t0;
+    trace?.endFrame(this.frameMs);
     this.compileLog.frame(performance.now(), this.frameMs);
+    this.programKeep.tick();
     const f = this.fpsAcc;
     f.frames++;
     f.total++;
@@ -1039,7 +1111,7 @@ export class Engine {
       programGate: ProgramGateStats;
     }
   > {
-    if (this.prof) throw new Error('profile already running');
+    if (this.prof || this.trace) throw new Error('profile already running');
     const p = new FrameProfiler(this.ctx.renderer.getContext() as WebGL2RenderingContext);
     p.start();
     this.prof = p;
@@ -1083,6 +1155,31 @@ export class Engine {
     };
   }
 
+  /** `engine.trace`: start a per-frame hitch record, or stop it and return it (./EngineFrameTrace.ts). */
+  private traceHook(o: { start?: boolean; stop?: boolean; longMs?: number }): TraceResult | boolean | null {
+    if (o.start) {
+      if (this.prof || this.trace) throw new Error('profile already running');
+      const r = this.ctx.renderer;
+      this.trace = new FrameTrace(
+        r.getContext() as WebGL2RenderingContext,
+        {
+          programs: () => r.info.programs?.length ?? 0,
+          textures: () => r.info.memory.textures,
+          geometries: () => r.info.memory.geometries,
+        },
+        o.longMs ?? 50,
+      );
+      this.trace.start();
+      return true;
+    }
+    if (o.stop) {
+      const t = this.trace;
+      this.trace = null;
+      return t ? t.stop() : null;
+    }
+    return null;
+  }
+
   /** Sky env map / lighting shader config switched off by `experiment` (restored by `reset`). */
   private savedEnv: THREE.Texture | null | undefined;
   private savedShader: ReturnType<typeof lightingShaderConfig> | null = null;
@@ -1120,9 +1217,16 @@ export class Engine {
       this.clipUseOn = true;
       this.auxOn = true;
       this.auxViewOn = true;
+      this.raycastMemoOn = true;
+      this.vmGateOn = true;
+      this.programKeep.setEnabled(true);
+      postFlags.noClip = true;
+      warmFlags.decals = true;
+      warmFlags.gadgets = true;
       if (this.savedShader) setLightingShaderConfig(this.savedShader);
       this.savedShader = null;
       vmPass.ownNear = true;
+      vmWarmFlags.on = true;
       fpItemFlags.items = true;
       charCullFlags.on = true;
       charLodFlags.on = true;
@@ -1171,6 +1275,12 @@ export class Engine {
     if (typeof o.giBounds === 'boolean') lightingUniforms.r6GiBounds.value = o.giBounds ? 1 : 0;
     if (typeof o.aux === 'boolean') this.auxOn = o.aux;
     if (typeof o.auxView === 'boolean') this.auxViewOn = o.auxView;
+    if (typeof o.raycastMemo === 'boolean') this.raycastMemoOn = o.raycastMemo;
+    if (typeof o.vmGate === 'boolean') this.vmGateOn = o.vmGate;
+    if (typeof o.programKeep === 'boolean') this.programKeep.setEnabled(o.programKeep);
+    if (typeof o.postNoClip === 'boolean') postFlags.noClip = o.postNoClip;
+    if (typeof o.decalWarm === 'boolean') warmFlags.decals = o.decalWarm;
+    if (typeof o.gadgetWarm === 'boolean') warmFlags.gadgets = o.gadgetWarm;
     if (typeof o.env === 'boolean') {
       const sc = this.ctx.scene;
       if (!o.env && this.savedEnv === undefined) {
@@ -1188,6 +1298,7 @@ export class Engine {
     }
     if (typeof o.shadows === 'boolean') this.lighting.setShadows(o.shadows ? q.shadowMapSize : 0);
     if (typeof o.vmNear === 'boolean') vmPass.ownNear = o.vmNear;
+    if (typeof o.vmWarm === 'boolean') vmWarmFlags.on = o.vmWarm;
     if (typeof o.fpItems === 'boolean') fpItemFlags.items = o.fpItems;
     const look = setLookFlags((o.look as Record<string, unknown> | undefined) ?? {});
 
@@ -1207,10 +1318,17 @@ export class Engine {
       giBounds: lightingUniforms.r6GiBounds.value > 0.5,
       aux: this.auxOn,
       auxView: this.auxViewOn,
+      raycastMemo: this.raycastMemoOn,
+      vmGate: this.vmGateOn,
+      programKeep: this.programKeep.enabled,
+      postNoClip: postFlags.noClip,
+      decalWarm: warmFlags.decals,
+      gadgetWarm: warmFlags.gadgets,
       env: !!this.ctx.scene.environment,
       lighting: lightingShaderConfig(),
       shadows: this.ctx.renderer.shadowMap.enabled,
       vmNear: vmPass.ownNear,
+      vmWarm: vmWarmFlags.on,
       fpItems: fpItemFlags.items,
       charCull: charCullFlags.on,
       charLod: { on: charLodFlags.on, px: [...charLodFlags.px] },
@@ -1265,6 +1383,7 @@ export class Engine {
       aux: { ...this.aux.stats },
       clipWarm: { ...this.clipWarm.stats },
       programGate: { ...this.gate.stats, enabled: this.gate.enabled, pending: this.gate.pending },
+      programKeep: { ...this.programKeep.stats, enabled: this.programKeep.enabled },
     };
   }
 
@@ -1293,6 +1412,7 @@ export class Engine {
     this.aux.dispose();
     this.lighting.dispose();
     this.post.dispose();
+    this.programKeep.dispose();
     this.linearKey?.dispose();
     setLightingRig(this.ctx.scene, null);
     this.ctx.renderer.dispose();
