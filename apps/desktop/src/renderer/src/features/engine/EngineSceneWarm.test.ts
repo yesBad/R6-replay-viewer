@@ -23,13 +23,14 @@ function setup(fail?: 'throw' | 'reject') {
   for (let i = 0; i < 20; i++) mesh(map);
   for (let i = 0; i < 3; i++) mesh(ops);
   mesh(vm);
-  const calls: { which: string; n: number }[] = [];
+  const calls: { which: string; n: number; pending: number }[] = [];
+  let self: SceneWarm | undefined;
   const compile = vi.fn((root: THREE.Object3D, which: 'both' | 'plain' | 'clip') => {
     let n = 0;
     root.traverse(() => {
       n++;
     });
-    calls.push({ which, n });
+    calls.push({ which, n, pending: self?.pending ?? -1 });
     if (fail === 'throw') throw new Error('lost context');
     return fail === 'reject' ? Promise.reject(new Error('link')) : Promise.resolve();
   });
@@ -40,6 +41,7 @@ function setup(fail?: 'throw' | 'reject') {
   } as unknown as THREE.WebGLRenderer;
   const handOff = vi.fn();
   const warm = new SceneWarm(renderer, scene, world, () => map, compile, handOff);
+  self = warm;
   const sum = (which: string) => calls.filter((c) => c.which === which).reduce((a, c) => a + c.n, 0);
   return { warm, map, ops, mesh, calls, sum, handOff };
 }
@@ -130,6 +132,24 @@ describe('SceneWarm (unit 94)', () => {
     expect(warm.clipPending).toBe(0);
   });
 
+  it('counts what the sweep has left before its clipped step as batches link, nothing once done', async () => {
+    const { warm, calls } = setup();
+    expect(warm.pending).toBe(0);
+    const p = warm.sweep();
+    // the world's 3, the viewmodel's 1 and the map's 20 (no textures to upload): the first batch is out
+    expect(warm.pending).toBe(24);
+    await p;
+    expect(calls.map((c) => [c.which, c.pending])).toEqual([
+      ['plain', 24],
+      ['plain', 20],
+      ['plain', 20],
+      // the clipped step counts as the `clip` warm-up: the sweep is one item until it ends
+      ['clip', 1],
+      ['clip', 1],
+    ]);
+    expect(warm.pending).toBe(0);
+  });
+
   it('a sweep asked for while one runs runs once more after it', async () => {
     const { warm } = setup();
     const a = warm.sweep();
@@ -144,6 +164,7 @@ describe('SceneWarm (unit 94)', () => {
     warm.queueClip(map.children);
     const first = warm.sweep();
     warm.close();
+    expect(warm.pending).toBe(0);
     await first;
     // stopped before the clipped step: the queue went to the program gate instead
     expect(calls.filter((c) => c.which === 'clip')).toHaveLength(0);

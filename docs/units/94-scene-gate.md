@@ -44,6 +44,11 @@ A module any system reports pending warm-up work to. The scene gate waits until 
 - A source whose count stays the same (above 0) for 20 s while loading counts as stalled, so 0 (a weapon
   fetch that hangs, a compile that never links). `engine.warmups` lists it under `stalled`. Each new load
   gives every source its full time again.
+- **Main-thread stalls do not count** towards either 20 s. While loading, the gate polls every 100 ms; a gap
+  of 1 s or more between two polls (`STALL_GAP_MS`) is a stall, one long frame in which no warm-up could
+  move. The first frame with the map's lighting held the main thread for 11–220 s on the loaded machine
+  (known gaps). Counted as time, it expired every warm-up pending across it, and the gate let the round
+  through with the sweep not started.
 - `warmupState.loading`: the overlay covers the scene. Warm-ups may then use the GPU harder.
   `onWarmupLoading(cb)` tells when it changes (the engine stops a running sweep then).
 - A source that throws or returns a bad number counts as 0.
@@ -58,7 +63,7 @@ Registered warm-ups:
 | `decals`     | `decals/system.ts`                             | the library's first fetch, a model to rebuild, definitions waiting for textures, and their compiles            |
 | `gadgets`    | `characters/index.ts` (`devices.warm`)         | each gadget template compile                                                                                   |
 | `clip`       | `engine/EngineSceneWarm.ts`                    | the clipped key of what compiled under the loading screen (map, gadget templates, decals), queued or compiling |
-| `scene`      | `engine/Engine.ts` `warmScene`                 | the scene sweep                                                                                                |
+| `scene`      | `engine/EngineSceneWarm.ts` (`pending`)        | representatives and textures the scene sweep has left before its clipped step; at least 1 while it runs        |
 
 **For unit 93 (equipment prefetch).** Register equipment loads with `registerWarmup('equipment', () => n)`
 or wrap each load in `trackWarmup('equipment', promise)`. Nothing else is needed: the gate sums every name.
@@ -75,9 +80,19 @@ Once every other gate stage is done, the Renderer stage:
 2. **Asks the engine for a scene sweep** (`Engine.warmScene`, once per session).
 3. **Waits until no warm-up and no gated program is pending.** Detail: "Compiling shaders (N left)", with a
    determinate bar (1 − left / most seen). The cap is 30 s (`COMPILE_CAP_MS`), counted from when the gate
-   saw the lighting in (the lighting wait has its own 30 s from the start of the stage). The first frame
-   with the map's lighting can hold the main thread for a long time (known gaps); counted from the stage
-   start, the cap ran out during that frame and the round was let through without a sweep.
+   saw the lighting in (the lighting wait has its own 30 s from the start of the stage). Both caps leave out
+   main-thread stalls (a gap of 1 s or more between two updates, as in the registry). Lighting and warm-ups
+   together stop at 120 s of wall time from the start of the stage (`COMPILE_WALL_CAP_MS`, stalls
+   included), so a slow machine still gets in; a frame that is running then still has to end. The first frame with the map's lighting can hold the main thread for a long
+   time (known gaps): counted from the stage start, or with that frame counted in, the cap ran out during
+   it and the round was let through without a sweep (real runs `new4`–`new6`).
+   **On slow frames the engine draws a few frames a second meanwhile** behind the overlay (the map load's
+   render hold, `mapLoad.holdMs`, 250 ms between ticks), while a frame over 250 ms is less than 2 s old. The
+   sweep and the other warm-ups then get the main thread between two frames. Without it the engine drew
+   every frame it could: on the loaded machine a frame of the whole map took 18–38 s, the sweep got one
+   12 ms slice per frame and did 270 of 3,074 items in 75 s (`new7`). Fast frames are left alone (the
+   viewmodel and decal warm-ups step once per frame). No hold while waiting for the lighting (it comes in
+   through frames) nor in step 4.
 4. **Waits for 500 ms of smooth frames**, as before. Detail: "Waiting for smooth frames". When the stage
    waited for lighting or warm-ups, the smooth time and its 8 s cap (`SETTLE_CAP_MS`) count from when they
    were done, not from the start of the stage. Otherwise a sweep longer than 8 s would end the stage with a
@@ -88,8 +103,11 @@ through.
 
 ### Scene sweep (`engine/EngineSceneWarm.ts`)
 
-Run once the lighting is in, counted as the `scene` warm-up. The steps go in the order play needs them, so
-whatever the 30 s cap cuts off is the least likely to be drawn first:
+Run once the lighting is in. What it has left before its clipped step (representatives and textures) is the
+`scene` warm-up, counted down as batches link: the bar moves, and a long sweep is not taken for a stuck one.
+A first version tracked the sweep's promise as one item, which stopped counting after 20 s while the sweep
+still worked. The steps go in the order play needs them, so whatever the cap cuts off is the least likely to
+be drawn first:
 
 1. **Main-view programs of what play draws first.** One representative per program input
    (`EngineProgramGate.representatives`: material ids, object kind, attribute names) of everything under the
@@ -98,8 +116,8 @@ whatever the 30 s cap cuts off is the least likely to be drawn first:
    program gate, so it draws at once.
 2. **Their textures.** Those not on the GPU yet go up with `renderer.initTexture`, 12 ms of uploads per task,
    so a first look at an operator does not upload its textures in a frame. The map system uploads the map's.
-3. **The map's main-view programs.** Mostly found in three's cache (CPU time only), but the lighting changes
-   some of them after the map system compiled them (below).
+3. **The map's main-view programs.** Mostly found in three's cache from the map system's compile (CPU time
+   only); what was added under the map since is built here.
 4. **Clipped programs** (one clipping plane: the overhead view's first frame and floor cuts, minimap tiles):
    the rest of the world first, then the map's queue (below), each representative once. The viewmodel is
    never drawn clipped.
@@ -115,10 +133,13 @@ A sweep asked for while one runs runs once more after it. When the overlay goes 
 still running stops where it is: what it did not reach compiles on its first draw through the program gate,
 as before, and nothing of the sweep competes with play.
 
-**Why the map is in the sweep.** About 89 of the map's programs are built a second time once the lighting is
-in (real Chalet R04, with and without this unit: `mat594`, `mat615:emissive`, …, same names, new cache keys).
-The lighting changes their program keys after the map system compiled them. Without the sweep they are built
-in the frames that first draw them, behind the overlay if it is still up, in play if not.
+**The frame after the lighting.** About 90 of the map's programs are built a second time once the lighting
+is in (real Chalet R04, with and without this unit: `mat594`, `mat615:emissive`, …, same names, new cache
+keys), in one frame. The sun bounce (unit 60, `engine/lightingBounce.ts`) renders the whole scene into its
+own target once the GI is on the GPU. That render does not go through the program gate, so three builds
+every program for that target synchronously, in the frame that runs it. The sweep cannot take that frame
+over (it compiles for the main view and the clipped key); the scene gate makes it fall behind the loading
+screen instead of into play (known gaps).
 
 ### Clipped programs during the load (`mapSystem.ts`, `Engine.ts`, `EngineSceneWarm.ts`)
 
@@ -147,11 +168,11 @@ While the overlay is up, four groups compile at once without the 150 ms gap. In 
 
 ## Switches and defaults
 
-| Switch                                      | Default | Off                                                                                         |
-| ------------------------------------------- | ------- | ------------------------------------------------------------------------------------------- |
-| `engine.experiment({ sceneWarm })`          | on      | Master behaviour: the gate counts the program gate only, no sweep, `later` clipped programs |
-| `mapLoad: { clipDuringLoad }`               | on      | The map's clipped programs `clipDelayMs` after it shows, even with `sceneWarm`              |
-| `R6_EXPERIMENT='{"sceneWarm":false}'` (e2e) | —       | Sets `sceneWarm` at launch, before the first map load                                       |
+| Switch                                      | Default | Off                                                                                                                                                  |
+| ------------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `engine.experiment({ sceneWarm })`          | on      | Master behaviour: the gate counts the program gate only (caps on wall time from the stage start), no sweep, `later` clipped programs, no render hold |
+| `mapLoad: { clipDuringLoad }`               | on      | The map's clipped programs `clipDelayMs` after it shows, even with `sceneWarm`                                                                       |
+| `R6_EXPERIMENT='{"sceneWarm":false}'` (e2e) | —       | Sets `sceneWarm` at launch, before the first map load                                                                                                |
 
 `sceneWarm` changes what is drawn only in time (what compiles before the reveal). The image after the reveal
 is the same. So it is on by default without a spec 86 diff.
@@ -159,15 +180,18 @@ is the same. So it is on by default without a spec 86 diff.
 ## Tests
 
 - `engine/warmups.test.ts`: sources by name, broken sources, tracked promises (resolved, rejected, timed
-  out), the loading flag and the reveal snapshot.
+  out), stalled sources, a main-thread stall left out of both timeouts, the loading listeners, the loading
+  flag and the reveal snapshot.
 - `engine/EngineSceneWarm.test.ts`: the whole world and the viewmodel for the main view (the map counted
   apart), the clipped queue held until the sweep and compiled once per representative with the world's,
   work queued after the sweep compiled at once, the hand-off to the program gate (without disposed objects)
   when the overlay goes, a sweep stopped by `close()` and one asked for after it, a sweep asked for while one
-  runs, compiles that throw or reject.
+  runs, compiles that throw or reject, the `scene` count moving as batches link.
 - `loading/session.test.ts` ("scene gate: lighting and warm-ups"): the lighting first, one sweep, counts in
-  the detail, a determinate bar, the loading flag, a lighting failure noted, the cap on a warm-up that never
-  finishes.
+  the detail, a determinate bar, the loading flag, a lighting failure noted, the cap on a lighting or a
+  warm-up that never finishes, the cap counted from a late lighting and without a main-thread stall, the
+  wall-time cap, the frame pacing counted from when the warm-ups were done, the render hold while the
+  warm-ups run.
 - `apps/desktop/e2e/94-scene-gate.spec.ts`:
   - mock (always): the reveal waits for the lighting and every warm-up. No program is built after the
     reveal, in 5 s of play or on the first switch into each camera mode, except the mock's placeholder

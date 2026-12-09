@@ -106,7 +106,7 @@ import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
 import { registerAllSystems } from './systems';
 import { warmFlags } from './warmFlags';
-import { onWarmupLoading, registerWarmup, trackWarmup, warmupState, warmupStats } from './warmups';
+import { onWarmupLoading, registerWarmup, warmupState, warmupStats } from './warmups';
 
 type Listener = (payload: never) => void;
 
@@ -479,10 +479,12 @@ export class Engine {
       (root, which) => Promise.all(compileKeys(root, this.ctx.activeCamera, scene, which)),
       (objs) => this.gate.enqueue(objs, GATE_CLIP, mapLoadTuning.clipDelayMs),
     );
-    // unit 94: the clipped programs compiled under the loading screen are a warm-up it waits for; when the
+    // unit 94: what the scene sweep has left and the clipped programs compiled under the loading screen are
+    // warm-ups it waits for; when the
     // loading screen comes or goes, a running sweep stops and the clipped programs still queued for it go to
     // the program gate's low-priority queue (as `clipped: 'later'`)
     this.unsubs.push(
+      registerWarmup('scene', () => (warmFlags.scene ? this.sceneWarm.pending : 0)),
       registerWarmup('clip', () => (warmFlags.scene ? this.sceneWarm.clipPending : 0)),
       onWarmupLoading(() => this.sceneWarm.close()),
     );
@@ -1495,7 +1497,7 @@ export class Engine {
       this.sceneWarm.release();
       return Promise.resolve();
     }
-    return trackWarmup('scene', this.sceneWarm.sweep());
+    return this.sceneWarm.sweep();
   }
 
   /** Reset the fps window (e2e measures a clean interval). */

@@ -5,6 +5,7 @@ import {
   pendingWarmups,
   registerWarmup,
   resetWarmups,
+  STALL_GAP_MS,
   setWarmupLoading,
   TRACK_TIMEOUT_MS,
   trackWarmup,
@@ -17,6 +18,14 @@ afterEach(() => {
   resetWarmups();
   vi.useRealTimers();
 });
+
+/** Let `ms` pass with the loading screen polling every 100 ms (fake timers). */
+function poll(ms: number): void {
+  for (let left = ms; left > 0; left -= 100) {
+    vi.advanceTimersByTime(Math.min(100, left));
+    warmupsByName();
+  }
+}
 
 describe('warm-up registry', () => {
   it('sums polled sources by name and drops a source when unregistered', () => {
@@ -60,11 +69,37 @@ describe('warm-up registry', () => {
 
   it('stops counting a promise that never settles after the timeout', () => {
     vi.useFakeTimers();
-    trackWarmup('scene', new Promise(() => undefined));
+    trackWarmup('gadgets', new Promise(() => undefined));
     expect(pendingWarmups()).toBe(1);
-    vi.advanceTimersByTime(TRACK_TIMEOUT_MS - 1);
+    vi.advanceTimersByTime(TRACK_TIMEOUT_MS);
     expect(pendingWarmups()).toBe(1);
     vi.advanceTimersByTime(1);
+    expect(pendingWarmups()).toBe(0);
+    expect(warmupStats().done).toEqual({ gadgets: 1 });
+  });
+
+  it('does not count a main-thread stall towards the timeouts while loading', () => {
+    vi.useFakeTimers();
+    setWarmupLoading(true);
+    registerWarmup('decals', () => 1);
+    trackWarmup('gadgets', new Promise(() => undefined));
+    poll(TRACK_TIMEOUT_MS / 2);
+    // one long frame (the first frames with the map's lighting): no poll for a minute
+    vi.advanceTimersByTime(60_000);
+    expect(warmupsByName()).toEqual({ decals: 1, gadgets: 1 });
+    poll(TRACK_TIMEOUT_MS / 2 - 100);
+    expect(warmupsByName()).toEqual({ decals: 1, gadgets: 1 });
+    poll(300); // (the source's time starts at its first poll)
+    expect(warmupsByName()).toEqual({});
+    expect(warmupStats().stalled).toEqual(['decals']);
+    // a gap shorter than STALL_GAP_MS is time they had
+    resetWarmups();
+    setWarmupLoading(true);
+    trackWarmup('gadgets', new Promise(() => undefined));
+    for (let t = 0; t <= TRACK_TIMEOUT_MS; t += STALL_GAP_MS - 1) {
+      vi.advanceTimersByTime(STALL_GAP_MS - 1);
+      warmupsByName();
+    }
     expect(pendingWarmups()).toBe(0);
   });
 
@@ -75,10 +110,10 @@ describe('warm-up registry', () => {
     registerWarmup('decals', () => 1);
     setWarmupLoading(true);
     expect(warmupsByName()).toEqual({ viewmodels: 2, decals: 1 });
-    vi.advanceTimersByTime(TRACK_TIMEOUT_MS / 2);
+    poll(TRACK_TIMEOUT_MS / 2);
     vm = 1; // moving: its time starts again
     expect(warmupsByName()).toEqual({ viewmodels: 1, decals: 1 });
-    vi.advanceTimersByTime(TRACK_TIMEOUT_MS / 2 + 1);
+    poll(TRACK_TIMEOUT_MS / 2 + 100);
     expect(warmupsByName()).toEqual({ viewmodels: 1 });
     expect(warmupStats().stalled).toEqual(['decals']);
     // a new load gives every source its full time again

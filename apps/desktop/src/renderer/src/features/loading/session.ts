@@ -108,6 +108,15 @@ export const SETTLE_MS = 500;
 export const SETTLE_CAP_MS = 8_000;
 /** Never wait longer than this for pending programs (they draw once linked; nothing stalls meanwhile). */
 export const COMPILE_CAP_MS = 30_000;
+/**
+ * A gap this long between two updates (every TICK_MS) is a main-thread stall; COMPILE_CAP_MS counts without
+ * it (no work moved meanwhile). The whole scene gate (lighting and warm-ups) never waits longer than
+ * COMPILE_WALL_CAP_MS of wall time, stalls included.
+ */
+export const STALL_GAP_MS = 1_000;
+export const COMPILE_WALL_CAP_MS = 120_000;
+/** The scene gate holds the engine's frames while a long frame is this recent (see `settleState`). */
+const HOLD_WINDOW_MS = 2_000;
 const TICK_MS = 100;
 const MAX_LOG = 600;
 /** Samples closer than this with the same kind of phase text replace the previous one. */
@@ -209,6 +218,11 @@ let sceneProgress = 0;
 let sceneWaited = false;
 let lightingAt: number | undefined;
 let workDoneAt: number | undefined;
+/** The scene gate's last update, and the main-thread stalls since its cap started counting. */
+let gateTickAt: number | undefined;
+let stalledMs = 0;
+/** The scene gate waits for warm-ups: the engine draws a few frames a second behind the overlay. */
+let sceneHold = false;
 
 /** Scene-gate work left (unit 94): the lighting, then programs and warm-up items. */
 export interface SceneWork {
@@ -238,8 +252,9 @@ export function sceneDetail(w: SceneWork): string {
  * Frame pacing for the scene gate, which started running at `since`: settled after env.settleMs without a
  * long frame (a frame overdue right now counts as one: the main thread just came out of a stall). Unit 94:
  * first the lighting (COMPILE_CAP_MS from `since`), then the warm-ups (COMPILE_CAP_MS from when the lighting
- * was seen in: the first frames with the map's lighting can take long, and the sweep only starts after them);
- * the frame pacing and its SETTLE_CAP_MS then count from when they were done.
+ * was seen in); both caps leave out main-thread stalls (the first frames with the map's lighting took 11–220 s
+ * on a loaded machine, and the sweep only starts after them), and both together stop at COMPILE_WALL_CAP_MS
+ * from `since`. The frame pacing and its SETTLE_CAP_MS then count from when they were done.
  */
 function settleState(t: number, since: number): NonNullable<StageInput['settle']> {
   if (settled) return settled;
@@ -248,10 +263,17 @@ function settleState(t: number, since: number): NonNullable<StageInput['settle']
     ? Math.max(fr.lastLongAt, t - fr.lastFrameAt > LONG_FRAME_MS ? t : Number.NEGATIVE_INFINITY)
     : Number.NEGATIVE_INFINITY;
   const ms = Math.round(t - since);
+  // `sceneWarm` off: master's gate (caps on wall time from the stage start)
+  const unit94 = warmFlags.scene;
+  if (unit94 && gateTickAt !== undefined && t - gateTickAt >= STALL_GAP_MS) stalledMs += t - gateTickAt;
+  gateTickAt = t;
   let w = sceneWork();
   // the lighting first: a lighting change can rebuild programs, so the sweep comes after it (its own warm-up
   // item counts from the call on)
-  if (w.lighting) lightingAt ??= t;
+  if (w.lighting && lightingAt === undefined) {
+    lightingAt = t;
+    stalledMs = 0;
+  }
   if (w.lighting && !swept) {
     swept = true;
     env.warmScene?.();
@@ -264,11 +286,20 @@ function settleState(t: number, since: number): NonNullable<StageInput['settle']
     sceneWaited = true;
     sceneMax = Math.max(sceneMax, w.items);
     if (w.lighting && sceneMax > 0) sceneProgress = Math.max(sceneProgress, 1 - w.items / sceneMax);
-    if (t - (lightingAt ?? since) >= COMPILE_CAP_MS) settled = { state: 'timeout', ms, note };
+    const from = lightingAt ?? since;
+    if (t - from - stalledMs >= COMPILE_CAP_MS || t - since >= COMPILE_WALL_CAP_MS) {
+      settled = { state: 'timeout', ms, note };
+    }
+    // slow frames: the sweep and the other warm-ups get the main thread between two frames, as the map load
+    // does. A frame of the whole map behind the overlay took 18–38 s on the loaded machine and left one 12 ms
+    // compile slice per frame (real run new7: 270 of 3,074 items in 75 s). Fast frames are left alone (the
+    // viewmodel and decal warm-ups step once per frame); the frame pacing below wants every frame.
+    sceneHold = !settled && w.lighting && unit94 && t - lastLong < HOLD_WINDOW_MS;
     return settled ?? { state: 'waiting', detail: sceneDetail(w), progress: sceneProgress };
   }
+  sceneHold = false;
   sceneProgress = 1;
-  if (sceneWaited) workDoneAt ??= t;
+  if (sceneWaited && unit94) workDoneAt ??= t;
   const from = workDoneAt ?? since;
   if (!fr || t - Math.max(from, lastLong) >= env.settleMs) settled = { state: 'settled', ms, note };
   else if (t - from >= SETTLE_CAP_MS) settled = { state: 'timeout', ms, note };
@@ -302,6 +333,9 @@ export function beginLoading(key: string): void {
   sceneWaited = false;
   lightingAt = undefined;
   workDoneAt = undefined;
+  gateTickAt = undefined;
+  stalledMs = 0;
+  sceneHold = false;
   const t = env.now();
   useLoading.setState({ ...idle(), key, startedAt: t, active: true });
   startTimer();
@@ -425,9 +459,10 @@ export function update(): void {
     noteReveal({ at: t, pending: w.items - w.programs, programs: w.programs, lighting: w.lighting });
   }
   // the overlay hides the scene until the map is in: the engine draws a few frames a second meanwhile, and
-  // the map load gets the main thread and the GPU
+  // the map load gets the main thread and the GPU (and the scene gate's warm-ups, unit 94)
   const mapStage = stages.find((st) => st.id === 'map');
-  env.holdRender?.(active && !fatal && !!mapStage && !TERMINAL.has(mapStage.state));
+  const mapLoading = !!mapStage && !TERMINAL.has(mapStage.state);
+  env.holdRender?.(active && !fatal && (mapLoading || (sceneHold && !ready)));
   const log = appendSample(cur.log, { t: Math.round(t - cur.startedAt), overall, phase: phaseText });
   const changed =
     active !== cur.active ||

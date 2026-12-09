@@ -8,9 +8,12 @@
  *     items it still has to do (queued groups, definitions waiting for their textures). For queues that fill
  *     over time. Returns the unregister function. A source whose count stays the same (above 0) for
  *     TRACK_TIMEOUT_MS while loading counts as stalled (0), like a tracked promise that never settles.
- *   - `trackWarmup(name, promise)`: one item until the promise settles (a compile of a template, a sweep).
- *     An item stops counting after TRACK_TIMEOUT_MS even if its promise never settles (lost context, driver),
- *     so a stuck compile cannot hold the loading screen.
+ *   - `trackWarmup(name, promise)`: one item until the promise settles (a compile of a template). An item
+ *     stops counting after TRACK_TIMEOUT_MS even if its promise never settles (lost context, driver), so a
+ *     stuck compile cannot hold the loading screen.
+ * Both timeouts are checked when polled. While loading (polled every 100 ms) a gap of STALL_GAP_MS or more
+ * between two polls is a main-thread stall (one long frame: the first frames with the map's lighting took
+ * 11–220 s on a loaded machine): it gave no warm-up a chance to move, so it does not count towards them.
  *
  * `warmupState.loading` is true while the loading screen covers the scene: warm-ups may then use the GPU
  * process harder (bigger batches, no gaps), since there is no frame rate to protect. `onWarmupLoading` tells
@@ -21,18 +24,27 @@
 
 /** A tracked promise stops counting after this (ms), and so does a source whose count does not move. */
 export const TRACK_TIMEOUT_MS = 20_000;
+/** A gap this long between two polls while loading is a main-thread stall (see above). */
+export const STALL_GAP_MS = 1_000;
 
 interface Source {
   name: string;
   pending: () => number;
-  /** Its last count, and since when (Date.now()). */
+  /** Its last count, and since when (Date.now(), moved on by stalls). */
   last: number;
   since: number;
 }
 
+/** An unsettled tracked promise, counting since (Date.now(), moved on by stalls). */
+interface Tracked {
+  name: string;
+  since: number;
+}
+
 const sources = new Set<Source>();
-/** Unsettled tracked promises per name. */
-const inFlight = new Map<string, number>();
+const tracked = new Set<Tracked>();
+/** Date.now() of the last poll while loading. */
+let lastPoll = 0;
 /** Items finished per name (tracked promises settled) since the last reset. */
 const finished = new Map<string, number>();
 
@@ -63,16 +75,11 @@ export function registerWarmup(name: string, pending: () => number): () => void 
 
 /** Count `p` as one pending item of `name` until it settles (or TRACK_TIMEOUT_MS). Returns `p`. */
 export function trackWarmup<T>(name: string, p: Promise<T>): Promise<T> {
-  inFlight.set(name, (inFlight.get(name) ?? 0) + 1);
-  let open = true;
+  const item: Tracked = { name, since: Date.now() };
+  tracked.add(item);
   const end = () => {
-    if (!open) return;
-    open = false;
-    clearTimeout(timer);
-    inFlight.set(name, Math.max(0, (inFlight.get(name) ?? 1) - 1));
-    finished.set(name, (finished.get(name) ?? 0) + 1);
+    if (tracked.delete(item)) finished.set(name, (finished.get(name) ?? 0) + 1);
   };
-  const timer = setTimeout(end, TRACK_TIMEOUT_MS);
   p.then(end, end);
   return p;
 }
@@ -94,6 +101,14 @@ export function warmupsByName(): Record<string, number> {
   const out: Record<string, number> = {};
   const now = Date.now();
   stalled = [];
+  if (warmupState.loading) {
+    // a main-thread stall: no time any warm-up had (an item that came in during it starts from now)
+    if (lastPoll && now - lastPoll >= STALL_GAP_MS) {
+      for (const s of sources) s.since += now - Math.max(lastPoll, s.since);
+      for (const i of tracked) i.since += now - Math.max(lastPoll, i.since);
+    }
+    lastPoll = now;
+  }
   for (const s of sources) {
     const n = count(s.pending);
     if (n !== s.last) {
@@ -105,7 +120,15 @@ export function warmupsByName(): Record<string, number> {
     }
     if (n) out[s.name] = (out[s.name] ?? 0) + n;
   }
-  for (const [name, n] of inFlight) if (n) out[name] = (out[name] ?? 0) + n;
+  for (const i of tracked) {
+    if (now - i.since > TRACK_TIMEOUT_MS) {
+      // stuck: stops counting (a late settle is not counted again)
+      tracked.delete(i);
+      finished.set(i.name, (finished.get(i.name) ?? 0) + 1);
+      continue;
+    }
+    out[i.name] = (out[i.name] ?? 0) + 1;
+  }
   return out;
 }
 
@@ -119,8 +142,12 @@ export function pendingWarmups(): number {
 export function setWarmupLoading(on: boolean): void {
   if (on === warmupState.loading) return;
   warmupState.loading = on;
-  // a new load: every source gets its full time again
-  if (on) for (const s of sources) s.since = Date.now();
+  // a new load: every warm-up gets its full time again
+  if (on) {
+    lastPoll = Date.now();
+    for (const s of sources) s.since = lastPoll;
+    for (const i of tracked) i.since = lastPoll;
+  }
   for (const cb of [...loadingListeners]) {
     try {
       cb(on);
@@ -167,7 +194,8 @@ export function warmupStats(): {
 /** Tests: forget every source, tracked item and the reveal snapshot. */
 export function resetWarmups(): void {
   sources.clear();
-  inFlight.clear();
+  tracked.clear();
+  lastPoll = 0;
   finished.clear();
   loadingListeners.clear();
   stalled = [];

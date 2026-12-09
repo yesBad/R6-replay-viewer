@@ -30,7 +30,9 @@
  * gets no sweep (`release()`: lost context), goes there at once.
  *
  * Run by the scene gate once the map, its lighting and the operators are in (loading/session.ts → Engine
- * `warmScene`), counted as the `scene` warm-up; the clipped queue is the `clip` warm-up (./warmups.ts).
+ * `warmScene`). What it has left is the `scene` warm-up (`pending`: representatives and textures before
+ * step 3, at least 1 while it runs), the clipped queue the `clip` warm-up (./warmups.ts): counts that move as
+ * batches link, so a long sweep is not taken for a stuck one.
  * Switch: `engine.experiment({ sceneWarm: false })` (./warmFlags.ts).
  */
 import * as THREE from 'three';
@@ -145,7 +147,11 @@ export class SceneWarm {
   };
   private running: Promise<void> | null = null;
   private runningGen = 0;
+  /** A sweep runs (set before its first batch goes out, which is synchronous). */
+  private sweeping = false;
   private again = false;
+  /** Representatives and textures the running sweep has left before its clipped step. */
+  private left = 0;
   /** Representatives waiting for their clipped key; compiled once `open` (the sweep's last step). */
   private clipQueue: THREE.Object3D[] = [];
   private clipQueued = new Set<THREE.Object3D>();
@@ -172,6 +178,11 @@ export class SceneWarm {
   /** Representatives queued or compiling for their clipped key (the scene gate waits for none). */
   get clipPending(): number {
     return this.clipQueue.length + this.clipBusy;
+  }
+
+  /** Work the running sweep has left before its clipped step (at least 1 while it runs; 0 once stopped). */
+  get pending(): number {
+    return this.sweeping && this.runningGen === this.gen ? Math.max(1, this.left) : 0;
   }
 
   /**
@@ -241,6 +252,9 @@ export class SceneWarm {
     }
     const prev = this.running;
     const gen = this.gen;
+    this.runningGen = gen;
+    this.sweeping = true;
+    this.left = 0;
     const run = async () => {
       // (no await without one: a sweep asked for right after this one must find `again` already reset)
       if (prev) await prev;
@@ -250,10 +264,11 @@ export class SceneWarm {
       } while (this.again && gen === this.gen);
     };
     const p: Promise<void> = run().finally(() => {
-      if (this.running === p) this.running = null;
+      if (this.running !== p) return;
+      this.running = null;
+      this.sweeping = false;
     });
     this.running = p;
-    this.runningGen = gen;
     return p;
   }
 
@@ -311,19 +326,30 @@ export class SceneWarm {
     if (alive()) await Promise.all(flight);
   }
 
-  /** Compile `objs` (representatives) for `which` (see `pump`); stops when the generation changes. */
-  compileList(objs: THREE.Object3D[], which: 'plain' | 'clip', gen = this.gen): Promise<void> {
+  /**
+   * Compile `objs` (representatives) for `which` (see `pump`); stops when the generation changes. `done(n)`:
+   * n of them linked or were skipped.
+   */
+  compileList(
+    objs: THREE.Object3D[],
+    which: 'plain' | 'clip',
+    gen = this.gen,
+    done?: (n: number) => void,
+  ): Promise<void> {
     let i = 0;
     return this.pump(
       () => {
         if (i >= objs.length) return null;
-        // a disposed object (round switch meanwhile) has left its parent: nothing to compile for it
-        const part = objs.slice(i, i + CHUNK).filter((o) => o.parent !== null);
+        const slice = objs.slice(i, i + CHUNK);
         i += CHUNK;
+        // a disposed object (round switch meanwhile) has left its parent: nothing to compile for it
+        const part = slice.filter((o) => o.parent !== null);
+        if (part.length < slice.length) done?.(slice.length - part.length);
         return part;
       },
       which,
       () => gen === this.gen,
+      done,
     );
   }
 
@@ -371,13 +397,18 @@ export class SceneWarm {
     s.map = mapReps.length;
     s.world = reps.length;
     s.viewmodel = vmReps.length;
+    // their textures (the map system uploads the map's), counted from the start: the loading screen shows
+    // what is left
+    const textures = [...roots, ...vm].flatMap((r) => pendingTextures(r, this.renderer));
+    this.left = reps.length + vmReps.length + textures.length + mapReps.length;
+    const done = (n: number) => {
+      if (gen === this.gen) this.left = Math.max(0, this.left - n);
+    };
     // what play draws first: operators at every LOD, gadgets, markers, the viewmodel
-    await this.compileList([...reps, ...vmReps], 'plain', gen);
+    await this.compileList([...reps, ...vmReps], 'plain', gen, done);
     if (gen !== this.gen) return;
     s.compileMs = Math.round(performance.now() - t0);
-    // their textures (the map system uploads the map's)
     const t1 = performance.now();
-    const textures = [...roots, ...vm].flatMap((r) => pendingTextures(r, this.renderer));
     s.textures = 0;
     let slice = performance.now();
     for (const tex of textures) {
@@ -387,6 +418,7 @@ export class SceneWarm {
       } catch {
         /* uploads on its first draw instead */
       }
+      done(1);
       if (performance.now() - slice > TEXTURE_BUDGET_MS) {
         await nextTask();
         if (gen !== this.gen) return;
@@ -394,9 +426,9 @@ export class SceneWarm {
       }
     }
     s.textureMs = Math.round(performance.now() - t1);
-    // the map: mostly cached, but the lighting changed some of its programs since the map system compiled
+    // the map: mostly cached since the map system compiled it (what was added to it since is not)
     const t2 = performance.now();
-    await this.compileList(mapReps, 'plain', gen);
+    await this.compileList(mapReps, 'plain', gen, done);
     if (gen !== this.gen) return;
     s.mapMs = Math.round(performance.now() - t2);
     s.programsPlain = this.programCount();
