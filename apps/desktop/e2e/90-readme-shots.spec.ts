@@ -1,11 +1,12 @@
 /**
  * README screenshots (`bun run readme:shots`, see docs/RELEASING.md). Launches the real app on a real round
- * with real game assets, turns on Settings › Hide player names (replays carry real account names), and
- * saves the README images:
+ * with real game assets, turns on Settings › Hide player names (replays carry real account names) and turns
+ * off the x-ray outlines, aim indicators and name tags (the game's own look, no players seen through walls),
+ * and saves the README images:
  *
  *   docs/images/fpv.jpg         first person, just before a kill
  *   docs/images/follow.jpg      third-person follow during the action phase
- *   docs/images/overhead.jpg    overhead view with name tags, same moment
+ *   docs/images/overhead.jpg    overhead (tactical) view, same moment
  *   docs/images/scoreboard.jpg  the Tab scoreboard
  *   docs/images/library.jpg     the replay library with the match selected
  *   docs/images/shots.json      { version, date, round: "<season> · <map>" }
@@ -13,6 +14,7 @@
  *   R6_REAL=1 R6_SHOTS_ROUND=<.rec> R6_SHOTS_CACHE=<asset cache dir> (R6_GAME_DIR, R6_OODLE_DLL: game files)
  *   [R6_README_OUT=<dir>]   default docs/images
  *   [R6_README_FPV=<t>@<player index>] [R6_README_FOLLOW=…] [R6_README_OVERHEAD=<t>]   override the picks
+ *   [R6_README_SCAN=<dir>]  also save one follow candidate per kill there, to choose R6_README_FOLLOW by eye
  *
  * JPEG at 1600×900 CSS px. Every image must be checked by eye before committing (no names, no paths).
  */
@@ -96,8 +98,16 @@ async function save(page: Page, name: string): Promise<void> {
   console.log(`[90] ${name}: ${Math.round(fs.statSync(file).size / 1024)} KB`);
 }
 
+/**
+ * Picks chosen by eye for the reference round (docs/RELEASING.md), where the automatic pick lands behind cover
+ * now that the shots have no x-ray outlines. Keyed by the round file name; env overrides still win.
+ */
+const PICKS: Record<string, Record<string, string>> = {
+  'Match-2026-11-25_20-06-26-22976-R04.rec': { R6_README_FOLLOW: '226.9@7' },
+};
+
 function override(name: string): { t: number; player?: number } | undefined {
-  const v = process.env[name];
+  const v = process.env[name] ?? PICKS[path.basename(ROUND)]?.[name];
   if (!v) return undefined;
   const [t, p] = v.split('@');
   return { t: Number(t), player: p === undefined ? undefined : Number(p) };
@@ -111,6 +121,9 @@ test('README screenshots', async () => {
   const ud = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-readme-'));
   const settings = {
     ui: { firstRunCompleted: true, showIntroVideo: false, hidePlayerNames: true },
+    // the game's look: no x-ray outlines through walls ("wallhack"), aim cones or floating name tags
+    render: { outlines: false },
+    hud: { elements: { nameTags: false, aimIndicators: false } },
     assets: {
       textureTier: 2,
       autoExtract: true,
@@ -200,6 +213,19 @@ test('README screenshots', async () => {
       t: k3 ? k3.t - 2 : facts.actionStart + 45,
       player: k3?.killer,
     };
+    // R6_README_SCAN=<dir>: save a follow candidate per kill (killer, 2 s before) to pick R6_README_FOLLOW by eye;
+    // without x-ray the followed player can sit behind cover
+    const scan = process.env.R6_README_SCAN;
+    if (scan) {
+      fs.mkdirSync(scan, { recursive: true });
+      for (const [i, kk] of facts.kills.entries()) {
+        if (kk.killer === undefined) continue;
+        await pose(page, kk.t - 2, 'follow3p', kk.killer);
+        const f = path.join(scan, `follow-${i}-${(kk.t - 2).toFixed(1)}@${kk.killer}.jpg`);
+        await page.screenshot({ path: f, type: 'jpeg', quality: 80, scale: 'css' });
+        console.log(`[90] scan ${f}`);
+      }
+    }
     await pose(page, follow.t, 'follow3p', follow.player ?? 1);
     await save(page, 'follow.jpg');
 
