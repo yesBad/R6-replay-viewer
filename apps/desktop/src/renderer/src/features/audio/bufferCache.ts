@@ -195,6 +195,23 @@ export class BufferCache<B extends SizedBuffer> {
     return 'queued';
   }
 
+  /**
+   * Withdraw a load that has not started yet (still queued, any priority): its promise resolves null.
+   * Loads in flight and ready buffers are kept. Used when a warm window moves on (unit 95).
+   */
+  cancelQueued(url: string): boolean {
+    const e = this.entries.get(url);
+    if (e?.state !== 'queued') return false;
+    const q = e.priority === 'urgent' ? this.urgent : this.prefetchQ;
+    const i = q.indexOf(e);
+    if (i >= 0) q.splice(i, 1);
+    // a retry keeps its backoff (attempts, retryAt) for the next request
+    if (e.attempts > 0) e.state = 'failed';
+    else this.entries.delete(url);
+    e.resolve(null);
+    return true;
+  }
+
   /** Account extra bytes derived from a cached buffer (e.g. a downmix) against the budget. */
   grow(url: string, extraBytes: number): void {
     const e = this.entries.get(url);

@@ -828,3 +828,100 @@ describe('round notes (unit 96)', () => {
     expect(r).toMatchObject({ state: 'done', note: 'From memory cache' });
   });
 });
+
+describe('sound warm window (unit 95)', () => {
+  const base = {
+    roundLoaded: true,
+    attached: true,
+    charactersReady: true,
+    mapScene: scene('ready'),
+    map: map({ state: 'done' }),
+    settle: { state: 'settled' as const },
+  };
+  const warm = (p: Partial<NonNullable<StageInput['audioWarm']>>): StageInput['audioWarm'] => ({
+    state: 'warming',
+    gate: true,
+    round: null,
+    t: 60,
+    done: 0,
+    total: 0,
+    ...p,
+  });
+
+  it('gates the reveal while the cues at the start time decode, with real progress', () => {
+    const r = computeStages(input({ ...base, audioReady: true, audioWarm: warm({ done: 3, total: 12 }) }));
+    expect(byId(r).sound).toMatchObject({
+      state: 'running',
+      gate: true,
+      background: false,
+      weight: 1,
+      progress: 0.25,
+      detail: 'Decoding sounds 3 / 12',
+    });
+    expect(r.ready).toBe(false);
+    expect(r.phaseText).toBe('Decoding sounds 3 / 12');
+    const done = computeStages(
+      input({ ...base, audioReady: true, audioWarm: warm({ state: 'done', done: 12, total: 12, ms: 1400 }) }),
+    );
+    expect(byId(done).sound).toMatchObject({ state: 'done', gate: true, note: '12 sounds ready in 1.4 s' });
+    expect(done.ready).toBe(true);
+    expect(done.overall).toBe(1);
+    // media that failed to load are not reported as ready
+    const failed = computeStages(
+      input({ ...base, audioReady: true, audioWarm: warm({ state: 'done', done: 9, total: 12 }) }),
+    );
+    expect(byId(failed).sound.note).toBe('9 sounds ready (3 unavailable)');
+  });
+
+  it('a finished warm stage stays finished (latched) when the window moves', () => {
+    const first = computeStages(
+      input({ ...base, audioReady: true, audioWarm: warm({ state: 'done', total: 4, done: 4 }) }),
+    );
+    const latched = { sound: byId(first).sound };
+    const again = computeStages(input({ ...base, audioReady: true, audioWarm: warm({ total: 9 }), latched }));
+    expect(byId(again).sound.state).toBe('done');
+    expect(again.ready).toBe(true);
+  });
+
+  it('waits briefly for the sound map JSON, never for a sound bank build', () => {
+    const map0 = computeStages(input({ ...base, audioWarm: warm({ state: 'map' }) }));
+    expect(byId(map0).sound).toMatchObject({ state: 'running', gate: true, detail: 'Loading sound map' });
+    expect(map0.ready).toBe(false);
+    const building = computeStages(
+      input({
+        ...base,
+        audioWarm: warm({ state: 'map' }),
+        jobs: { 'sound:': job({ kind: 'sound', phase: 'media', done: 3, total: 10 }) },
+      }),
+    );
+    expect(byId(building).sound).toMatchObject({
+      state: 'running',
+      gate: false,
+      background: true,
+      progress: 0.3,
+    });
+    expect(building.ready).toBe(true);
+    // the audio system gave up waiting for the map (gate false): background, never blocks
+    const late = computeStages(input({ ...base, audioWarm: warm({ state: 'off', gate: false }) }));
+    expect(byId(late).sound).toMatchObject({ state: 'running', gate: false });
+    expect(late.ready).toBe(true);
+    // a warm that starts after the map came late stays in the background too
+    const lateWarm = computeStages(
+      input({ ...base, audioReady: true, audioWarm: warm({ gate: false, total: 5 }) }),
+    );
+    expect(byId(lateWarm).sound).toMatchObject({ state: 'done', gate: false });
+    expect(lateWarm.ready).toBe(true);
+  });
+
+  it('no sound for the round (no sound map, no WebAudio): done, with the reason', () => {
+    const r = computeStages(
+      input({
+        ...base,
+        audioReady: true,
+        audioWarm: warm({ state: 'off', gate: false, note: 'Sound unavailable' }),
+      }),
+    );
+    expect(byId(r).sound).toMatchObject({ state: 'done', gate: false, note: 'Sound unavailable' });
+    expect(r.ready).toBe(true);
+  });
+});

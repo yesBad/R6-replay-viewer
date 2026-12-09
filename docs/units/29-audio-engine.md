@@ -32,7 +32,7 @@ Production WebAudio engine for replay playback in `apps/desktop/src/renderer/src
 
 ### Buffers
 
-- **Budget:** decoded Float32 bytes, default 192 MB.
+- **Budget:** decoded Float32 bytes, 192 MB; since unit 95 scaled by `navigator.deviceMemory` (96 MB at 4 GB, 48 MB below).
 - **Eviction:** LRU. Buffers pinned by live voices are never evicted, and neither is the buffer that just loaded. Derived downmixes count against the budget (`grow`).
 - **Concurrency:** 4 concurrent fetch+decode. Urgent requests (a voice is waiting) go before prefetches, and a queued prefetch is promoted when a voice needs it.
 - **Errors:** per unit 14, a 404 is never refetched this session and the voice is skipped (`cuesUnavailable`). A 503 backs off 1, 2, 4 … 30 s. Other errors retry after 30 s. Each URL is warned once with `console.warn`, never `console.error`.
@@ -70,9 +70,10 @@ Production WebAudio engine for replay playback in `apps/desktop/src/renderer/src
   - every voice fades out over 12 ms;
   - the cursor re-arms at `lowerBound(t)`, so no cue from before the target ever plays;
   - the clock re-anchors;
-  - loops sounding at `t` restart at their offset (`elapsed·rate/speed`, modulo the loop region).
-- **Scrub:** two seeks less than 350 ms apart. With `muteWhenScrubbing`, the duck gain goes to 0 and nothing is scheduled until 300 ms after the last seek. Then playback resumes at the current playhead.
-- **Pause:** all voices fade out over 30 ms and nothing is scheduled. After 2 s idle the AudioContext is suspended to save power.
+  - loops sounding at `t` restart at their offset (`elapsed·rate/speed`, modulo the loop region);
+  - since unit 95, cues resume once the head of the warm window at `t` is decoded (at most 250 ms; see [unit 95](95-audio-warm.md)).
+- **Scrub:** a timeline drag is the playback store's `scrubbing` flag (unit 95): quiet while dragging, the rest position is decoded, a clean resume at the release. The old cadence rule (two seeks less than 350 ms apart; with `muteWhenScrubbing` the duck goes to 0 until 300 ms after the last seek) remains only as the fallback for keyboard seeks.
+- **Pause:** all voices fade out over 30 ms and nothing is scheduled. After 2 s idle the AudioContext is suspended to save power (not while the loading overlay holds playback or during a drag, unit 95). While paused, the window at the playhead is decoded (unit 95).
 - **Play and resume:** `resume()` is retried every 250 ms while playing. A `pointerdown`/`keydown` unlock path covers autoplay-blocked contexts.
 - **Round or sound-map change:** full rebuild.
 - **Player perspective** (`settings.audio.perspective === 'player'`): cues are rebuilt with `perspectivePlayer = followed`. The rebuild is debounced by 300 ms and is soft: one-shots continue, and the new timeline resumes after the horizon that was already scheduled, so nothing plays twice.
@@ -158,7 +159,7 @@ None.
   The scaffold version only emits shots, kills and the action beep, so the mock round is sparse; the first cue after 64 s is at 69.6 s.
 - **Unit 24 (engine):** `ctx.raycast` calls `world.updateMatrixWorld()` and copies the target set on every call. Audio casts at most 12 rays per frame. BVH-accelerated map meshes (three-mesh-bvh) and a cheaper or batched raycast would help on real maps.
 - **Units 14 and 15:** loop points are read from the WAV `smpl` chunk (anywhere in the file) or from Ogg `LOOPSTART=`/`LOOPEND=`/`LOOPLENGTH=` comments; please emit them there. No channel map is exposed, so the decoded channel order is assumed. 503 and 404 are handled as specified.
-- **Unit 22 (playback):** there is no explicit scrubbing state, so scrubbing is inferred from the seek cadence. A seek-bar drag start/end signal would be cleaner.
+- **Unit 22 (playback):** done in unit 95: the engine follows the store's `scrubbing` flag (`beginScrub` / `endScrub`); the seek cadence is only the fallback for keyboard seeks.
 - **Unit 17 (sound map):** `attenuation.curve` (m → dB) and `maxDistance` are honoured; otherwise the bus defaults in `spatial.ts` apply.
 
 ## Dependencies needed

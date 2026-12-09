@@ -14,6 +14,8 @@
  *               programs of new materials link synchronously on first use, e.g. 3 s for the minimap's
  *               variants of a fresh map), so the screen never fades into a frozen frame              (gate)
  *   sound       sound map (readiness `audio`, `sound` job)                                 (background)
+ *               — except the warm window (unit 95): decoding the cues of the first seconds at the start
+ *               time gates the reveal (small weight, capped by the audio system); a bank build never does
  *
  * Every number shown comes from code doing the work (job / loader / worker progress); stages without a
  * measurable fraction are indeterminate. Weights are fixed per stage kind; a stage that turns out to be a
@@ -23,6 +25,7 @@
  */
 import type { JobKind, MapSceneBuildPhase } from '@r6/shared';
 import type { JobSignal, MapLoadSignal, MapSceneSignal, RoundDelivery, RoundSignal } from '../../data';
+import type { AudioWarmSignal } from '../audio/warm';
 import type { CharacterLoadSignal } from '../characters/readiness';
 import type { EquipmentSignal } from '../equipment/progress';
 
@@ -79,6 +82,8 @@ export interface StageInput {
    * started for this round yet; `undefined`: not tracked here (the stage is skipped).
    */
   equipment?: EquipmentSignal | null;
+  /** The audio system's warm window for this round (unit 95); undefined = not attached / another round. */
+  audioWarm?: AudioWarmSignal;
   /** Session start (performance.now()); jobs older than this are history, not this load. */
   since: number;
   /**
@@ -585,6 +590,8 @@ function equipmentStage(i: StageInput): Stage {
         : (e.detail ?? 'Loading equipment');
   return { ...s, state: 'running', weight, progress, detail };
 }
+/** Weight of the sound stage while it gates the reveal (warm window, unit 95). */
+const SOUND_WARM_WEIGHT = 1;
 
 function soundStage(i: StageInput): Stage {
   const s: Stage = {
@@ -597,8 +604,28 @@ function soundStage(i: StageInput): Stage {
   };
   if (!i.engine) return { ...s, state: 'skipped', note: '3D view unavailable' };
   if (!i.attached) return s;
-  if (i.audioReady) return { ...s, state: 'done', progress: 1 };
   const job = Object.values(i.jobs).find((j) => j.kind === 'sound' && ACTIVE.has(j.state));
+  // the warm window (unit 95): the cues of the first seconds decode before the reveal
+  const w = i.audioWarm;
+  const gate = { gate: true, background: false, weight: SOUND_WARM_WEIGHT };
+  if (w?.gate && w.state === 'warming')
+    return {
+      ...s,
+      ...gate,
+      state: 'running',
+      progress: w.total > 0 ? w.done / w.total : undefined,
+      detail: w.total > 0 ? `Decoding sounds ${w.done} / ${w.total}` : 'Decoding sounds',
+    };
+  if (w?.gate && w.state === 'done') {
+    const secs = w.ms !== undefined && w.ms >= 1000 ? ` in ${(w.ms / 1000).toFixed(1)} s` : '';
+    // done < total: some media failed to load (they play as unavailable, nothing to wait for)
+    const miss = w.total - w.done;
+    const note =
+      w.note ??
+      (w.total > 0 ? `${w.done} sounds ready${secs}${miss > 0 ? ` (${miss} unavailable)` : ''}` : undefined);
+    return { ...s, ...gate, state: 'done', progress: 1, note };
+  }
+  if (i.audioReady) return { ...s, state: 'done', progress: 1, note: w?.note };
   if (job?.state === 'running')
     return {
       ...s,
@@ -606,6 +633,9 @@ function soundStage(i: StageInput): Stage {
       progress: job.total > 0 ? job.done / job.total : undefined,
       detail: `Extracting sound bank${job.total > 1 ? ` ${job.done} / ${job.total}` : ''}`,
     };
+  // the sound map JSON itself (no bank build): a short wait the audio system caps
+  if (!job && w?.gate && w.state === 'map')
+    return { ...s, ...gate, state: 'running', detail: 'Loading sound map' };
   return { ...s, state: 'running', detail: job ? 'Sound bank queued' : 'Loading sound map' };
 }
 
@@ -655,7 +685,7 @@ export function computeStages(i: StageInput): StageResult {
   const characters = pick('characters', () => charactersStage(i));
   const equipment = pick('equipment', () => equipmentStage(i));
   const scene = pick('scene', () => sceneStage(i, [round, build, map, characters, equipment]));
-  const sound = soundStage(i);
+  const sound = pick('sound', () => soundStage(i));
   const stages = [round, build, map, characters, equipment, scene, sound];
   const overall = overallOf(stages);
   const fatal =

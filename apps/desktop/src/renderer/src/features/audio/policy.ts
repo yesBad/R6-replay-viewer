@@ -23,10 +23,30 @@ export const STALE_S = 0.05;
 export const PREFETCH_AHEAD_S = 8;
 /** Max prefetch requests issued per scheduler pump. */
 export const PREFETCH_PER_PUMP = 12;
-/** Two seeks closer than this are a scrub. */
+/**
+ * Two seeks closer than this are a scrub. Only a fallback for keyboard seeks: a timeline drag is told by
+ * the playback store's `scrubbing` flag (unit 95).
+ */
 export const SCRUB_GAP_MS = 350;
-/** Silence held after the last scrub seek. */
+/** Silence held after the last scrub seek (keyboard fallback). */
 export const SCRUB_RELEASE_MS = 300;
+/**
+ * Warm window (unit 95): timeline seconds after the playhead whose cues are decoded while playback is
+ * paused (under the loading overlay, during a drag, after a pause), plus the loops sounding at it.
+ */
+export const WARM_AHEAD_S = 3;
+/** At most this many media per warm window (nearest first; loops at the playhead come first). */
+export const WARM_MAX_MEDIA = 48;
+/** A paused playhead must rest this long before its window is decoded (no work per drag step). */
+export const WARM_REST_MS = 120;
+/** The head of the window (s after the playhead) that must be decoded before cues resume after a seek. */
+export const HOLD_HEAD_S = 0.35;
+/** Never hold cues longer than this after a seek / scrub release waiting for the head to decode. */
+export const RESYNC_CAP_MS = 250;
+/** The loading screen waits at most this long for the warm window (then continues; decoding goes on). */
+export const WARM_CAP_MS = 6000;
+/** The loading screen waits at most this long for the sound map itself (a sound bank build never gates). */
+export const SOUND_MAP_WAIT_MS = 4000;
 /** Pause → suspend the AudioContext after this idle time (power saving). */
 export const SUSPEND_AFTER_MS = 2000;
 /** Time jump (timeline s) between pumps that is treated as a seek even without a seek event. */
@@ -76,4 +96,17 @@ export function cueAllowed(policy: SpeedPolicy, kind: SoundCueKind, priority: nu
   if (policy.silent) return false;
   if (policy.keyOnly) return KEY_KINDS.has(kind) || priority >= policy.minPriority;
   return priority >= policy.minPriority;
+}
+
+/**
+ * Decoded-buffer budget of the renderer cache (unit 95) from `navigator.deviceMemory` (GB, Chromium
+ * reports 0.25 … 8): 192 MB at ≥ 8 GB, 96 MB at 4 GB, 48 MB below. Unknown → the 192 MB default.
+ */
+export function decodedBudgetBytes(deviceMemoryGb: number | undefined): number {
+  const MB = 1024 * 1024;
+  if (deviceMemoryGb === undefined || !Number.isFinite(deviceMemoryGb) || deviceMemoryGb <= 0)
+    return 192 * MB;
+  if (deviceMemoryGb >= 8) return 192 * MB;
+  if (deviceMemoryGb >= 4) return 96 * MB;
+  return 48 * MB;
 }
