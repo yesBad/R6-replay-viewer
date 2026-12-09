@@ -30,7 +30,8 @@ function StatusCluster({ mock }: { mock: boolean }) {
         <button
           type="button"
           onClick={() => openSettings('assets')}
-          className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-wider text-muted hover:text-white"
+          className="flex h-5 items-center gap-2 whitespace-nowrap font-mono text-[11px] uppercase leading-none tracking-wider text-muted hover:text-white"
+          data-testid="nav-extracting"
         >
           <Spinner size={12} /> Extracting {running.join(' · ')}
         </button>
@@ -44,7 +45,12 @@ function StatusCluster({ mock }: { mock: boolean }) {
           }
           side="bottom"
         >
-          <button type="button" onClick={() => openSettings('assets')} data-testid="nav-oodle">
+          <button
+            type="button"
+            className="flex items-center"
+            onClick={() => openSettings('assets')}
+            data-testid="nav-oodle"
+          >
             <Badge tone={oodle ? 'ok' : 'accent'}>Oodle {oodle ? 'OK' : 'missing'}</Badge>
           </button>
         </Tooltip>
