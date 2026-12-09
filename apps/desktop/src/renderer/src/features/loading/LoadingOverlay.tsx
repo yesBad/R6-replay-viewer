@@ -202,7 +202,11 @@ function CopyDiagnostics({ round, worldId }: { round?: RoundData; worldId?: stri
     holdLoading();
     try {
       const r = await invoke('assets:diagnostics', { ...diagnosticsQuery(round, worldId), copy: true });
-      if (r.copied === false && navigator.clipboard) await navigator.clipboard.writeText(r.text);
+      // main copies it; otherwise (browser preview, a failed copy) the page's clipboard, or say it failed
+      if (r.copied !== true) {
+        if (!navigator.clipboard) throw new Error('no clipboard');
+        await navigator.clipboard.writeText(r.text);
+      }
       setState('copied');
     } catch {
       setState('failed');

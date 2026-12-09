@@ -117,11 +117,11 @@ export function findOodleCandidates(opts: { explicit?: string; deep?: boolean } 
     seen.add(k);
     return true;
   });
-  // a DLL too old for Leviathan goes last, below unknown versions
+  // a DLL too old for Leviathan goes last, below every usable one wherever it came from (settings, env)
   const rank = (c: OodleCandidate) =>
     (c.source === 'settings' ? 1000 : c.source === 'env' ? 900 : 0) +
     (oodleTooOld(c.version)
-      ? -100 + (c.version ?? 0)
+      ? -10_000 + (c.version ?? 0)
       : c.version === 8
         ? 90
         : c.version === 9

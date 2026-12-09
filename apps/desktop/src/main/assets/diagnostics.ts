@@ -4,8 +4,9 @@
  * from, the install (source, Steam build id, depot manifests, season, code), the Oodle DLL, the forge index (state,
  * age, entries, forges it could not fully read) and whether the map's World is in it.
  *
- * Privacy: the report never contains player, account or Steam names (none of its inputs carry them), and every
- * path has the Windows user folder replaced (`C:\Users\<user>\…`, the home folder → `%USERPROFILE%`).
+ * Privacy: the report never contains player, account or Steam names (none of its inputs carry them), every path
+ * has the Windows user folder replaced (`C:\Users\<user>\…`, the home folder → `%USERPROFILE%`), and the OS
+ * account name is replaced wherever else it appears.
  */
 import type { AssetDiagnosticsQuery, InstallInfo, ReplayBuildNeed } from '@r6/shared';
 import type { AssetDiagnosis } from './service';
@@ -166,15 +167,22 @@ function escapeRe(s: string): string {
 
 /**
  * Replace the user's home folder with `%USERPROFILE%` and any other `<drive>:\Users\<name>` (or `/Users/<name>`,
- * `/home/<name>`) with `<user>`, in either slash style. Public folders (`C:\Users\Public`) stay.
+ * `/home/<name>`) with `<user>`, in either slash style. Public folders (`C:\Users\Public`, `Default`, `Shared`)
+ * stay. `userName` (the OS account name) is replaced wherever else it appears as a word, e.g. in a game folder
+ * like `D:\Games-<name>\Siege` or a OneDrive path.
  */
-export function redactUserPaths(text: string, home?: string): string {
+export function redactUserPaths(text: string, home?: string, userName?: string): string {
   let out = text;
   if (home && home.length > 3) {
     const variants = new Set([home, home.replace(/\\/g, '/'), home.replace(/\//g, '\\')]);
     for (const v of variants) out = out.replace(new RegExp(escapeRe(v), 'gi'), '%USERPROFILE%');
   }
   out = out.replace(/([A-Za-z]:[\\/]+Users[\\/]+)(?!Public\b|Default\b|<user>)[^\\/\r\n]+/gi, '$1<user>');
-  out = out.replace(/(\/(?:Users|home)\/)(?!Shared\b|<user>)[^/\r\n]+/g, '$1<user>');
+  out = out.replace(/(\/(?:Users|home)\/)(?!Public\b|Default\b|Shared\b|<user>)[^/\r\n]+/gi, '$1<user>');
+  if (userName && userName.trim().length >= 3)
+    out = out.replace(
+      new RegExp(`(?<![A-Za-z0-9])${escapeRe(userName.trim())}(?![A-Za-z0-9])`, 'gi'),
+      '<user>',
+    );
   return out;
 }

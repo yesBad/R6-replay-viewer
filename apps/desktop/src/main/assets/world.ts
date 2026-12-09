@@ -1,25 +1,22 @@
 /**
  * Is a map's World in a build's forge index, and what to tell the user when it is not (unit 108,
  * docs/units/108-world-not-found.md). Main checks the persistent index file before a map scene job reaches the
- * extract worker (no index load, no Oodle): a map the build does not have fails at once with words, an index
- * that left the map's package out is re-walked by the worker, and an index whose walk could not decode some
- * TOCs is retried with another Oodle DLL or explained.
+ * extract worker (no index load, no Oodle): a map the build does not have fails at once with words, and one whose
+ * package forge is in the build but not fully in the index is walked again by the worker (`ensureWorldIndexed`).
+ * The worker's errors become words too: a package whose walk left TOCs out is explained (Oodle DLL, rebuild).
  */
 import { oodleTooOld, parseWorldMissing, worldPackageForges } from '@r6/forge';
 import { mapByWorldId } from '@r6/game-data';
-import { type IndexHeader, incompleteIndexForges, indexHasUid, readIndexHeader } from './cache';
+import { type IndexForge, type IndexHeader, lookupIndexUid } from './cache';
 
 export type WorldPrecheck =
   /**
-   * Build it: the World is in the index (`indexed`), there is no readable index yet (`unknown`), its package forge
-   * is in the build and the worker walks it again (`package`, `ensureWorldIndexed`), or the TOCs the index left
-   * out were read with another DLL than the current one, which the index refresh walks again (`other-oodle`).
+   * Build it: the World is in the index (`indexed`), there is no readable index or it cannot tell (`unknown`), or
+   * the map's package forge is in the build and the worker walks it again (`package`, `ensureWorldIndexed`).
    */
-  | { state: 'proceed'; why: 'indexed' | 'unknown' | 'package' | 'other-oodle' }
+  | { state: 'proceed'; why: 'indexed' | 'unknown' | 'package' }
   /** Not in the build: fail without building. */
-  | { state: 'absent'; message: string }
-  /** Not in an index whose walk left TOCs out with the current DLL: explain (Oodle, restart). */
-  | { state: 'incomplete'; message: string };
+  | { state: 'absent'; message: string };
 
 /** "Clubhouse", or "The map (world 123)" for an id the app does not know. */
 export function mapLabel(worldId: string): string {
@@ -34,15 +31,28 @@ export function oodleVersionOf(file: string | undefined): number | undefined {
   return m ? Number(m[1]) : undefined;
 }
 
+/**
+ * A map the build does not have. An older world id of a reworked map (Clubhouse before its rework, …) only exists
+ * in that season's files: the map itself may well be installed, in its new layout.
+ */
 export function notInBuildMessage(worldId: string, buildLabel: string): string {
+  const m = mapByWorldId(worldId);
+  if (m && m.worldIds[0] !== worldId)
+    return `This replay's older layout of ${m.name} (world ${worldId}) is not in the game files of ${buildLabel}`;
   return `${mapLabel(worldId)} is not in the game files of ${buildLabel}`;
 }
 
-/** An index whose walk could not decode some TOCs (their resources are missing). */
-export function incompleteMessage(worldId: string, h: Pick<IndexHeader, 'forges' | 'oodle'>): string {
-  const { forges, tables } = incompleteIndexForges(h as IndexHeader);
-  const tooOld = oodleTooOld(oodleVersionOf(h.oodle));
-  const what = `${plural(tables, 'table')} in ${plural(forges.length, 'game file')} could not be read${h.oodle ? ` with ${h.oodle}` : ''}`;
+/** Forges of `forges` that could hold the map (its package) and whose walk could not decode some TOCs. */
+export function packageGaps(forges: readonly IndexForge[], worldId: string): IndexForge[] {
+  const pkg = new Set(worldPackageForges(forges, worldId).map((n) => n.toLowerCase()));
+  return forges.filter((f) => pkg.has(f.name.toLowerCase()) && (f.skipped ?? 0) > 0);
+}
+
+/** The map's package forges could not be fully read (`gaps`, from `packageGaps`): their resources are missing. */
+export function incompleteMessage(worldId: string, gaps: readonly IndexForge[], oodle?: string): string {
+  const tables = gaps.reduce((n, f) => n + (f.skipped ?? 0), 0);
+  const tooOld = oodleTooOld(oodleVersionOf(oodle));
+  const what = `${plural(tables, 'table')} in ${plural(gaps.length, 'game file')} could not be read${oodle ? ` with ${oodle}` : ''}`;
   const fix = tooOld
     ? `${tooOld}; choose a newer Oodle DLL in Settings › Assets`
     : 'Rebuild the game file index in Settings › Assets; if this stays, choose another Oodle DLL there';
@@ -63,36 +73,27 @@ export function worldFailureMessage(
   const map = mapLabel(w.worldId);
   if (w.reason === 'wrong-kind')
     return `${map} is stored in a format this version of the app cannot read: the game files (${buildLabel}) may be newer than the app. Update R6 Replay Viewer`;
+  // the service already reopened the game files and tried once more
   if (w.reason === 'unreadable')
-    return `${map} could not be read from the game files of ${buildLabel}: they changed while the app was running. Open the round again`;
-  if (header && incompleteIndexForges(header as IndexHeader).tables > 0)
-    return incompleteMessage(w.worldId, header);
+    return `${map} could not be read from the game files of ${buildLabel}. If the game was just updated, open the round again; if not, let Steam or Ubisoft Connect verify the game files`;
+  // only gaps in the map's own package explain a missing World (not a sound forge that failed to read)
+  const gaps = header ? packageGaps(header.forges, w.worldId) : [];
+  if (gaps.length) return incompleteMessage(w.worldId, gaps, header?.oodle);
   return notInBuildMessage(w.worldId, buildLabel);
 }
 
-/**
- * Check a map's World against a build's persistent index before building its scene. `currentOodle` is the file
- * name of the DLL jobs will use: an index that left TOCs out with another DLL is worth walking again.
- */
+/** Check a map's World against a build's persistent index before building its scene. */
 export function precheckWorld(
   indexPath: string,
   worldId: string,
-  o: { buildLabel: string; currentOodle?: string },
+  o: { buildLabel: string },
 ): WorldPrecheck & { header?: IndexHeader } {
   if (!/^\d+$/.test(worldId)) return { state: 'proceed', why: 'unknown' };
-  const header = readIndexHeader(indexPath);
-  if (!header) return { state: 'proceed', why: 'unknown' };
-  const has = indexHasUid(indexPath, BigInt(worldId), header);
-  if (has === undefined) return { state: 'proceed', why: 'unknown', header };
+  const { header, has } = lookupIndexUid(indexPath, BigInt(worldId));
+  if (!header || has === undefined) return { state: 'proceed', why: 'unknown', header };
   if (has) return { state: 'proceed', why: 'indexed', header };
   if (worldPackageForges(header.forges, worldId).length) return { state: 'proceed', why: 'package', header };
   // an index that names no map package at all (core files only, a test index) cannot tell that a map is missing
   if (!header.forges.some((f) => f.packageWorldId)) return { state: 'proceed', why: 'unknown', header };
-  if (incompleteIndexForges(header).tables > 0) {
-    // another DLL may read what this one could not (the index refresh walks those forges again)
-    if (o.currentOodle && header.oodle && o.currentOodle.toLowerCase() !== header.oodle.toLowerCase())
-      return { state: 'proceed', why: 'other-oodle', header };
-    return { state: 'incomplete', message: incompleteMessage(worldId, header), header };
-  }
   return { state: 'absent', message: notInBuildMessage(worldId, o.buildLabel), header };
 }

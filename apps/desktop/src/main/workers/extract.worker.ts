@@ -15,6 +15,7 @@ import {
   runJob,
 } from '@r6/forge';
 import type { JobRequest } from '@r6/shared';
+import { readIndexHeader } from '../assets/cache';
 import { serveWorker } from './serve';
 
 export interface ExtractWorkerOptions {
@@ -24,8 +25,6 @@ export interface ExtractWorkerOptions {
   cacheDir: string;
   textureTier: number;
   jobId: string;
-  /** Forges to walk again before this job (unit 108: the package of a World the index left out). */
-  rewalk?: string[];
 }
 
 let forge: Forge | undefined;
@@ -63,7 +62,11 @@ async function getForge(
   });
   forge = opened;
   forgeKey = key;
-  forgeIndexStamp = indexStamp(o.indexPath); // after the open, which may have saved a refreshed index
+  // stamp the file (after the open, which may have saved a refreshed index) only when it is the index this Forge
+  // holds: another thread may have replaced it meanwhile, and then no stamp makes the next job reopen
+  const stamp = indexStamp(o.indexPath);
+  const onDisk = readIndexHeader(o.indexPath)?.builtAt;
+  forgeIndexStamp = onDisk === opened.index.d.builtAt && indexStamp(o.indexPath) === stamp ? stamp : '';
   return opened;
 }
 
@@ -72,7 +75,7 @@ serveWorker({
   runJob: async ([req, opts], progress) => {
     const o = opts as ExtractWorkerOptions;
     const r = req as JobRequest;
-    let f = await getForge(o, progress, o.rewalk);
+    let f = await getForge(o, progress);
     const log = (msg: string) => progress({ phase: 'log', done: 0, total: 0, message: msg });
     // unit 108: a World the index left out (its package forge is in the build) is indexed again first
     if (r.kind === 'mapScene' && r.key)

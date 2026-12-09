@@ -5,7 +5,15 @@ import { WorldNotFoundError } from '@r6/forge';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { incompleteIndexForges, indexHasUid, readIndexHeader } from './cache';
 import { writeUidIndex } from './testing';
-import { incompleteMessage, mapLabel, oodleVersionOf, precheckWorld, worldFailureMessage } from './world';
+import {
+  incompleteMessage,
+  mapLabel,
+  notInBuildMessage,
+  oodleVersionOf,
+  packageGaps,
+  precheckWorld,
+  worldFailureMessage,
+} from './world';
 
 const CLUBHOUSE = '407193663917';
 const PKG = 'datapc64_pvp04_clubhouse_mod.forge';
@@ -28,9 +36,9 @@ describe('index uid lookup without loading the index (unit 108)', () => {
     const h = readIndexHeader(file);
     expect(h?.entries).toBe(6);
     expect(h && h.uidsAt % 8).toBe(0);
-    for (const u of uids) expect(indexHasUid(file, u, h)).toBe(true);
+    for (const u of uids) expect(indexHasUid(file, u)).toBe(true);
     for (const u of [0n, 2n, 98n, 100n, BigInt(CLUBHOUSE) + 1n, 2n ** 63n])
-      expect(indexHasUid(file, u, h)).toBe(false);
+      expect(indexHasUid(file, u)).toBe(false);
     expect(indexHasUid(path.join(tmp, 'missing.bin'), 1n)).toBeUndefined();
     writeUidIndex(file, { uids: [] });
     expect(indexHasUid(file, 1n)).toBe(false);
@@ -59,8 +67,7 @@ describe('index uid lookup without loading the index (unit 108)', () => {
 });
 
 describe('precheckWorld (unit 108)', () => {
-  const check = (currentOodle?: string) =>
-    precheckWorld(file, CLUBHOUSE, { buildLabel: LABEL, currentOodle });
+  const check = () => precheckWorld(file, CLUBHOUSE, { buildLabel: LABEL });
   const state = (p: ReturnType<typeof check>) => ('why' in p ? `${p.state}:${p.why}` : p.state);
 
   it('builds when the World is indexed, or when it cannot tell', () => {
@@ -99,21 +106,19 @@ describe('precheckWorld (unit 108)', () => {
     });
   });
 
-  it('explains an index that left TOCs out, unless another DLL can try again', () => {
+  it('gaps in other forges do not explain a map the build does not have', () => {
     writeUidIndex(file, {
       uids: [1n],
       forges: [
-        { name: 'datapc64.forge', skipped: 12 },
+        { name: 'datapc64_sound.forge', skipped: 12 },
         { name: 'datapc64_pvp02_bank.forge', packageWorldId: '1' },
       ],
-      oodle: 'oo2core_5_win64.dll',
+      oodle: 'oo2core_9_win64.dll',
     });
-    expect(check('oo2core_5_win64.dll')).toMatchObject({
-      state: 'incomplete',
-      message:
-        'Clubhouse is missing from the game file index: 12 tables in 1 game file could not be read with oo2core_5_win64.dll. Oodle v5 (oo2core_5) is too old for Siege X: its data needs Oodle 2.6 or newer (oo2core_6 … oo2core_9); choose a newer Oodle DLL in Settings › Assets',
+    expect(check()).toMatchObject({
+      state: 'absent',
+      message: 'Clubhouse is not in the game files of Y11S3 (build 10030685)',
     });
-    expect(state(check('OO2CORE_9_WIN64.dll'))).toBe('proceed:other-oodle');
   });
 });
 
@@ -126,7 +131,7 @@ describe('map failure messages (unit 108)', () => {
     );
     expect(m).not.toMatch(/0x/i);
     expect(worldFailureMessage(new WorldNotFoundError(CLUBHOUSE, 'unreadable').message, LABEL)).toBe(
-      'Clubhouse could not be read from the game files of Y11S3 (build 10030685): they changed while the app was running. Open the round again',
+      'Clubhouse could not be read from the game files of Y11S3 (build 10030685). If the game was just updated, open the round again; if not, let Steam or Ubisoft Connect verify the game files',
     );
     expect(worldFailureMessage(new WorldNotFoundError(CLUBHOUSE, 'not-indexed').message, LABEL)).toBe(
       'Clubhouse is not in the game files of Y11S3 (build 10030685)',
@@ -134,13 +139,41 @@ describe('map failure messages (unit 108)', () => {
     expect(worldFailureMessage('ENOSPC: no space left on device', LABEL)).toBeUndefined();
   });
 
-  it('blames the index, not the build, when its walk left TOCs out', () => {
-    const header = { forges: [{ name: PKG, size: 1, mtimeMs: 1, skipped: 2 }], oodle: 'oo2core_9_win64.dll' };
-    expect(worldFailureMessage(new WorldNotFoundError(CLUBHOUSE, 'not-indexed').message, LABEL, header)).toBe(
+  it("blames the index, not the build, when the map's package could not be fully read", () => {
+    const header = {
+      forges: [
+        { name: PKG, size: 1, mtimeMs: 1, packageWorldId: CLUBHOUSE, skipped: 2 },
+        { name: 'datapc64_sound.forge', size: 1, mtimeMs: 1, skipped: 40 },
+      ],
+      oodle: 'oo2core_9_win64.dll',
+    };
+    expect(packageGaps(header.forges, CLUBHOUSE).map((f) => f.name)).toEqual([PKG]);
+    const notIndexed = new WorldNotFoundError(CLUBHOUSE, 'not-indexed').message;
+    expect(worldFailureMessage(notIndexed, LABEL, header)).toBe(
       'Clubhouse is missing from the game file index: 2 tables in 1 game file could not be read with oo2core_9_win64.dll. Rebuild the game file index in Settings › Assets; if this stays, choose another Oodle DLL there',
     );
-    expect(incompleteMessage('5', { forges: header.forges })).toMatch(
+    // gaps elsewhere (a sound forge) say nothing about the map
+    const elsewhere = { forges: header.forges.slice(1), oodle: header.oodle };
+    expect(worldFailureMessage(notIndexed, LABEL, elsewhere)).toBe(
+      'Clubhouse is not in the game files of Y11S3 (build 10030685)',
+    );
+    expect(incompleteMessage(CLUBHOUSE, header.forges.slice(0, 1), 'oo2core_5_win64.dll')).toBe(
+      'Clubhouse is missing from the game file index: 2 tables in 1 game file could not be read with oo2core_5_win64.dll. Oodle v5 (oo2core_5) is too old for Siege X: its data needs Oodle 2.6 or newer (oo2core_6 … oo2core_9); choose a newer Oodle DLL in Settings › Assets',
+    );
+    expect(incompleteMessage('5', header.forges.slice(0, 1))).toMatch(
       /^The map \(world 5\) is missing from the game file index: 2 tables in 1 game file could not be read\. Rebuild the game file index/,
+    );
+  });
+
+  it('an older world id of a reworked map is that layout, not the whole map, missing', () => {
+    expect(notInBuildMessage('837214085', LABEL)).toBe(
+      "This replay's older layout of Clubhouse (world 837214085) is not in the game files of Y11S3 (build 10030685)",
+    );
+    expect(notInBuildMessage(CLUBHOUSE, LABEL)).toBe(
+      'Clubhouse is not in the game files of Y11S3 (build 10030685)',
+    );
+    expect(notInBuildMessage('5', LABEL)).toBe(
+      'The map (world 5) is not in the game files of Y11S3 (build 10030685)',
     );
   });
 

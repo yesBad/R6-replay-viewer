@@ -155,9 +155,25 @@ describe('<LoadingOverlay/>', () => {
       'This replay is Y11S3 (build 10030685). Download its map files in Settings › Game files.',
     );
     expect(screen.getByTestId('loading-continue').textContent).toMatch(/Watch without map \(\d+\)/);
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('loading-copy-diagnostics'));
-    });
+    const own = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const writeText = vi.fn(async (_: string) => undefined);
+    try {
+      // no page clipboard and main did not copy (the browser bridge): it says so
+      Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('loading-copy-diagnostics'));
+      });
+      expect(screen.getByTestId('loading-copy-diagnostics').textContent).toBe('Copy failed');
+      // with the page's clipboard, the report lands there
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('loading-copy-diagnostics'));
+      });
+    } finally {
+      if (own) Object.defineProperty(navigator, 'clipboard', own);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    }
+    expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/^R6 Replay Viewer diagnostics/));
     expect(screen.getByTestId('loading-copy-diagnostics').textContent).toBe('Diagnostics copied');
     // copying holds the screen: no countdown any more
     expect(useLoading.getState().continueAt).toBe(Number.POSITIVE_INFINITY);

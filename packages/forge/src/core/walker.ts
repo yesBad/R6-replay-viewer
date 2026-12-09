@@ -39,8 +39,8 @@ export interface ForgeFileInfo {
   packageWorldId?: string;
   /**
    * Assets whose TOC could not be decoded when the forge was indexed (Oodle failure, read error, a file being
-   * written): their resources are missing from the index. Set only when > 0; such a forge is re-walked by the
-   * next index refresh (`staleForges`).
+   * written): their resources are missing from the index. Set only when > 0; such a forge is walked again when
+   * the index is refreshed with another Oodle DLL (`staleForges`), or when a job asks for it (`rewalk`).
    */
   skipped?: number;
   /** The first of those errors. */

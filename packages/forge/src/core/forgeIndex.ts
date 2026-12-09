@@ -5,6 +5,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { threadId } from 'node:worker_threads';
 import { PAGE } from './container';
 import type { Oodle } from './oodle';
 import { type ForgeFileInfo, readForgeInfo, walkForge } from './walker';
@@ -178,21 +179,27 @@ export function buildIndex(gameDir: string, opts: BuildIndexOptions = {}): Forge
   const names = listForges(gameDir).filter((n) => !opts.filter || opts.filter(n));
   const infos = names.map((n) => readForgeInfo(path.join(gameDir, n)));
   const rewalk = new Set((opts.rewalk ?? []).map((n) => n.toLowerCase()));
+  const oodleName = opts.oodle ? path.basename(opts.oodle.path) || undefined : undefined;
   const totalBytes = infos.reduce((s, f) => s + f.size, 0);
   let doneBytes = 0;
   const parts: ForgePart[] = [];
   infos.forEach((info, i) => {
     const prevIdx = opts.previous?.forgeIndexOf(info.name) ?? -1;
     const prevInfo = prevIdx >= 0 ? opts.previous?.forges[prevIdx] : undefined;
-    // an unchanged forge is reused, unless its last walk left assets out (`skipped`) or it is asked for again
+    // an unchanged forge is reused, unless it is asked for again, or its last walk left assets out (`skipped`)
+    // and another Oodle DLL may read them now (the same DLL would fail the same way: its gaps are kept)
     if (
       opts.previous &&
       prevInfo &&
       prevInfo.size === info.size &&
       prevInfo.mtimeMs === info.mtimeMs &&
-      !prevInfo.skipped &&
+      !(prevInfo.skipped && retrySkipped(opts.previous.d.oodle, oodleName)) &&
       !rewalk.has(info.name.toLowerCase())
     ) {
+      if (prevInfo.skipped) {
+        info.skipped = prevInfo.skipped;
+        info.skipError = prevInfo.skipError;
+      }
       parts.push(partFromPrevious(opts.previous, prevIdx, info));
     } else {
       const part: ForgePart = { info, pages: [], uids: [], subs: [], sizes: [], assetOf: [] };
@@ -268,8 +275,7 @@ export function buildIndex(gameDir: string, opts: BuildIndexOptions = {}): Forge
     builtAt: new Date().toISOString(),
     forges,
     infoVersion: FORGE_INFO_VERSION,
-    oodle:
-      opts.oodle && forges.some((f) => f.skipped) ? path.basename(opts.oodle.path) || undefined : undefined,
+    oodle: forges.some((f) => f.skipped) ? oodleName : undefined,
     assetForge,
     assetPage,
     entryUid: new BigUint64Array(nEntries),
@@ -386,7 +392,8 @@ export function deserializeIndex(buf: Uint8Array, gameDirOverride?: string): For
 
 export function saveIndex(idx: ForgeIndex, file: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp.${process.pid}`;
+  // per thread: the extract and sound workers are threads of one process and may both save the index
+  const tmp = `${file}.tmp.${process.pid}.${threadId}`;
   fs.writeFileSync(tmp, serializeIndex(idx));
   fs.renameSync(tmp, file);
 }
@@ -401,17 +408,27 @@ export function loadIndex(file: string, gameDirOverride?: string): ForgeIndex | 
 }
 
 /**
- * Names of forges that are new, removed or changed (size/mtime) relative to the index, plus forges whose last
- * walk left assets out (`skipped`): those are retried by the next refresh instead of staying missing for good.
+ * Whether forges whose walk left TOCs out with DLL `walked` (the index's `oodle`) are worth walking again with
+ * DLL `current` (file names): only with another DLL. The same DLL fails the same way, and walking such a forge on
+ * every open would cost minutes each time; a map's World is still retried by `ensureWorldIndexed`.
  */
-export function staleForges(idx: ForgeIndex, gameDir = idx.gameDir): string[] {
+export function retrySkipped(walked: string | undefined, current: string | undefined): boolean {
+  return !!current && current.toLowerCase() !== (walked ?? '').toLowerCase();
+}
+
+/**
+ * Names of forges that are new, removed or changed (size/mtime) relative to the index, plus forges whose last
+ * walk left assets out (`skipped`) when `oodle` (the DLL file name used now) is not the one that walked them.
+ */
+export function staleForges(idx: ForgeIndex, gameDir = idx.gameDir, oodle?: string): string[] {
+  const retry = retrySkipped(idx.d.oodle, oodle);
   const cur = listForges(gameDir);
   const stale: string[] = [];
   const known = new Map(idx.forges.map((f) => [f.name.toLowerCase(), f]));
   for (const n of cur) {
     const f = known.get(n.toLowerCase());
     const st = fs.statSync(path.join(gameDir, n));
-    if (!f || f.size !== st.size || f.mtimeMs !== st.mtimeMs || f.skipped) stale.push(n);
+    if (!f || f.size !== st.size || f.mtimeMs !== st.mtimeMs || (f.skipped && retry)) stale.push(n);
     known.delete(n.toLowerCase());
   }
   for (const f of known.values()) stale.push(f.name);

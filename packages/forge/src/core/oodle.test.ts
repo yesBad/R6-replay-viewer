@@ -25,7 +25,7 @@ describe('Oodle version floor (unit 108)', () => {
     else process.env.R6_OODLE_DLL = envBefore;
   });
 
-  it('ranks a too-old DLL below a usable one, even when it was chosen in Settings', () => {
+  it('ranks a too-old DLL below every usable one, even when it was chosen in Settings or the env', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-108-oodle-'));
     dirs.push(dir);
     const old = path.join(dir, 'oo2core_5_win64.dll');
@@ -38,5 +38,10 @@ describe('Oodle version floor (unit 108)', () => {
       ['oo2core_9_win64.dll', 'env'],
       ['oo2core_5_win64.dll', 'settings'],
     ]);
+    // a too-old env DLL ranks below a usable one from Settings, and below Steam candidates (last of all)
+    process.env.R6_OODLE_DLL = old;
+    const all = findOodleCandidates({ explicit: good, deep: false });
+    expect(path.basename(all[0].path)).toBe('oo2core_9_win64.dll');
+    expect(all[all.length - 1].path).toBe(old);
   });
 });

@@ -22,7 +22,7 @@ import type { MainContext } from '../context';
 import { WorkerClient } from '../workers/client';
 import { AnimLibraryService } from './anim';
 import createAnimWorker from './anim.worker?nodeWorker';
-import { buildCacheDir, perBuild } from './builds';
+import { buildCacheDir, normalizeBuildKey, perBuild } from './builds';
 import { DecalLibraryService, installFingerprint } from './decals';
 import createDecalWorker from './decals.worker?nodeWorker';
 import { type DiagnosticsInput, formatDiagnostics, redactUserPaths } from './diagnostics';
@@ -170,7 +170,13 @@ export function registerAssets(ctx: MainContext): void {
       assets: await service.diagnose({ worldId: query.worldId, buildKey: query.buildKey }),
       now: Date.now(),
     };
-    const text = redactUserPaths(formatDiagnostics(input), os.homedir());
+    let userName: string | undefined;
+    try {
+      userName = os.userInfo().username;
+    } catch {
+      userName = undefined;
+    }
+    const text = redactUserPaths(formatDiagnostics(input), os.homedir(), userName);
     let copied: boolean | undefined;
     if (query.copy) {
       try {
@@ -183,13 +189,27 @@ export function registerAssets(ctx: MainContext): void {
     return copied === undefined ? { text } : { text, copied };
   };
 
+  /** World + build pairs whose failure was logged with a diagnostics block this session. */
+  const reported = new Set<string>();
   const ensureMapScene = async (worldId: string, opts?: AssetBuildOptions) => {
     const ref = await service.ensureMapScene(worldId, opts);
-    // unit 108: what a support request needs when a map cannot be provided (the packaged app logs to its console)
-    if (!ref && !ctx.mock)
-      void diagnostics({ worldId, buildKey: opts?.buildKey })
-        .then((d) => ctx.log('assets', `map ${worldId} unavailable\n${d.text}`))
-        .catch(() => undefined);
+    // unit 108: what a support request needs when a map failed to build (the packaged app logs to its console):
+    // once per world and build, and not for a cancelled job, a cooldown or extraction turned off
+    if (!ref && !ctx.mock) {
+      let buildKey: string | undefined;
+      try {
+        buildKey = normalizeBuildKey(opts?.buildKey);
+      } catch {
+        buildKey = undefined;
+      }
+      const once = `${worldId}|${buildKey ?? ''}`;
+      if (service.runner.latest('mapScene', worldId, buildKey)?.state === 'error' && !reported.has(once)) {
+        reported.add(once);
+        void diagnostics({ worldId, buildKey: opts?.buildKey })
+          .then((d) => ctx.log('assets', `map ${worldId} unavailable\n${d.text}`))
+          .catch(() => undefined);
+      }
+    }
     const key = await buildOf(opts);
     if (key !== null) {
       const libs = libraries(key);

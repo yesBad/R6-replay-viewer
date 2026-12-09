@@ -712,25 +712,48 @@ describe('AssetService: map world not in the game files (unit 108)', () => {
   });
 
   it('an index that left tables out with another DLL is stale; with the same DLL it is explained', async () => {
-    const { svc, gameDir } = setup();
+    const { svc, exec, gameDir } = setup();
     await svc.status(); // resolves the DLL jobs use (oo2core_8_win64.dll)
-    const gaps = { 'datapc64.forge': { skipped: 4, skipError: 'Oodle: chunk 0 decompressed 0 of 28' } };
+    const PKG = 'datapc64_pvp04_clubhouse_mod.forge';
+    fs.writeFileSync(path.join(gameDir, PKG), 'clubhouse');
+    const gaps = {
+      [PKG]: { packageWorldId: W, skipped: 4, skipError: 'Oodle: chunk 0 decompressed 0 of 28' },
+      'datapc64.forge': { skipped: 1 },
+    };
     indexWith(svc, gameDir, [1n], { ...gaps, oodle: 'oo2core_5_win64.dll' });
     expect(await svc.indexInfo()).toMatchObject({
       state: 'stale',
       incomplete: {
-        forges: 1,
-        tables: 4,
+        forges: 2,
+        tables: 5,
         oodle: 'oo2core_5_win64.dll',
         error: 'Oodle: chunk 0 decompressed 0 of 28',
       },
     });
+    // the same DLL: fresh (walking again would fail the same way); the worker walks the package again and fails
     indexWith(svc, gameDir, [1n], { ...gaps, oodle: 'oo2core_8_win64.dll' });
     expect((await svc.indexInfo()).state).toBe('fresh');
+    exec.fail.set(`mapScene:${W}`, new WorldNotFoundError(W, 'not-indexed').message);
     expect(await svc.ensureMapScene(W)).toBeNull();
+    expect(exec.tags()).toEqual([`mapScene:${W}`]);
     expect((await svc.status()).mapScenes[W].error).toBe(
       'Clubhouse is missing from the game file index: 4 tables in 1 game file could not be read with oo2core_8_win64.dll. Rebuild the game file index in Settings › Assets; if this stays, choose another Oodle DLL there',
     );
+  });
+
+  it('a failed pre-check keeps the stamp of a scene built before', async () => {
+    const { svc, exec, gameDir, cacheDir } = setup();
+    indexWith(svc, gameDir, [1n, BigInt(W)]);
+    expect(await svc.ensureMapScene(W)).not.toBeNull();
+    const stamp = path.join(cacheDir, 'mapscene', W, STAMP_FILE);
+    expect(fs.existsSync(stamp)).toBe(true);
+    // the World is gone from the index (another build's files): a forced rebuild fails before touching the scene
+    indexWith(svc, gameDir, [1n]);
+    const { jobId } = await svc.startJob({ kind: 'mapScene', key: W, force: true });
+    await svc.runner.idle();
+    expect(svc.runner.get(jobId)?.error).toMatch(/^Clubhouse is not in the game files of /);
+    expect(fs.existsSync(stamp)).toBe(true);
+    expect(exec.tags()).toEqual([`mapScene:${W}`]);
   });
 
   it('diagnose reports the build, the DLL, the index gaps and the World', async () => {

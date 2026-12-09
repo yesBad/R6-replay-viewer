@@ -64,7 +64,7 @@ export async function openForge(opts: OpenForgeOptions): Promise<Forge> {
     (opts.refresh !== false &&
       ((index.d.infoVersion ?? 1) < FORGE_INFO_VERSION ||
         rewalk.length > 0 ||
-        staleForges(index, opts.gameDir).length > 0));
+        staleForges(index, opts.gameDir, path.basename(oodle.path)).length > 0));
   if (needBuild) {
     index = buildIndex(opts.gameDir, { oodle, previous: index, rewalk, onProgress: opts.onIndexProgress });
     if (opts.indexPath) saveIndex(index, opts.indexPath);

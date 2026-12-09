@@ -54,7 +54,7 @@ describe('walkForge (unit 108)', () => {
 });
 
 describe('buildIndex: TOCs that do not decode (unit 108)', () => {
-  it('records them per forge, with the DLL, and retries those forges on the next refresh', () => {
+  it('records them per forge, with the DLL, and walks those forges again with another DLL', () => {
     const dir = game();
     const lossy = buildIndex(dir, { oodle: fakeOodle({ file: 'C:/x/oo2core_5_win64.dll', broken: true }) });
     // the World's asset is left out, as with an Oodle DLL older than Leviathan
@@ -67,16 +67,26 @@ describe('buildIndex: TOCs that do not decode (unit 108)', () => {
     ]);
     expect(lossy.forges[1].skipError).toMatch(/^Oodle: chunk 0 decompressed 0 of 28 \(asset at 4096\)$/);
     expect(lossy.d.oodle).toBe('oo2core_5_win64.dll');
-    // persisted: a later run sees the gaps and walks those forges again although they are unchanged
+    // persisted: a later run with another DLL walks those forges again although they are unchanged
     const file = path.join(dir, '..', 'cache', 'forge-index.bin');
     saveIndex(lossy, file);
     const loaded = loadIndex(file, dir);
     expect(loaded?.d.oodle).toBe('oo2core_5_win64.dll');
     expect(loaded?.forges.map((f) => f.skipped)).toEqual([1, 1]);
-    expect(staleForges(loaded!, dir).sort()).toEqual([
+    expect(staleForges(loaded!, dir, 'oo2core_9_win64.dll').sort()).toEqual([
       'datapc64.forge',
       'datapc64_pvp04_clubhouse_mod.forge',
     ]);
+    // the same DLL (any case) or no DLL would fail the same way: not stale, nothing walked on every open
+    expect(staleForges(loaded!, dir, 'OO2CORE_5_win64.dll')).toEqual([]);
+    expect(staleForges(loaded!, dir)).toEqual([]);
+    const same = fakeOodle({ file: 'C:/y/oo2core_5_win64.dll', broken: true });
+    const kept = buildIndex(dir, { oodle: same, previous: loaded });
+    expect(same.calls).toBe(0);
+    expect(kept.forges.map((f) => [f.skipped, f.skipError])).toEqual(
+      loaded!.forges.map((f) => [f.skipped, f.skipError]),
+    );
+    expect(kept.d.oodle).toBe('oo2core_5_win64.dll');
     const good = fakeOodle();
     const healed = buildIndex(dir, { oodle: good, previous: loaded });
     expect(good.calls).toBe(2); // the two compressed TOCs, nothing reused from the lossy walk
@@ -84,7 +94,14 @@ describe('buildIndex: TOCs that do not decode (unit 108)', () => {
     expect(healed.has(3n)).toBe(true);
     expect(incompleteForges(healed)).toEqual([]);
     expect(healed.d.oodle).toBeUndefined();
-    expect(staleForges(healed, dir)).toEqual([]);
+    expect(staleForges(healed, dir, 'oo2core_5_win64.dll')).toEqual([]);
+  });
+
+  it('saves through a temp file of its own thread', () => {
+    const dir = game();
+    const file = path.join(dir, '..', 'cache', 'forge-index.bin');
+    saveIndex(buildIndex(dir, { oodle: fakeOodle() }), file);
+    expect(fs.readdirSync(path.dirname(file))).toEqual(['forge-index.bin']);
   });
 
   it('an index without gaps is written exactly as before (no new keys)', () => {

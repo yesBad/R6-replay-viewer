@@ -110,6 +110,19 @@ describe('diagnostics report (unit 108)', () => {
       '/home/<user>/.config',
       '/Users/<user>/Library',
     ]);
+    // public folders stay in either slash style
+    expect(redactUserPaths('C:/Users/Public/Games/Siege\nC:/Users/Default/x', home)).toBe(
+      'C:/Users/Public/Games/Siege\nC:/Users/Default/x',
+    );
+    // the account name anywhere else (a game folder, OneDrive) goes too, as a whole word only
+    expect(
+      redactUserPaths(
+        'Game folder: D:\\Games-asmith\\Siege\nOneDrive - ASmith\\x\nasmithson',
+        home,
+        'asmith',
+      ),
+    ).toBe('Game folder: D:\\Games-<user>\\Siege\nOneDrive - <user>\\x\nasmithson');
+    expect(redactUserPaths('win32 x64', home, 'ab')).toBe('win32 x64'); // too short to tell from words
     // without a home folder, any user folder still goes
     expect(redactUserPaths('C:\\Users\\Alice Smith\\x', undefined)).toBe('C:\\Users\\<user>\\x');
     const report = redactUserPaths(formatDiagnostics(input()), home);

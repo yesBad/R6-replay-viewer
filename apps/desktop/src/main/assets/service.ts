@@ -20,7 +20,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { oodleTooOld, parseWorldMissing, worldPackageForges } from '@r6/forge';
+import { oodleTooOld, parseWorldMissing, retrySkipped, worldPackageForges } from '@r6/forge';
 import {
   type AssetBuildOptions,
   type AssetBuildStatus,
@@ -82,10 +82,10 @@ import {
   forgeEntries,
   INDEX_REL,
   incompleteIndexForges,
-  indexHasUid,
   isU64,
   listForgeStats,
   listKeys,
+  lookupIndexUid,
   mtimeOf,
   readIndexHeader,
   removeDir,
@@ -200,7 +200,8 @@ export interface IndexInfo {
   /**
    * Forges whose walk could not decode some TOCs (unit 108): their resources are missing from the index. Such an
    * index is `stale` when the DLL jobs use now differs from the one that walked it (it may read them); with the
-   * same DLL it stays `fresh` (re-walking would fail the same way) and the worker retries them when it reopens.
+   * same DLL it stays `fresh` (re-walking would fail the same way); a map whose World is missing still has its
+   * package forge walked again by the worker (`ensureWorldIndexed`), and its failure explains the gaps.
    */
   incomplete?: { forges: number; tables: number; oodle?: string; error?: string };
 }
@@ -448,8 +449,9 @@ export class AssetService {
           error: inc.forges.find((f) => f.skipError)?.skipError,
         }
       : undefined;
-    // a lossy index walked with another DLL than the current one: walk it again (forge re-walks skipped forges)
-    const otherDll = !!incomplete && this.otherOodle(h.oodle);
+    // a lossy index walked with another DLL than the current one: walk it again (the same rule as forge's
+    // `staleForges`; with the same DLL it stays fresh, its gaps are explained when a map needs them)
+    const otherDll = !!incomplete && retrySkipped(h.oodle, this.currentOodleName());
     return {
       state: stale || otherDll ? 'stale' : 'fresh',
       path: file,
@@ -466,12 +468,6 @@ export class AssetService {
   private currentOodleName(): string | undefined {
     const r = this.oodleState?.result;
     return r?.ok && r.path ? path.basename(r.path) : undefined;
-  }
-
-  /** The DLL jobs use now is known and is not `name`. */
-  private otherOodle(name: string | undefined): boolean {
-    const cur = this.currentOodleName();
-    return !!cur && !!name && cur.toLowerCase() !== name.toLowerCase();
   }
 
   private explicitOodle(): string | undefined {
@@ -795,6 +791,21 @@ export class AssetService {
       return { cached: true };
     }
 
+    // unit 108: a map the build does not have fails here, in words, before any output is touched (its stamp
+    // stays); one whose package forge is in the build is indexed again by the worker (`ensureWorldIndexed`)
+    const isMap = effective.kind === 'mapScene' && !!effective.key;
+    const label = isMap ? await this.buildLabel(scope) : '';
+    if (isMap && (await this.indexInfoOf(scope)).state === 'fresh') {
+      const pre = precheckWorld(env.indexPath, effective.key as string, { buildLabel: label });
+      if (pre.state === 'absent') {
+        this.d.log(
+          `mapScene ${effective.key}${scope.buildKey ? ` (build ${scope.buildKey})` : ''}: ${pre.message}`,
+        );
+        throw new Error(pre.message);
+      }
+    }
+    live();
+
     // outputs of this job: (key, dir, main file, main file's mtime before the run)
     const keys: (string | undefined)[] = MULTI_KEY.has(effective.kind)
       ? (effective.key ?? '').split(',')
@@ -846,22 +857,6 @@ export class AssetService {
       }
       return n;
     };
-    // unit 108: a map the build does not have (or that its index left out with this DLL) fails before the worker,
-    // in words; one whose package forge is in the build is indexed again by the worker (`ensureWorldIndexed`)
-    const isMap = effective.kind === 'mapScene' && !!effective.key;
-    const label = isMap ? await this.buildLabel(scope) : '';
-    if (isMap && (await this.indexInfoOf(scope)).state === 'fresh') {
-      const pre = precheckWorld(env.indexPath, effective.key as string, {
-        buildLabel: label,
-        currentOodle: this.currentOodleName(),
-      });
-      if (pre.state === 'absent' || pre.state === 'incomplete') {
-        this.d.log(
-          `mapScene ${effective.key}${scope.buildKey ? ` (build ${scope.buildKey})` : ''}: ${pre.message}`,
-        );
-        throw new Error(pre.message);
-      }
-    }
     live();
     const runOnce = () => this.d.executor.run({ ...run, req: effective }, env, onProgress);
     try {
@@ -1372,19 +1367,20 @@ export class AssetService {
       error: oodle.error,
     };
     const info = await this.indexInfoOf(scope).catch(() => undefined);
-    const header = info ? readIndexHeader(info.path) : undefined;
+    const look =
+      info && q.worldId && isU64(q.worldId)
+        ? lookupIndexUid(info.path, BigInt(q.worldId))
+        : { header: info ? readIndexHeader(info.path) : undefined, has: undefined };
+    const header = look.header;
     if (info) out.index = { ...info, forges: header?.forges.length };
     if (q.worldId && isU64(q.worldId)) {
       const world: NonNullable<AssetDiagnosis['world']> = {
         worldId: q.worldId,
-        inIndex: info ? indexHasUid(info.path, BigInt(q.worldId), header) : undefined,
+        inIndex: look.has,
         packageForges: header ? worldPackageForges(header.forges, q.worldId) : [],
       };
       if (info?.state === 'fresh') {
-        const pre = precheckWorld(info.path, q.worldId, {
-          buildLabel: out.label,
-          currentOodle: this.currentOodleName(),
-        });
+        const pre = precheckWorld(info.path, q.worldId, { buildLabel: out.label });
         world.precheck = pre.state === 'proceed' ? `proceed (${pre.why})` : `${pre.state}: ${pre.message}`;
       }
       const job = this.runner.latest('mapScene', q.worldId, scope.buildKey);
