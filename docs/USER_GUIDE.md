@@ -49,7 +49,11 @@ Open a match in the library and pick a round. The control bar at the bottom has 
 
 The same section turns single HUD elements on and off: top bar, kill feed, player cards, minimap, first-person HUD, control bar, aim indicators, name tags and crosshair. The team-coloured operator outlines are under **Settings › Graphics › Operator outlines**.
 
-**Settings › Graphics › Target 60 fps** (off by default) lowers the 3D view's resolution, down to two thirds, while the graphics card is what holds the frame rate back; the HUD stays sharp and the image is sharpened after upscaling. It cannot help when the processor is the limit.
+**Settings › Graphics › Target 60 fps** (off by default) trades detail for frame rate while playback runs below 60 fps. It works out whether the graphics card or the processor holds the frame rate back and lowers one thing at a time. For the graphics card: the 3D view's resolution (down to two thirds; the HUD stays sharp and the image is sharpened after upscaling), anti-aliasing, ambient occlusion and, last, the bounced light. For the processor: the minimap's refresh rate, the depth pre-pass and the draw distance (300 m, then 200 m). When there is headroom again it puts them back, newest first. A change that did not help is undone and left alone for a while, so the picture does not keep flipping.
+
+**Performance overlay** (Settings › Graphics, or `F3`) shows the frame rate, frame times (median and worst 1 %), the processor's and the graphics card's milliseconds per frame, draw calls and triangles, and what Target 60 fps has changed. The fps figure is green at 55 and above, amber from 40, red below.
+
+If playback stays under 55 fps for about 20 seconds while Target 60 fps is off, the player asks once: **Playback is running at N fps. Enable Target 60 fps?** **Enable** turns it on. **Not now** hides the question until the next start. **Don't ask again** stops it for good. It only counts while a round plays in the focused window, not while paused, loading or seeking, and only when the viewer itself is the limit.
 
 ### Keys
 
@@ -73,6 +77,7 @@ Keys follow the in-game Match Replay, with a few additions.
 | `H`               | Hide / show the HUD                          |
 | `R`               | Hide / show the control bar                  |
 | `Tab` (hold)      | Scoreboard                                   |
+| `F3`              | Performance overlay                          |
 | `Esc`             | Release the mouse, or go back to the library |
 
 ### Free camera

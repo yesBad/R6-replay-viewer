@@ -101,6 +101,12 @@ test('settings: team colours, FOV and HUD toggles persist; every section renders
     await dynres.click();
     await expect.poll(async () => (await getSettings(page)).render.dynamicResolution).toBe(true);
     await expect(dynres).toHaveAttribute('aria-checked', 'true');
+    // Graphics › Performance overlay (unit 102): off by default, persists when on
+    const overlay = page.getByTestId('setting-render-perf-overlay');
+    await expect(overlay).toHaveAttribute('aria-checked', 'false');
+    await overlay.click();
+    await expect.poll(async () => (await getSettings(page)).render.perfOverlay).toBe(true);
+    await expect(overlay).toHaveAttribute('aria-checked', 'true');
     await page.getByTestId('settings-tab-storage').click();
     await page.getByTestId('clear-mapscene').click();
     await expect(page.getByTestId('clear-confirm')).toBeVisible();
@@ -116,6 +122,7 @@ test('settings: team colours, FOV and HUD toggles persist; every section renders
     expect(s.ui.teamColors[1]).toBe('#9D5CF6');
     expect(s.camera.fovDeg).toBe(before + 5);
     expect(s.render.dynamicResolution).toBe(true);
+    expect(s.render.perfOverlay).toBe(true);
     expectNoConsoleErrors(app);
   } finally {
     await app.close();

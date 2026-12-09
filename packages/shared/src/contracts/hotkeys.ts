@@ -27,6 +27,8 @@ export interface HotkeyActionMap {
   'camera.device': 'KeyV';
   'hud.toggle': 'KeyH';
   'hud.scoreboard': 'Tab';
+  /** (additive, unit 102) Performance overlay on / off (Settings › Graphics). */
+  'hud.perf': 'F3';
   'controls.toggle': 'KeyR';
   'round.select': 'KeyU';
   'zoom.in': 'PageUp';
@@ -62,6 +64,7 @@ export const DEFAULT_HOTKEYS: { [A in HotkeyAction]: string } = {
   'camera.device': 'KeyV',
   'hud.toggle': 'KeyH',
   'hud.scoreboard': 'Tab',
+  'hud.perf': 'F3',
   'controls.toggle': 'KeyR',
   'round.select': 'KeyU',
   'zoom.in': 'PageUp',

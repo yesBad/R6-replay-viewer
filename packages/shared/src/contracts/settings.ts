@@ -76,8 +76,21 @@ export interface Settings {
     /**
      * "Target 60 fps" (unit 46): scale the 3D render resolution (not the HUD) between 0.67 and 1 from the
      * measured GPU frame time. Off by default: full resolution.
+     * Unit 102: the same switch drives the adaptive quality ladder (render scale, MSAA, SSAO, GI for a frame
+     * bound by the GPU; minimap refresh, depth pre-pass, draw distance for one bound by the CPU).
      */
     dynamicResolution: boolean;
+    /**
+     * (additive, unit 102) Performance overlay in the player: fps, frame / CPU / GPU ms, draws, triangles, the
+     * render scale and the Target 60 fps steps. Undefined = off.
+     */
+    perfOverlay?: boolean;
+    /**
+     * (additive, unit 102) The answer to the one-time "Enable Target 60 fps?" prompt that playback below 55 fps
+     * may show: 'enabled' (Enable) or 'never' (Don't ask again). Undefined = not answered ("Not now" lasts for
+     * the session only).
+     */
+    targetFpsPrompt?: 'enabled' | 'never';
   };
   audio: {
     master: number; // 0..1
@@ -124,6 +137,7 @@ export function defaultSettings(): Settings {
       outlines: true,
       trails: false,
       dynamicResolution: false,
+      perfOverlay: false,
     },
     audio: {
       master: 0.8,

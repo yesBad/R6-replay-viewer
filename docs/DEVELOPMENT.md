@@ -161,6 +161,8 @@ In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<
 | `engine.profile`, `engine.drawStats`, `engine.lodTop` | CPU sections per pass; draws, triangles and GPU time per render target and subtree; the costliest instanced groups.                                      |
 | `engine.pick(x, y)`                                   | Names the object that drew a pixel.                                                                                                                      |
 | `tactical.capStyle`                                   | The overhead's ground-cap look (`ground`, `exterior`, `groundColor`).                                                                                    |
+| `engine.adaptive`, `engine.dynres`                    | Target 60 fps ([unit 102](units/102-adaptive-quality.md)): state, steps and log; `simulate: { gpuMs, cpuMs }` replaces the measured ms.                  |
+| `engine.perf`, `perfPrompt`                           | The performance overlay's numbers (`simulate` replaces them); the Target 60 fps prompt's state and tuning.                                               |
 
 `engine.experiment` switches (details and measurements in [unit 46](units/46-frame-cost.md)):
 
@@ -171,7 +173,8 @@ In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<
 | `charLod` (or `{ px: [...] }`)                                                            | on          | Character LODs by projected height, `[400, 200, 120, 64, 32]` px.                                                                                                                        |
 | `gameLod` (scale), `mapLoad: { chunkItemLods }`, `overheadNearCut`                        | 1 / on / on | The game's LOD distances, per-item LODs in merged chunks, the overhead floor cut by the near plane.                                                                                      |
 | `foliagePrepass`                                                                          | on          | Depth pre-pass for merged map chunks and cut-out cards in the main perspective camera: hidden surfaces no longer run the lit + GI shader (Chalet 60 s GPU p10 28 → 17.5 ms).             |
-| `giLoop`, `occluderFirst`, `renderScale`, `dynres`                                        | off         | Pixel-identical without a clear gain (`giLoop`, `occluderFirst`); fixed or dynamic render scale (the **Target 60 fps** setting drives `dynres`).                                         |
+| `giLoop`, `occluderFirst`, `renderScale`, `dynres`                                        | off         | Pixel-identical without a clear gain (`giLoop`, `occluderFirst`); a fixed render scale; `dynres`: the Target 60 fps controller ([unit 102](units/102-adaptive-quality.md)).              |
+| `adaptive: { ladder, tuning }`                                                            | default     | Target 60 fps: the step ladder as step ids (`null`: the default) and `ADAPTIVE_TUNING` overrides (shorter settle times in e2e).                                                          |
 | `gameLodOrtho` (scale), `giBounds`                                                        | 0 / off     | LODs in ortho views, and the GI volume box test. Off: they change the look.                                                                                                              |
 | `raycastMemo`, `vmGate`, `vmWarm`, `programKeep`, `decalWarm`, `gadgetWarm`, `postNoClip` | on          | Hitch fixes: one matrix update per frame for raycasts, viewmodel gating and warm-up, program keep-alive, decal and gadget programs compiled at load, post passes without the clip plane. |
 
@@ -184,6 +187,7 @@ Real-data specs need `R6_REAL=1`, take their round from `R6_SHOTS_ROUND` or thei
 - `86-look-parity`: the viewer against the game's own frames. Frames are clean by default, without aim indicators, x-ray outlines or name tags (`R6_86_CLEAN=0` keeps them); `R6_86_PICK=1` records what covers each view's corner; an `R6_86_EXP` entry may carry a `tune` object for `engine.tune`. Findings: [research/lighting.md](research/lighting.md#contrast-2026-12-spec-86-and-the-registered-hub-frames). The registered hub frames of specs 67 and 70 are decoded at full range (`e2e/hubFrame.ts`).
 - `90-map-load`: time to ready and first-use shader stalls. `90-readme-shots`: the README images ([RELEASING.md](RELEASING.md#readme-screenshots)).
 - `91-overhead-floors`: every floor of a real round in the overhead (`R6_91_EXP`, with a `caps` key for `tactical.capStyle`).
+- `102-perf-overlay`: Target 60 fps off against on, interleaved, on played segments of a real round: fps p10 / p50 and the engaged steps (`R6_102_TIMES`, `R6_102_VIEWS`, `R6_102_PLAY_S`, `R6_102_SETTLE_S`).
 
 ## Packaging
 

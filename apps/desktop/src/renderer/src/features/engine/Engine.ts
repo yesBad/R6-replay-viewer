@@ -40,6 +40,19 @@ import { vmWarmFlags } from '../characters/vmWarm';
 import { getSceneAt } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
 import {
+  ADAPTIVE_TUNING,
+  AdaptiveQuality,
+  type AdaptiveStats,
+  adaptiveTuning,
+  baseOverrides,
+  type PerfSummary,
+  type PerfWindowSummary,
+  type QualityEnv,
+  type QualityOverrides,
+  qualityOverrides,
+  setQualityLadder,
+} from './AdaptiveQuality';
+import {
   applyCameraPose,
   type CameraModeController,
   type CameraModeRegistry,
@@ -48,7 +61,6 @@ import {
   type EngineSystem,
   type RaycastHit,
 } from './context';
-import { DynamicResolution } from './DynamicResolution';
 import { AuxCull, type AuxCullStats } from './EngineAuxCull';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
@@ -196,8 +208,16 @@ export class Engine {
   readonly ctx: EngineContext;
   readonly lighting: LightingRig;
   readonly post: PostPipeline;
-  /** Settings › Graphics › Target 60 fps: the render scale from measured GPU time (./DynamicResolution.ts). */
-  private readonly dynres: DynamicResolution;
+  /**
+   * Settings › Graphics › Target 60 fps: quality steps from the measured CPU and GPU time (./AdaptiveQuality.ts),
+   * and the frame measurements of the performance overlay.
+   */
+  private readonly adaptive: AdaptiveQuality;
+  /** The overrides applied last, and what the CPU steps replaced (restored on release). */
+  private appliedOv: QualityOverrides = baseOverrides();
+  private prepassSaved: number | null = null;
+  private minimapSaved: number | null = null;
+  private benching = false;
   /** Per-material program stability for materials drawn instanced and not (EngineVariants.ts). */
   readonly variants: InstancingVariants;
   private variantsOn = true;
@@ -300,8 +320,10 @@ export class Engine {
     this.lighting = new LightingRig(scene, renderer);
     setLightingRig(scene, this.lighting);
     this.post = new PostPipeline(renderer);
-    this.dynres = new DynamicResolution(renderer.getContext() as WebGL2RenderingContext, (s) =>
-      this.post.setRenderScale(s),
+    this.adaptive = new AdaptiveQuality(
+      renderer.getContext() as WebGL2RenderingContext,
+      () => this.qualityEnv(),
+      (o) => this.applyOverrides(o),
     );
     // scene renders (main view, minimap, pick) draw instanced users of shared materials through variants
     this.variants = new InstancingVariants(scene);
@@ -342,6 +364,11 @@ export class Engine {
       // N·L only and is tuned as it is)
       const v2r = lightingUniforms.r6ViewToReplay.value;
       const ownView = other && this.auxViewOn && lightingUniforms.r6RsmMode.value === 0;
+      // Target 60 fps' GI step: the main view skips the probes (a uniform: no program changes); the minimap
+      // tiles keep them (they are cached)
+      const giCount = lightingUniforms.r6GiCount.value;
+      const giOff = !other && qualityOverrides.current.giOff;
+      if (giOff) lightingUniforms.r6GiCount.value = 0;
       if (ownView) {
         this.v2rSaved.copy(v2r);
         cam.updateMatrixWorld();
@@ -361,6 +388,7 @@ export class Engine {
           if (minimapTuning.clipNext) this.clipWarm.stats.lastNew = this.clipUse.reason;
         }
       } finally {
+        if (giOff) lightingUniforms.r6GiCount.value = giCount;
         if (ownView) v2r.copy(this.v2rSaved);
         if (this.variantsOn) this.variants.restore();
         if (aux) this.aux.restore();
@@ -573,7 +601,7 @@ export class Engine {
     const onRestored = () => {
       this.contextLost = false;
       this.contextRestores++;
-      this.dynres.contextRestored();
+      this.adaptive.contextRestored();
       this.lighting.setShadows(shadowsOn(this.ctx.settings) ? qualityOf(this.ctx.settings).shadowMapSize : 0);
       console.warn('[engine] WebGL context restored');
     };
@@ -591,8 +619,14 @@ export class Engine {
         this.ctx.followed = s.followed;
       }),
       useSettingsStore.subscribe((s) => this.applySettings(s.settings)),
-      onSeek((t, from) => this.emit('seek', { t, from })),
+      onSeek((t, from) => {
+        this.emit('seek', { t, from });
+        this.adaptive.disturb();
+      }),
       onSystemsChanged(() => this.syncSystems()),
+      // a new map: back to the preset's quality, re-adapted from fresh measurements
+      this.on('map', () => this.adaptive.reset()),
+      this.on('round', () => this.adaptive.disturb()),
       this.on('map', () => {
         this.variants.invalidate();
         this.aux.invalidate();
@@ -640,17 +674,39 @@ export class Engine {
           null) as unknown as () => unknown,
       ),
       // draws / triangles / GPU ms per render target and scene subtree (EngineDrawStats.ts)
-      // dynamic resolution: state; `simulateMs` replaces the measured GPU ms (null = measure again)
-      // (`setting`: Settings › Graphics › Target 60 fps, through the settings store)
+      // Target 60 fps (./AdaptiveQuality.ts): state; `simulateMs` replaces the measured GPU ms at full quality
+      // (null = measure again); `setting`: Settings › Graphics › Target 60 fps, through the settings store
       registerTestHook('engine.dynres', (async (o?: { simulateMs?: number | null; setting?: boolean }) => {
         if (typeof o?.setting === 'boolean')
           await updateSettings({ render: { dynamicResolution: o.setting } });
         if (o && 'simulateMs' in o) {
-          this.dynres.simulateMs = o.simulateMs ?? null;
-          this.dynres.forget();
+          const ms = o.simulateMs;
+          this.adaptive.simulate = typeof ms === 'number' ? { ...this.adaptive.simulate, gpuMs: ms } : null;
+          this.adaptive.disturb();
         }
-        const p = this.post.stats();
-        return { ...this.dynres.stats(), renderSize: p.renderSize, size: p.size };
+        return this.adaptiveStats();
+      }) as unknown as () => unknown),
+      // the same with CPU and GPU: `simulate: { gpuMs?, cpuMs? } | null` (ms at full quality, scaled by the
+      // engaged steps' factors), `setting`, `reset` (every step released, measurements forgotten)
+      registerTestHook('engine.adaptive', (async (o?: {
+        simulate?: { gpuMs?: number; cpuMs?: number } | null;
+        setting?: boolean;
+        reset?: boolean;
+      }) => {
+        if (typeof o?.setting === 'boolean')
+          await updateSettings({ render: { dynamicResolution: o.setting } });
+        if (o && 'simulate' in o) {
+          this.adaptive.simulate = o.simulate ? { ...o.simulate } : null;
+          this.adaptive.disturb();
+        }
+        if (o?.reset) this.adaptive.reset();
+        return this.adaptiveStats();
+      }) as unknown as () => unknown),
+      // the performance overlay's numbers; `simulate` replaces fps / frame / CPU / GPU ms (the Target 60 fps
+      // prompt's e2e), null = measure again
+      registerTestHook('engine.perf', ((o?: { simulate?: Partial<PerfWindowSummary> | null }) => {
+        if (o && 'simulate' in o) this.perfSim = o.simulate ? { ...o.simulate } : null;
+        return this.perf();
       }) as unknown as () => unknown),
       registerTestHook('engine.drawStats', ((o?: { frames?: number; gpu?: boolean; detail?: boolean }) =>
         drawStats(this.ctx.renderer, () => this.post.sceneTarget(), o)) as unknown as () => unknown),
@@ -743,18 +799,89 @@ export class Engine {
     const sh = shadowsOn(s);
     if (s.render?.quality !== this.appliedQuality) {
       this.appliedQuality = s.render?.quality ?? 'high';
+      // the steps start again from the new preset
+      this.adaptive.reset();
       this.lighting.setQuality(q);
       this.post.configure(q.post);
       this.ctx.renderer.toneMappingExposure = 1;
       if (this.resizeObs) this.resize();
       this.syncPostSize();
     }
-    if (sh !== this.appliedShadows || (sh && this.lighting.sun.shadow.mapSize.x !== q.shadowMapSize)) {
+    if (sh !== this.appliedShadows) {
       this.appliedShadows = sh;
+      this.adaptive.reset();
       this.lighting.setShadows(sh ? q.shadowMapSize : 0);
+    } else if (sh && this.lighting.sun.shadow.mapSize.x !== this.shadowSize(q)) {
+      this.lighting.setShadows(this.shadowSize(q));
     }
-    // the render scale needs the post chain (low draws straight to the canvas)
-    this.dynres.setEnabled(!!s.render?.dynamicResolution && q.post.enabled);
+    // steps check what they need (the render scale, MSAA and SSAO the post chain, which low draws without)
+    this.adaptive.setEnabled(!!s.render?.dynamicResolution);
+  }
+
+  /** The sun shadow map side: the preset's, capped by a Target 60 fps step. */
+  private shadowSize(q = qualityOf(this.ctx.settings)): number {
+    const cap = this.appliedOv.shadowMax;
+    return cap > 0 ? Math.min(cap, q.shadowMapSize) : q.shadowMapSize;
+  }
+
+  /** The post preset with the Target 60 fps steps applied. */
+  private postPreset(q = qualityOf(this.ctx.settings)) {
+    const o = this.appliedOv;
+    return { ...q.post, msaa: o.msaaOff ? 0 : q.post.msaa, ssao: o.ssaoOff ? 0 : q.post.ssao };
+  }
+
+  /** What the Target 60 fps steps can change right now (./AdaptiveQuality.ts). */
+  private qualityEnv(): QualityEnv {
+    const s = this.ctx.settings;
+    const q = qualityOf(s);
+    return {
+      post: q.post.enabled && this.post.enabled,
+      msaa: q.post.msaa,
+      ssao: q.post.ssao,
+      shadowMapSize: shadowsOn(s) ? q.shadowMapSize : 0,
+      gi: lightingUniforms.r6GiCount.value > 0 && lightingShaderConfig().gi > 0,
+      prepass: (this.prepassSaved ?? foliagePrepassFlags.mode) !== 0 && prepassCount() > 0,
+      maxDrawDistance: s.render?.maxDrawDistance ?? 600,
+      minimap: s.hud?.elements?.minimap !== false && this.ctx.cameraMode !== 'overhead',
+    };
+  }
+
+  /**
+   * Apply the Target 60 fps overrides on top of the preset: only what changed since the last call, so a reset
+   * with nothing engaged leaves `engine.experiment` switches alone.
+   */
+  private applyOverrides(o: QualityOverrides): void {
+    const prev = this.appliedOv;
+    this.appliedOv = o;
+    if (o.renderScale !== prev.renderScale) this.post.setRenderScale(o.renderScale);
+    if ((o.msaaOff !== prev.msaaOff || o.ssaoOff !== prev.ssaoOff) && this.post.enabled)
+      this.post.configure(this.postPreset());
+    if (o.shadowMax !== prev.shadowMax && shadowsOn(this.ctx.settings))
+      this.lighting.setShadows(this.shadowSize());
+    if (o.prepassOff !== prev.prepassOff) {
+      if (o.prepassOff) {
+        this.prepassSaved = foliagePrepassFlags.mode;
+        setFoliagePrepass(0);
+      } else {
+        setFoliagePrepass(this.prepassSaved ?? FOLIAGE_PREPASS_DEFAULT);
+        this.prepassSaved = null;
+      }
+    }
+    if (o.minimapMs !== prev.minimapMs) {
+      if (o.minimapMs > 0) {
+        this.minimapSaved ??= minimapTuning.interval;
+        minimapTuning.interval = o.minimapMs;
+      } else if (this.minimapSaved !== null) {
+        minimapTuning.interval = this.minimapSaved;
+        this.minimapSaved = null;
+      }
+    }
+    // giOff and drawMax are read where they apply (the render wrapper, the map system's culling)
+  }
+
+  private adaptiveStats(): AdaptiveStats & { renderSize: [number, number]; size: [number, number] } {
+    const p = this.post.stats();
+    return { ...this.adaptive.stats(), renderSize: p.renderSize, size: p.size };
   }
 
   private setCameraMode(mode: CameraMode, force = false) {
@@ -1026,6 +1153,7 @@ export class Engine {
 
   /** The loading screen covers the scene while the map loads: tick at a low rate (mapLoadTuning.holdMs). */
   setLoadingHold(on: boolean): void {
+    if (this.loadingHold && !on) this.adaptive.disturb();
     this.loadingHold = on;
   }
 
@@ -1042,9 +1170,9 @@ export class Engine {
     // read-backs whose GPU work is done, before this frame queues anything (./frameReadback.ts)
     prof?.mark('readback');
     if (!this.contextLost) this.post.pollReadbacks();
-    // the GPU work of this tick (minimap, shadows, scene, post) for the render scale; stands aside while a
-    // profile or draw attribution runs its own timer queries
-    if (!this.contextLost) this.dynres.begin(!this.prof && !drawStatsActive.on);
+    // the GPU work of this tick (minimap, shadows, scene, post) for Target 60 fps and the overlay; stands aside
+    // while a profile or draw attribution runs its own timer queries
+    if (!this.contextLost) this.adaptive.begin(!this.prof && !drawStatsActive.on);
     prof?.mark('snapshot');
     ctx.dt = Math.min(0.1, Math.max(0, (now - this.lastWall) / 1000));
     this.lastWall = now;
@@ -1076,13 +1204,15 @@ export class Engine {
     else ctx.renderer.toneMappingExposure = this.lighting.exposure;
     if (!this.contextLost) this.post.render(ctx.scene, ctx.activeCamera, this.lighting.adapt, prof);
     prof?.close();
-    if (!this.contextLost) this.dynres.end(now, performance.now() - t0);
+    if (!this.contextLost) this.adaptive.end();
     if (!this.contextLost) this.clipWarm.tick(now, ctx.world, ctx.map?.root, ctx.activeCamera);
     if (sync && !this.contextLost) {
       const gl = ctx.renderer.getContext();
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
     }
     this.frameMs = performance.now() - t0;
+    // the loading screen's slow ticks and the bench's back-to-back frames are no measure of playback
+    if (!this.loadingHold && !this.benching && !this.contextLost) this.adaptive.frame(now, this.frameMs);
     trace?.endFrame(this.frameMs);
     this.compileLog.frame(performance.now(), this.frameMs);
     this.programKeep.tick();
@@ -1103,6 +1233,7 @@ export class Engine {
   /** Render `frames` frames back to back (no vsync), with and without a GPU sync per frame. */
   async bench(frames = 120): Promise<BenchResult> {
     cancelAnimationFrame(this.raf);
+    this.benching = true;
     const n = Math.max(1, Math.min(2000, frames));
     // warm-up (program/texture uploads)
     for (let i = 0; i < 5; i++) this.tick(performance.now(), true);
@@ -1116,6 +1247,8 @@ export class Engine {
       cpu += this.frameMs;
     }
     this.tick(performance.now(), true);
+    this.benching = false;
+    this.adaptive.disturb();
     const info = this.ctx.renderer.info.render;
     const res: BenchResult = {
       frames: n,
@@ -1243,11 +1376,14 @@ export class Engine {
     const q = qualityOf(this.ctx.settings);
     experimentEpoch.value++;
     if (o.reset) {
+      // the steps first: they restore what they replaced (pre-pass, minimap interval) before the defaults below
+      this.adaptive.simulate = null;
+      this.adaptive.reset();
+      Object.assign(adaptiveTuning, ADAPTIVE_TUNING);
+      setQualityLadder(null);
+      this.adaptive.setEnabled(!!this.ctx.settings.render?.dynamicResolution);
       this.post.configure(q.post);
-      this.dynres.setEnabled(!!this.ctx.settings.render?.dynamicResolution && q.post.enabled);
-      this.dynres.simulateMs = null;
-      this.dynres.reset();
-      if (!this.dynres.enabled) this.post.setRenderScale(1);
+      this.post.setRenderScale(1);
       Object.assign(minimapTuning, MINIMAP_TUNING);
       this.variantsOn = true;
       this.gate.enabled = true;
@@ -1288,7 +1424,16 @@ export class Engine {
     }
     const post = o.post as Partial<typeof q.post> | undefined;
     if (post) this.post.configure({ ...q.post, ...post });
-    if (typeof o.dynres === 'boolean') this.dynres.setEnabled(o.dynres && q.post.enabled);
+    if (typeof o.dynres === 'boolean') this.adaptive.setEnabled(o.dynres);
+    // Target 60 fps: `{ ladder: [step ids] | null, tuning: {…} }` (./AdaptiveQuality.ts)
+    const ad = o.adaptive as
+      | { ladder?: string[] | null; tuning?: Partial<typeof ADAPTIVE_TUNING> }
+      | undefined;
+    if (ad && typeof ad === 'object') {
+      if ('ladder' in ad) setQualityLadder(Array.isArray(ad.ladder) ? ad.ladder : null);
+      if (ad.tuning) Object.assign(adaptiveTuning, ad.tuning);
+      this.adaptive.reset();
+    }
     if (typeof o.renderScale === 'number') this.post.setRenderScale(o.renderScale);
     if (typeof o.minimap === 'number') minimapTuning.interval = o.minimap;
     if (typeof o.nearCut === 'boolean') minimapTuning.nearCut = o.nearCut;
@@ -1358,7 +1503,7 @@ export class Engine {
     }
     return {
       post: this.post.stats(),
-      dynres: this.dynres.stats(),
+      dynres: this.adaptive.stats(),
       minimap: { ...minimapTuning, clipUse: this.clipUseOn },
       variants: this.variantsOn,
       programGate: this.gate.enabled,
@@ -1440,6 +1585,30 @@ export class Engine {
     };
   }
 
+  /** e2e: replaces the overlay's measured numbers (`engine.perf({ simulate })`). */
+  private perfSim: Partial<PerfWindowSummary> | null = null;
+
+  /**
+   * The performance overlay's numbers (unit 102): fps and frame / CPU / GPU ms over the last 2 s, the last
+   * frame's draws and triangles, the 3D render scale and the Target 60 fps steps. Cheap; meant for a few calls
+   * a second. Frames are measured only while something watches (`watchPerf`) or Target 60 fps is on.
+   */
+  perf(): PerfSummary {
+    const w = { ...this.adaptive.window.summary(performance.now()), ...this.perfSim };
+    const info = this.ctx.renderer.info.render;
+    const a = this.adaptive;
+    return {
+      ...w,
+      draws: info.calls,
+      triangles: info.triangles,
+      renderScale: this.post.enabled ? this.post.renderScale : 1,
+      timer: a.timerAvailable,
+      target: a.enabled,
+      bound: a.currentBound,
+      steps: [...a.engaged],
+    };
+  }
+
   /** Material × kind combinations whose programs the gate is waiting for (the loading screen waits for 0). */
   pendingPrograms(): number {
     return this.gate.pending;
@@ -1454,6 +1623,9 @@ export class Engine {
   dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
+    // module state the steps changed (pre-pass, minimap interval, draw distance) goes back for the next engine
+    this.adaptive.setEnabled(false);
+    this.adaptive.reset();
     this.resizeObs.disconnect();
     this.unwatchDpr();
     for (const u of this.unsubs) u();
@@ -1465,7 +1637,7 @@ export class Engine {
     this.aux.dispose();
     this.lighting.dispose();
     this.post.dispose();
-    this.dynres.dispose();
+    this.adaptive.dispose();
     this.programKeep.dispose();
     this.linearKey?.dispose();
     setLightingRig(this.ctx.scene, null);
