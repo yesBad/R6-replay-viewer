@@ -8,7 +8,7 @@ import {
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { invalidate } from '../../data';
+import { invalidate, setPlayerNamesHidden } from '../../data';
 import { useScreenStore } from '../../screens';
 import { installTestApi } from '../../test/r6test';
 import { LibraryScreen } from './LibraryScreen';
@@ -313,6 +313,30 @@ describe('LibraryScreen', () => {
     // junk payloads are ignored
     act(() => bridge.emit('library:matchUpdated', { nope: true }));
     expect(rows()[0].dataset.result).toBe('unknown');
+  });
+
+  it('hides player names in background-parsed updates (scoreboard and "Recorded by")', async () => {
+    await renderLoaded();
+    const updated = createMockMatchDetail(VILLA.matchId) as MatchDetail;
+    const real = [
+      ...updated.players.map((p) => p.name),
+      ...(updated.stats?.players.map((p) => p.name) ?? []),
+      updated.recordingPlayer?.name ?? '',
+    ].filter((n) => n.length > 2);
+    expect(real.length).toBeGreaterThan(0);
+    try {
+      act(() => setPlayerNamesHidden(true));
+      act(() => bridge.emit('library:matchUpdated', updated));
+      await waitFor(() => expect(within(detail()).getByTestId('match-scoreboard')).toBeTruthy());
+      const text = () => detail().textContent ?? '';
+      await waitFor(() => expect(text()).toMatch(/Blue 1/));
+      for (const n of real) expect(text()).not.toContain(n);
+      // toggling back restores the real names in the live overlay too
+      act(() => setPlayerNamesHidden(false));
+      await waitFor(() => expect(text()).toContain(updated.recordingPlayer?.name ?? ''));
+    } finally {
+      setPlayerNamesHidden(false);
+    }
   });
 
   it('rescans and shows rescan errors inline', async () => {
