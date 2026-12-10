@@ -202,10 +202,10 @@ function report(name: string, phases: PhaseResult[]) {
 
 /**
  * Built on first show in the mock: the placeholder viewmodel of a followed player (a mock round loads no replay
- * weapons, so the viewmodel warm-up has nothing to compile) and the particle material on the first effect
- * (unit 94 doc, known gaps).
+ * weapons, so the viewmodel warm-up has nothing to compile). The particle material is compiled at load since
+ * unit 114 (`midroundWarm`).
  */
-const MOCK_LATE = /^(r6-weapon-vm|r6-vm-arms|fx-particles)(\[|$)/;
+const MOCK_LATE = /^(r6-weapon-vm|r6-vm-arms)(\[|$)/;
 
 test('mock: the reveal waits for lighting and every warm-up; nothing compiles afterwards', async () => {
   test.setTimeout(240_000);
