@@ -96,7 +96,25 @@ come from those primitives, the LODs and the held items.
 
 Chalet R04 (`Match-2026-11-25_20-06-26-22976` R04), shared Quadro P2200, Windows VM at 2.2 GHz.
 
-PENDING
+**Real-data timing pending coordinator run.** The GPU lock stayed with other units for two hours, so only the
+baseline (master `d66d35b`) was measured. The figures in the sections above are unit benches. Still to run:
+
+| Run (master vs this branch)                                                                                              | What to compare                                     |
+| ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------- |
+| spec 104, `R6_104_WINDOWS=30,60 R6_104_VIEWS=fpv,follow3p`                                                               | KB per frame by function, minor and major GCs a min |
+| spec 46 `real round: per-pass`, `R6_46_PLAY=1 R6_46_TIMES=60`, `R6_46_EXP={"noshare":{"charSkinShare":false},"same":{}}` | `chars` and `scene` CPU, CPU p50, draws             |
+| spec 46 `real round: hitches`, `R6_46_FLOWS=play R6_46_PLAY_S=60`                                                        | gap p90, max, `>50` count                           |
+
+Baseline per-pass on master (played, 240 frames per view):
+
+| View      | Frame p50 / p90 (ms) | CPU p50 (ms) | `chars` CPU mean / p50 / max (ms) | `scene` CPU mean / p50 (ms) | Draws |
+| --------- | -------------------: | -----------: | --------------------------------: | --------------------------: | ----: |
+| fpv       |          36.2 / 54.5 |         29.8 |                 2.58 / 2.4 / 14.8 |                 21.8 / 21.0 |   929 |
+| follow 3P |          36.1 / 54.0 |         28.0 |                  2.66 / 2.5 / 8.1 |                 20.2 / 18.9 |  1255 |
+| overhead  |          18.7 / 37.0 |         24.5 |                  3.23 / 3.2 / 6.1 |                 18.9 / 18.2 |   905 |
+
+Baseline hitches on master (play flow, 60 s): frame gap p50 18.6, p90 56, p99 163.2, max 341.4 ms; 241 gaps over 50
+ms. A 5 s unit-test run overlapped this measurement, so treat it as a slightly pessimistic baseline.
 
 ## Same look
 
@@ -105,7 +123,11 @@ PENDING
 - The canonical-chain sampling gives the same deltas to the bit (unit test).
 - The allocation changes give the same numbers to the bit (the `hypot` test; the rest are copies by index).
 
-PENDING image A/B
+`charSkinShare` is on by default because the unit tests show the same skin matrices to the bit. The real-round image
+A/B that the convention asks for is pending the same coordinator run: spec 86, or spec 46 with `R6_46_SHOTS=1` and
+`R6_46_EXP={"noshare":{"charSkinShare":false},"same":{}}`, comparing the default with `noshare` and with a repeat.
+If it shows a change, turn the default off in `CHAR_CPU_DEFAULTS` (`characters/poseSkip.ts`). The mock-round specs
+(26, 49, 64, 103) pass with the switch on.
 
 ## Switches
 
@@ -130,7 +152,8 @@ The other changes are exact and have no switch. `engine.experiment` reports `cha
   weights, and hands out no scratch array twice.
 - `characters/poseSkip.test.ts`: the switch parses, reports and resets.
 
-PENDING e2e
+e2e (mock data): specs 26 (characters), 49 (locomotion), 64 (3P aim) and 103 (character CPU) pass; their real-round
+parts skip without `R6_REAL=1`. The full unit suite passes (2,852 tests).
 
 ## Known gaps
 
