@@ -6,6 +6,7 @@ import { createMockMapScene, createMockRound, MOCK_BARRICADE_ENTITIES, MOCK_BREA
 import type * as THREE from 'three';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { loadMapSceneGroup, type MapSceneHandle } from '../engine/mapLoader';
+import { shadowStateKey } from './depthWarm';
 import { DestructionRuntime, type SubjectSummary } from './runtime';
 
 function stubRenderer(): THREE.WebGLRenderer {
@@ -470,6 +471,37 @@ describe('DestructionRuntime: lean rebind (unit 110)', () => {
       expect(c.mesh.customDepthMaterial ?? null).toBe(
         c.mode ? h.destruction.gpu.depthMaterial(c.mode) : null,
       );
+  });
+
+  it('unit 130: mapCasters covers the caster state of every round, and of every object changing', () => {
+    const key = (c: ReturnType<typeof rt.casters>[number]) =>
+      shadowStateKey(c.mesh, c.material, c.mode, false);
+    const all = rt.mapCasters();
+    const keys = new Set(all.map(key));
+    for (const r of [round1, round2]) {
+      rt.bindRound(r);
+      for (const c of rt.casters()) expect(keys.has(key(c))).toBe(true);
+    }
+    // a round where every object breaks, and one where every procedural object gets holes
+    const objs = rt.objects;
+    for (const holes of [false, true]) {
+      const active = Uint8Array.from(objs, (o) => (holes && o.procedural ? 2 : 1));
+      for (const { chunk, mode } of rt.chunkVariants(active)) {
+        const c = h.destruction.chunks[chunk];
+        if (!c.rt.mesh.castShadow) continue;
+        const material = mode ? h.destruction.gpu.variant(c.base, mode, c.procedural) : c.base;
+        expect(keys.has(shadowStateKey(c.rt.mesh, material, mode, false))).toBe(true);
+      }
+    }
+    // holed only where an object is procedural; piece chunks (no shadow) never
+    for (const c of all) {
+      const chunk = h.destruction.chunks.find((x) => x.rt.mesh === c.mesh);
+      expect(chunk?.pieces).toBe(false);
+      if (c.mode === 'holes')
+        expect(chunk?.elems.some((e) => objs[h.destruction.index.elemObject[e]].procedural)).toBe(true);
+    }
+    expect(all.some((c) => c.mode === 'holes')).toBe(true);
+    expect(all.some((c) => c.mode === 'solid')).toBe(true);
   });
 
   it('writes only what the earlier round changed: its element records, its stamped atlas tiles', () => {

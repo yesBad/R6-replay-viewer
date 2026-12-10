@@ -76,6 +76,7 @@ import {
 import { AuxCull, type AuxCullStats } from './EngineAuxCull';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
+import { CompilePace, compilePaceFlags, gpuCaughtUp } from './EngineCompilePace';
 import { cpuSwitches } from './EngineCpuSwitches';
 import { drawStats, drawStatsActive } from './EngineDrawStats';
 import { FrameTrace, type TraceResult } from './EngineFrameTrace';
@@ -302,6 +303,10 @@ export class Engine {
   private readonly gate: ProgramGate;
   /** Unit 94: compiles everything the scene can draw before the loading screen reveals it (EngineSceneWarm.ts). */
   private readonly sceneWarm: SceneWarm;
+  /** Unit 130: `compilePrograms` one new program at a time once the map was revealed (EngineCompilePace.ts). */
+  private readonly compilePace: CompilePace;
+  /** Unit 130: the map the loading screen last revealed (pacing starts with its round changes). */
+  private revealedMap: WeakRef<object> | null = null;
   private loadingHold = false;
   private lastTickAt = Number.NEGATIVE_INFINITY;
   /** Which materials the minimap has drawn clipped; when to draw it clipped again (EngineClipWarm.ts). */
@@ -573,6 +578,42 @@ export class Engine {
       }
       return out;
     };
+    // unit 130: `compilePrograms` through the pace queue: the same keys and clipped handling as below, one
+    // representative per compile
+    this.compilePace = new CompilePace(
+      () => renderer.info.programs?.length ?? 0,
+      undefined,
+      undefined,
+      () => gpuCaughtUp(renderer.getContext() as WebGL2RenderingContext),
+    );
+    const paced = (
+      root: THREE.Object3D,
+      cam: THREE.Camera,
+      mode: 'now' | 'later' | 'load' | 'never' | undefined,
+    ): Promise<THREE.Object3D> => {
+      hookTree(root);
+      const reps = representatives(root);
+      const clipped = mode === 'load' && !(warmupState.loading && warmFlags.scene) ? 'later' : mode;
+      const which: 'both' | 'plain' =
+        clipped === 'never' || (this.gate.enabled && (clipped === 'load' || clipped === 'later'))
+          ? 'plain'
+          : 'both';
+      const one = (rep: THREE.Object3D) =>
+        Promise.all(
+          compileKeys(
+            batchRoot([rep], () => new THREE.Object3D()),
+            cam,
+            scene,
+            which,
+          ),
+        );
+      return this.compilePace.add(reps, one).then(() => {
+        if (which === 'plain' && clipped === 'load') this.sceneWarm.queueClip(representatives(root));
+        else if (which === 'plain' && clipped === 'later')
+          this.gate.enqueue(representatives(root), GATE_CLIP, mapLoadTuning.clipDelayMs);
+        return root;
+      });
+    };
     renderer.compileAsync = (obj, cam, target) => {
       setFinishLinked(mapLoadTuning.finishLinked);
       if (!this.gate.enabled || !mapLoadTuning.clipLaterAll)
@@ -619,7 +660,11 @@ export class Engine {
     this.unsubs.push(
       registerWarmup('scene', () => (warmFlags.scene ? this.sceneWarm.pending : 0)),
       registerWarmup('clip', () => (warmFlags.scene ? this.sceneWarm.clipPending : 0)),
-      onWarmupLoading(() => this.sceneWarm.close()),
+      onWarmupLoading((on) => {
+        this.sceneWarm.close();
+        const map = this.ctx.map;
+        if (!on) this.revealedMap = map ? new WeakRef(map) : null;
+      }),
     );
     {
       const lists = renderer.renderLists;
@@ -695,6 +740,9 @@ export class Engine {
       clipZ: Number.POSITIVE_INFINITY,
       compilePrograms: (root, cam, opts) => {
         setFinishLinked(mapLoadTuning.finishLinked);
+        // unit 130: once the map was revealed, one new program at a time (EngineCompilePace.ts)
+        if (compilePaceFlags.on && this.ctx.map && this.ctx.map === this.revealedMap?.deref())
+          return paced(root, cam, opts?.clipped);
         // one object per program input: three prepares ~200 objects instead of every map mesh
         const reps = batchRoot(representatives(root), () => new THREE.Object3D());
         hookTree(root);
@@ -716,6 +764,12 @@ export class Engine {
           this.gate.enqueue(representatives(root), GATE_CLIP, mapLoadTuning.clipDelayMs);
           return root;
         });
+      },
+      // unit 130: programs a system compiles itself, paced (destruction's round variants)
+      // (the main view's render state as compileKeys marks it: the post chain's target, or the canvas)
+      holdPrograms: (objects, clipped) => {
+        const main = this.post.sceneTarget() ? 0 : GATE_CANVAS;
+        return this.gate.hold(objects, clipped ? [main, GATE_CLIP] : [main]);
       },
       raycast: (o, d, m) => this.raycast(o, d, m),
       addRaycastTarget: (obj) => {
@@ -805,6 +859,11 @@ export class Engine {
         programGate: { ...this.gate.stats },
         sweep: { ...this.sceneWarm.stats },
         shadow: { ...this.shadowWarm.stats },
+        compilePace: {
+          ...this.compilePace.stats,
+          on: compilePaceFlags.on,
+          revealed: !!this.revealedMap?.deref(),
+        },
       })),
       registerTestHook('engine.compileLog', ((o?: { since?: number }) => ({
         created: this.compileLog.created,
@@ -1713,6 +1772,7 @@ export class Engine {
       setLookFlags(null);
       this.setRenderWrap(RENDER_WRAP_DEFAULT);
       shadowVariantFlags.on = true;
+      compilePaceFlags.on = true;
 
       setMemoryFlags({ reset: true });
       setAllocFlags({ reset: true });
@@ -1780,6 +1840,7 @@ export class Engine {
     }
     if (typeof o.variants === 'boolean') this.variantsOn = o.variants;
     if (typeof o.programGate === 'boolean') this.gate.enabled = o.programGate;
+    if (typeof o.compilePace === 'boolean') compilePaceFlags.on = o.compilePace;
     if (o.mapLoad && typeof o.mapLoad === 'object') {
       Object.assign(mapLoadTuning, o.mapLoad);
       if ('worker' in o.mapLoad) pinMemorySwitch('mapWorker');
@@ -1849,6 +1910,7 @@ export class Engine {
       minimap: { ...minimapTuning, clipUse: this.clipUseOn },
       variants: this.variantsOn,
       programGate: this.gate.enabled,
+      compilePace: compilePaceFlags.on,
       mapLoad: { ...mapLoadTuning },
       memoryDefaults: { ...memoryDefaults.current, facts: { ...memoryDefaults.facts } },
       gameLod: lodTuning.game,

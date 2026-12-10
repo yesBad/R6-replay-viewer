@@ -776,6 +776,8 @@ interface FlowResult {
   sections?: Record<string, number>;
   gl?: Record<string, number>;
   longFrames?: (TraceFrame & { cause: string })[];
+  /** R6_46_HPROF=raw: also the raw profile, written to this file. */
+  profileFile?: string;
   /** R6_46_HPROF=1: main-thread ms by category over the flow (sampled CPU profile). */
   profile?: ReturnType<typeof profileSummary>;
   /** Programs created during the flow (per frame; ms -1 = between frames) and slow first uses. */
@@ -789,6 +791,13 @@ interface FlowResult {
   tileStats: { fresh: number; gateEpochs: number; why: Record<string, number> };
   /** R6_46_KEYS=1 (unit 114): programs new in the flow, each with the closest key its name had before. */
   keys?: { name: string; distance: number; diff: string[]; key?: string }[];
+}
+
+/** Unit 130 (`R6_46_HPROF=raw`): a flow's raw CPU profile next to the report. */
+function writeProfile(flowName: string, profile: unknown): string {
+  const file = path.join(OUT, `${TAG}-${flowName}.cpuprofile`);
+  fs.writeFileSync(file, JSON.stringify(profile));
+  return file;
 }
 
 /** Every program's name and cache key (`engine.programs`). */
@@ -881,7 +890,8 @@ async function flow(page: Page, name: string, fn: () => Promise<void>): Promise<
   const tiles0 = await tileRenders(page); // unit 115: minimap tile renders in the flow
   const destr0 = lastDestructionEpoch;
   const stats0 = lastTileStats;
-  const cdp = process.env.R6_46_HPROF === '1' ? await page.context().newCDPSession(page) : null;
+  const hprof = process.env.R6_46_HPROF;
+  const cdp = hprof === '1' || hprof === 'raw' ? await page.context().newCDPSession(page) : null;
   if (cdp) {
     await cdp.send('Profiler.enable');
     await cdp.send('Profiler.setSamplingInterval', { interval: 500 });
@@ -926,6 +936,8 @@ async function flow(page: Page, name: string, fn: () => Promise<void>): Promise<
         }
       : {}),
     ...(prof ? { profile: profileSummary(prof.profile) } : {}),
+    // unit 130: the whole sampled profile, for per-task attribution (DevTools opens .cpuprofile files)
+    ...(prof && hprof === 'raw' ? { profileFile: writeProfile(name, prof.profile) } : {}),
     compiles: clog.entries,
     firstUses: clog.firstUses,
     loaf,
@@ -982,6 +994,8 @@ const pbState = (page: Page) =>
  * off; R6_46_DRAGSHOT=1 adds a screenshot of the settled view after each drag and after a discrete seek to the
  * same time, with their pixel differences (%TEMP% only: real rounds show player names). R6_46_HEXP='{…}' is
  * applied with `engine.experiment` before the flows (e.g. `{"nextRoundWarm": false}` for the round flow).
+ * Unit 130: R6_46_HPROF=raw also writes each flow's raw CPU profile (`<tag>-<flow>.cpuprofile`). Starting the
+ * profiler stalls the first frame of a flow (490–730 ms): leave R6_46_HPROF off for timing.
  * Unit 114: R6_46_KEYS=1 adds, per flow, the programs it built with the key fields that differ from the
  * closest program of the same name built before it (`keys` in the report): why a program was new.
  */
