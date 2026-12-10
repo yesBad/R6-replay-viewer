@@ -10,13 +10,20 @@
  *   1. a local install whose code matches;
  *   2. a local install whose code is unknown (or the replay's is) but whose season matches — a weaker match;
  *   3. a downloaded build with that code whose scopes cover `core` and `map:<worldId>` (or `all`);
- *   4. otherwise what is missing: `manifest` (the catalog has no manifests for the code), `tool` / `login`
+ *   4. otherwise what is missing: `manifest` (the catalog has no manifests for the code; the reason says why, from
+ *      `whyNoManifests`: e.g. Y9S3 ran inside a gap of the Steam history), `tool` / `login`
  *      (DepotDownloader unusable / no remembered Steam login), `build` (nothing of that build on disk) or `map`
  *      (the build's core files are there but not this map's).
  * The fallback rule: a download is only ever recommended when no local install serves the replay.
  */
 
-import { codesForManifest, manifestsForCode, SIEGE_DEPOTS, seasonOfVersion } from '@r6/game-data';
+import {
+  codesForManifest,
+  manifestsForCode,
+  SIEGE_DEPOTS,
+  seasonOfVersion,
+  whyNoManifests,
+} from '@r6/game-data';
 import type { DepotStatus, GameBuild, InstallInfo, ReplayBuildNeed, ReplayBuildQuery } from '@r6/shared';
 import type { MainContext } from '../context';
 import type { BuildResolverApi } from '../depot/contracts';
@@ -137,7 +144,10 @@ export function createBuildResolver(d: BuildResolverDeps): BuildResolverApi {
       : 'no game install found';
     if (!code) return why('manifest', `the replay has no build code and ${notLocal}`);
     if (!manifestsForCode(code))
-      return why('manifest', `${notLocal}; the depot manifests of build ${code} are not known yet`);
+      return why(
+        'manifest',
+        `${notLocal}; ${whyNoManifests(code) ?? `the depot manifests of build ${code} are not known`}`,
+      );
     let st: DepotStatus | undefined;
     try {
       st = d.depotStatus();

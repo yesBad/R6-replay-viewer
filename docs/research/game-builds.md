@@ -1,6 +1,7 @@
 # Game builds: replay codes, seasons and Steam manifests
 
-Unit 73, checked 2026-12-08. Code: `packages/game-data/src/builds.ts`. Listings: `docs/research/depot/`.
+Unit 73, checked 2026-12-08; older seasons (Y9S3, Y10S4, Y11S1) added by unit 141 on 2026-12-11
+(`docs/units/141-old-builds.md`). Code: `packages/game-data/src/builds.ts`. Listings: `docs/research/depot/`.
 
 ## Summary
 
@@ -120,6 +121,42 @@ Code 10030685: 23 matches, 2026-11-21 21:13 … 11-25 20:14 UTC. Code 10048442: 
 11-30 20:06 UTC. The game was restarted between the two groups (process id `22976` → `3440` in the folder names).
 Every match is `Y11S3_Alpha04`, container version 8.
 
+## Older seasons in the corpus (unit 141)
+
+Header `starttime` (UTC) of every match of the older codes, against the Steam build public at that time:
+
+| Code    | version         | matches | first … last start (UTC)            | Steam public build then (window, UTC)                                                 | Verified                 |
+| ------- | --------------- | ------: | ----------------------------------- | ------------------------------------------------------------------------------------- | ------------------------ |
+| 9636829 | `Y11S1_Alpha03` |       3 | 2026-04-28 15:55 … 16:35            | `1467679724586919633` (2026-04-23 13:04 … 2026-05-05 13:04)                           | yes (359551 only)        |
+| 9429324 | `Y10S4_01`      |      12 | 2026-01-03 20:43 … 2026-01-06 20:55 | `8940650768731128085` + 377237 `4803266074711338548` (2025-12-18 14:05 … 01-13 14:03) | yes                      |
+| 8605680 | `Y9S3`          |       3 | 2024-11-14 22:07 … 2024-11-27 22:20 | unknown: no 359551 history from 2024-03-12 to 2025-02-18                              | no (`missing: manifest`) |
+| 8583286 | `Y9S3`          |       1 | 2024-11-06 20:08                    | unknown (same gap)                                                                    | no (`missing: manifest`) |
+
+- **Why 9429324 and 9636829 are now `verified`.** Method step 4: every replay of each code lies inside one public
+  window, with days to spare on both sides (Y10S4: 16 days after the window opens, 6.7 days before it closes;
+  Y11S1: 5 and 6.9 days), and the window's neighbours come from one SteamDB snapshot (`20260303004833` for Y10S4,
+  `20260507103255` for Y11S1), so no public build is missing in between. Both 359551 manifests were fetched again
+  with DepotDownloader `-manifest-only` on 2026-12-11 (a remembered login, no prompt): `Got manifest request code
+  … result: <non-zero>`, `Manifest 8940650768731128085 (12/15/2025 19:52:07)`, 783 files, 48,769,993,070 bytes;
+  `Manifest 1467679724586919633 (04/17/2026 18:19:51)`, 547 files, 51,040,809,928 bytes. Both match
+  `depot/manifests.tsv`. Listings: `depot/manifest_359551_8940650768731128085.txt` and
+  `depot/manifest_359551_1467679724586919633.txt`. The pairing is by date, as for 10030685: the code is not in
+  `RainbowSix.exe`, so no download can show it.
+- **Y11S1 has no 377237 manifest.** SteamDB's 377237 history is missing from 2026-02-14 to 2026-08-10 (the
+  Wayback Machine was offline on 2026-12-11, so no new snapshot could be looked for). DepotDownloader only fetches
+  a manifest whose id is given (or the current one), so it cannot recover the id. This does not block anything:
+  377237 holds no forge and no exe, the depot service downloads only the depots listed, and the install check
+  (`identityCheck.ts`) compares 377237 only when the catalog has it. What would fill it: a SteamDB 377237
+  history snapshot that covers 2026-04-23, or `InstalledDepots` from the `appmanifest_359550.acf` of an install
+  last updated between 2026-04-23 and 2026-05-05; then `-manifest-only -depot 377237 -manifest <id>`.
+- **Y9S3 cannot be downloaded.** Its matches were recorded inside the 2024-03-12 … 2025-02-18 gap, so the build
+  is unknown. `whyNoManifests(code)` gives the reason the app shows (`build 8605680 (Y9S3) was recorded
+  2024-11-14 … 2024-11-27, when the Steam depot history this app knows has a gap (no public manifest known from
+  2024-03-12 to 2025-02-18), so its game files cannot be downloaded`). What would fill it: a SteamDB 359551
+  snapshot that covers November 2024. Then add the rows, link the codes with `steam:`, and fetch the manifest.
+  A replay code and the season only pair by date, so 8583286 (11-06) and 8605680 (11-14 … 11-27) may be two
+  builds.
+
 ## Seasons
 
 | Season | Operation       | Launch on Steam (UTC day) |
@@ -227,8 +264,11 @@ includes the Y11S2 launch).
 
 | Code     | Version / label | Season | Steam build (359551) | Verified | Source                                       |
 | -------- | --------------- | ------ | -------------------- | -------- | -------------------------------------------- |
+| 10050079 | Y11S4_Alpha05   | Y11S4  | 4626296325385318099  | yes      | replay dates inside its public window + tool |
 | 10048442 | Y11S3_Alpha04   | Y11S3  | 531256703915714247   | yes      | replay dates inside its public window        |
 | 10030685 | Y11S3_Alpha04   | Y11S3  | 531256703915714247   | yes      | replay dates inside its public window + tool |
+| 9636829  | Y11S1_Alpha03   | Y11S1  | 1467679724586919633  | yes      | replay dates inside its window + tool (141)  |
+| 9429324  | Y10S4_01        | Y10S4  | 8940650768731128085  | yes      | replay dates inside its window + tool (141)  |
 | 9211553  | Y10S3_1         | Y10S3  | 5441402203099330374  | no       | r6-dissect; Y10S3.1 patch day 2025-09-16     |
 | 9199003  | Y10S3           | Y10S3  | 3386993545255462336  | no       | r6-dissect; launch 2025-09-02                |
 | 9158643  | Y10S2_5         | Y10S2  | —                    | no       | r6-dissect                                   |
@@ -242,6 +282,8 @@ includes the Y11S2 launch).
 | 8863180  | Y10S1_1         | Y10S1  | 1124664615834747603  | no       | r6-dissect; Y10S1.1 on 2025-03-24            |
 | 8825661  | Y10S1           | Y10S1  | 8542711540144632540  | no       | r6-dissect; launch 2025-03-04                |
 | 8673114  | Y9S4            | Y9S4   | —                    | no       | r6-dissect                                   |
+| 8605680  | Y9S3            | Y9S3   | — (history gap)      | no       | replays 2024-11-14 … 11-27                   |
+| 8583286  | Y9S3            | Y9S3   | — (history gap)      | no       | replay 2024-11-06                            |
 | 8506016  | Y9S3            | Y9S3   | —                    | no       | r6-dissect                                   |
 | 8303162  | Y9S2            | Y9S2   | —                    | no       | r6-dissect                                   |
 | 8211379  | Y9S1Update3     | Y9S1   | —                    | no       | r6-dissect                                   |
@@ -330,12 +372,13 @@ with the current build. It does so only when the header season matches the curre
 
 ## Known gaps
 
-- Code ↔ manifest pairs are known only for the 35-match corpus (both codes → 531256703915714247). The live Y11S4
-  build has no replay yet, so its code is unknown.
+- Code ↔ manifest pairs are known only for the corpus: 10050079 → 4626296325385318099, 10030685 and 10048442 →
+  531256703915714247, 9636829 → 1467679724586919633 and 9429324 → 8940650768731128085. Y9S3 has none (above).
 - Why the code changed on 2026-11-26 without a Steam depot change is not known. One explanation is a
   server-delivered update; the other is that the replays came from a non-Steam install of the same build. Either
   way, Steam had only the 531256703915714247 build to offer in that window.
 - The Steam history has gaps: before 2023-09-26, from 2024-03-12 to 2025-02-18, and from 2026-05-05 to 2026-07-02.
-  377237 is known only from 2025-10-22 to 2026-02-12 and from 2026-08-10 onwards. A Wayback snapshot of
+  377237 is known only from 2025-10-22 to 2026-02-12 and from 2026-08-10 onwards (so the Y11S1 build has no 377237
+  manifest). A Wayback snapshot of
   `steamdb.info/depot/359551/` from those periods, if one appears, would fill them in.
 - Season launch days before Y8S2 are not recorded; the Steam news API returned no launch post for them.

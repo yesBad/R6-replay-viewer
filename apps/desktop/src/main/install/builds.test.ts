@@ -182,6 +182,63 @@ describe('build resolution', () => {
     expect(res.need.buildKey).toBe('live');
   });
 
+  // Unit 141: the corpus's older seasons. Y10S4 9429324 and Y11S1 9636829 are catalogued Steam builds; Y9S3 ran
+  // inside a gap of the Steam history, so its manifests are unknown.
+  it('old seasons: Y10S4 / Y11S1 need a download, Y9S3 a missing manifest with the reason', async () => {
+    const none = resolver({ st: status({ login: { state: 'none' } }) });
+    for (const [code, version, season] of [
+      [9429324, 'Y10S4_01', 'Y10S4'],
+      [9636829, 'Y11S1_Alpha03', 'Y11S1'],
+    ] as const) {
+      const { need } = await none.resolve({ version, code, worldId: WORLD });
+      expect(need).toMatchObject({ available: false, missing: 'login', code, season });
+      expect(need.reason).toContain(`downloading build ${code} needs a Steam login`);
+      expect((await resolver({ st: status() }).resolve({ version, code })).need.missing).toBe('build');
+    }
+    for (const code of [8583286, 8605680]) {
+      // even with the tool and a login: there is nothing to download
+      const { need } = await resolver({ st: status() }).resolve({ version: 'Y9S3', code, worldId: WORLD });
+      expect(need).toMatchObject({ available: false, missing: 'manifest', code, season: 'Y9S3' });
+      expect(need.reason).toContain(`no game install found; build ${code} (Y9S3) was recorded 2024-11-`);
+      expect(need.reason).toContain('no public manifest known from 2024-03-12 to 2025-02-18');
+    }
+    // an unknown code keeps a plain reason
+    const { need } = await none.resolve({ version: V, code: UNKNOWN });
+    expect(need.reason).toBe(
+      "no game install found; build 10000001 is not in this app's build catalog, so its depot manifests are not known",
+    );
+  });
+
+  it('old seasons: an install of the Y10S4 or Y11S1 build serves its code, not the other seasons', async () => {
+    const cases = [
+      { manifest: '8940650768731128085', code: 9429324, version: 'Y10S4_01', season: 'Y10S4' },
+      { manifest: '1467679724586919633', code: 9636829, version: 'Y11S1_Alpha03', season: 'Y11S1' },
+    ];
+    for (const c of cases) {
+      const id = installIdentity({ manifests: { '359551': c.manifest } });
+      expect(id).toEqual({ code: c.code, season: c.season, codeFrom: 'catalog' });
+      const r = resolver({
+        info: install({ code: id.code, season: id.season, manifests: { '359551': c.manifest } }),
+        identity: id,
+        st: status(),
+      });
+      expect((await r.list())[0]).toMatchObject({ key: 'live', codes: [c.code], season: c.season });
+      const own = await r.resolve({ version: c.version, code: c.code, worldId: WORLD });
+      expect(own.need).toMatchObject({ available: true, buildKey: 'live', code: c.code });
+      expect(own.need.reason).toBe(`the game install is build ${c.code}`);
+      // the other old season and Y11S3 need their own build; Y9S3 cannot be had at all
+      for (const other of cases.filter((x) => x !== c))
+        expect((await r.resolve({ version: other.version, code: other.code })).need).toMatchObject({
+          missing: 'build',
+          reason: `the game install is build ${c.code}; build ${other.code} can be downloaded`,
+        });
+      expect((await r.resolve({ version: V, code: OLD })).need.missing).toBe('build');
+      expect((await r.resolve({ version: 'Y9S3', code: 8605680 })).need).toMatchObject({
+        missing: 'manifest',
+      });
+    }
+  });
+
   it('a throwing depot service is treated as no downloads', async () => {
     const r = createBuildResolver({
       detect: async () => ({ exists: false }),
