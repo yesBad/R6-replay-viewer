@@ -26,6 +26,7 @@ import type {
   AnimMeleeKind,
   AnimMeleeOutcome,
   AnimPosture,
+  AnimRappelLibrary,
 } from '@r6/shared';
 import { ANIM_CLIP_MAGIC, crc32 } from '@r6/shared';
 import { forEachSubOfForge, readSub } from '../character/forgeRead';
@@ -70,6 +71,7 @@ import {
 } from './fp';
 import { KIND_STATE_MACHINE, type NamedClipRef, namedClipRefs } from './graph';
 import { ACTION_TABLE, LOCO_MACHINE, LOCO_TABLE, measureLocoClip } from './locomotion';
+import { RAPPEL_MACHINE, RAPPEL_TABLE } from './rappel';
 import { clipPose, type PoseRig, poseRigFromNodes } from './sheet';
 
 /**
@@ -78,8 +80,9 @@ import { clipPose, type PoseRig, poseRigFromNodes } from './sheet';
  * 3 (unit 51): the death machine's clips and thresholds (`deaths`, `deathParams`), DBNO entry / idle /
  * crawl and revive actions.
  * 4 (unit 54): first person (`fp`): the FP skeleton, the generic FP clips and the FP melee clips.
+ * 5 (unit 127): the rappel navigation clips (`rappel`), packed after every other clip.
  */
-export const ANIM_LIBRARY_VERSION = 4;
+export const ANIM_LIBRARY_VERSION = 5;
 
 /**
  * Hit zones the replay can't tell apart (it records only `headshot`): their clips are not packed, so the
@@ -670,6 +673,15 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
       `fp: skeleton ${hex(FP_SKELETON)} not found (${src.explain?.(FP_SKELETON) ?? 'no record'})`,
     );
   else if (!Object.keys(fp.clips).length) warnings.push('fp: no generic clip');
+
+  // unit 127: rappel navigation clips (after every other clip, so the earlier clips keep their indices)
+  const rappel = buildRappelSection(src, add, isClip);
+  if (rappel.count < RAPPEL_TABLE.length) {
+    const miss = RAPPEL_TABLE.find((e) => !index.has(e.uid));
+    warnings.push(
+      `rappel: ${rappel.count} of ${RAPPEL_TABLE.length} clips${miss ? ` (${clipWhy(miss.uid)})` : ''}`,
+    );
+  }
   const bin = new Uint8Array(offset);
   let o = 0;
   for (const p of parts) {
@@ -707,6 +719,10 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
   if (fp) {
     library.fp = fp;
     library.stats = { ...library.stats, fpClips: Object.keys(fp.clips).length, fpMelee: fp.melee.length };
+  }
+  if (rappel.count) {
+    library.rappel = rappel.lib;
+    library.stats = { ...library.stats, rappel: rappel.count, rappelInMachine: rappel.inMachine };
   }
   if (refHips !== undefined) library.reference = { hips: round3(refHips) };
   // unit 123: reads that threw, and the sections that came out empty (absent when everything built)
@@ -756,6 +772,29 @@ function buildFpSection(
   const sprint = nav?.kind === KIND_STATE_MACHINE ? fpSprintSpeed(nav.payload) : undefined;
   if (sprint !== undefined) out.sprintSpeed = sprint;
   return out;
+}
+
+/** Unit 127: the rappel clips by stance and role, and how many of them the rappel machine references. */
+function buildRappelSection(
+  src: AnimBuildSource,
+  add: (uid: bigint, name: string) => number | undefined,
+  isClip: (uid: bigint) => boolean,
+): { lib: AnimRappelLibrary; count: number; inMachine: number } {
+  const lib: AnimRappelLibrary = { seated: {}, aussie: {} };
+  const rm = src.read(RAPPEL_MACHINE);
+  const refs = new Set<bigint>();
+  if (rm?.kind === KIND_STATE_MACHINE) for (const r of namedClipRefs(rm.payload, isClip)) refs.add(r.clip);
+  let count = 0;
+  let inMachine = 0;
+  for (const e of RAPPEL_TABLE) {
+    if (!isClip(e.uid)) continue;
+    const ci = add(e.uid, `rappel_${e.stance}_${e.role}`);
+    if (ci === undefined) continue;
+    lib[e.stance][e.role] = ci;
+    count++;
+    if (refs.has(e.uid)) inMachine++;
+  }
+  return { lib, count, inMachine };
 }
 
 function rmQuiet(p: string) {

@@ -34,6 +34,7 @@ import {
   type ViewState,
   yawPitchFromQuat,
 } from '@r6/shared';
+import { rappelAt, rappelEye } from '../characters/rappelState';
 import {
   buildEaseKeys,
   type EaseKey,
@@ -448,10 +449,12 @@ export class ViewSampler {
     return c ? evalEaseKeys(c.lean, t) : 0;
   }
 
-  /** Unsmoothed eye at t (feet + height + lean). */
+  /** Unsmoothed eye at t (feet + height + lean; unit 127: the hanging body's eye on a rope). */
   rawEye(index: number, t: number, out: Vec3 = [0, 0, 0]): Vec3 | null {
     const feet = this.feetAt(index, t, out);
     if (!feet) return null;
+    const rp = rappelAt(this.players.get(index)?.track, t);
+    const root: Vec3 | null = rp ? [feet[0], feet[1], feet[2]] : null;
     const q = this.viewQAt(index, t) ?? [0, 0, 0, 1];
     const { right } = yawFrame(q);
     const h = this.eyeHeightAt(index, t);
@@ -460,6 +463,7 @@ export class ViewSampler {
     feet[0] += right[0] * l;
     feet[1] += right[1] * l;
     feet[2] += h - leanDropMeters(la, h);
+    if (rp && root) rappelEye(rp, root, feet);
     return feet;
   }
 
@@ -554,6 +558,9 @@ export class ViewSampler {
       }
     }
     const eye: Vec3 = [feet[0] + lean[0], feet[1] + lean[1], feet[2] + height + lean[2]];
+    // unit 127: on a rope the eye hangs with the body (feet + height would put it in the wall)
+    const rp = rappelAt(track, t);
+    if (rp) rappelEye(rp, feet, eye);
 
     let q = this.viewQAt(index, t) ?? ([0, 0, 0, 1] as Quat);
     if (Math.abs(leanAmount) > 0.01) {

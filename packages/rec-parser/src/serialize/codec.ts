@@ -22,7 +22,9 @@ import type { RoundData } from '@r6/shared';
 
 const MAGIC = Uint8Array.from([0x52, 0x36, 0x52, 0x44]); // "R6RD"
 /** v1 = scaffold (node:v8 body); v2 = portable JSON + typed-array blob with a meta block. */
-export const ROUND_CACHE_VERSION = 6; // v5: decal tangents (unit 41); v6 (unit 43): one melee event per swing (0.45 s), MeleeEvent.source, no -0
+// v5: decal tangents (unit 41); v6 (unit 43): one melee event per swing (0.45 s), MeleeEvent.source, no -0;
+// v7 (unit 127): PlayerTrack.rappel
+export const ROUND_CACHE_VERSION = 7;
 const HEADER_BYTES = 24;
 
 export interface RoundCacheMeta {

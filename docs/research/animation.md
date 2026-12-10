@@ -866,6 +866,58 @@ and `tpAim.ts`.
   (0.110, 0.127, −0.094). No clip keys the plate bones (only `b_80643B9A`, a hinged part, in 5 clips of
   `datapc64_ondemand_playgo.forge`), and no decoded record carries the socket-to-shield offset.
 
+### Rappel (unit 127)
+
+**Machine `0x2BA06426E7`** (kind `0x49B72A1D`, `datapc64.forge`, 231 KB, 343 clip refs) is the third-person
+rappel graph. Its variables include `IsRappel_V2`, `IsRappel_Modernized`, `PawnRappel_State`,
+`PawnRappel_Stance`, `PawnRappel_FastDescent`, `PawnRappel_CornerTurnSprint` / `CornerTurnAngle`,
+`PawnRappel_YawQuadrant`, `PawnRappel_In_Out_Type`, `PawnRappel_Breach*`, `PawnRappel_Distance` / `Angle`,
+`PawnSpeed_Speed` and `PawnRotation_Aim_yaw`. It holds a V1 block and two V2 blocks (from @88782). Related
+machines: `0x404D72D69C`, `0x377F2536BB`, `0x235418149B`, `0x28C22BBC68`. The melee machine has
+`Rappel_Floor_Hit` and the death machine a rope branch (`PawnRappel_Stance`). The device's own graph is
+`0xBD168A51A` (Core_RappelDevice_SM) in entity `0x1B1803E3` (see the drone-phone notes above).
+
+Navigation clips by state (post-order groups of `anim graph 0x2BA06426E7`):
+
+| Stance | Role (library)      | State                                          | Clip                  | Duration      |
+| ------ | ------------------- | ---------------------------------------------- | --------------------- | ------------- |
+| Seated | idle                | `RappelSeated_BasePose`                        | `0x243CA768FE`        | 2.33 s        |
+| Seated | upSlow / upFast     | `Seated_Move_Up_Slow` / `_Fast`                | `0x243CA768CD` / `C6` | 2.67 / 1.00 s |
+| Seated | downSlow / downFast | `Seated_Move_Down_Slow` / `_Fast`              | `0x243CA768E9` / `E2` | 2.17 / 1.00 s |
+| Seated | right / left        | `RappelSeated_MoveRight` / `MoveLeft`          | `0x243CA768D4` / `DB` | 0.97 / 1.00 s |
+| Seated | fastDescent         | `Fast_Descent` (after `Seated_Move_Down_Fast`) | `0x2BA0659BBC`        | 1.33 s        |
+| Aussie | idle                | `RappelAussie_Idle`                            | `0x243CA7693D`        | 2.33 s        |
+| Aussie | upFast / downFast   | `Aussie_Move_Up1` / `Aussie_Move_Down`         | `0x243CA76913` / `2F` | 1.00 / 1.00 s |
+| Aussie | right / left        | `Aussie_Move_Right` / `Aussie_Move_Left`       | `0x243CA7691A` / `21` | 0.90 / 0.73 s |
+| Aussie | fastDescent         | `Fast_Descent` (after `Aussie_Move_Down`)      | `0x2BA0659BC5`        | 0.67 s        |
+
+Not packed: `RappelStop` (`0x243CA768B8`, 0.33 s; Aussie `0x243CA76936`); `RappelSeated_BasePose_NoContact_2`
+(`0x2A2F61D2`, 6.67 s); the free idles (`0x2882402C`, Talon variants); sprint (`0x5E8BE73C30` / `37`); entry
+(`RappelSeated_Entry` `0x243CA768F7` 2.30 s, V2 random `0x5D4EDCC745`, `0x5F584CC44B`, `0x5E7D6F62E5`,
+`0x5F584CC452`; `EntryFromWindow` `0x28C22AC84E` 2.17 s; `EntryFromBalcony` `0xB1FA2275`; Aussie
+`EntryFromEdge` `0x28C22AC800` 3.83 s, V2 `0x5D652FF3A8` / `0x5E80D5BD52`); detach (seated `0x28C22AC86A`,
+`0x28C22AC840`, `0x243CA768F0`, V2 `0x5D4EDFDF76`, `0x5D4EDDDFF0`, `0x5D4EDDDC36`; Aussie `0x28C22AC823`,
+`0x28C22AC81C`, `0x28C22AC7F2`, V2 `0x5D84418ED0`, …`C8B`, …`974`); breach (`RappelSeated_BreachFromFront`
+`0x55888869C6` / `0x28C22AC863`, 3.83 s); stance changes (`RappelAussieFree_tr_Seated_Front` ends with
+`0x243CA76905`, 1.47 s, Aussie → seated; `…_Front1` with `0x243CA768B1`, 1.10 s, seated → Aussie). The entry,
+detach and stance-change clips start in one pose and end in another while their root frame stays put, but the
+replay turns the pawn frame in 0.15–0.35 s (rec-format.md §2.6), so their timing can't be matched to it.
+
+**Frame.** Every rappel clip is authored in the pawn frame on the rope, which is the replay's tilted body
+frame: +Y along the wall (up seated, down Aussie), +Z out of the wall, the feet on the wall. Measured on
+Thermite's rig (`.claude`-local `measure` scan): the seated base pose has Hips (−0.10, −0.51, 0.85), Head
+(−0.05, 0.05, 0.99), feet (±0.3, −0.83, 0.15) and hands at z 0.6–0.86 (towards the wall); the Aussie idle has
+Hips (−0.06, −0.56, 0.73), Head (−0.01, −0.12, 1.16) and the feet at y −1.17 (above the Hips in the world).
+In both stances the head is towards +Y of the Hips, so the two base poses blend into each other while the
+frame turns over. Every clip carries the 3P weapon socket track (`0x02325860`). The clips are authored in
+place: no root motion, so the renderer times their cycles by the replay's distance along the wall.
+
+**The pawn bone.** Those positions are on the full skeleton (Root → `b_22E53C03` → Hips). The rappel clips
+rotate the pawn bone `b_22E53C03` (seated base pose: ≈ −80° about +X; Aussie up: ≈ −32°) and pose the Hips
+under it, while locomotion leaves it alone. The characters' skinned skeletons (`manifest.json` bones) start
+at the Hips, so the renderer applies the pawn bone's blended rotation itself; without it the hanging body
+comes out turned over by ≈ 170° about the wall's horizontal axis (head down, legs in the wall).
+
 ## 4. Packed library (`anims/`, contract `packages/shared/src/contracts/animation.ts`)
 
 - **`library.json`** (`AnimLibrary`):
@@ -889,6 +941,10 @@ and `tpAim.ts`.
     - `sprintSpeed` (4.5 m/s).
 
     `AnimClipInfo.events` lists a clip's `0xFFFFFFA0` keys for the FP clips. A library without `fp` keeps the procedural viewmodel;
+  - version 5 (unit 127): `rappel` (`AnimRappelLibrary`: seated / Aussie role → clip index, the table above),
+    packed after every other clip, so the earlier clips keep their indices and bytes. `stats.rappel` and
+    `stats.rappelInMachine` count the clips and how many the rappel machine still references. A library
+    without `rappel` hangs an upright stand-in by its Hips instead;
   - `stats`.
 - **`characters/<hero>/fpanim.json` + `fpanim.bin`** (`FpAnimAsset`, unit 54, own `FP_ANIM_VERSION` = 2):
   - per weapon item: slot, set uid, and role → clip index (`hip`, `ads`, `reload`, `tactical`, `fireHip`, `fireAds`, `draw`);
@@ -914,7 +970,9 @@ per track: u32 bone · u8 kind (0 rot, 1 pos, 2 scalar) · u8 0 · u16 K
   (unit 49): 46 clips, 1,666,868 bytes, about 1 s (the reference rig and the measurements). Version 3
   (unit 51): 207 clips, 9,792,828 bytes, about 0.7 s; 139 death entries and 27 DBNO / revive actions. The
   leg and arm zone clips are not packed, because the replay cannot select them. Version 4 (unit 54): 220
-  clips, 11,030,572 bytes, about 0.9 s; the 13 FP clips (9 generic, 4 melee) take 1,237,744 bytes.
+  clips, 11,030,572 bytes, about 0.9 s; the 13 FP clips (9 generic, 4 melee) take 1,237,744 bytes. Version 5
+  (unit 127): 234 clips, 11,545,184 bytes; the 14 rappel clips take 514,612 bytes, and the first 220 clips and
+  11,030,572 bytes are identical to version 4 (`anim melee` and `anim loco` unchanged but for the stats).
 
 ## 5. Open questions
 

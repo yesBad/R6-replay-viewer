@@ -23,6 +23,7 @@ import {
 import { adsPolish } from './adsPolish';
 import { clamp, hypot2, smoothstep, unrotateYaw } from './math3';
 import { approach, gaitCycleLength, leanSide, stanceIndex } from './pose';
+import { bodyYawOf } from './rappelState';
 import type { RigInput, ViewmodelMotion, WeaponKind, WeaponState } from './rig';
 import {
   dbnoSince,
@@ -245,7 +246,8 @@ export function stepDrive(
   const dt = snap ? 0 : clamp(o.dt, 0, 0.25);
   st.dt = dt;
   st.init = true;
-  const bodyYaw = yawPitchFromQuat(p.bodyQ).yaw;
+  // unit 127: on the rope the body quaternion is tilted; its twist about Z is the facing (`rappel` switch)
+  const bodyYaw = bodyYawOf(p.bodyQ);
   const stance = stanceIndex(p.stance);
 
   // locomotion

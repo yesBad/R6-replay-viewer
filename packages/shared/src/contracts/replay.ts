@@ -244,6 +244,33 @@ export interface PlayerTrack {
   lookAngles?: { t: Float32Array; yaw: Float32Array; pitch: Float32Array };
   /** Possession 0x800: the teammate this (dead) player is spectating, sparse segments. */
   spectating?: { start: number; end?: number; playerIndex?: number; playerId: U64 }[];
+  /**
+   * Unit 127: stretches on a rappel rope (docs/research/rec-format.md §2.6). On the rope the body quaternion
+   * is not yaw-only: its forward (+Y) points along the wall, up for the seated stance and down for the Aussie
+   * (head-down) stance, and its up (+Z) points out of the wall. Absent when the player never rappelled.
+   */
+  rappel?: RappelSpan[];
+}
+
+/** Unit 127: rappel stance: `seated` (head up) or `aussie` (head down, the game's `RappelAussie`). */
+export type RappelStance = 'seated' | 'aussie';
+
+/** Unit 127: one stretch on a rappel rope, from attach to detach. */
+export interface RappelSpan {
+  /** Attach: the body quaternion leaves upright (s). */
+  start: number;
+  /** Detach: the body is upright again (s); absent when the track ends on the rope (death, round end). */
+  end?: number;
+  /** The stance at `start` and each change on the rope (the body turns 180° about the wall normal). */
+  stances: { t: number; stance: RappelStance }[];
+  /** Unit vector out of the wall (world, horizontal): the body's +Z on the rope. */
+  normal: [number, number, number];
+  /**
+   * The rope's hook on the edge above (the game's rappel hook entity), when one was matched: position
+   * samples (world, m; the hook slides along the edge with the player). `t` and `pos` hold 1 and 3 values
+   * per sample.
+   */
+  hook?: { entityId: U64; t: Float32Array; pos: Float32Array };
 }
 
 export type DeviceKind = 'drone' | 'blackEye' | 'camera' | 'gadget' | 'projectile' | 'unknown';

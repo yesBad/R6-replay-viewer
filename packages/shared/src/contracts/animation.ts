@@ -190,6 +190,28 @@ export type AnimFpClipKind =
   | 'reload'
   | 'tactical';
 
+/** Unit 127: rappel stance (the replay's body frame says which, `RappelSpan.stances`). */
+export type AnimRappelStance = 'seated' | 'aussie';
+/** Unit 127: rappel navigation roles (the Aussie stance has one up and one down cycle: `upFast`, `downFast`). */
+export type AnimRappelRole =
+  | 'idle'
+  | 'upSlow'
+  | 'upFast'
+  | 'downSlow'
+  | 'downFast'
+  | 'left'
+  | 'right'
+  | 'fastDescent';
+
+/**
+ * Unit 127: the rappel clips (machine 0x2BA06426E7), by stance and role → clip index. The clips are authored
+ * in the pawn frame on the rope (+Y along the wall, +Z out of it), which the replay's body quaternion carries.
+ */
+export interface AnimRappelLibrary {
+  seated: Partial<Record<AnimRappelRole, number>>;
+  aussie: Partial<Record<AnimRappelRole, number>>;
+}
+
 export interface AnimFpLibrary {
   skeleton: AnimFpSkeleton;
   /** Bone hashes: the view camera, the first-person weapon socket and the third-person weapon socket. */
@@ -391,6 +413,8 @@ export interface AnimLibrary {
   deathParams?: AnimDeathParams;
   /** Unit 54: first-person skeleton and generic FP clips (version 4). */
   fp?: AnimFpLibrary;
+  /** Unit 127: the rappel navigation clips (version 5). */
+  rappel?: AnimRappelLibrary;
   /**
    * Unit 49: the skeleton the locomotion speeds were measured on, by its bind Hips height (m). A skeleton
    * plays the clips with root height and speeds scaled by its own bind Hips height / this.

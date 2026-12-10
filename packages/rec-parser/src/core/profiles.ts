@@ -43,6 +43,7 @@ import {
   PRE_CAM_COMPONENT,
   SPEED_MARKER,
 } from '../channels/entities/pawnPayload';
+import { RAPPEL } from '../channels/entities/rappel';
 import { PAWN_WEAPON_COMPS } from '../channels/loadout';
 import { PT, SLOT_FIELDS } from '../channels/loadout/playerTree';
 import { DECAL_BLOOD, DECAL_KIND_IMPACT, DECAL_SIZE, PING_SIZE } from '../channels/misc';
@@ -108,6 +109,8 @@ function y11s3Constants() {
       speedMarker: SPEED_MARKER,
       preCamComponent: PRE_CAM_COMPONENT,
     },
+    /** Rappel: body-tilt thresholds and the rope hook's spawn template (§2.6, unit 127). */
+    rappel: RAPPEL,
     /** Possession `35C4A4AC` entry bits (§3). */
     possession: POSS as PossessionBits,
     /** Spawn tags that classify devices (§2.3). */

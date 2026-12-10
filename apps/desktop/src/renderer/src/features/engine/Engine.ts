@@ -38,6 +38,7 @@ import { deviceDrawFlags, deviceMergeStats, setDeviceMerge } from '../characters
 import { fpItemFlags } from '../characters/fpItems';
 import { CHAR_LOD_PX, charLodFlags, charLodQuality } from '../characters/lod';
 import { charCpuState, resetCharCpuFlags, setCharCpuFlags } from '../characters/poseSkip';
+import { rappelFlagState, resetRappelFlags, setRappelFlags } from '../characters/rappelState';
 import { vmPass } from '../characters/viewmodel';
 import { vmWarmFlags } from '../characters/vmWarm';
 import { applyRebindExperiment, rebindExperimentState } from '../destruction/rebindFlags';
@@ -1627,7 +1628,8 @@ export class Engine {
    * near-plane floor cut (`overheadNearCut`, tactical/index.ts), the per-frame allocation switches (`snapshotPool`,
    * `frameScratch`, `snapshotPoison`: ./allocFlags.ts, unit 104), the chunk pre-pass through a few batch meshes
    * (`prepassBatch`, map/depthBatch.ts), per-side variants of transparent double-sided materials (`sideVariants`,
-   * ./EngineSideVariants.ts), device models merged per material (`deviceMerge`, characters/deviceMerge.ts); `reset`
+   * ./EngineSideVariants.ts), device models merged per material (`deviceMerge`, characters/deviceMerge.ts), the
+   * rappel poses, ropes and first-person eye (`rappel`, characters/rappelState.ts, unit 127); `reset`
 
    * restores all. Returns the resulting state.
    */
@@ -1687,6 +1689,7 @@ export class Engine {
       charLodFlags.on = true;
       charLodFlags.px = [...CHAR_LOD_PX];
       resetCharCpuFlags();
+      resetRappelFlags(); // unit 127
       setWasmKernels({ reset: true }); // unit 122
       outlineFlags.merge = true;
       programSortFlags.on = true;
@@ -1750,6 +1753,7 @@ export class Engine {
     if (typeof o.outlineMerge === 'boolean') outlineFlags.merge = o.outlineMerge;
     setWasmKernels(o); // unit 122: wasmKernels (./wasm/index.ts)
     setCharCpuFlags(o); // unit 103: charPoseCull, charAnimRate, boneUploadDirty (characters/poseSkip.ts)
+    setRappelFlags(o); // unit 127: rappel (characters/rappelState.ts)
     if (typeof o.programSort === 'boolean') programSortFlags.on = o.programSort;
     if (typeof o.occluderFirst === 'boolean') programSortFlags.occluderFirst = o.occluderFirst;
     if (typeof o.frameReadback === 'boolean') frameReadbackFlags.on = o.frameReadback;
@@ -1871,6 +1875,7 @@ export class Engine {
       charCull: charCullFlags.on,
       charLod: { on: charLodFlags.on, px: [...charLodFlags.px] },
       ...charCpuState(),
+      ...rappelFlagState(),
       wasmKernels: wasmKernelState(),
       outlineMerge: outlineFlags.merge,
       programSort: programSortFlags.on,
