@@ -171,7 +171,16 @@ Load time does not grow. The reloads' totals (24.7 s, then 15.1 s) differ by the
     per-item-LOD chunk (`gpuBytes`).
   - The batch index's CPU copy is dropped at the first batch draw (`cpuBytes`).
 - **Stress scene.** 4.63 M batch indices, 10.1 MB of GPU memory (16-bit), 1.0 M shared vertices.
-- **Chalet.** Spec 83 (`chunkOld` against `mem`) is pending with the other real runs.
+- **Chalet (spec 83, `R6_83_VARIANTS=chunkOld,mem`, separate launches).**
+
+  | Variant                  | GL buffers | GL buffer bytes | Map geometry CPU bytes | JS heap used (B) |
+  | ------------------------ | ---------- | --------------- | ---------------------- | ---------------- |
+  | `chunkOld` (both off)    | 8,271      | 565,050,440     | 20,769,782             | 165,192,964      |
+  | `mem` (shipped: both on) | 8,256      | 565,629,902     | 20,769,782             | 164,432,356      |
+
+  15 fewer GL buffers (the shared vertex arrays) and 0.58 MB more buffer memory (the batch indices: 0.54 MB).
+  Map geometry CPU memory is unchanged. Process private bytes move within launch-to-launch noise. Screenshots
+  across the two launches: mean difference 0, no pixel off by more than 8 levels (max 5; within one launch, max 1).
 
 ## Tests
 
@@ -189,7 +198,8 @@ Load time does not grow. The reloads' totals (24.7 s, then 15.1 s) differ by the
   - per-item LOD regions follow the culler's index, and LOD0 is never rewritten;
   - the depth pre-pass batch stamps every merged member and captures the shared positions' own range;
   - the list hook installs and uninstalls, and a lost context stops merging;
-  - dispose clears the pooled runs.
+  - dispose clears the pooled runs;
+  - launch options set both switches in e2e runs only.
 
 ## Known gaps
 
