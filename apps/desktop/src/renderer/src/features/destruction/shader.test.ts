@@ -5,6 +5,7 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { pieceMotion, pieceSeed } from './debris';
+import { JAG, SURFACE_CLASS } from './edges';
 import { HoleAtlas, surfaceFrame } from './holes';
 import { compileProxies, DestructionGpu, ELEM_MODE, OBJ_TEXELS, patchDestructionShader } from './shader';
 
@@ -89,8 +90,41 @@ describe('DestructionGpu state records', () => {
     expect(rec.slice(8, 12)).toEqual(f32([...frame.u, tile.x + 1]));
     expect(rec.slice(12, 16)).toEqual(f32([...frame.v, tile.y + 1]));
     expect(tile.x + tile.y).toBeGreaterThan(0);
+    // unit 134: no blast, class 0 (wall); the spare texels stay zero
+    expect(rec.slice(16, 32).every((x) => x === 0)).toBe(true);
+    gpu.setObjTile(1, tile, { blast: [1.5, 2, 0.5, 1], cls: SURFACE_CLASS.ceiling });
+    expect([...gpu.objRecord(1)].slice(16, 24)).toEqual([1.5, 2, 0.5, 1, 2, 0, 0, 0]);
+    expect([...gpu.objRecord(1)].slice(0, 16)).toEqual(rec.slice(0, 16)); // the tile part is unchanged
     gpu.setObjTile(1, null);
-    expect([...d.subarray(16, 32)].every((x) => x === 0)).toBe(true);
+    expect([...gpu.objRecord(1)].every((x) => x === 0)).toBe(true);
+    expect(gpu.objRecord(1).byteOffset).toBe(OBJ_TEXELS * 16);
+  });
+
+  it('the hole edges switch is a uniform of the same programs (unit 134)', () => {
+    const gpu = new DestructionGpu(1, 1);
+    const base = new THREE.MeshStandardMaterial();
+    const v = gpu.variant(base, 'holes', true);
+    const key = (v.customProgramCacheKey as () => string)();
+    expect(gpu.uniforms.r6DEdges.value).toBe(1);
+    gpu.setEdges(false);
+    expect(gpu.uniforms.r6DEdges.value).toBe(0);
+    expect(gpu.variant(base, 'holes', true)).toBe(v);
+    expect((v.customProgramCacheKey as () => string)()).toBe(key);
+    const sh = lib('standard');
+    patchDestructionShader(sh, gpu.uniforms);
+    expect(sh.uniforms.r6DEdges).toBe(gpu.uniforms.r6DEdges);
+    // both paths are compiled in: the jagged outline and the unit 35 noise
+    expect(sh.fragmentShader).toContain('r6DJag( vR6DSurf');
+    expect(sh.fragmentShader).toContain('vec2( 7.0, 2.5 )');
+    // the constants come from ./edges.ts
+    expect(sh.fragmentShader).toContain(`mix( ${JAG.ampMin}, ${JAG.ampMax}, g )`);
+    expect(sh.vertexShader).toContain('vR6DBlast = r6DFetch( r6DObj, o * 8 + 4 )');
+    // the depth pass cuts the same jagged outline, without the colours
+    const depth = lib('depth');
+    patchDestructionShader(depth, gpu.uniforms);
+    expect(depth.fragmentShader).toContain('r6DJag( vR6DSurf');
+    expect(depth.fragmentShader).not.toContain('r6face');
+    gpu.dispose();
   });
 
   it('time uniform, atlas binding', () => {
@@ -147,7 +181,7 @@ describe('DestructionGpu.variant', () => {
     expect(p.side).toBe(THREE.DoubleSide);
     expect(p.defines).toEqual({ MAP_FOO: '', R6D_FRONT_ONLY: '' });
     expect(base.defines).toEqual({ MAP_FOO: '' });
-    expect(p.customProgramCacheKey()).toBe('unit37|r6d-1HF');
+    expect(p.customProgramCacheKey()).toBe('unit37|r6d-2HF');
     const sh = { ...lib('standard') };
     p.onBeforeCompile(sh as unknown as THREE.WebGLProgramParametersWithUniforms, {} as THREE.WebGLRenderer);
     expect(calls).toEqual(['base']);
@@ -159,7 +193,7 @@ describe('DestructionGpu.variant', () => {
     expect(solid).not.toBe(p);
     expect(solid.side).toBe(THREE.FrontSide);
     expect(solid.defines).toEqual({ MAP_FOO: '', R6D_NO_HOLES: '' });
-    expect(solid.customProgramCacheKey()).toBe('unit37|r6d-1S');
+    expect(solid.customProgramCacheKey()).toBe('unit37|r6d-2S');
     const fs = { ...lib('standard') };
     solid.onBeforeCompile(
       fs as unknown as THREE.WebGLProgramParametersWithUniforms,
@@ -186,7 +220,7 @@ describe('DestructionGpu.variant', () => {
 
     const depthH = gpu.depthMaterial('holes');
     expect(depthH.defines).toMatchObject({ R6D_DEPTH: '' });
-    expect(depthH.customProgramCacheKey()).toBe('|r6d-1-depthH');
+    expect(depthH.customProgramCacheKey()).toBe('|r6d-2-depthH');
     expect(gpu.depthMaterial('solid').defines).toMatchObject({ R6D_DEPTH: '', R6D_NO_HOLES: '' });
     gpu.dispose();
   });

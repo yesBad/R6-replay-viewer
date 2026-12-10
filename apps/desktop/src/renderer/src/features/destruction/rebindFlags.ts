@@ -24,8 +24,20 @@ import { invoke } from '../../bridge';
  *    through `compilePrograms` (main key, then clipped key; paced by the engine, ../engine/EngineCompilePace.ts)
  *    (./bindWarm.ts); off: all of them in one `compileAsync` at the bind, as before. Only when they compile changes: a held chunk draws once its program links, as with
  *    the program gate.
+ *
+ * Unit 134 switch (docs/units/134-hole-edges.md):
+ *  - `holeEdges`: holes in runtime-cut surfaces get a jagged outline, the wall's exposed layers around the cut and
+ *    soot around blast holes (./edges.ts); off: the unit 35 rim (a light ragged band). A uniform of the same
+ *    programs, so switching it compiles nothing.
  */
-const DEFAULTS = { rebind: true, shadowWarm: true, mapDepth: true, depthDirect: true, pace: true };
+const DEFAULTS = {
+  rebind: true,
+  shadowWarm: true,
+  mapDepth: true,
+  depthDirect: true,
+  pace: true,
+  edges: true,
+};
 export const rebindFlags = { ...DEFAULTS };
 
 export function applyRebindExperiment(o: Record<string, unknown>): void {
@@ -35,6 +47,7 @@ export function applyRebindExperiment(o: Record<string, unknown>): void {
   if (typeof o.destructionMapDepth === 'boolean') rebindFlags.mapDepth = o.destructionMapDepth;
   if (typeof o.destructionDepthDirect === 'boolean') rebindFlags.depthDirect = o.destructionDepthDirect;
   if (typeof o.destructionPace === 'boolean') rebindFlags.pace = o.destructionPace;
+  if (typeof o.holeEdges === 'boolean') rebindFlags.edges = o.holeEdges;
 }
 
 export function rebindExperimentState(): Record<string, boolean> {
@@ -44,6 +57,7 @@ export function rebindExperimentState(): Record<string, boolean> {
     destructionMapDepth: rebindFlags.mapDepth,
     destructionDepthDirect: rebindFlags.depthDirect,
     destructionPace: rebindFlags.pace,
+    holeEdges: rebindFlags.edges,
   };
 }
 
