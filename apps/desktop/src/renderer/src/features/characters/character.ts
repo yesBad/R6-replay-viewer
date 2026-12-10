@@ -50,6 +50,11 @@ interface SkinEntry {
   node?: string;
   /** Unit 54: joint hashes, nearest-joint parents and original (uncurled) bind worlds of a GLB part. */
   joints?: { hash: Uint32Array; parent: Int16Array; bind: THREE.Matrix4[] };
+  /**
+   * Unit 120 (`charSkinShare`): the meshes use the bones and skeleton of this earlier entry, whose binding is
+   * the same to the bit (a glTF node's primitives), so the pose writes skip this one.
+   */
+  shareOf?: number;
 }
 
 /** A LOD mesh (./lod.ts) on the skeleton of LOD0 entry `entry`. */
@@ -74,6 +79,35 @@ function groupLevel(g: LodGroup, level: number): number {
 
 function sameJoints(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((n, i) => n === b[i]);
+}
+
+function sameArray(a: ArrayLike<number>, b: ArrayLike<number>): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return false;
+  return true;
+}
+
+function sameMatrices(a: readonly THREE.Matrix4[], b: readonly THREE.Matrix4[]): boolean {
+  return a.length === b.length && a.every((m, i) => sameArray(m.elements, b[i].elements));
+}
+
+/**
+ * Unit 120: two GLB skin entries whose bone matrices and skin matrices are the same for every pose: the same
+ * drivers, curled bind worlds, inverse binds and joints (hash, parent, uncurled bind), compared to the bit.
+ */
+export function sameBinding(
+  a: Pick<SkinEntry, 'drivers' | 'bindWorld' | 'skeleton' | 'joints'>,
+  b: Pick<SkinEntry, 'drivers' | 'bindWorld' | 'skeleton' | 'joints'>,
+): boolean {
+  if (!a.bindWorld || !b.bindWorld || !a.joints || !b.joints) return false;
+  return (
+    sameArray(a.drivers, b.drivers) &&
+    sameMatrices(a.bindWorld, b.bindWorld) &&
+    sameMatrices(a.skeleton.boneInverses, b.skeleton.boneInverses) &&
+    sameArray(a.joints.hash, b.joints.hash) &&
+    sameArray(a.joints.parent, b.joints.parent) &&
+    sameMatrices(a.joints.bind, b.joints.bind)
+  );
 }
 
 /** Unit 54: explicit joint transforms (rig frame) by bone hash, for `SkinnedRig.applyJoints`. */
@@ -131,6 +165,8 @@ export class SkinnedRig {
   /** Unit 103 (`boneUploadDirty`): the canonical matrices the bones were last written from (`samePose`). */
   private lastDm = new Float64Array(CANON.length * 16);
   private lastValid = false;
+  /** Unit 120: joints `applyJoints` matched per entry (a shared entry counts its skeleton's). */
+  private readonly matchedPer: number[] = [];
 
   constructor(
     readonly skeleton: RigSkeleton,
@@ -198,6 +234,7 @@ export class SkinnedRig {
           const c = curl[j];
           return c ? c.clone().multiply(m) : m;
         });
+      if (charCpuFlags.skinShare) this.shareSkin(this.entries.length - 1);
     }
     for (const r of part.rigid) {
       const mats = (Array.isArray(r.material) ? r.material : [r.material]).map((m) => this.opts.material(m));
@@ -303,6 +340,26 @@ export class SkinnedRig {
       }
     }
   }
+  /**
+   * Unit 120 (`charSkinShare`): bind entry `e`'s meshes to the bones and skeleton of an earlier entry with the
+   * same binding to the bit (drivers, curled bind worlds, inverse binds, joints). three's glTF loader gives each
+   * primitive of a node its own skeleton (a body's 7–9 materials: 7–9 copies of ~90 bones), and the rig wrote,
+   * multiplied and uploaded every copy each pose. The shared skeleton computes the same matrices once.
+   */
+  private shareSkin(e: number): void {
+    const entry = this.entries[e];
+    for (let k = 0; k < e; k++) {
+      const o = this.entries[k];
+      if (o.shareOf !== undefined || !sameBinding(o, entry)) continue;
+      entry.skeleton.dispose();
+      entry.shareOf = k;
+      entry.bones = o.bones;
+      entry.skeleton = o.skeleton;
+      for (const m of entry.meshes) m.skeleton = o.skeleton;
+      return;
+    }
+  }
+
   private addEntry(
     geometry: THREE.BufferGeometry,
     material: THREE.Material | THREE.Material[],
@@ -362,7 +419,10 @@ export class SkinnedRig {
     if (!o || this.merged || this.entries.length < 2) return;
     const geo = this.outlineGeometry(0);
     if (!geo) return;
-    const skeleton = new MergedRigSkeleton(this.entries.map((e) => e.skeleton));
+    // unit 120: each shared skeleton once (the outline geometry's bone offsets skip the entries sharing it)
+    const skeleton = new MergedRigSkeleton(
+      this.entries.filter((e) => e.shareOf === undefined).map((e) => e.skeleton),
+    );
     const make = (mat: THREE.Material, order: number) => {
       const m = new RigSkinnedMesh(geo, mat, skeleton);
       m.name = 'outline';
@@ -397,6 +457,11 @@ export class SkinnedRig {
     const boneBase: number[] = [];
     let b = 0;
     for (const e of this.entries) {
+      // unit 120: an entry sharing a skeleton reads that entry's bones (one copy in the merged skeleton)
+      if (e.shareOf !== undefined) {
+        boneBase.push(boneBase[e.shareOf]);
+        continue;
+      }
       boneBase.push(b);
       b += e.bones.length;
     }
@@ -465,6 +530,7 @@ export class SkinnedRig {
     if (hidden) this.lastValid = false;
     charCpuStats.boneWrites++;
     for (const e of this.entries) {
+      if (e.shareOf !== undefined) continue; // unit 120: its bones are an earlier entry's, written there
       for (let j = 0; j < e.bones.length; j++) {
         const bone = e.bones[j];
         const d = e.drivers[j];
@@ -516,7 +582,17 @@ export class SkinnedRig {
   applyJoints(pose: JointPose): number {
     let matched = 0;
     this.lastValid = false;
-    for (const e of this.entries) {
+    const per = this.matchedPer;
+    for (let ei = 0; ei < this.entries.length; ei++) {
+      const e = this.entries[ei];
+      const before = matched;
+      per[ei] = 0;
+      // unit 120: posed with the entry whose bones it uses (and counted as it counted)
+      if (e.shareOf !== undefined) {
+        matched += per[e.shareOf] ?? 0;
+        per[ei] = matched - before;
+        continue;
+      }
       const J = e.joints;
       const n = e.bones.length;
       e.skeleton.touch();
@@ -549,6 +625,7 @@ export class SkinnedRig {
         }
       };
       for (let j = 0; j < n; j++) visit(j, 0);
+      per[ei] = matched - before;
     }
     for (const r of this.rigid) r.mesh.visible = false;
     return matched;
@@ -558,7 +635,8 @@ export class SkinnedRig {
     for (const e of this.entries) {
       for (const m of e.owned) m.dispose();
       if (e.meshes[0]?.userData.ownsGeometry) e.meshes[0].geometry.dispose();
-      e.meshes[0]?.skeleton.dispose();
+      // unit 120: a shared skeleton is disposed with the entry that owns it
+      if (e.shareOf === undefined) e.meshes[0]?.skeleton.dispose();
     }
     for (const r of this.rigid) {
       const ms = Array.isArray(r.mesh.material) ? r.mesh.material : [r.mesh.material];

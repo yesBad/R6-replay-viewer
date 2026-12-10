@@ -26,7 +26,7 @@ import {
   animLibraryUrl,
   decodeAnimClip,
 } from '@r6/shared';
-import { clamp, type Delta, deltaApply, deltaBlend, deltaChild, smoothstep } from './math3';
+import { clamp, type Delta, deltaApply, deltaBlend, deltaChild, hypot4, smoothstep } from './math3';
 import type { RigPose } from './rig';
 import { B, CANON, CANON_PARENT, type RigSkeleton } from './skeleton';
 
@@ -326,11 +326,29 @@ export function bindingOf(cs: ClipSkeleton, clip: AnimClipData): Binding {
 
 // ── sampling ──
 
-/** Key interval [i, j] and blend u of time `t` in a track. */
-function locate(times: Float32Array, t: number): [number, number, number] {
+/** `locate`'s result: key interval [i, j] and blend u (read right after the call). */
+let li = 0;
+let lj = 0;
+let lu = 0;
+
+/**
+ * Key interval [i, j] and blend u of time `t` in a track, into `li` / `lj` / `lu` (unit 120: a returned tuple
+ * and its destructuring allocated per sampled track, the posing path's largest allocation).
+ */
+function locate(times: Float32Array, t: number): void {
   const n = times.length;
-  if (n === 1 || t <= times[0]) return [0, 0, 0];
-  if (t >= times[n - 1]) return [n - 1, n - 1, 0];
+  if (n === 1 || t <= times[0]) {
+    li = 0;
+    lj = 0;
+    lu = 0;
+    return;
+  }
+  if (t >= times[n - 1]) {
+    li = n - 1;
+    lj = n - 1;
+    lu = 0;
+    return;
+  }
   let lo = 0;
   let hi = n - 1;
   while (hi - lo > 1) {
@@ -340,11 +358,16 @@ function locate(times: Float32Array, t: number): [number, number, number] {
   }
   const a = times[lo];
   const b = times[hi];
-  return [lo, hi, b > a ? (t - a) / (b - a) : 0];
+  li = lo;
+  lj = hi;
+  lu = b > a ? (t - a) / (b - a) : 0;
 }
 
 export function sampleRotInto(o: Float64Array, oi: number, tr: AnimTrackData, t: number) {
-  const [i, j, u] = locate(tr.times, t);
+  locate(tr.times, t);
+  const i = li;
+  const j = lj;
+  const u = lu;
   const v = tr.values;
   let bx = v[4 * j];
   let by = v[4 * j + 1];
@@ -364,7 +387,7 @@ export function sampleRotInto(o: Float64Array, oi: number, tr: AnimTrackData, t:
   const y = ay + (by - ay) * u;
   const z = az + (bz - az) * u;
   const w = aw + (bw - aw) * u;
-  const l = Math.hypot(x, y, z, w) || 1;
+  const l = hypot4(x, y, z, w) || 1;
   o[oi] = x / l;
   o[oi + 1] = y / l;
   o[oi + 2] = z / l;
@@ -372,17 +395,33 @@ export function sampleRotInto(o: Float64Array, oi: number, tr: AnimTrackData, t:
 }
 
 export function samplePosInto(o: Float64Array, oi: number, tr: AnimTrackData, t: number) {
-  const [i, j, u] = locate(tr.times, t);
+  locate(tr.times, t);
+  const i = li;
+  const j = lj;
+  const u = lu;
   const v = tr.values;
   for (let c = 0; c < 3; c++) o[oi + c] = v[3 * i + c] + (v[3 * j + c] - v[3 * i + c]) * u;
 }
 
+/** Scalar curve track index per clip and curve id (−1: none). */
+const curveTracks = new WeakMap<AnimClipData, Map<number, number>>();
+
 /** Scalar curve value at t (undefined without the curve). */
 export function sampleCurve(clip: AnimClipData, id: number, t: number): number | undefined {
-  const tr = clip.tracks.find((x) => x.kind === 'scalar' && x.bone >>> 0 === id >>> 0);
-  if (!tr) return undefined;
-  const [i, j, u] = locate(tr.times, t);
-  return tr.values[i] + (tr.values[j] - tr.values[i]) * u;
+  let byId = curveTracks.get(clip);
+  if (!byId) {
+    byId = new Map();
+    curveTracks.set(clip, byId);
+  }
+  let k = byId.get(id >>> 0);
+  if (k === undefined) {
+    k = clip.tracks.findIndex((x) => x.kind === 'scalar' && x.bone >>> 0 === id >>> 0);
+    byId.set(id >>> 0, k);
+  }
+  if (k < 0) return undefined;
+  const tr = clip.tracks[k];
+  locate(tr.times, t);
+  return tr.values[li] + (tr.values[lj] - tr.values[li]) * lu;
 }
 
 export interface ClipWorldPose {
@@ -390,29 +429,57 @@ export interface ClipWorldPose {
   p: Float64Array;
 }
 
-/** Model-space pose of every skeleton bone at `t` seconds into the clip. */
+/** Scratch of `sampleClipWorld` (unit 120; not re-entrant, nothing in it calls back). */
+const swLq = new Float64Array(4);
+const swLt = new Float64Array(3);
+const swTmp = new Float64Array(3);
+
+/**
+ * Model-space pose of every skeleton bone at `t` seconds into the clip. Unit 120: `only` (bone indices, parents
+ * first, every bone's parent included: `canonChain`) samples just those bones; the others in `out` keep what
+ * they held.
+ */
 export function sampleClipWorld(
   cs: ClipSkeleton,
   clip: AnimClipData,
   t: number,
   out?: ClipWorldPose,
+  only?: Int16Array,
 ): ClipWorldPose {
   const o = out ?? { q: new Float64Array(4 * cs.n), p: new Float64Array(3 * cs.n) };
   const b = bindingOf(cs, clip);
-  const lq = new Float64Array(4);
-  const lt = new Float64Array(3);
-  const tmp = new Float64Array(3);
-  for (let i = 0; i < cs.n; i++) {
+  const lq = swLq;
+  const lt = swLt;
+  const tmp = swTmp;
+  const lQ = cs.localQ;
+  const lT = cs.localT;
+  const count = only ? only.length : cs.n;
+  for (let k = 0; k < count; k++) {
+    const i = only ? only[k] : k;
     const rt = b.rot[i];
     const pt = b.pos[i];
     if (rt >= 0) sampleRotInto(lq, 0, clip.tracks[rt], t);
-    else lq.set(cs.localQ.subarray(4 * i, 4 * i + 4));
+    else {
+      lq[0] = lQ[4 * i];
+      lq[1] = lQ[4 * i + 1];
+      lq[2] = lQ[4 * i + 2];
+      lq[3] = lQ[4 * i + 3];
+    }
     if (pt >= 0) samplePosInto(lt, 0, clip.tracks[pt], t);
-    else lt.set(cs.localT.subarray(3 * i, 3 * i + 3));
+    else {
+      lt[0] = lT[3 * i];
+      lt[1] = lT[3 * i + 1];
+      lt[2] = lT[3 * i + 2];
+    }
     const p = cs.parent[i];
     if (p < 0) {
-      o.q.set(lq, 4 * i);
-      o.p.set(lt, 3 * i);
+      o.q[4 * i] = lq[0];
+      o.q[4 * i + 1] = lq[1];
+      o.q[4 * i + 2] = lq[2];
+      o.q[4 * i + 3] = lq[3];
+      o.p[3 * i] = lt[0];
+      o.p[3 * i + 1] = lt[1];
+      o.p[3 * i + 2] = lt[2];
     } else {
       qmulInto(o.q, 4 * i, o.q, 4 * p, lq, 0);
       qrotInto(tmp, 0, o.q, 4 * p, lt[0], lt[1], lt[2]);
@@ -424,21 +491,59 @@ export function sampleClipWorld(
   return o;
 }
 
+const ccDq = new Float64Array(4);
+const ccBq = new Float64Array(4);
+
+/**
+ * Unit 120: the bones `clipCanonDeltas` reads (the canonical bones) and their ancestors, parents first: the
+ * `only` set of `sampleClipWorld` for a caller that reads nothing else of the pose.
+ */
+export function canonChain(cs: ClipSkeleton): Int16Array {
+  let need = chainCache.get(cs);
+  if (need) return need;
+  const mark = new Uint8Array(cs.n);
+  for (const b of cs.canonBone) for (let i = b; i >= 0 && !mark[i]; i = cs.parent[i]) mark[i] = 1;
+  const list: number[] = [];
+  for (let i = 0; i < cs.n; i++) if (mark[i]) list.push(i);
+  need = Int16Array.from(list);
+  chainCache.set(cs, need);
+  return need;
+}
+
+const chainCache = new WeakMap<ClipSkeleton, Int16Array>();
+const worldCache = new WeakMap<ClipSkeleton, ClipWorldPose>();
+
+/**
+ * Unit 120: a reusable world pose for `sampleClipWorld` per skeleton, for callers that read it right away and
+ * keep nothing of it (the 3P aim and melee layers). Valid until the next such call on the same skeleton.
+ */
+export function worldScratch(cs: ClipSkeleton): ClipWorldPose {
+  let w = worldCache.get(cs);
+  if (!w) {
+    w = { q: new Float64Array(4 * cs.n), p: new Float64Array(3 * cs.n) };
+    worldCache.set(cs, w);
+  }
+  return w;
+}
+
 /** Canonical deltas (CANON order) of a clip pose: q = posed · bind⁻¹ about the bone's bind pivot. */
 export function clipCanonDeltas(sk: RigSkeleton, cs: ClipSkeleton, w: ClipWorldPose): Delta[] {
   const D: Delta[] = new Array(CANON.length);
-  const dq = new Float64Array(4);
+  // unit 120: scratch for the product (the deltas themselves are the caller's: poses keep them)
+  const dq = ccDq;
+  const bq = ccBq;
   for (let c = 0; c < CANON.length; c++) {
     const i = cs.canonBone[c];
     if (i < 0) {
       const p = CANON_PARENT[c];
-      D[c] =
-        p >= 0
-          ? deltaChild(D[p], sk.canon[c])
-          : { q: [0, 0, 0, 1], p: [...sk.canon[c]] as Vec3, b: [...sk.canon[c]] as Vec3 };
+      const k = sk.canon[c];
+      D[c] = p >= 0 ? deltaChild(D[p], k) : { q: [0, 0, 0, 1], p: [k[0], k[1], k[2]], b: [k[0], k[1], k[2]] };
       continue;
     }
-    const bq = [-cs.bindQ[4 * i], -cs.bindQ[4 * i + 1], -cs.bindQ[4 * i + 2], cs.bindQ[4 * i + 3]];
+    bq[0] = -cs.bindQ[4 * i];
+    bq[1] = -cs.bindQ[4 * i + 1];
+    bq[2] = -cs.bindQ[4 * i + 2];
+    bq[3] = cs.bindQ[4 * i + 3];
     qmulInto(dq, 0, w.q, 4 * i, bq, 0);
     D[c] = {
       q: [dq[0], dq[1], dq[2], dq[3]],
@@ -490,14 +595,20 @@ export interface MeleePlay {
 
 const rotZ = (yaw: number): Quat => [0, 0, Math.sin(yaw / 2), Math.cos(yaw / 2)];
 
+// unit 120: scratch of the two helpers below and of `socketWorld` (results are copied out)
+const mqO = new Float64Array(4);
+const mqV = new Float64Array(3);
+const swQ = new Float64Array(4);
+const swP = new Float64Array(3);
+
 function qmulQ(a: Readonly<Quat>, b: Readonly<Quat>): Quat {
-  const o = new Float64Array(4);
+  const o = mqO;
   qmulInto(o, 0, a, 0, b, 0);
   return [o[0], o[1], o[2], o[3]];
 }
 
 function qrotV(q: Readonly<Quat>, v: Readonly<Vec3>): Vec3 {
-  const o = new Float64Array(3);
+  const o = mqV;
   qrotInto(o, 0, q, 0, v[0], v[1], v[2]);
   return [o[0], o[1], o[2]];
 }
@@ -513,7 +624,7 @@ export function meleeLayer(sk: RigSkeleton, pose: RigPose, play: MeleePlay, aimY
   const cs = clipSkeleton(sk);
   const w = clipWeight(play.clip.data, play.t);
   if (!cs || w <= 0) return pose;
-  const world = sampleClipWorld(cs, play.clip.data, play.t);
+  const world = sampleClipWorld(cs, play.clip.data, play.t, worldScratch(cs), canonChain(cs));
   const C = clipCanonDeltas(sk, cs, world);
   const base = pose.deltas;
   const D = base.slice();
@@ -590,8 +701,8 @@ export function socketWorld(
   lq: ArrayLike<number>,
   lp: ArrayLike<number>,
 ): { q: Quat; p: Vec3 } {
-  const wq = new Float64Array(4);
-  const wp = new Float64Array(3);
+  const wq = swQ;
+  const wp = swP;
   qmulInto(wq, 0, sq, si, lq, 0);
   qrotInto(wp, 0, sq, si, lp[0], lp[1], lp[2]);
   return { q: [wq[0], wq[1], wq[2], wq[3]], p: [sp[pi] + wp[0], sp[pi + 1] + wp[1], sp[pi + 2] + wp[2]] };

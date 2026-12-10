@@ -157,7 +157,7 @@ import {
   shieldSwitchTimes,
 } from './shields';
 import { type RigSkeleton, resolveSkeleton } from './skeleton';
-import { disposeSharedTextures } from './textures';
+import { disposeSharedTextures, type TagContent } from './textures';
 import {
   buildTimeline,
   FLASH_TIME,
@@ -193,6 +193,8 @@ export { selectPoseKind, selectTier } from './pose';
 
 const TAG_FADE_NEAR = 45;
 const TAG_FADE_FAR = 65;
+/** Where a hidden tag is placed (read only; unit 120: not a new array per call). */
+const TAG_HIDDEN: Vec3 = [0, 0, 0];
 
 export interface CharactersStats {
   players: number;
@@ -274,7 +276,11 @@ class CharacterSystem {
   private loadedBuild: string | undefined;
   private readonly team: [TeamMaterials, TeamMaterials];
   private colours: string;
+  /** Unit 120: the team colours `colours` was last checked against. */
+  private colourSeen: readonly string[] = [];
   private quality: string;
+  /** Unit 120: the `charSkinShare` state the views were built with. */
+  private skinShare = charCpuFlags.skinShare;
   private aim: AimIndicators | null = null;
   private readonly kills = new KillLines();
   private readonly devices = new DeviceProxies();
@@ -299,11 +305,15 @@ class CharacterSystem {
     frame: 0,
     drive: { dt: 0, snap: true },
   };
+  /** Unit 120: `drivePlayer`'s options, filled per frame (it keeps nothing of them). */
+  private readonly driveOpts: DriveOptions = { dt: 0, snap: true, weapons: new Map() };
   /** The library `skipFrame.dyingFor` was read from. */
   private dyingLib: unknown;
   /** Unit 103: per-frame scratch (no allocations per player). */
   private readonly camPos = new THREE.Vector3();
   private readonly tagPos = new THREE.Vector3();
+  /** Unit 120: the name tag's input, filled per player (`NameTag.set` copies what it keeps). */
+  private readonly tagIn: TagContent = { name: '', operator: '', color: '', state: 'alive' };
   private readonly aims: AimEntry[] = [];
   private readonly aimPool: AimEntry[] = [];
   private readonly locoInfo: LocoInfo & LocoInfoAction = { clips: 0, phase: 'feet' };
@@ -667,6 +677,7 @@ class CharacterSystem {
     this.views = [];
     const quality = this.ctx.settings.render.quality;
     this.quality = quality;
+    this.skinShare = charCpuFlags.skinShare;
     const round = this.ctx.round;
     if (!round) return;
     this.views = round.players.map((p) => {
@@ -731,12 +742,20 @@ class CharacterSystem {
     const snap = ctx.snapshot;
     const round = ctx.round;
     const tl = this.timeline;
-    if (ctx.teamColors.join() !== this.colours) {
-      this.colours = ctx.teamColors.join();
-      setTeamColor(this.team[0], ctx.teamColors[0]);
-      setTeamColor(this.team[1], ctx.teamColors[1]);
+    // unit 120: the colours' string is built only when an entry changed, not every frame
+    const tc = ctx.teamColors;
+    const seen = this.colourSeen;
+    if (tc.length !== seen.length || tc[0] !== seen[0] || tc[1] !== seen[1]) {
+      this.colourSeen = [...tc];
+      if (tc.join() !== this.colours) {
+        this.colours = tc.join();
+        setTeamColor(this.team[0], tc[0]);
+        setTeamColor(this.team[1], tc[1]);
+      }
     }
-    if (ctx.settings.render.quality !== this.quality) this.rebuildViews();
+    // unit 120 (`charSkinShare`, ./poseSkip.ts): the rigs pick their skin sharing when built
+    if (ctx.settings.render.quality !== this.quality || charCpuFlags.skinShare !== this.skinShare)
+      this.rebuildViews();
     if (!snap || !round || !tl) {
       this.hideAll();
       return;
@@ -821,7 +840,7 @@ class CharacterSystem {
       } else if (!visible && !(followed && p.present)) {
         // not driven while hidden: snap the smoothed stance / lean / gait when the player reappears
         st.init = false;
-        tag?.place([0, 0, 0], camera, ctx.size.height, 0);
+        tag?.place(TAG_HIDDEN, camera, ctx.size.height, 0);
         continue;
       } else if (visible && !followed && view.tier !== 0 && skip.on && this.skipPose(view, p, st, t, skip)) {
         // unit 103: not posed this frame (off the view, or between its animation-rate frames); the state
@@ -829,10 +848,14 @@ class CharacterSystem {
       } else {
         charCpuStats.posed++;
         view.shownAt = skip.frame;
-        const d = drivePlayer(round, tl, p, t, st, { dt, snap: snapState, weapons: this.weapons });
+        const opts = this.driveOpts;
+        opts.dt = dt;
+        opts.snap = snapState;
+        opts.weapons = this.weapons;
+        const d = drivePlayer(round, tl, p, t, st, opts);
         if (followed) this.fp = { p, d };
         if (!visible) {
-          tag?.place([0, 0, 0], camera, ctx.size.height, 0);
+          tag?.place(TAG_HIDDEN, camera, ctx.size.height, 0);
           continue;
         }
         if (view.tier === 0) {
@@ -1003,12 +1026,13 @@ class CharacterSystem {
       // name tag
       if (tag) {
         if (tagsOn && p.alive && p.present) {
-          tag.set({
-            name: p.name,
-            operator: p.operator.name,
-            color: ctx.teamColors[p.teamIndex] ?? '#FFFFFF',
-            state: p.dbno ? 'dbno' : 'alive',
-          });
+          // unit 120: one input object (the tag compares its fields and copies on a change)
+          const tin = this.tagIn;
+          tin.name = p.name;
+          tin.operator = p.operator.name;
+          tin.color = ctx.teamColors[p.teamIndex] ?? '#FFFFFF';
+          tin.state = p.dbno ? 'dbno' : 'alive';
+          tag.set(tin);
           const at = view.headTop();
           at[2] += 0.28;
           let opacity = 1;
@@ -1019,7 +1043,7 @@ class CharacterSystem {
           }
           tag.place(at, camera, ctx.size.height, opacity);
           if (opacity > 0.01) this.tagCount++;
-        } else tag.place([0, 0, 0], camera, ctx.size.height, 0);
+        } else tag.place(TAG_HIDDEN, camera, ctx.size.height, 0);
       }
     }
 

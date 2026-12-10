@@ -133,12 +133,14 @@ describe('switches', () => {
       charPoseCull: false,
       boneUploadDirty: false,
       charAnimRate: { px: [80, 40], every: [2, 3] },
+      charSkinShare: false,
     });
     expect(charCpuState()).toEqual({
       charPoseCull: false,
       charAnimRate: { on: true, px: [80, 40], every: [2, 3] },
       charAnimRateActive: true,
       boneUploadDirty: false,
+      charSkinShare: false,
     });
     setCharCpuFlags({ charAnimRate: false });
     expect(charCpuFlags.animRate).toBe(false);
@@ -149,6 +151,7 @@ describe('switches', () => {
     expect(CHAR_CPU_DEFAULTS.poseCull).toBe(true);
     expect(CHAR_CPU_DEFAULTS.animRate).toBe(false);
     expect(CHAR_CPU_DEFAULTS.boneDirty).toBe(true);
+    expect(CHAR_CPU_DEFAULTS.skinShare).toBe(true);
   });
 });
 
