@@ -15,6 +15,7 @@
  * +Y barrel) in the BODY frame (origin = feet, +Y = body facing). Pure functions → unit-testable.
  */
 import type { Quat, Vec3 } from '@r6/shared';
+import { adsMotionScale, type FpKick, NO_KICK } from './fpRecoil';
 import { limbRotation, solveTwoBone } from './ik';
 import {
   clamp,
@@ -267,6 +268,7 @@ export function holdWeapon(
   sR: Vec3,
   w: WeaponState,
   f: HoldFrame,
+  kick?: Readonly<FpKick>,
 ): { q: Quat; p: Vec3 } {
   const pistol = w.kind === 'pistol';
   const s = f.scale;
@@ -274,19 +276,21 @@ export function holdWeapon(
   const swing = Math.max(sw.windup, sw.strike);
   const ads = clamp(w.ads, 0, 1) * (1 - clamp(w.lower, 0, 1)) * (1 - swing);
   const dip = w.reload >= 0 ? reloadDip(w.reload) : 0;
-  const rec = clamp(w.recoil, 0, 1);
+  // unit 126: a first-person kick replaces the recoil envelope (no pitch on top of an aimed sight)
+  const rec = kick ? 0 : clamp(w.recoil, 0, 1);
+  const k = kick ?? NO_KICK;
   const low = clamp(w.lower, 0, 1);
   const off = vlerp(f.hip, f.ads, ads);
   // melee: drawn back and right, then thrust forward across to the left, canted onto its side
   off[0] += -0.04 * dip + 0.05 * sw.windup - 0.15 * sw.strike;
-  off[1] += -0.035 * rec - 0.05 * low - 0.06 * sw.windup + 0.17 * sw.strike;
-  off[2] += -0.11 * dip - 0.22 * low + 0.006 * rec + 0.05 * sw.windup - 0.02 * sw.strike;
+  off[1] += -0.035 * rec - k.back - 0.05 * low - 0.06 * sw.windup + 0.17 * sw.strike;
+  off[2] += -0.11 * dip - 0.22 * low + 0.006 * rec - k.drop + 0.05 * sw.windup - 0.02 * sw.strike;
   const local = qmul(
     qmul(
       qz(0.04 * (1 - ads) - 0.4 * sw.windup + 0.6 * sw.strike),
-      qx(0.12 * rec - 0.32 * dip - 0.9 * low + 0.2 * sw.windup - 0.15 * sw.strike),
+      qx(0.12 * rec + k.pitch - 0.32 * dip - 0.9 * low + 0.2 * sw.windup - 0.15 * sw.strike),
     ),
-    qy(0.6 * dip - 0.85 * sw.strike),
+    qy(0.6 * dip + k.roll - 0.85 * sw.strike),
   );
   const q = qmul(f.aimQ, local);
   const fwd = qrot(q, [0, 1, 0]);
@@ -728,6 +732,7 @@ export function solveViewmodel(
   w: WeaponState,
   m: ViewmodelMotion,
   sightHeight = DEFAULT_SIGHT_HEIGHT,
+  kick?: Readonly<FpKick>,
 ): RigPose {
   const C = sk.canon;
   const s = bodyScale(sk);
@@ -740,20 +745,31 @@ export function solveViewmodel(
   const sR = deltaApply(D[B.RightShoulder], C[B.RightArm]);
   const off = gripOffsets(w.kind, '1p', sightHeight);
   const ads = clamp(w.ads, 0, 1);
-  const bob: Vec3 = [m.bobX * (1 - 0.8 * ads), 0, m.bobZ * (1 - 0.8 * ads)];
+  // unit 126 (with a kick): aimed, the weapon stays on the camera (bob, sway and cant cut to ADS_MOTION_KEEP)
+  const still = kick ? adsMotionScale(ads) : 1;
+  const bobK = kick ? still : 1 - 0.8 * ads;
+  const bob: Vec3 = [m.bobX * bobK, 0, m.bobZ * bobK];
   const weapon =
     w.kind === 'none'
       ? null
-      : holdWeapon(sk, D, sL, sR, w, {
-          anchor: bob,
-          aimQ: qypr(m.swayYaw, m.swayPitch, m.roll),
-          hip: off.hip,
-          ads: off.ads,
-          poleR: [0.8, -0.3, -1],
-          poleL: [-0.7, -0.1, -1],
-          pouch: [-0.16, 0.22, -0.42],
-          scale: 1,
-        });
+      : holdWeapon(
+          sk,
+          D,
+          sL,
+          sR,
+          w,
+          {
+            anchor: bob,
+            aimQ: qypr(m.swayYaw * still, m.swayPitch * still, m.roll * still),
+            hip: off.hip,
+            ads: off.ads,
+            poleR: [0.8, -0.3, -1],
+            poleL: [-0.7, -0.1, -1],
+            pouch: [-0.16, 0.22, -0.42],
+            scale: 1,
+          },
+          kick,
+        );
   if (!weapon) armsFK(sk, D, -0.55, 0.25);
   return { deltas: D, weapon, eye: [0, 0, 0], headTop: [0, 0, 0.2], chest: vadd(C[B.Spine2], shift) };
 }
