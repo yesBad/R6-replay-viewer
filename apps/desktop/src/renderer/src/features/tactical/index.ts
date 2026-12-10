@@ -24,6 +24,7 @@ import type { CameraModeController, EngineContext } from '../engine/context';
 import { experimentEpoch, minimapTuning } from '../engine/EngineProfile';
 import { programGateEpoch } from '../engine/EngineProgramGate';
 import { getLightingRig } from '../engine/lighting';
+import { SLAB_PREPASS_LAYER, setDepthSlab } from '../engine/map/depthBatch';
 import { registerSystem } from '../engine/registry';
 import { dragging, HeldValue, SCRUB_MINIMAP_MS } from '../engine/scrubSystems';
 import { playback, usePlayback } from '../playback/store';
@@ -49,6 +50,7 @@ import {
   nearPlaneCut,
 } from './minimapRender';
 import { TILE_M, type TileFrame, tilePixels } from './minimapTiles';
+import { overheadFlags } from './overheadFlags';
 import { OverheadOverlay } from './overlay';
 import {
   clampHalfHeight,
@@ -247,6 +249,7 @@ export function register(): void {
       unbindKeys?.();
       unbindKeys = null;
       ctx.renderer.clippingPlanes = [];
+      placeSlabPrepass(ortho, null);
       ctx.clipZ = Number.POSITIVE_INFINITY;
       overhead.clipZ = Number.POSITIVE_INFINITY;
       if (markers) markers.group.visible = false;
@@ -295,6 +298,13 @@ export function register(): void {
         ortho.updateProjectionMatrix();
         if (ctx.renderer.clippingPlanes.length) ctx.renderer.clippingPlanes = [];
       } else if (ctx.renderer.clippingPlanes[0] !== clip) ctx.renderer.clippingPlanes = [clip];
+      // the viewed floor's opaque chunks lay down depth first (unit 118, overheadFlags.overheadPrepass)
+      placeSlabPrepass(
+        ortho,
+        overheadFlags.overheadPrepass
+          ? slabOf(eyeZ, clipZ, dimZForFloor(src.floors, overhead.floor, src.surfaces))
+          : null,
+      );
       // markers, caps, overlay
       const mpp = metresPerPixel(overhead.halfHeight, ctx.size.height);
       markers?.update(ctx, markerView(ctx, src, overhead.floor, clipZ, mpp, OVERHEAD_STYLE));
@@ -670,6 +680,10 @@ export function register(): void {
           follow: overhead.follow,
           capTwins: caps?.twinCount ?? 0,
           capsShown: caps?.shown ?? 0,
+          // unit 118: caps drawn through the merged cap draws, cap draws, twins added / removed by rescans
+          caps: caps
+            ? { merged: caps.merged, draws: caps.draws, added: caps.added, removed: caps.removed }
+            : null,
           minimapFrames: minimap.frames,
           minimapTiles: {
             cached: minimap.tiles.size,
@@ -795,6 +809,16 @@ function radiusOf(o: THREE.Object3D): number {
   const r = _box.isEmpty() ? 0 : _box.getBoundingSphere(_sphere).radius;
   radiusCache.set(o, { r, n: o.children.length });
   return r;
+}
+
+/**
+ * The overhead camera's depth pre-pass (unit 118): the map's chunk depth batches (`SLAB_PREPASS_LAYER`), only
+ * for the chunks reaching into the camera-depth `slab` (the viewed floor); null turns it off.
+ */
+function placeSlabPrepass(cam: THREE.Camera, slab: { near: number; far: number } | null): void {
+  if (slab) cam.layers.enable(SLAB_PREPASS_LAYER);
+  else cam.layers.disable(SLAB_PREPASS_LAYER);
+  setDepthSlab(cam, slab);
 }
 
 /** Camera depth range from an eye at `eyeZ` looking down: the clip height to 0.3 m below the floor base. */

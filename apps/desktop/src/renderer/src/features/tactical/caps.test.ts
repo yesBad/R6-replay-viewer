@@ -1,7 +1,11 @@
 import { WORLD_ROOT_ROTATION_X } from '@r6/shared';
 import * as THREE from 'three';
-import { describe, expect, it } from 'vitest';
-import { EXTERIOR_DIM, GROUND_CAP_COLOR, SCAN_EVERY, SectionCaps, twinZRange } from './caps';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { ChunkRt } from '../engine/map/culling';
+import type { DepthBatches } from '../engine/map/depthBatch';
+import { addPrepass } from '../engine/map/foliagePrepass';
+import { EXTERIOR_DIM, GROUND_CAP_COLOR, SCAN_EVERY, SectionCaps, sortMembers, twinZRange } from './caps';
+import { overheadSwitches } from './overheadFlags';
 import { placeTopDown, setClipPlane, setOrthoFrustum } from './view';
 
 function world(): THREE.Group {
@@ -360,5 +364,168 @@ describe('exterior sheet: walked ground', () => {
     caps.setWalked('r2|-2.10', () => null);
     expect(g(-8, 5)).toBe(255);
     caps.dispose();
+  });
+});
+
+describe('merged caps (unit 118)', () => {
+  /** A unit box chunk (merged-chunk style: its transform baked into the vertices) at replay (x, y, z). */
+  function boxChunk(x: number, y: number, z: number): THREE.Mesh {
+    const g = new THREE.BoxGeometry(1, 1, 1);
+    g.translate(x, y, z);
+    g.computeBoundingBox();
+    g.computeBoundingSphere();
+    const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial());
+    m.name = `chunk:${x}`;
+    return m;
+  }
+
+  /** A map with chunks covered by the depth batches, plus an instanced prop, and its caps. */
+  function scene(n: number) {
+    const w = world();
+    const root = new THREE.Group();
+    w.add(root);
+    const chunks: THREE.Mesh[] = [];
+    for (let i = 0; i < n; i++) {
+      const c = boxChunk(i * 2, 0, 0);
+      root.add(c);
+      addPrepass(c);
+      chunks.push(c);
+    }
+    const prop = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial(), 1);
+    root.add(prop);
+    w.updateMatrixWorld(true);
+    root.userData.culler = { chunks: chunks.map((mesh) => ({ mesh }) as ChunkRt) };
+    const set = root.userData.r6DepthBatches as DepthBatches;
+    expect(set.build()).toBe(true);
+    const caps = new SectionCaps();
+    w.add(caps.group);
+    caps.sync(root, w);
+    const cam = new THREE.OrthographicCamera();
+    setOrthoFrustum(cam, 20, 1, 0.1, 100);
+    placeTopDown(cam, w, 4, 0, 20, 0);
+    cam.updateMatrixWorld(true);
+    return { w, root, chunks, prop, set, caps, cam };
+  }
+
+  function fakeRenderer() {
+    const multi: number[][] = [];
+    const gl = { TRIANGLES: 4, UNSIGNED_INT: 5125, drawElements: () => undefined };
+    const ext = {
+      multiDrawElementsWEBGL: (
+        _m: number,
+        counts: Int32Array,
+        _co: number,
+        _t: number,
+        offs: Int32Array,
+        _oo: number,
+        k: number,
+      ) => multi.push([...counts.subarray(0, k), ...offs.subarray(0, k)]),
+    };
+    const renderer = {
+      info: { update: () => undefined },
+      getContext: () => gl,
+      extensions: { has: () => true, get: () => ext },
+    } as unknown as THREE.WebGLRenderer;
+    return { renderer, multi };
+  }
+
+  /** Draw a merged cap mesh: its first range and the extra ranges. */
+  function draw(mesh: THREE.Mesh, cam: THREE.Camera, f: ReturnType<typeof fakeRenderer>) {
+    f.multi.length = 0;
+    const s = new THREE.Scene();
+    const mat = mesh.material as THREE.Material;
+    mesh.onBeforeRender(f.renderer, s, cam, mesh.geometry, mat, null as unknown as THREE.Group);
+    const first = { start: mesh.geometry.drawRange.start, count: mesh.geometry.drawRange.count };
+    mesh.onAfterRender(f.renderer, s, cam, mesh.geometry, mat, null as unknown as THREE.Group);
+    return { first, extra: f.multi.map((x) => [...x]) };
+  }
+
+  afterEach(() => {
+    overheadSwitches({ reset: true });
+  });
+
+  it('draws the covered chunks’ caps in one merged draw over the depth batch, the rest as twins', () => {
+    const { chunks, prop, set, caps, cam } = scene(3);
+    expect(caps.twinCount).toBe(4);
+    caps.show(Number.NEGATIVE_INFINITY, null, 0.2);
+    expect(caps.shown).toBe(4);
+    expect(caps.merged).toBe(3);
+    expect(caps.draws).toBe(2); // the prop's twin + one merged draw
+    const twins = caps.group.children.filter((o) => o.name === 'cap');
+    const twinOf = (src: THREE.Object3D) => twins.find((t) => t.userData.source === src.name);
+    for (const c of chunks) expect(twinOf(c)?.visible).toBe(false);
+    expect(twins.find((t) => (t as THREE.InstancedMesh).isInstancedMesh)?.visible).toBe(true);
+    const [mesh] = caps.batchMeshes;
+    expect(mesh.visible).toBe(true);
+    expect(mesh.name).toBe('cap-batch');
+    // the batch's own buffers, the caps' material, the twins' matrix
+    expect(mesh.geometry).toBe(set.batchGeometry(0));
+    expect(mesh.material).toBe((twinOf(prop) as THREE.Mesh).material);
+    expect(mesh.matrix.equals((twinOf(chunks[0]) as THREE.Mesh).matrix)).toBe(true);
+    expect(mesh.raycast(new THREE.Raycaster(), [])).toBeUndefined();
+    // all three adjacent segments (36 indices each) in one range
+    const f = fakeRenderer();
+    expect(draw(mesh, cam, f)).toEqual({ first: { start: 0, count: 108 }, extra: [] });
+
+    // the middle chunk is hidden by the culler: two ranges, the second through the multi-draw
+    chunks[1].visible = false;
+    caps.show(Number.NEGATIVE_INFINITY, null, 0.2);
+    expect(caps.merged).toBe(2);
+    expect(draw(mesh, cam, f)).toEqual({ first: { start: 0, count: 36 }, extra: [[36, 72 * 4]] });
+    chunks[1].visible = true;
+
+    // outside the camera's frustum: no range for it (three culls a twin there)
+    placeTopDown(cam, caps.group.parent as THREE.Object3D, 100, 0, 20, 0);
+    cam.updateMatrixWorld(true);
+    caps.show(Number.NEGATIVE_INFINITY, null, 0.2);
+    expect(draw(mesh, cam, f)).toEqual({ first: { start: 0, count: 0 }, extra: [] });
+
+    // a cut that misses them: no caps, the merged draw hidden
+    caps.show(Number.NEGATIVE_INFINITY, null, 3);
+    expect([caps.shown, caps.merged, caps.draws, mesh.visible]).toEqual([0, 0, 0, false]);
+    caps.dispose();
+  });
+
+  it('switch off, batches not built or the map unloaded: every cap is a twin again', () => {
+    const { root, chunks, caps } = scene(2);
+    overheadSwitches({ capMerge: false });
+    caps.show(Number.NEGATIVE_INFINITY, null, 0.2);
+    expect([caps.shown, caps.merged, caps.draws]).toEqual([3, 0, 3]);
+    expect(caps.batchMeshes.every((m) => !m.visible)).toBe(true);
+    overheadSwitches({ capMerge: true });
+    caps.show(Number.NEGATIVE_INFINITY, null, 0.2);
+    expect([caps.merged, caps.draws]).toEqual([2, 2]);
+    // the map's root cleared on unload (the batch buffers are gone): back to twins until the next root
+    root.clear();
+    caps.show(Number.NEGATIVE_INFINITY, null, 0.2);
+    expect(caps.merged).toBe(0);
+    expect(chunks.length).toBe(2);
+    caps.dispose();
+  });
+
+  it('drops the merged draws when the batch geometry is disposed (map unload)', () => {
+    const { set, caps } = scene(2);
+    caps.show(Number.NEGATIVE_INFINITY, null, 0.2);
+    expect(caps.batchMeshes).toHaveLength(1);
+    const mesh = caps.batchMeshes[0];
+    set.batchGeometry(0)?.dispose();
+    expect(caps.batchMeshes).toHaveLength(0);
+    expect(mesh.parent).toBeNull();
+    caps.dispose();
+  });
+
+  it('counts the twins the rescans add and remove', () => {
+    const { root, prop, caps, w } = scene(1);
+    expect([caps.added, caps.removed]).toEqual([2, 0]);
+    root.remove(prop);
+    caps.sync(root, w, true);
+    expect([caps.added, caps.removed, caps.twinCount]).toEqual([2, 1, 1]);
+    caps.dispose();
+  });
+
+  it('sortMembers orders the first n by segment in place', () => {
+    const b = { members: [{ seg: 30 }, { seg: 0 }, { seg: 12 }, { seg: 6 }, { seg: 99 }], n: 4 };
+    sortMembers(b);
+    expect(b.members.map((m) => m.seg)).toEqual([0, 6, 12, 30, 99]);
   });
 });
