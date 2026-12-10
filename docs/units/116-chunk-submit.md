@@ -2,9 +2,9 @@
 
 Draw submission is the largest CPU cost of a played frame. The `scene` section takes about 14.5 ms of CPU on
 Chalet R04, and each draw costs about 2–11 µs through three's `renderObject` / `setProgram`. Merged map chunks
-are most of the first-person draws. Chalet falls back to one map-wide cell ('mixed' chunking): there is one
-chunk per (material, category), except that the heaviest materials are split on a 48 m grid. Maps chunked by
-cell (manifest or grid mode) have many chunks per material.
+are most of the first-person draws. Chalet's 806 (material, category) keys are over the merged draw budget
+(700), so its chunking is one map-wide cell (`grid` with no cell size): one chunk per (material, category). Maps
+chunked by cell (manifest or a finite grid) have many chunks per material.
 
 This unit draws the chunks of one material that three draws back to back as **one** item: three draws the first
 chunk as always, and the rest go out in one `WEBGL_multi_draw` call. The image is the same: same program,
@@ -16,7 +16,8 @@ uniforms, vertex data, triangles and order.
 | `chunkMultiDraw` (experiment) | on      | A run of a material's chunks in three's sorted opaque list is drawn by its first item.            |
 
 `engine.experiment({ reset: true })` turns `chunkMultiDraw` back on. The state returned by `engine.experiment`
-carries `chunkMultiDraw: { on, …chunkSubmitStats() }`.
+carries `chunkMultiDraw: { on, …chunkSubmitStats() }`. In e2e runs, `R6_EXPERIMENT` at launch sets both switches
+before the first map load (`applyLaunchChunk`, as spec 83's `chunkOld` variant does).
 
 ## What was built
 
@@ -107,13 +108,21 @@ of two or more; the rest are alone in their material.
 - **Times.** These come from a machine shared with a dozen Electron apps and are not resolved: off always ran
   first.
 
-**Real round (Chalet R04): real-data timing pending coordinator run.** No real run could take the shared GPU lock
-within two hours, so the per-pass numbers are not in. The planned run is spec 46 `real round: per-pass` with
-`R6_46_PLAY=1 R6_46_TIMES=60 R6_46_FRAMES=120`. It uses drift-balanced `R6_46_EXP`:
-`{"old1":{"chunkMultiDraw":false},"new1":{"chunkMultiDraw":true},"new2":{"chunkMultiDraw":true},"old2":{"chunkMultiDraw":false}}`.
-Read the draws, CPU p50 and `scene` CPU per view, and `chunkMultiDraw` in the experiment state (batches,
-members, runs, merged). Chalet's 'mixed' chunking has one chunk per material except the heaviest materials, so
-fewer chunks merge there than on maps chunked by cell (Clubhouse, Villa).
+**Real round (Chalet R04, spec 46 `real round: per-pass`, `R6_46_PLAY=1 R6_46_TIMES=60 R6_46_FRAMES=120`,
+drift-balanced `R6_46_EXP` old1 / new1 / new2 / old2).** `engine.cullCheck` found no mismatch. Chalet has
+little to merge: 7 shared groups of 2 chunks (14 members), 82,884 shared
+vertices, 271,503 batch indices, 0.54 MB of GPU memory. Each render merges 4–5 runs of 2 (8–10 chunk items), so
+about 5 draws a render are saved.
+
+| View     | Draws old1 / new1 / new2 / old2 | CPU p50 (ms)              | `scene` CPU mean (ms)     |
+| -------- | ------------------------------- | ------------------------- | ------------------------- |
+| fpv      | 983 / 1,035 / 1,001 / 621       | 30.8 / 28.8 / 28.8 / 25.4 | 21.1 / 19.4 / 19.2 / 17.6 |
+| follow3p | 697 / 999 / 1,011 / 1,011       | 25.5 / 31.4 / 29.4 / 30.9 | 17.3 / 21.3 / 20.9 / 21.1 |
+| overhead | 957 / 955 / 957 / 955           | 23.6 / 21.8 / 21.8 / 22.0 | 18.0 / 16.5 / 16.6 / 16.8 |
+
+The round plays during the measurement, so the views' content (and draw count) moves between variants by far more
+than 5 draws. The A/B does not resolve a change on Chalet, in either direction. The gain is on maps chunked by
+cell (the stress scene above), and it is what makes a finer chunking affordable on Chalet (see Known gaps).
 
 ## Same look
 
@@ -121,13 +130,37 @@ fewer chunks merge there than on maps chunked by cell (Clubhouse, Villa).
   - Shared vertices hold the same values (a copy) and every chunk keeps its own triangles in order.
   - A merged run is drawn with the program, uniforms and state three set for its first member. The other
     members are drawn after it in list order, from a copy of their current indices.
-- **Spec 86 pending.** The spec 86 A/B (`R6_86_EXP={"off":{"chunkMultiDraw":false},"same":{}}`, Chalet R04) has
-  not run (GPU lock; see Numbers). Spec 83's new `chunkOld` variant is old chunks in a separate launch:
-  `mapLoad.chunkShare` off, `chunkMultiDraw` off. It gives the cross-launch image diff and the memory A/B of
-  the whole unit: `R6_83_VARIANTS=chunkOld,mem`.
+- **Spec 86 (Chalet R04: three interior views and one exterior view).** `R6_86_EXP={"off":{"chunkMultiDraw":false},"same":{}}`
+  against the shipped `after`. Pixels differing from `after` (of 518,400; none by more than 8 levels):
 
-Both switches are on by default. If spec 86 shows a visible difference against its repeat, turn
-`chunkMultiDraw` off by default in `map/chunkSubmit.ts` (`chunkSubmitFlags`).
+  | View | off    | same (repeat) |
+  | ---- | ------ | ------------- |
+  | int1 | 0      | 0             |
+  | int2 | 23,266 | 32,845        |
+  | int3 | 1      | 2             |
+  | ext1 | 26,960 | 6,109         |
+
+  `off` against `same` differs by 54,618 and 21,174 pixels on int2 and ext1: the repeat's own spread (exposure
+  adaptation, `adapt` 90.26 / 90.35 / 90.40). Within the repeat's noise; no visible difference.
+- **Spec 83 (`chunkOld` in a separate launch).** See Memory.
+
+Both switches stay on by default.
+
+## Load time
+
+Spec 90 (Chalet R04, `R6_ML_EXP={"noShare":{"mapLoad":{"chunkShare":false}},"share":{"mapLoad":{"chunkShare":true}}}`,
+one reload each after the first load). The sharing pass runs in the worker's prepare step and the batch build in
+`buildChunks`:
+
+| Phase (ms)      | noShare reload | share reload | first load (share) |
+| --------------- | -------------- | ------------ | ------------------ |
+| `workerPrepare` | 2,295          | 2,298        | 2,352              |
+| `workerTotal`   | 3,840          | 3,792        | 3,872              |
+| `merge`         | 2,092          | 2,029        | 2,163              |
+| `buildChunks`   | 60             | 57           | 32                 |
+
+Load time does not grow. The reloads' totals (24.7 s, then 15.1 s) differ by their program compile wait
+(11.2 s, then 1.3 s): the first reload compiles what the second finds cached.
 
 ## Memory
 

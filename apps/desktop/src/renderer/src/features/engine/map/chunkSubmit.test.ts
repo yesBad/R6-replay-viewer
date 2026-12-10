@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { afterEach, describe, expect, it } from 'vitest';
+import { mapLoadTuning } from '../mapTuning';
 import {
+  applyLaunchChunk,
   buildChunkSubmit,
   type ChunkSubmit,
   chunkSubmitFlags,
@@ -172,6 +174,7 @@ function build(root: THREE.Object3D, chunks: ChunkRt[]) {
 
 afterEach(() => {
   chunkSubmitFlags.on = true;
+  mapLoadTuning.chunkShare = true;
   for (const s of built) s.dispose();
   built = [];
 });
@@ -434,5 +437,16 @@ describe('chunk multi-draw', () => {
     const again = { opaque: [item(meshes[0]), item(meshes[1])] };
     collapseOpaque(again);
     expect(again.opaque.length).toBe(2);
+  });
+
+  it('launch options set both switches before the first load (e2e only)', () => {
+    applyLaunchChunk({ e2e: false, experiment: { chunkMultiDraw: false, mapLoad: { chunkShare: false } } });
+    expect(chunkSubmitFlags.on).toBe(true);
+    expect(mapLoadTuning.chunkShare).toBe(true);
+    applyLaunchChunk({ e2e: true, experiment: { chunkMultiDraw: false, mapLoad: { chunkShare: false } } });
+    expect(chunkSubmitFlags.on).toBe(false);
+    expect(mapLoadTuning.chunkShare).toBe(false);
+    applyLaunchChunk({ e2e: true, experiment: { trackGl: true } });
+    expect(chunkSubmitFlags.on).toBe(false);
   });
 });

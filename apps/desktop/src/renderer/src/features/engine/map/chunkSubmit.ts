@@ -29,9 +29,26 @@
  * dynamic regions), and their initial content on the CPU until a batch first draws. Stats: `chunkSubmitStats()`.
  */
 import * as THREE from 'three';
+import { invoke } from '../../../bridge';
+import { mapLoadTuning } from '../mapTuning';
 import type { ChunkLodRt, ChunkRt } from './culling';
 
 export const chunkSubmitFlags = { on: true };
+
+/**
+ * Launch options → `chunkMultiDraw` and `mapLoad.chunkShare` (e2e A/B of a first load, as spec 83's `chunkOld`:
+ * `R6_EXPERIMENT` is read before the map loads, `engine.experiment` only after).
+ */
+export function applyLaunchChunk(launch: { e2e?: boolean; experiment?: Record<string, unknown> }): void {
+  if (!launch.e2e) return;
+  const e = launch.experiment;
+  if (typeof e?.chunkMultiDraw === 'boolean') chunkSubmitFlags.on = e.chunkMultiDraw;
+  const ml = e?.mapLoad as { chunkShare?: unknown } | undefined;
+  if (typeof ml?.chunkShare === 'boolean') mapLoadTuning.chunkShare = ml.chunkShare;
+}
+
+// the launch options arrive before the player screen (and so the first map load) exists
+void invoke('app:getLaunchOptions').then(applyLaunchChunk, () => undefined);
 
 type IndexArray = Uint16Array | Uint32Array;
 
