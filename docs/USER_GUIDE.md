@@ -135,7 +135,7 @@ Reports and logs never contain player names, account or Steam names or your Wind
 
 ## Older seasons and game files
 
-What a replay shows depends on its season (the match details in the library list the replay's version):
+What a replay shows depends on its season. Every match in the library carries a season chip (for example **Y10S4**), and the match details list the season and the replay's version:
 
 | Season                                | What plays                                                                                    |
 | ------------------------------------- | --------------------------------------------------------------------------------------------- |
@@ -143,5 +143,14 @@ What a replay shows depends on its season (the match details in the library list
 | Y10S4, Y11S1                          | Everything (Y10S4 is verified; Y11S1 was measured with the same layout).                      |
 | Y7S1 to Y11S2, except the two above   | Scoreboard, kill feed and outcome only (the legacy reader). Their 3D playback is in progress. |
 | Older, or a file that is not a replay | Listed in the library, but the round does not open; the error says why.                       |
+
+The library marks the matches that will not play completely, so a round never opens to an empty map without a word:
+
+- **Partial** (yellow): an older replay format read by the legacy reader. The match details say what plays (players, kill feed, plant and defuse, round clock, winner) and what the format does not hold (player positions, weapons, devices, health, destruction). In the player, a notice under the top bar says the round has no player movement; the kill feed, timeline markers, scoreboard and clock still work. **Hide** closes the notice for that round, and `H` hides it with the HUD.
+- **Unverified** (blue): a full replay from a game build that was not checked on real replays. It plays with the closest known layout; some players, weapons or devices can be missing or wrong.
+- **Read errors** (red): some rounds of the match could not be read (often a file cut short when the game closed). A round that does not open says why; the others play normally.
+- **Unsupported** (red): the viewer cannot read the rounds yet. The match stays listed with what its file headers hold.
+
+Hover a badge for the reason (the version, build and layout the reader used, or the read error). The notices never show player names or folder paths.
 
 A replay is drawn with the game files of its own build: the map, operators, gadgets and weapon attachments come from that build. Your installed game covers its own season. For any other season, **Settings › Game files** downloads the core files and the map that replay needs from Steam with DepotDownloader (sign in once with the Steam app's QR code; there is no password field). With **Download automatically** on, opening such a replay starts the download by itself. Until the files are there, the round still plays, drawn with your installed game's models and, when it has the same map, its map. A full build is about 53 GB; one map and the core files are a few GB.

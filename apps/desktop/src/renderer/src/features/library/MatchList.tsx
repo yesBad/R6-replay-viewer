@@ -21,6 +21,7 @@ import {
   perspectiveScore,
   RESULT_LABEL,
 } from './model';
+import { formatBadges } from './replayFormat';
 
 export const HEADER_H = 44;
 export const CARD_H = 104;
@@ -52,16 +53,18 @@ const BADGE_TONE: Record<Badge['tone'], string> = {
   yellow: 'border-yellow/60 text-yellow',
   info: 'border-[#45abf3]/50 text-[#45abf3]',
   slate: 'border-slate/60 text-slate',
+  accent: 'border-accent/60 text-accent',
 };
 
 export function BadgeChip({ badge }: { badge: Badge }) {
   return (
     <span
       className={clsx(
-        'inline-flex h-5 items-center border px-1.5 font-display text-[11px] font-semibold uppercase leading-none tracking-[0.12em]',
+        'inline-flex h-5 shrink-0 items-center border px-1.5 font-display text-[11px] font-semibold uppercase leading-none tracking-[0.12em]',
         BADGE_TONE[badge.tone],
       )}
       data-testid={`badge-${badge.key}`}
+      title={badge.title}
     >
       {badge.label}
     </span>
@@ -93,7 +96,7 @@ const MatchCard = memo(function MatchCard({ match: m, selected, tabbable, onSele
   const ops = operatorsPlayed(m);
   const { own, score } = perspectiveScore(m);
   const enemy = own === 0 ? 1 : 0;
-  const badges = matchBadges(m);
+  const badges = [...matchBadges(m), ...formatBadges(m)];
   return (
     <button
       type="button"
@@ -124,7 +127,7 @@ const MatchCard = memo(function MatchCard({ match: m, selected, tabbable, onSele
             {modeLabel(m)}
           </span>
         </span>
-        <span className="flex h-[22px] items-center gap-1">
+        <span className="flex h-[22px] min-w-0 items-center gap-1 overflow-hidden">
           {ops.slice(0, MAX_OPS).map((o) => (
             <OperatorIcon key={operatorKey(o)} operator={o} size={22} team={own} />
           ))}
