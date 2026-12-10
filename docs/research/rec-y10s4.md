@@ -45,7 +45,8 @@ Also unchanged, as the decoders show:
 - the property tree `0BDD8FA9` (the kill feed, clock, phases, scoreboard, health, loadouts and ammo all
   resolve);
 - weapon hashes and slots: 71 % of shots and 78 % of kills carry a weapon name (13 rounds; Y11S3: 83 % / 83 %
-  on 8 rounds);
+  on 8 rounds). Unit 143 names hashes from the shot stream (`SHOT_HASHES`): 97.4 % of the shots of all 63
+  rounds (before: 78.6 %; Y11S3 83.8 % → 97.5 %);
 - entity classes, device spawn tags, the destructible component;
 - the pawn transform, foot IK (92–93 % of pawn updates; Y11S3 84–89 %) and hand IK (97–98 %; Y11S3 92–96 %),
   on two rounds of each version.
@@ -93,6 +94,12 @@ The remaining 0.16 % are of two kinds:
 
 The full-state (spawn) header (`A5F3B2A5, 1, f32, 00, u32 flags ffff…, u16 n, n × u64`) has the same shape
 as in Y11S3.
+
+**Pre-camera component.** The unidentified `u32 0x98C11363` component that can precede the camera block is
+61 bytes in Y10S4 and Y11S1 and 62 in Y11S3 and Y11S4. The Y11S3 form adds a `u8 1` after the hash. The
+flags `u32` follows the component directly (61 B after the hash on Y10S4/Y11S1, 62 on Y11S3/Y11S4; the magic
+header one byte later). When the component ends an update, the update has no camera block. `CAM_Y10S4`
+carries the length (`preCamLength: 61`) for `cameraAbsent` (unit 143).
 
 **View quality.** `cli calibrate-eye` on 4 Y10S4 matches gives:
 
@@ -270,6 +277,10 @@ seasons it lists: `Y10S4_LAYOUT_SEASONS` = `Y10S4`, `Y11S1`.
 | ---------------- | --------------------------- | --------------------------- | --------- |
 | Y11S3            | 13,029 / 14,749             | 264,960 / 343,615 (77.1 %)  | 172 / 175 |
 | Y10S4            | 14,749 / 14,749 (**100 %**) | 346,010 / 348,573 (99.26 %) | 175 / 175 |
+| Y10S4, unit 143  | 14,749 / 14,749 (**100 %**) | 346,010 / 346,277 (99.92 %) | 175 / 175 |
+
+The last row counts updates that end with the 61-byte Y10S4 form of the pre-camera component as carrying
+no camera block (unit 143, [143-old-decode-quality.md](../units/143-old-decode-quality.md)).
 
 Kill-feed parity with the legacy reader, the same check as §4, on the `Y10S4` profile:
 
@@ -289,8 +300,11 @@ Warnings on the 18 rounds:
 - 12 × `assembly: dropped N event(s): exact duplicate` (as on Y10S4 and Y11S3);
 - 1 round: possession lists player ids that are not in the header (lobby joins / leavers), with the
   follow-on `matchEvents` warning; 2 rounds: `health: N health components without a known player`;
-- 1 round (`2026-04-28_19-35 R05`): `pawns: camera block parsed in 91.9% of updates`. That is the only
-  round below the 98 % warning threshold. Its tracks and kills are complete.
+- 1 round (`2026-04-28_19-35 R05`): `pawns: camera block parsed in 91.9% of updates`. That was the only
+  round below the 98 % warning threshold, and its tracks and kills were complete. Unit 143 found the cause:
+  2,296 updates of two pawns end with the pre-camera component, which Y10S4 and Y11S1 write in 61 bytes
+  (Y11S3: 62). They carry no camera block and are no longer counted as failures. The round now parses
+  99.90 %, and every Y11S1 round parses at least 99.84 %.
 
 The legacy reader still covers Y10S4 and Y11S1 for tools that call it directly (`parseLegacyRound`).
 
@@ -311,8 +325,8 @@ already did.
   `R6_REPLAY_DIR`) checks every round for:
   - the Y10S4 profile, every decoder `ok`;
   - a position and a view track for every header player;
-  - no possession or fallback warning, and camera blocks parsed in at least 98 % (Y10S4) / 90 % (Y11S1) of
-    updates;
+  - no possession or fallback warning, and camera blocks parsed in at least 99 % of the updates that carry
+    one (Y10S4 and Y11S1; from the pawn decoder's counts, unit 143);
   - kills (killer → victim, headshot, time) and winner equal to the legacy reader.
 - `legacy/legacy.real.test.ts` (`R6_REAL=1`): `isLegacyFormat` claims every pre-Y11S3 round of the replay
   folder (Y9S3, Y10S4, Y11S1) and no Y11S3+ round, and `formatSupport` sends Y10S4 / Y11S1 to the `Y10S4`

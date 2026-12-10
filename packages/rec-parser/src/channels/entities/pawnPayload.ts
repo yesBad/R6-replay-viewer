@@ -32,15 +32,17 @@ export const BONE = {
 export const CAM_MAGIC = 0xa5b2f3a5;
 export const SPEED_MARKER = 0xa644fe30;
 /**
- * Unidentified 62-byte component (`u32 0x98C11363`, mostly zeros) that some pawns carry just before
- * the camera block. When it ENDS a mask-0x08 update, that update has no camera block at all.
+ * Unidentified component (`u32 0x98C11363`, mostly zeros) that some pawns carry just before the camera
+ * block: 62 bytes in Y11S3, 61 in Y10S4/Y11S1 (`CamLayout.preCamLength`). When it ENDS a mask-0x08
+ * update, that update has no camera block at all.
  */
 export const PRE_CAM_COMPONENT = 0x98c11363;
 const PRE_CAM_LENGTH = 62;
 
 /** True when the update ends with the pre-camera component, i.e. carries no camera block. */
-export function cameraAbsent(b: Uint8Array, dv: DataView): boolean {
-  return b.length >= PRE_CAM_LENGTH && dv.getUint32(b.length - PRE_CAM_LENGTH, true) === PRE_CAM_COMPONENT;
+export function cameraAbsent(b: Uint8Array, dv: DataView, layout: CamLayout = CAM): boolean {
+  const n = layout.preCamLength ?? PRE_CAM_LENGTH;
+  return b.length >= n && dv.getUint32(b.length - n, true) === PRE_CAM_COMPONENT;
 }
 
 /**
@@ -73,6 +75,11 @@ export interface CamLayout {
    * pointers; `n = 0` is the usual `20 00 00`).
    */
   readonly trailerList?: { readonly flag: number; readonly entry: number };
+  /**
+   * Length of the pre-camera component (`PRE_CAM_COMPONENT`) when it is not the Y11S3 62 bytes: Y10S4 and
+   * Y11S1 write it one byte shorter (61 B; the camera block, or the end of an update without one, follows).
+   */
+  readonly preCamLength?: number;
 }
 
 export const CAM = {
@@ -114,6 +121,7 @@ export const CAM_Y10S4: CamLayout = Object.freeze({
   list: 0x80000,
   speed: 0x100000,
   trailerList: Object.freeze({ flag: 0x20, entry: 65 }),
+  preCamLength: 61,
 });
 
 function camKnown(c: CamLayout): number {

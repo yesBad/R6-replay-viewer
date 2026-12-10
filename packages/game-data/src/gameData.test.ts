@@ -37,6 +37,7 @@ import {
 } from './index';
 import { LEARNED_MAPS, LEARNED_OPERATORS, LEARNED_WEAPON_KILLS } from './learned';
 import { MAP_FLOOR_KEYS } from './maps';
+import { loadoutOf, SHOT_HASHES, SHOT_LOADOUT_EXTRAS } from './weapons';
 
 describe('maps', () => {
   it('maps by world id (current and legacy)', () => {
@@ -261,7 +262,7 @@ describe('weapons', () => {
     const derived = new Set(WEAPONS.filter((w) => w.confidence === 'derived').map((w) => w.name));
     for (const w of WEAPONS) {
       expect(w.hash).toMatch(/^\d+$/);
-      if (w.gadget) continue;
+      if (w.gadget || w.evidence === 'shots') continue;
       const killers = LEARNED_WEAPON_KILLS[`0x${BigInt(w.hash).toString(16)}`];
       expect(killers, w.name).toBeDefined();
       const cand = weaponCandidates(killers ?? {});
@@ -271,6 +272,27 @@ describe('weapons', () => {
         expect(weaponCandidates(killers ?? {}, others), w.name).toEqual([w.name]);
       }
     }
+  });
+  it('shot-stream hashes: one row per hash, a catalogued gun its top shooter carries', () => {
+    const hashes = WEAPONS.map((w) => w.hash);
+    expect(new Set(hashes).size).toBe(hashes.length);
+    for (const [hex, name, magazine, shooters] of SHOT_HASHES) {
+      const w = weaponByHash(hex);
+      expect(w, hex).toMatchObject({ name, evidence: 'shots', confidence: 'likely' });
+      expect(w?.class, name).toBeDefined();
+      expect(magazine).toBeGreaterThan(0);
+      const ranked = Object.entries(shooters).sort((a, b) => b[1] - a[1]);
+      expect(
+        ranked.reduce((n, [, s]) => n + s, 0),
+        name,
+      ).toBeGreaterThanOrEqual(5);
+      const top = ranked[0][0];
+      const carried = [...loadoutOf(top), ...(SHOT_LOADOUT_EXTRAS[top] ?? [])];
+      expect(carried, `${name} ← top shooter ${top}`).toContain(name);
+    }
+    // a Y10S4/Y11S1 secondary and primary that only the shot stream names
+    expect(weaponByHash('1366019448')?.name).toBe('M45 MEUSOC');
+    expect(weaponByHash('10929932395')?.name).toBe('MK17 CQB');
   });
 });
 
