@@ -35,6 +35,8 @@ export interface ResolvedEvent {
   radius?: number;
   pieces?: number[];
   cause?: DestructionCause;
+  /** Unit 134: soot this hole leaves around it, 0..1 (./edges.ts `holeScorch`). */
+  scorch?: number;
   player?: number;
   /** Derived from other replay data (e.g. a barricade's despawn), not a decoded destruction event. */
   synthetic?: boolean;
@@ -46,6 +48,8 @@ export interface HoleRec {
   radius: number;
   dir?: Vec3;
   cause?: DestructionCause;
+  /** Unit 134: soot strength, 0..1. */
+  scorch?: number;
 }
 
 export interface SubjectState {
@@ -191,7 +195,9 @@ export class DestructionFold {
         }
         const r = e.radius;
         if (!e.pos || !(typeof r === 'number' && r > 0)) return false;
-        s.holes.push({ t: e.t, pos: e.pos, radius: r, dir: e.dir, cause: e.cause });
+        const hole: HoleRec = { t: e.t, pos: e.pos, radius: r, dir: e.dir, cause: e.cause };
+        if (e.scorch) hole.scorch = e.scorch;
+        s.holes.push(hole);
         if (sub.covers?.(e.pos, r)) {
           s.removed = true;
           s.tRemoved = e.t;

@@ -146,9 +146,15 @@ export function texelFor(f: SurfaceFrame): number {
   return Math.min(0.08, Math.max(0.015, Math.max(f.width, f.height) / 200));
 }
 
-/** Distance band: wide enough for the wall thickness seen at an angle through a hole and the ragged edge. */
-export function bandFor(f: SurfaceFrame, texel: number): number {
-  return Math.min(0.4, Math.max(0.06, f.thickness * 1.25, texel * 2.5));
+/** Unit 134: band per metre of the largest hole radius of the round on that surface (room for big chunks). */
+export const BAND_PER_RADIUS = 0.2;
+
+/**
+ * Distance band: wide enough for the wall thickness seen at an angle through a hole and the ragged edge. Unit 134:
+ * `maxRadius` (the largest hole the round cuts in the surface) widens it for the jagged outline of big holes.
+ */
+export function bandFor(f: SurfaceFrame, texel: number, maxRadius = 0): number {
+  return Math.min(0.4, Math.max(0.06, f.thickness * 1.25, texel * 2.5, BAND_PER_RADIUS * maxRadius));
 }
 
 /** Texel multipliers `HoleAtlas.plan` tries, finest first. */
@@ -196,7 +202,7 @@ export class HoleAtlas {
    * `zeroed` (unit 110): the caller has cleared every tile it stamped, so the data is all zero already: it is
    * neither cleared nor marked dirty again (a 2048² clear and full upload per round change otherwise).
    */
-  plan(entries: readonly { obj: number; frame: SurfaceFrame }[], zeroed = false): void {
+  plan(entries: readonly { obj: number; frame: SurfaceFrame; maxRadius?: number }[], zeroed = false): void {
     this.tiles.clear();
     this.shelfY = 0;
     this.shelfH = 0;
@@ -223,9 +229,10 @@ export class HoleAtlas {
       this.cursorX = 0;
       const placed: [number, Tile][] = [];
       for (const i of order) {
-        const { obj, frame, texel, w, h } = sized[i];
+        const { obj, frame, texel, w, h, maxRadius } = sized[i];
         const at = this.place(w, h);
-        if (at) placed.push([obj, { x: at[0], y: at[1], w, h, texel, band: bandFor(frame, texel), frame }]);
+        const band = bandFor(frame, texel, maxRadius);
+        if (at) placed.push([obj, { x: at[0], y: at[1], w, h, texel, band, frame }]);
       }
       if (!best || placed.length > best.placed.length) best = { scale, placed };
       if (placed.length === entries.length) break;

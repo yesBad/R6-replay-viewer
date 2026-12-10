@@ -110,6 +110,33 @@ describe('DestructionRuntime (mock scene + mock round)', () => {
     expect(summary(uid, 58.1).holes).toBe(15);
   });
 
+  it('unit 134: the soft wall gets its breach as the soot disc, in surface coordinates, exact on seek back', () => {
+    const o = byUid(MOCK_BREAKABLES.softWall.uid);
+    const rec = () => [...h.destruction.gpu.objRecord(o)];
+    summary(MOCK_BREAKABLES.softWall.uid, 62); // bullets, pellets, melee: no soot
+    expect(rec()[0]).toBeGreaterThan(0); // a tile
+    expect(rec().slice(16, 20)).toEqual([0, 0, 0, 0]);
+    expect(rec()[20]).toBe(0); // wall class
+    summary(MOCK_BREAKABLES.softWall.uid, 67);
+    const breach = rt.fold.events.find((e) => e.subject === o && e.action === 'hole' && e.cause === 'breach');
+    expect(breach?.scorch).toBe(1);
+    const [s, t, r, k] = rec().slice(16, 20);
+    expect(k).toBe(1);
+    expect(r).toBeCloseTo(breach?.radius ?? 0, 5);
+    const f = rt.frameOf(o);
+    const p = breach?.pos ?? [0, 0, 0];
+    const rel = [p[0] - f.origin[0], p[1] - f.origin[1], p[2] - f.origin[2]];
+    expect(s).toBeCloseTo(rel[0] * f.u[0] + rel[1] * f.u[1] + rel[2] * f.u[2], 4);
+    expect(t).toBeCloseTo(rel[0] * f.v[0] + rel[1] * f.v[1] + rel[2] * f.v[2], 4);
+    summary(MOCK_BREAKABLES.softWall.uid, 62);
+    expect(rec().slice(16, 20)).toEqual([0, 0, 0, 0]);
+    // the rubble source: the wall's blast-sized holes (melee, breach), not the bullets
+    const wall = rt.holedSurfaces(0.3).find((sf) => sf.seed === o);
+    expect(wall?.holes.length).toBeGreaterThan(0);
+    expect(wall?.holes.every((x) => x.radius >= 0.3)).toBe(true);
+    expect(wall?.holes.some((x) => x.scorch === 1)).toBe(true);
+  });
+
   it('raycasts pass through holes and broken objects, never through intact ones', () => {
     const from = [-2, 5.3, 1.1];
     rt.update(55);

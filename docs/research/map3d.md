@@ -109,6 +109,7 @@ Group refs to **`0x2FDE1A62`** are per-material impact profiles: sound `0x1AF9DE
 - **Barricades** are not map data. They are runtime gadgets whose replay misc objects carry their own asset uids.
 - **Replay join**: misc `impact` / `decal` / `blood` `entityId` = the hit map entity, and it equals the breakable's entity uid. Numbers are in `docs/units/34-destruction-map.md`.
 - **Pieces in a MapScene**: emitting them as hidden `fragment: true` groups costs (Clubhouse) +4,957 placements, +2,294 meshes, +2.7 M triangles and +14 MiB of geometry.
+- **What a hole's rim can use** (unit 134, Y11S3 install, 7 cached MapScenes): nothing made for it. There is no edge, "destroyed" or cross-section material for drywall faces or floor tops (unit 34). The 101 decal definitions next to the corpus seeds (unit 41) are 0.06–0.12 m impact decals, the blood family (1–2 m) and one 0.3 m timed decal: no scorch or blast decal. The impact profiles of walls are coarse: on every map a wall's first resolved profile is one of two fx families, `wood` (`3867602270`, also the most common profile of props) or `dust` (`3275350630`, `35024938118`), and 69–113 walls per map resolve none, so they cannot tell drywall from plank walls. The rim, the soot and the rubble are therefore procedural (`destruction/edges.ts`, `rubble.ts`).
 
 ## 8b. World layers: what a round loads (unit 135, Y11S3)
 

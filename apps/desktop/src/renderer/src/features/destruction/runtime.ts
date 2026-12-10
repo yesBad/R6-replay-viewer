@@ -17,6 +17,7 @@ import type { BreakableObjectInfo } from '../engine/map/batchingBreakables';
 import type { MapBreakables } from '../engine/mapLoader';
 import { landingXY, type PieceMotion, pieceMotion, pieceSeed } from './debris';
 import type { ShadowCaster } from './depthWarm';
+import { blastDisc, holeScorch, surfaceClass } from './edges';
 import {
   DestructionFold,
   type FoldSubject,
@@ -27,6 +28,7 @@ import {
   type SubjectState,
 } from './fold';
 import { discCovers, HoleAtlas, type SurfaceFrame, surfaceFrame, type Tile } from './holes';
+import type { RubbleSurface } from './rubble';
 import { ELEM_MODE, type VariantMode } from './shader';
 
 /** A replay-entity barricade (not part of the map scene). */
@@ -39,6 +41,12 @@ export interface BarricadeSubject {
   spawn: number;
   /** Raw misc data (despawn, optional orientation from the decoder). */
   data?: Record<string, number | string>;
+}
+
+/** Unit 134: the soot a hole event leaves (only set when there is some). */
+function scorchOf(d: DestructionEvent): { scorch?: number } {
+  const k = holeScorch(d.cause, d.damageUid);
+  return k > 0 ? { scorch: k } : {};
 }
 
 /** Coverage at which a cut surface counts as gone. */
@@ -172,6 +180,8 @@ export class DestructionRuntime {
   private dirtyObjects = new Set<number>();
   /** A round was bound since the map loaded (the first bind resets every object). */
   private bound = false;
+  /** Unit 134 switch (`holeEdges`, read at the bind): hole tiles get a band wide enough for big chunks. */
+  wideBands = true;
   /** Unit 110 switch (`engine.experiment({ destructionRebind })`): rebind resets only what changed. */
   leanRebind = true;
   /** Element visibility right after the first bind's full reset: the intact map every bind starts from. */
@@ -253,8 +263,15 @@ export class DestructionRuntime {
     this.tiles.clear();
     this.covered.clear();
     // every hole-bearing surface of the round gets its atlas tile now (seek-path independent sizes)
-    const holed: { obj: number; frame: SurfaceFrame }[] = [];
-    for (let o = 0; o < n; o++) if (active[o] === 2) holed.push({ obj: o, frame: this.frameOf(o) });
+    const holed: { obj: number; frame: SurfaceFrame; maxRadius?: number }[] = [];
+    // unit 134: big holes get a wider band (room for their jagged outline)
+    const maxR = new Map<number, number>();
+    if (this.wideBands)
+      for (const e of this.fold.events)
+        if (e.action === 'hole' && (e.radius ?? 0) > (maxR.get(e.subject) ?? 0))
+          maxR.set(e.subject, e.radius as number);
+    for (let o = 0; o < n; o++)
+      if (active[o] === 2) holed.push({ obj: o, frame: this.frameOf(o), maxRadius: maxR.get(o) });
     this.atlas.plan(holed, lean);
     // reset the renderer to the intact state (gates piece chunks off); the next update folds to the playhead
     this.pending.clear();
@@ -354,6 +371,7 @@ export class DestructionRuntime {
         pieces: d.pieces,
         cause: d.cause,
         player: d.player,
+        ...(d.action === 'hole' ? scorchOf(d) : {}),
       });
       // unit 33: further impact points of the same hit (shotgun pellets, the faces one shot crossed) are
       // holes of the same radius
@@ -368,6 +386,7 @@ export class DestructionRuntime {
             radius: d.radius,
             cause: d.cause,
             player: d.player,
+            ...scorchOf(d),
           });
     }
     this.expandBlasts(events, stats);
@@ -704,6 +723,29 @@ export class DestructionRuntime {
     return this.intactVisible !== null;
   }
 
+  /**
+   * Unit 134: the bound round's holed runtime-cut surfaces with their holes of at least `minRadius` (the rubble
+   * they leave, ./rubble.ts), in event order.
+   */
+  holedSurfaces(minRadius: number): RubbleSurface[] {
+    const by = new Map<number, HoleRec[]>();
+    const objs = this.objects;
+    for (const e of this.fold.events) {
+      if (e.action !== 'hole' || e.subject >= objs.length || !e.pos || !((e.radius ?? 0) >= minRadius))
+        continue;
+      if (!objs[e.subject].procedural) continue;
+      const l = by.get(e.subject) ?? [];
+      const h: HoleRec = { t: e.t, pos: e.pos, radius: e.radius as number, dir: e.dir, cause: e.cause };
+      if (e.scorch) h.scorch = e.scorch;
+      l.push(h);
+      by.set(e.subject, l);
+    }
+    return [...by].map(([o, holes]) => {
+      const frame = this.frameOf(o);
+      return { frame, cls: surfaceClass(objs[o].kind, frame), holes, seed: o };
+    });
+  }
+
   takeVisibilityChange(): boolean {
     const v = this.visChanged;
     this.visChanged = false;
@@ -726,7 +768,13 @@ export class DestructionRuntime {
       this.tiles.delete(o);
       this.covered.delete(o);
     }
-    gpu.setObjTile(o, tile);
+    gpu.setObjTile(
+      o,
+      tile,
+      tile && st
+        ? { blast: blastDisc(st.holes, tile.frame), cls: surfaceClass(obj.kind, tile.frame) }
+        : undefined,
+    );
     const intact = !st || (intactVisible(st) && !this.covered.has(o));
     for (const e of obj.intact) {
       const v = intact ? 1 : 0;

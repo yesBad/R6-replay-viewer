@@ -41,6 +41,15 @@ import { realBarricadeProvider } from './realBarricades';
 import { rebindFlags } from './rebindFlags';
 import { noteRegions, regionFlags } from './regions';
 import { deviceLookup, ReinforcementHoles, reinforcementIds, reinforcementPlans } from './reinforcements';
+import {
+  HoleRubble,
+  RUBBLE_MAX,
+  RUBBLE_MIN_RADIUS,
+  type RubbleChunk,
+  type RubbleSurface,
+  rubbleChunks,
+  sortRubble,
+} from './rubble';
 import { type BarricadeSubject, DestructionRuntime, type SubjectSummary } from './runtime';
 import { compileProxies, ELEM_MODE } from './shader';
 
@@ -59,6 +68,8 @@ const vsm = (ctx: EngineContext) => ctx.renderer.shadowMap.type === VSMShadowMap
 
 /** Main-thread budget per frame (ms) for fitting the next round's barricades ahead (unit 110). */
 const PREFIT_MS = 2;
+/** Main-thread budget per frame (ms) for laying the round's hole rubble (unit 134; a floor ray per hole side). */
+const RUBBLE_MS = 2;
 
 /** Wall-clock seconds between shadow refreshes while playing. */
 const SHADOW_INTERVAL = 1;
@@ -77,6 +88,10 @@ export function register(): void {
   let bholes: BarricadeHoles | null = null;
   let rholes: ReinforcementHoles | null = null;
   let debris: ChargeDebris | null = null;
+  /** Unit 134: rubble under large holes, laid a few surfaces per frame after a bind. */
+  let rubble: HoleRubble | null = null;
+  let rubbleQueue: RubbleSurface[] | null = null;
+  let rubbleAcc: RubbleChunk[] = [];
   /** Charges of the bound round whose kind was not known yet (gadget manifests still loading). */
   let debrisPending = false;
   let reinforcementSet: Set<string> = new Set();
@@ -176,6 +191,8 @@ export function register(): void {
       rholes = new ReinforcementHoles(ctx.world, deviceLookup(ctx.world));
       debris = new ChargeDebris();
       ctx.world.add(debris.group);
+      rubble = new HoleRubble();
+      ctx.world.add(rubble.group);
       ctx.world.add(layer.group);
       ctx.addRaycastTarget(layer.group);
       bound = ctx;
@@ -223,6 +240,13 @@ export function register(): void {
           debris.dispose();
           debris = null;
         }
+        if (rubble) {
+          ctx.world.remove(rubble.group);
+          rubble.dispose();
+          rubble = null;
+        }
+        rubbleQueue = null;
+        rubbleAcc = [];
         runtime?.dispose();
         runtime = null;
         boundRoot = null;
@@ -263,6 +287,7 @@ export function register(): void {
         boundRound = ctx.round;
         reinforcementSet = reinforcementIds(ctx.round);
         runtime.leanRebind = rebindFlags.rebind;
+        runtime.wideBands = rebindFlags.edges;
         if (layer) layer.useFits = rebindFlags.rebind;
         prefits = [];
         runtime.bindRound(ctx.round, stressExtra, reinforcementSet);
@@ -270,6 +295,9 @@ export function register(): void {
         bholes?.bind(barricadeHoleEvents(ctx.round, new Set(runtime.barricades.map((b) => b.entityId))));
         rholes?.bind(reinforcementPlans(ctx.round, reinforcementSet));
         debrisPending = true;
+        rubbleQueue = runtime.holedSurfaces(RUBBLE_MIN_RADIUS);
+        rubbleAcc = [];
+        rubble?.bind([]);
         shadowHold = precompile(ctx, runtime);
         warm.bind(ctx.round);
         seeked = true;
@@ -281,6 +309,12 @@ export function register(): void {
         if (!(regionFlags.on && !drag && !seeked && noteRegions(runtime))) destructionEpoch.value++;
       }
       runtime.map.gpu.setTime(ctx.time);
+      // unit 134: the hole edges switch changes hole outlines (shadows, minimap) but no program
+      if (runtime.map.gpu.uniforms.r6DEdges.value !== (rebindFlags.edges ? 1 : 0)) {
+        runtime.map.gpu.setEdges(rebindFlags.edges);
+        shadows.mark();
+        destructionEpoch.value++;
+      }
       const rt = runtime;
       if (layer) {
         layer.group.visible = ctx.settings.render?.showBreakables !== false;
@@ -292,6 +326,11 @@ export function register(): void {
         if (debrisPending) bindDebris(ctx, runtime);
         debris.group.visible = ctx.settings.render?.showBreakables !== false;
         debris.update(ctx.time);
+      }
+      if (rubble) {
+        if (rubbleQueue && !drag) layRubble(ctx, runtime);
+        rubble.group.visible = rebindFlags.edges && ctx.settings.render?.showBreakables !== false;
+        rubble.update(ctx.time);
       }
       if (runtime.takeVisibilityChange()) shadows.mark();
       // unit 110: the refresh after a rebind waits for its shadow-pass programs (they link meanwhile)
@@ -346,6 +385,37 @@ export function register(): void {
       return h ? h.point[2] : null;
     };
     debris.bind(chargeDetonations(ctx.round), floorAt);
+  }
+
+  /**
+   * Unit 134: lay the bound round's hole rubble within RUBBLE_MS per frame (floor rays against the intact map);
+   * once every surface is done, bind it and compile its programs ahead of the first chunk's time.
+   */
+  function layRubble(ctx: EngineContext, rt: DestructionRuntime): void {
+    const queue = rubbleQueue;
+    if (!queue || !rubble || !rt.intactKnown) return;
+    const floorAt = (x: number, y: number, top: number) => {
+      const h = rt.rayIntact([x, y, top], [0, 0, -1], 40);
+      return h ? h.point[2] : null;
+    };
+    const t0 = performance.now();
+    while (queue.length && rubbleAcc.length < RUBBLE_MAX && performance.now() - t0 < RUBBLE_MS)
+      rubbleAcc.push(...rubbleChunks([queue.shift() as RubbleSurface], floorAt));
+    if (queue.length && rubbleAcc.length < RUBBLE_MAX) return;
+    rubbleQueue = null;
+    rubble.bind(sortRubble(rubbleAcc).slice(0, RUBBLE_MAX));
+    rubbleAcc = [];
+    const proxies = rubble.compileProxies();
+    if (proxies.length && typeof ctx.renderer.compileAsync === 'function') {
+      const g = compileProxies(proxies as THREE.Mesh[]);
+      const p = settle(() => ctx.renderer.compileAsync(g, ctx.activeCamera ?? ctx.camera, ctx.scene));
+      if (warmupState.loading)
+        void trackWarmup(
+          'destruction',
+          p.catch(() => {}),
+        );
+      else p.catch(() => {});
+    }
   }
 
   /**
@@ -511,6 +581,9 @@ export function register(): void {
       barricadeHoles: bholes?.shown() ?? {},
       reinforcements: rholes?.summary(now) ?? [],
       chargeDebris: debris?.summary(now) ?? null,
+      rubble: rubble
+        ? { chunks: rubble.count, shown: rubble.shown, pending: rubbleQueue?.length ?? 0 }
+        : null,
     };
   }
 }
