@@ -635,7 +635,19 @@ export function pickWeapon(
   );
 }
 
-/** Weapon model holder: rebuilds its content when the held weapon changes. */
+/** Unit 115: a weapon build a holder keeps off-screen (`WeaponHolder` `keep`), restored on a switch back. */
+interface KeptWeapon {
+  objects: THREE.Object3D[];
+  owned: THREE.Material[];
+  ownedGeo: THREE.BufferGeometry[];
+  undecorate: (() => void) | undefined;
+  info: WeaponModelInfo;
+}
+
+/**
+ * Weapon model holder: rebuilds its content when the held weapon changes, or (unit 115, `keep` > 0: the
+ * viewmodel's) reattaches an earlier build of that weapon.
+ */
 export class WeaponHolder {
   readonly group = new THREE.Group();
   info: WeaponModelInfo = PROXY_WEAPON.rifle;
@@ -643,22 +655,54 @@ export class WeaponHolder {
   private owned: THREE.Material[] = [];
   private ownedGeo: THREE.BufferGeometry[] = [];
   private undecorate: (() => void) | undefined;
+  /** Unit 115: earlier builds by key (LRU: Map order), when `keep` allows any. */
+  private kept = new Map<string, KeptWeapon>();
+  /** Builds made (tests / stats). */
+  builds = 0;
 
+  /**
+   * `keep` (unit 115, the viewmodel's): how many earlier builds to keep for a switch back (0: none, every change
+   * rebuilds, as the third-person holders do).
+   */
   constructor(
     private readonly viewmodel: boolean,
     private readonly adapt: (m: THREE.Material) => THREE.Material,
     private readonly renderOrder: number,
+    private readonly keep: () => number = () => 0,
   ) {
     this.group.matrixAutoUpdate = false;
     this.group.name = 'weapon';
   }
 
+  /** Earlier builds kept (tests / stats). */
+  get keptBuilds(): number {
+    return this.kept.size;
+  }
+
   set(kind: WeaponKind, glb?: LoadedWeapon): void {
     const key = glb ? (glb.key ?? `glb:${glb.itemUid}:${glb.slot}`) : kind;
+    if (this.kept.size && this.keep() <= 0) this.trim(0); // keeping switched off: release what was kept
     if (key === this.key) return;
+    const keep = Math.max(0, this.keep());
+    if (keep > 0 && this.key && this.key !== 'none') this.stash();
+    else this.clear();
     this.key = key;
-    this.clear();
+    // the key names the model (item, slot, attachments, skin): any build under it looks the same; a new round's
+    // composed weapons are new objects, and the viewmodel drops the kept builds with the round (`forget`)
+    const back = this.kept.get(key);
+    this.kept.delete(key);
+    if (back) {
+      for (const o of back.objects) this.group.add(o);
+      this.owned = back.owned;
+      this.ownedGeo = back.ownedGeo;
+      this.undecorate = back.undecorate;
+      this.info = back.info;
+      this.trim(keep);
+      return;
+    }
+    this.trim(keep);
     if (kind === 'none') return;
+    this.builds++;
     if (glb) {
       const offset = new THREE.Matrix4().makeTranslation(glb.offset[0], glb.offset[1], glb.offset[2]);
       const srcs = [
@@ -738,8 +782,46 @@ export class WeaponHolder {
     this.group.clear();
   }
 
+  /** Unit 115: take the shown build off the group and keep it under its key. */
+  private stash() {
+    const objects = [...this.group.children];
+    this.group.clear();
+    this.kept.set(this.key, {
+      objects,
+      owned: this.owned,
+      ownedGeo: this.ownedGeo,
+      undecorate: this.undecorate,
+      info: this.info,
+    });
+    this.owned = [];
+    this.ownedGeo = [];
+    this.undecorate = undefined;
+  }
+
+  /** Dispose a kept build (off the group already: its decoration's undo only disposes). */
+  private release(k: KeptWeapon) {
+    k.undecorate?.();
+    for (const m of k.owned) m.dispose();
+    for (const g of k.ownedGeo) g.dispose();
+  }
+
+  /** Dispose the least recently used kept builds beyond `keep`. */
+  private trim(keep: number) {
+    for (const [key, k] of this.kept) {
+      if (this.kept.size <= keep) break;
+      this.release(k);
+      this.kept.delete(key);
+    }
+  }
+
+  /** Unit 115: drop every kept build (the shown one stays). */
+  forget(): void {
+    this.trim(0);
+  }
+
   dispose(): void {
     this.clear();
+    this.trim(0);
   }
 }
 

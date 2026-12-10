@@ -65,6 +65,17 @@ export const VM_FAR = 6;
 export const VM_RESTORE_ORDER = RENDER_ORDER.flash + 8;
 /** Unit 58 switch (e2e A/B): `ownNear` false = the camera's near plane and unit 56's push. */
 export const vmPass = { ownNear: true };
+/**
+ * Unit 115 switch (`engine.experiment({ vmCache })`): the viewmodel keeps the arms rigs (`VM_RIG_CACHE`) and
+ * weapon builds (`VM_WEAPON_CACHE`) it made, least recently used dropped, so a follow switch back to an
+ * operator or weapon reattaches them instead of cloning and adapting their materials again. Off: rebuilt on
+ * every change, as before.
+ */
+export const vmCacheFlags = { on: true };
+/** Arms rigs kept besides the shown one (one per operator: a round has ten). */
+export const VM_RIG_CACHE = 12;
+/** Weapon builds kept per holder besides the shown one (a round's players hold 20–40 weapons). */
+export const VM_WEAPON_CACHE = 32;
 
 /**
  * Unit 58: `out` = `proj` with the depth terms of a perspective projection over [near, far] (three's
@@ -126,6 +137,10 @@ export class Viewmodel {
   readonly flash: THREE.Sprite;
   readonly light: THREE.PointLight;
   private rig: SkinnedRig | null = null;
+  /** Unit 115: rigs built for earlier keys, with the character they were built from (LRU: Map order). */
+  private rigs = new Map<string, { rig: SkinnedRig; character: LoadedCharacter | undefined }>();
+  /** Rigs built (tests / stats). */
+  rigBuilds = 0;
   private armsMat: THREE.MeshStandardMaterial;
   private clear: THREE.Mesh;
   /** Unit 58: restores the camera projection after the viewmodel (`VM_RESTORE_ORDER`). */
@@ -165,13 +180,15 @@ export class Viewmodel {
         name: 'r6-vm-arms',
       }),
     );
-    this.weapon = new WeaponHolder(true, (m) => asViewmodelMaterial(m.clone()), RENDER_ORDER.viewmodel);
-    this.held = new WeaponHolder(true, (m) => asViewmodelMaterial(m.clone()), RENDER_ORDER.viewmodel);
+    const keep = () => (vmCacheFlags.on ? VM_WEAPON_CACHE : 0);
+    this.weapon = new WeaponHolder(true, (m) => asViewmodelMaterial(m.clone()), RENDER_ORDER.viewmodel, keep);
+    this.held = new WeaponHolder(true, (m) => asViewmodelMaterial(m.clone()), RENDER_ORDER.viewmodel, keep);
     // the window glass (unit 83 `shieldGlass`) keeps its opacity: the viewmodel pass sees through it
     this.shield = new WeaponHolder(
       true,
       (m) => (m.userData.shieldGlass ? m.clone() : asViewmodelMaterial(m.clone())),
       RENDER_ORDER.viewmodel,
+      keep,
     );
     this.flash = createFlashSprite(RENDER_ORDER.flash, true);
     this.light = new THREE.PointLight(0xffc27a, 0, 7, 2);
@@ -206,21 +223,69 @@ export class Viewmodel {
   /** (Re)build the arms for a character (GLB fparms when present) and sleeve tint. */
   configure(character: LoadedCharacter | undefined, tint: THREE.Color): void {
     const key = `${character?.heroName ?? 'proxy'}:${character?.fpArms ? 'glb' : 'proxy'}`;
+    if (!vmCacheFlags.on && this.rigs.size) this.trimRigs(0); // switched off: release what was kept
     this.armsMat.color.setRGB(1, 1, 1).lerp(tint, 0.18);
     if (key === this.key) return;
+    if (this.rig) {
+      this.scaled.remove(this.rig.group);
+      // unit 115: kept for a later switch back (vmCacheFlags), else disposed as before
+      if (vmCacheFlags.on) this.rigs.set(this.key, { rig: this.rig, character: this.character });
+      else this.rig.dispose();
+    }
     this.key = key;
-    this.rig?.dispose();
-    if (this.rig) this.scaled.remove(this.rig.group);
     this.character = character;
     this.skeleton = character?.skeleton ?? resolveSkeleton();
-    const rig = new SkinnedRig(this.skeleton, {
-      material: (m) => asViewmodelMaterial(m.clone()),
-      renderOrder: RENDER_ORDER.viewmodel,
-    });
-    if (character?.fpArms) rig.addPart(character.fpArms, FP_VISIBLE[0]);
-    else rig.addProxy(this.armsMat, FP_VISIBLE);
+    const kept = this.rigs.get(key);
+    this.rigs.delete(key);
+    let rig: SkinnedRig;
+    if (kept && kept.character === character && vmCacheFlags.on) rig = kept.rig;
+    else {
+      kept?.rig.dispose();
+      rig = new SkinnedRig(this.skeleton, {
+        material: (m) => asViewmodelMaterial(m.clone()),
+        renderOrder: RENDER_ORDER.viewmodel,
+      });
+      if (character?.fpArms) rig.addPart(character.fpArms, FP_VISIBLE[0]);
+      else rig.addProxy(this.armsMat, FP_VISIBLE);
+      this.rigBuilds++;
+    }
     this.rig = rig;
     this.scaled.add(rig.group);
+    this.trimRigs(vmCacheFlags.on ? VM_RIG_CACHE : 0);
+  }
+
+  /** Dispose the least recently used kept rigs beyond `keep`. */
+  private trimRigs(keep: number): void {
+    for (const [k, e] of this.rigs) {
+      if (this.rigs.size <= keep) break;
+      e.rig.dispose();
+      this.rigs.delete(k);
+    }
+  }
+
+  /** Rigs kept besides the shown one (tests / stats). */
+  get keptRigs(): number {
+    return this.rigs.size;
+  }
+
+  /** Unit 115: drop the kept weapon builds (a new round composes its replay weapons anew). */
+  forgetWeapons(): void {
+    for (const h of [this.weapon, this.held, this.shield]) h.forget();
+  }
+
+  /** Unit 115: drop the kept arms rig of an operator whose character was released. */
+  forgetHero(hero: string): void {
+    for (const [k, e] of this.rigs)
+      if (e.character?.heroName === hero) {
+        e.rig.dispose();
+        this.rigs.delete(k);
+      }
+  }
+
+  /** Unit 115: drop every kept rig and weapon build (the characters they were built from are released). */
+  forget(): void {
+    this.trimRigs(0);
+    this.forgetWeapons();
   }
 
   /** `real`: the replay weapon with its attachments (unit 55), preferred over the operator export. */
@@ -354,6 +419,7 @@ export class Viewmodel {
 
   dispose(): void {
     this.rig?.dispose();
+    this.trimRigs(0);
     this.weapon.dispose();
     this.held.dispose();
     this.shield.dispose();

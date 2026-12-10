@@ -782,7 +782,51 @@ interface FlowResult {
   compiles: { at: number; ms: number; programs: string[]; again?: number }[];
   firstUses: { at: number; ms: number; program: string; linked: boolean }[];
   loaf: unknown[];
+  /** Unit 115: minimap tiles rendered during the flow, and destruction epoch bumps (each makes every tile stale). */
+  tileRenders: number;
+  destructionChanges: number;
+  /** Missing tiles drawn (the rest re-drew stale ones) and program-gate epoch bumps. */
+  tileStats: { fresh: number; gateEpochs: number; why: Record<string, number> };
 }
+
+/** Unit 115: minimap tiles rendered so far and the destruction epoch (0 without the hook). */
+async function tileRenders(page: Page): Promise<number> {
+  const t = await page
+    .evaluate(
+      () =>
+        (
+          window.__r6test?.call('tactical') as
+            | {
+                minimapTiles?: {
+                  rendered?: number;
+                  renderedNew?: number;
+                  destructionEpoch?: number;
+                  programGateEpoch?: number;
+                  staleWhy?: Record<string, number>;
+                  epochParts?: Record<string, number>;
+                };
+              }
+            | undefined
+        )?.minimapTiles,
+    )
+    .catch(() => undefined);
+  lastDestructionEpoch = t?.destructionEpoch ?? 0;
+  lastTileStats = {
+    fresh: t?.renderedNew ?? 0,
+    gate: t?.programGateEpoch ?? 0,
+    why: {
+      ...t?.staleWhy,
+      ...Object.fromEntries(Object.entries(t?.epochParts ?? {}).map(([k, v]) => [`epoch:${k}`, v])),
+    },
+  };
+  return t?.rendered ?? 0;
+}
+let lastDestructionEpoch = 0;
+let lastTileStats: { fresh: number; gate: number; why: Record<string, number> } = {
+  fresh: 0,
+  gate: 0,
+  why: {},
+};
 
 function pctOf(v: number[], q: number) {
   if (!v.length) return 0;
@@ -797,6 +841,9 @@ async function flow(page: Page, name: string, fn: () => Promise<void>): Promise<
     () => true,
     () => false,
   );
+  const tiles0 = await tileRenders(page); // unit 115: minimap tile renders in the flow
+  const destr0 = lastDestructionEpoch;
+  const stats0 = lastTileStats;
   const cdp = process.env.R6_46_HPROF === '1' ? await page.context().newCDPSession(page) : null;
   if (cdp) {
     await cdp.send('Profiler.enable');
@@ -845,9 +892,18 @@ async function flow(page: Page, name: string, fn: () => Promise<void>): Promise<
     compiles: clog.entries,
     firstUses: clog.firstUses,
     loaf,
+    tileRenders: (await tileRenders(page)) - tiles0,
+    destructionChanges: lastDestructionEpoch - destr0,
+    tileStats: {
+      fresh: lastTileStats.fresh - stats0.fresh,
+      gateEpochs: lastTileStats.gate - stats0.gate,
+      why: Object.fromEntries(
+        Object.entries(lastTileStats.why).map(([k, v]) => [k, v - (stats0.why[k] ?? 0)]),
+      ),
+    },
   };
   console.log(
-    `[46] hitches ${name}: frames ${res.frames}, gap p50 ${res.gap.p50} p90 ${res.gap.p90} p99 ${res.gap.p99} max ${res.gap.max}, >50 ${res.over50} >100 ${res.over100} >250 ${res.over250}, tick ${JSON.stringify(res.tick)}, programs ${clog.entries.reduce((a, e) => a + e.programs.length, 0)}, slow first uses ${clog.firstUses.length}${res.profile ? `, profile ${JSON.stringify(res.profile.cats)}` : ''}`,
+    `[46] hitches ${name}: frames ${res.frames}, gap p50 ${res.gap.p50} p90 ${res.gap.p90} p99 ${res.gap.p99} max ${res.gap.max}, >50 ${res.over50} >100 ${res.over100} >250 ${res.over250}, tick ${JSON.stringify(res.tick)}, programs ${clog.entries.reduce((a, e) => a + e.programs.length, 0)}, tiles ${res.tileRenders} (new ${res.tileStats.fresh}, destruction epochs ${res.destructionChanges}, gate epochs ${res.tileStats.gateEpochs}, why ${JSON.stringify(res.tileStats.why)}), slow first uses ${clog.firstUses.length}${res.profile ? `, profile ${JSON.stringify(res.profile.cats)}` : ''}`,
   );
   return res;
 }
@@ -1105,6 +1161,8 @@ test('real round: hitches', async () => {
       rebuilt: f.compiles.reduce((a, e) => a + (e.again ?? 0), 0),
       firstUses: f.firstUses.length,
       firstUseMs: f.firstUses.reduce((a, e) => a + e.ms, 0),
+      tileRenders: f.tileRenders,
+      destructionChanges: f.destructionChanges,
       causes: (f.longFrames ?? []).reduce<Record<string, number>>((a, x) => {
         if (x.gap > 50) a[x.cause] = (a[x.cause] ?? 0) + 1;
         return a;

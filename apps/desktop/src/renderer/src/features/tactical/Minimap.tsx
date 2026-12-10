@@ -7,8 +7,8 @@
 import { clsx } from 'clsx';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTeamColors } from '../../data';
-import { getSceneAt } from '../playback/scene';
 import { usePlayback } from '../playback/store';
+import { uiSceneAt } from '../player/uiScene';
 import { floorShortLabel } from './floors';
 import { attachMinimapSink, type MinimapFrameInfo, minimapHost } from './minimapRender';
 import { minimapProject } from './transforms';
@@ -32,7 +32,7 @@ function DotFallback({ size, range }: { size: number; range: number }) {
   const followed = usePlayback((s) => s.followed);
   const colors = useTeamColors();
   if (!round) return null;
-  const snap = getSceneAt(round, time);
+  const snap = uiSceneAt(round, time); // unit 115: the UI's snapshot of this tick
   const me = snap.players[followed];
   const cx = me?.pos[0] ?? 0;
   const cy = me?.pos[1] ?? 0;
