@@ -1,5 +1,5 @@
 {
-  "$comment": "Real-data test corpus (read-only, in <gameDir>/MatchReplay). Paths are relative to the MatchReplay folder. No player names here. All Y11S3_Alpha04, ranked bomb (gamemodeid 327933806).",
+  "$comment": "Real-data test corpus (read-only, in <gameDir>/MatchReplay). Paths are relative to the MatchReplay folder. No player names here. `matches` and `edgeCases` are all Y11S3_Alpha04, ranked bomb (gamemodeid 327933806). `seasons` holds one or more reference matches per season (unit 144): `e2eRound` is the round the 144-seasons spec opens; `mapInInstall` says whether the map's world id is in the installed game (Y11S3.3 / Y11S4 Steam files) so the map must load; `format` is the parser support at the time of writing (tests read the round's own format).",
   "matches": [
     {
       "folder": "Match-2026-11-26_21-21-48-3440",
@@ -42,6 +42,78 @@
       "worldId": "413845419788",
       "rounds": 1,
       "notes": "Single-round match (abandoned / early end) — must parse without errors"
+    }
+  ],
+  "seasons": [
+    {
+      "season": "Y9S3",
+      "code": 8605680,
+      "folder": "Match-2024-11-19_20-41-40-13396",
+      "map": "clubhouse",
+      "worldId": "837214085",
+      "rounds": 6,
+      "format": "legacy",
+      "e2eRound": "Match-2024-11-19_20-41-40-13396-R04.rec",
+      "mapInInstall": false,
+      "notes": "Pre-rework Clubhouse world id; legacy reader (header, players, kill feed, outcome)"
+    },
+    {
+      "season": "Y9S3",
+      "code": 8583286,
+      "folder": "Match-2024-11-06_22-08-55-6616",
+      "map": "fortress",
+      "worldId": "126196841359",
+      "rounds": 5,
+      "format": "legacy",
+      "mapInInstall": false,
+      "notes": "The other Y9S3 build code"
+    },
+    {
+      "season": "Y10S4",
+      "code": 9429324,
+      "folder": "Match-2026-01-04_22-20-55-13344",
+      "map": "clubhouse",
+      "worldId": "407193663917",
+      "rounds": 5,
+      "format": "full",
+      "e2eRound": "Match-2026-01-04_22-20-55-13344-R03.rec",
+      "mapInInstall": true,
+      "notes": "Same Clubhouse world id as Y11S3"
+    },
+    {
+      "season": "Y11S1",
+      "code": 9636829,
+      "folder": "Match-2026-04-28_19-35-11-16108",
+      "map": "coastline",
+      "worldId": "436375283234",
+      "rounds": 8,
+      "format": "full",
+      "e2eRound": "Match-2026-04-28_19-35-11-16108-R01.rec",
+      "mapInInstall": true,
+      "notes": "Decoded with the Y10S4 profile; reworked Coastline world id (the Y10S4 Coastline 42090092951 is not in the install)"
+    },
+    {
+      "season": "Y11S3",
+      "code": 10030685,
+      "folder": "Match-2026-11-22_17-54-36-21624",
+      "map": "clubhouse",
+      "worldId": "407193663917",
+      "rounds": 5,
+      "format": "full",
+      "e2eRound": "Match-2026-11-22_17-54-36-21624-R02.rec",
+      "mapInInstall": true,
+      "notes": "Spec 86 look-parity round"
+    },
+    {
+      "season": "Y11S4",
+      "code": 10050079,
+      "folder": "Match-2026-12-08_19-10-30-20168",
+      "map": "oregon",
+      "worldId": "434715462383",
+      "rounds": 6,
+      "format": "full",
+      "e2eRound": "Match-2026-12-08_19-10-30-20168-R03.rec",
+      "mapInInstall": true
     }
   ]
 }

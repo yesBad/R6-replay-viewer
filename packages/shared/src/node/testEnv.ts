@@ -34,6 +34,20 @@ export interface CorpusMatch {
   notes?: string;
 }
 
+/** A per-season reference match (`seasons` in test-corpus.json, unit 144). */
+export interface SeasonCorpusMatch extends CorpusMatch {
+  /** Season of the header `version` (`Y11S3`). */
+  season: string;
+  /** Header build `code`. */
+  code: number;
+  /** Parser support when the entry was written (`full` / `legacy`); tests read the round's own format. */
+  format: 'full' | 'legacy';
+  /** Round file the cross-season e2e spec opens (absent: the match is only parsed). */
+  e2eRound?: string;
+  /** The map's world id is in the installed game, so the map must load. */
+  mapInInstall: boolean;
+}
+
 export interface TestEnv {
   gameDir: string;
   replayDir: string;
@@ -123,6 +137,16 @@ export function corpus(edge = false): CorpusMatch[] {
     edgeCases?: CorpusMatch[];
   };
   return edge ? [...j.matches, ...(j.edgeCases ?? [])] : j.matches;
+}
+
+/** Per-season reference matches from docs/research/test-corpus.json (`seasons`, unit 144). */
+export function seasonCorpus(): SeasonCorpusMatch[] {
+  const root = findRepoRoot();
+  if (!root) return [];
+  const j = JSON.parse(fs.readFileSync(path.join(root, 'docs', 'research', 'test-corpus.json'), 'utf8')) as {
+    seasons?: SeasonCorpusMatch[];
+  };
+  return j.seasons ?? [];
 }
 
 /** Absolute .rec paths of a corpus match folder (sorted R01…). Empty when unavailable. */

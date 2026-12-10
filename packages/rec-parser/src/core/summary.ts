@@ -246,6 +246,38 @@ export async function listRoundFiles(folder: string): Promise<string[]> {
   return names.map((n) => path.join(folder, n));
 }
 
+// `raw` is required by the contract, but hand-built headers (tests, fallbacks) may lack it
+const hasKey = (h: RoundHeader, key: string) => h.raw?.some(([k]) => k === key) ?? false;
+
+/**
+ * Headers before Y9S4 have no `startingteamscore*` keys, so a KV-header summary reads the starting score as 0-0
+ * and gets every round winner after the first wrong (unit 144: Y9S3 rounds 3+). Such a round starts where the
+ * round before it (`roundNumber` - 1) ended; its winner follows from that score delta. When that round is not in
+ * the list (a gap in the folder, an unreadable header), the winner is unknown rather than read from 0-0. Rounds
+ * with the keys, rounds whose start the legacy reader already set from the round's events (non-zero), the first
+ * round and identity-only headers are left as they are. Changes `header.startingScores` and
+ * `summary.winnerTeam` in place; `undefined` entries (unreadable rounds) are skipped.
+ */
+export function chainStartingScores(
+  rounds: readonly (Pick<RoundHeaderSummary, 'header' | 'summary'> | undefined)[],
+): void {
+  const finals = new Map<number, [number, number]>();
+  for (const r of rounds)
+    if (r && hasKey(r.header, 'teamscore0')) finals.set(r.header.roundNumber, r.header.finalScores);
+  for (const r of rounds) {
+    if (!r) continue;
+    const { header, summary } = r;
+    if (hasKey(header, 'startingteamscore0') || !hasKey(header, 'teamscore0')) continue;
+    if (header.startingScores[0] !== 0 || header.startingScores[1] !== 0) continue;
+    if (header.roundNumber <= 0) continue;
+    const prev = finals.get(header.roundNumber - 1);
+    if (prev) {
+      header.startingScores = [prev[0], prev[1]];
+      summary.winnerTeam = winnerOf(header);
+    } else summary.winnerTeam = undefined;
+  }
+}
+
 /**
  * Header summary of a match folder. `season` / `code` come from the first round; `format` / `formatReason`
  * from the least supported round (`matchProfile`). A match whose headers carry no start time (an
@@ -259,6 +291,7 @@ export async function summarizeMatch(
   const files = await listRoundFiles(folder);
   if (!files.length) throw new Error(`no .rec files in ${folder}`);
   const rounds = await Promise.all(files.map((f, i) => summarizeRound(f, i)));
+  chainStartingScores(rounds);
   const first = rounds[0];
   const profile = matchProfile(rounds.map((r) => r.profile));
   const startTime = first.header.startTime || startTimeFromMatchFolder(path.basename(folder)) || 0;

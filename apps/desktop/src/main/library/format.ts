@@ -10,6 +10,7 @@
 import path from 'node:path';
 import { mapName } from '@r6/game-data';
 import {
+  chainStartingScores,
   isLegacyFormat,
   openRecHeader,
   parseGameVersion,
@@ -116,6 +117,8 @@ export async function fallbackSummary(
       ),
     ),
   );
+  // pre-Y9S4 headers carry no starting scores: winners from the round before (unit 144)
+  chainStartingScores(read);
   const ok = read.filter((r): r is RoundHeaderSummary => !!r);
   const rounds: RoundSummary[] = mf.files.map(
     (f, i) =>
