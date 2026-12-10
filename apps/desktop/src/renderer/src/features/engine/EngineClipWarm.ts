@@ -117,8 +117,22 @@ export class ClipUse {
   }
 }
 
+/** Unit 121: the program inputs an object had when its key was last taken (see `ClipWarm.tick`). */
+interface Seen {
+  m: THREE.Material;
+  g: THREE.BufferGeometry | undefined;
+  c: THREE.InstancedBufferAttribute | null;
+}
+
 export class ClipWarm {
   private keys = new Set<string>();
+  /**
+   * Unit 121 (`renderWrap`): objects whose key is in `keys`, with the inputs it was built from. An object with
+   * the same (single) material, geometry and instance colours has the same key: no key string is built for it.
+   */
+  private seen = new WeakMap<THREE.Object3D, Seen>();
+  /** Unit 121: skip objects already seen with the same inputs (`renderWrap`). */
+  memo = true;
   private last = [Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY];
   readonly stats: ClipWarmStats = { compiled: 0, keys: 0, clippedRenders: 0, lastNew: '' };
 
@@ -135,6 +149,7 @@ export class ClipWarm {
   /** A new map (or none): forget what was seen. */
   reset(): void {
     this.keys.clear();
+    this.seen = new WeakMap();
   }
 
   /**
@@ -151,17 +166,27 @@ export class ClipWarm {
     if (now - this.last[slot] < WARM_MS) return;
     this.last[slot] = now;
     const keys = this.keys;
+    const seen = this.seen;
+    const memo = this.memo;
     const fresh: Drawable[] = [];
     const visit = (o: THREE.Object3D) => {
       if (!o.visible || o === skip) return;
       if (drawable(o)) {
-        const k = keyOf(o);
-        if (!keys.has(k)) {
-          keys.add(k);
-          fresh.push(o);
+        const m = o.material;
+        const g = o.geometry as THREE.BufferGeometry | undefined;
+        const c = (o as THREE.InstancedMesh).instanceColor ?? null;
+        const s = memo && !Array.isArray(m) ? seen.get(o) : undefined;
+        if (!s || s.m !== m || s.g !== g || s.c !== c) {
+          const k = keyOf(o);
+          if (!keys.has(k)) {
+            keys.add(k);
+            fresh.push(o);
+          }
+          if (memo && !Array.isArray(m)) seen.set(o, { m, g, c });
         }
       }
-      for (const c of o.children) visit(c);
+      const ch = o.children;
+      for (let i = 0; i < ch.length; i++) visit(ch[i]);
     };
     for (const c of world.children) visit(c);
     this.stats.keys = keys.size;
