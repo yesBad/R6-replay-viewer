@@ -59,6 +59,13 @@ export interface AppInfo {
   platform: string;
   userData: string;
   isPackaged: boolean;
+  /**
+   * Unit 125: where the data folder comes from: `portable` (a folder next to the portable exe), `env`
+   * (R6_USER_DATA_DIR) or `default` (the Windows profile).
+   */
+  dataMode?: 'portable' | 'env' | 'default';
+  /** Unit 125: why a portable build uses the default folder (its own could not be written). */
+  dataFallback?: string;
 }
 
 /** Unit 99: physical memory of the machine (main process `os.totalmem` / `os.freemem`). */

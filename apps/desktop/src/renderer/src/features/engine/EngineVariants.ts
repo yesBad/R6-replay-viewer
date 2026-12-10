@@ -34,6 +34,12 @@ function nextMaterialId(): number {
  * first: `side` is switched and `needsUpdate` set around each pass) must not leave own copies behind that
  * would stop following `m`: `side` writes through to `m` (three restores it), and `version` is `m`'s plus
  * the variant's own bumps, so `m.needsUpdate` still reaches the variant.
+ *
+ * Use it for a few materials only. V8 turns every object that becomes a prototype into one with a hidden class of
+ * its own, so each material made a variant's prototype is a new shape at three's per-draw property reads
+ * (`projectObject`, `setProgram`, `refreshUniforms*`, ...). Unit 121's clip variants made ~2,100 of the map's
+ * materials prototypes, and those reads went megamorphic for every draw, the main view's too: real Chalet R04 scene
+ * CPU 13 → 22 ms a frame, and switching them off did not give it back (docs/units/121-render-wrapper.md).
  */
 export function makeVariant(m: Mat): Mat {
   const v = Object.create(m) as Mat;

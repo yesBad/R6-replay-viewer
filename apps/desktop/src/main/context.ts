@@ -19,6 +19,7 @@ import type {
   Settings,
 } from '@r6/shared';
 import type { BrowserWindow } from 'electron';
+import type { DataRoot } from './portable';
 import type { WorkerClient } from './workers/client';
 
 export interface MainPaths {
@@ -46,6 +47,8 @@ export interface MainContext {
   mock: boolean;
   e2e: boolean;
   isPackaged: boolean;
+  /** Unit 125: where the data folder comes from (./portable.ts). */
+  dataRoot?: DataRoot;
   paths: MainPaths;
   getWindow(): BrowserWindow | null;
   emit<E extends IpcEvent>(event: E, payload: IpcEventMap[E]): void;

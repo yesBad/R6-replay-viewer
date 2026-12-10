@@ -14,11 +14,11 @@ How to install, set up and use R6 Replay Viewer. Problems: [TROUBLESHOOTING.md](
 
 Download one of the builds from the [Releases](https://github.com/yesBad/R6-replay-viewer/releases) page:
 
-| Build                                       | What it does                                                                                                                             |
-| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `R6ReplayViewer-<version>-setup-x64.exe`    | Per-user installer (no admin rights needed). You choose the install folder; it adds Start-menu and desktop shortcuts and an uninstaller. |
-| `R6ReplayViewer-<version>-portable-x64.exe` | A single executable that runs without installing. It unpacks itself to a temp folder on each start, so it starts a little slower.        |
-| `R6ReplayViewer-<version>-win-x64.zip`      | The app folder as a zip: unzip anywhere and run `R6ReplayViewer.exe`. Starts fastest; nothing is installed.                              |
+| Build                                       | What it does                                                                                                                                                                                                                                   |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `R6ReplayViewer-<version>-setup-x64.exe`    | Per-user installer (no admin rights needed). You choose the install folder; it adds Start-menu and desktop shortcuts and an uninstaller.                                                                                                       |
+| `R6ReplayViewer-<version>-portable-x64.exe` | A single executable that runs without installing. It unpacks itself to a temp folder on each start, so it starts a little slower. Fully portable: its data goes into `R6ReplayViewer-data\` next to the exe ([Portable data](#portable-data)). |
+| `R6ReplayViewer-<version>-win-x64.zip`      | The app folder as a zip: unzip anywhere and run `R6ReplayViewer.exe`. Starts fastest; nothing is installed. Portable once you create a `R6ReplayViewer-data` folder next to `R6ReplayViewer.exe`.                                              |
 
 The builds are **not code-signed**. On first launch Windows SmartScreen may say "Windows protected your PC". Click **More info → Run anyway**. `SHA256SUMS.txt` on the release page lists the checksums.
 
@@ -30,7 +30,8 @@ The builds are **not code-signed**. On first launch Windows SmartScreen may say 
 4. **Open a round**: the first time you open a map, its 3D scene is rebuilt and cached (roughly 15–40 s). Later opens take a few seconds. The sound index is built once in the same way.
    The loading screen stays up until the map, every operator's models (body, head, their detail levels, first-person arms, weapons), the game's animations and the round's equipment (gadgets, weapon attachments, items in hand) are loaded and their shaders compiled, so nothing pops in or stutters when the round starts. If an operator model fails to load, the **Operators** row turns red and the screen says which ones (for example **1 operator model failed: THERMITE body**); **Watch anyway** (or waiting 10 s) plays the round with a plain figure in its place. Later rounds with the same operator do not stop again; the row notes what is still missing. If some equipment cannot be extracted, the screen says why and **Watch with stand-ins** plays the round with simple stand-in shapes for it.
 
-Your settings and caches live in `%APPDATA%\R6 Replay Viewer`:
+Your settings and caches live in `%APPDATA%\R6 Replay Viewer`, or for a portable build in `R6ReplayViewer-data\` next to
+the exe. **Settings › Storage › Data folder** shows which one and opens it:
 
 | Path                      | Contents                                                                                                                                                                            |
 | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -39,6 +40,21 @@ Your settings and caches live in `%APPDATA%\R6 Replay Viewer`:
 | `builds\`                 | Game files downloaded in **Settings › Game files** (one folder per game build). The folder can be changed there.                                                                    |
 | `tools\`                  | DepotDownloader and a downloaded Oodle DLL, if the app fetched them.                                                                                                                |
 | `logs\`                   | Log files for bug reports.                                                                                                                                                          |
+
+### Portable data
+
+The portable exe keeps everything it writes in `R6ReplayViewer-data\` in the folder you run it from: settings, the
+asset cache and forge index, parsed rounds, downloaded game builds, DepotDownloader and Oodle, logs, and Chromium's own
+caches and temp files. Move the exe together with that folder and nothing is left in your Windows profile. The zip
+build does the same once you create an empty `R6ReplayViewer-data` folder next to `R6ReplayViewer.exe`; without it,
+the zip build uses `%APPDATA%\R6 Replay Viewer` like the installer.
+
+- A portable build starts with an empty folder, so it builds the forge index and extracts assets again on first use.
+  To keep an existing cache, copy the contents of `%APPDATA%\R6 Replay Viewer` into `R6ReplayViewer-data\` once.
+- If the folder next to the exe cannot be written (a read-only drive, or a protected folder such as Program Files),
+  the app uses `%APPDATA%\R6 Replay Viewer` instead, and **Settings › Storage › Data folder** says why.
+- One exception: after a Steam sign-in for game downloads, DepotDownloader keeps its remembered login in your Windows
+  profile (`%LOCALAPPDATA%\IsolatedStorage`). The tool chooses that place, not the app.
 
 ## Using the player
 
@@ -111,7 +127,7 @@ Click the view to capture the mouse. Use `W` `A` `S` `D` to move, `Space` or `E`
 
 - **Copy diagnostics** copies a report on this PC (app version, graphics card, driver and limits, quality preset and the settings you changed), the game install (its Steam build and whether the app knows it), the game files and the round you opened last. It works without a round too.
 - **Save debug report…** saves the same report and the end of the log files as one `.txt` file. Attach it to a bug report.
-- **Open logs folder** opens `%APPDATA%\R6 Replay Viewer\logs`. The app keeps two log files of up to 2 MB each with its warnings and errors.
+- **Open logs folder** opens `%APPDATA%\R6 Replay Viewer\logs` (a portable build: `R6ReplayViewer-data\logs`). The app keeps two log files of up to 2 MB each with its warnings and errors.
 - **Check game files** reads a few representative parts of the game in the background (the file index, one block of each main archive, a map, an operator, a weapon and its scope, a sound bank, the animation sections) and shows what fails and why. It can be cancelled; the result goes into the report.
 - **Fallbacks this session** lists everything that loaded as a stand-in instead of the game's own model, clip, texture or sound (for example a plain gun or scope, a stand-in operator, procedural motion, default lighting), how often, and why. The performance overlay (`F3`) and the loading screen show the count when there is any.
 

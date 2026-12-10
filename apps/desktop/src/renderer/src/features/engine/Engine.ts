@@ -71,7 +71,6 @@ import {
   type RaycastHit,
 } from './context';
 import { AuxCull, type AuxCullStats } from './EngineAuxCull';
-import { ClipVariants, clipVariantFlags, installClipVariants } from './EngineClipVariants';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
 import { cpuSwitches } from './EngineCpuSwitches';
@@ -277,8 +276,6 @@ export class Engine {
   readonly variants: InstancingVariants;
   /** Unit 121: the shadow pass's depth materials per caster kind (./EngineShadowVariants.ts). */
   private readonly shadowKinds = new ShadowVariants();
-  /** Unit 121: clipped draws of the main scene through clip variants (./EngineClipVariants.ts). */
-  private readonly clipKinds = new ClipVariants();
   /** Per-side variants of transparent double-sided materials (EngineSideVariants.ts). */
   readonly sides: SideVariants;
   private variantsOn = true;
@@ -417,9 +414,6 @@ export class Engine {
     this.variants = new InstancingVariants(scene);
     // transparent double-sided materials: one stable program per drawn side (unit 105)
     this.sides = new SideVariants();
-    // main-scene draws with a clipping plane through clip variants (unit 121, `keyFix`): installed below the
-    // side variants, so a double-sided pass gets its side variant first
-    this.unsubs.push(installClipVariants(renderer, scene, this.clipKinds));
     this.unsubs.push(installSideVariants(renderer, this.sides));
     // shadow depth materials: one stable program per caster kind (unit 121, `keyFix`)
     this.unsubs.push(installShadowVariants(renderer, this.shadowKinds));
@@ -566,8 +560,7 @@ export class Engine {
           this.linearKey ??= new THREE.WebGLRenderTarget(1, 1);
           renderer.setRenderTarget(main ?? this.linearKey);
           renderer.clippingPlanes = clipKey;
-          // unit 121 (`keyFix`): the clip variants' programs, which the clipped draws use
-          const linking = compileNow(clipVariantFlags.on ? this.clipKinds.view(obj) : obj, cam, target);
+          const linking = compileNow(obj, cam, target);
           if (linking) out.push(linking.then(() => this.gate.markReady(obj, GATE_CLIP)));
           else this.gate.markReady(obj, GATE_CLIP);
         }
@@ -1713,7 +1706,6 @@ export class Engine {
       setLookFlags(null);
       this.setRenderWrap(RENDER_WRAP_DEFAULT);
       shadowVariantFlags.on = true;
-      clipVariantFlags.on = true;
 
       setMemoryFlags({ reset: true });
       setAllocFlags({ reset: true });
@@ -1730,7 +1722,6 @@ export class Engine {
     if (typeof o.keyFix === 'boolean') {
       // unit 121
       shadowVariantFlags.on = o.keyFix;
-      clipVariantFlags.on = o.keyFix;
     }
     if (typeof o.dynres === 'boolean') this.adaptive.setEnabled(o.dynres);
     // Target 60 fps: `{ ladder: [step ids] | null, tuning: {…} }` (./AdaptiveQuality.ts)
@@ -1899,9 +1890,8 @@ export class Engine {
       snapshotPoison: alloc.snapshotPoison,
       renderWrap: renderWrapFlags.wrap,
       keyFix: {
-        on: shadowVariantFlags.on && clipVariantFlags.on,
+        on: shadowVariantFlags.on,
         shadowKinds: { ...this.shadowKinds.stats },
-        clip: { ...this.clipKinds.stats },
       },
       leanCanvas: !this.post.canvasDepth,
 

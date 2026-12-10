@@ -17,6 +17,9 @@ export function registerApp(ctx: MainContext): void {
       platform: process.platform,
       userData: ctx.paths.userData,
       isPackaged: app.isPackaged,
+      // unit 125
+      dataMode: ctx.dataRoot?.mode,
+      dataFallback: ctx.dataRoot?.fallback,
     }),
     // unit 99: the renderer's keep-the-3D-view policy (engine/engineKeep.ts)
     'app:getMemoryInfo': () => ({ totalBytes: os.totalmem(), freeBytes: os.freemem() }),

@@ -1,6 +1,6 @@
 /**
  * Electron main entry (coordinator-owned). Boot order:
- *   userData isolation → switches → privileged schemes → single-instance lock (a second launch hands
+ *   data folder (R6_USER_DATA_DIR / portable, unit 125) → switches → privileged schemes → single-instance lock (a second launch hands
  *   its argv over and exits) → ready → context → domains → protocols → window.
  * Domain modules: app (here), settings/install/library (unit 18), assets (19), sound (14).
  */
@@ -16,6 +16,7 @@ import { registerInstall } from './install';
 import { readLaunchOptions, replayFromArgv, replayFromPath, selftestPath } from './launch';
 import { registerLibrary } from './library';
 import { createLogService, type LogService, registerLogs } from './log';
+import { applyDataRoot, canWriteDir, resolveDataRoot } from './portable';
 import { registerProtocolHandlers, registerSchemesAsPrivileged } from './protocol';
 import { registerSettings } from './settings';
 import { registerSound } from './sound';
@@ -23,7 +24,15 @@ import { WorkerClient } from './workers/client';
 import createExtractWorker from './workers/extract.worker?nodeWorker';
 import createParseWorker from './workers/parse.worker?nodeWorker';
 
-if (process.env.R6_USER_DATA_DIR) app.setPath('userData', path.resolve(process.env.R6_USER_DATA_DIR));
+// unit 125: R6_USER_DATA_DIR, else the portable build's folder next to its exe, else the default profile folder
+const dataRoot = resolveDataRoot({
+  env: process.env,
+  execPath: process.execPath,
+  isPackaged: app.isPackaged,
+  exists: (p) => fs.existsSync(p),
+  writable: canWriteDir,
+});
+applyDataRoot(app, dataRoot);
 const launch = readLaunchOptions();
 const selftest = selftestPath();
 
@@ -111,7 +120,7 @@ function createContext(): MainContext {
   const services: Partial<MainServices> = {};
   // unit 124: the log files come first, so every domain's log lines (and console errors) reach them. They live in
   // `ctx.paths.logs` (this one value; a portable build points Electron's logs path elsewhere before start-up).
-  const logDir = path.join(userData, 'logs');
+  const logDir = dataRoot.mode === 'portable' ? app.getPath('logs') : path.join(userData, 'logs');
   const logs: LogService = createLogService(logDir);
   services.logs = logs;
   logs.logger.log(
@@ -124,6 +133,7 @@ function createContext(): MainContext {
     mock: launch.mock,
     e2e: launch.e2e,
     isPackaged: app.isPackaged,
+    dataRoot,
     paths: {
       userData,
       cacheDir: () => services.settings?.get().assets.cacheDir || path.join(userData, 'assets'),
