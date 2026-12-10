@@ -12,7 +12,8 @@ export type SettingsSectionId =
   | 'graphics'
   | 'hud'
   | 'playback'
-  | 'storage';
+  | 'storage'
+  | 'diagnostics';
 
 export const SETTINGS_SECTIONS: readonly { id: SettingsSectionId; label: string }[] = [
   { id: 'game', label: 'Game & replays' },
@@ -25,6 +26,7 @@ export const SETTINGS_SECTIONS: readonly { id: SettingsSectionId; label: string 
   { id: 'hud', label: 'HUD & interface' },
   { id: 'playback', label: 'Playback' },
   { id: 'storage', label: 'Storage' },
+  { id: 'diagnostics', label: 'Diagnostics' },
 ];
 
 export const useSettingsSection = create<{ section: SettingsSectionId }>(() => ({ section: 'game' }));

@@ -32,6 +32,7 @@ import * as THREE from 'three';
 import {
   clearGadgetCache,
   type GadgetModel,
+  gadgetError,
   gadgetInfo,
   gadgetModel,
   instantiateGadget,
@@ -39,6 +40,7 @@ import {
   readyGadgetModel,
 } from '../../data/gadgets';
 import { registerTestHook } from '../../test/r6test';
+import { recordFallback } from '../diagnostics/fallbacks';
 import { warmFlags } from '../engine/warmFlags';
 import { playbackClock, usePlayback } from '../playback/store';
 import { mergedDeviceSource, prepareDeviceInstance } from './deviceMerge';
@@ -484,7 +486,17 @@ export class DeviceProxies {
   private upgrade(it: Item): void {
     const m = it.uid ? readyGadgetModel(it.uid) : null;
     if (!m) {
-      if (m === null) it.uid = undefined; // no model for this uid: proxy for good
+      if (m === null) {
+        // unit 124: once, when the uid is given up on (the proxy stays for good)
+        if (it.uid)
+          recordFallback(
+            'equipment',
+            `${it.kind} ${it.uid}`,
+            'procedural proxy',
+            gadgetError(it.uid) ?? 'the gadget has no model in this build',
+          );
+        it.uid = undefined; // no model for this uid: proxy for good
+      }
       return;
     }
     if (it.proxy) {

@@ -66,6 +66,19 @@ function createMockBridge(): R6Bridge {
     'assets:ensureAnimLibrary': () => ({ ready: false, reason: 'no asset service' }),
     'assets:getSoundMap': () => createMockSoundMap(),
     'assets:diagnostics': () => ({ text: 'R6 Replay Viewer diagnostics (browser preview: no game files)' }),
+    // unit 124
+    'app:getLogInfo': () => ({ dir: '', files: [] }),
+    'app:openLogs': () => undefined,
+    'app:saveDebugReport': () => ({ canceled: true }),
+    'assets:selfTest': () => ({
+      at: Date.now(),
+      ms: 0,
+      checks: [
+        { id: 'index', label: 'Forge index', state: 'skip', detail: 'browser preview: no game files' },
+      ],
+    }),
+    'assets:cancelSelfTest': () => undefined,
+    'assets:lastSelfTest': () => null,
     'sound:catalog': () => ({ items: [], total: 0 }),
   };
   return {

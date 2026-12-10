@@ -241,6 +241,24 @@ Real-data specs need `R6_REAL=1`, take their round from `R6_SHOTS_ROUND` or thei
 - `112-shadow-cache`: destruction refreshes of the sun shadow map over the cached static layer against full refreshes, pixel diffs at the same pose and time (mock always; real: the overhead and first-person views at `R6_112_TIMES`, `R6_112_TAG`). See [unit 112](units/112-shadow-refresh.md).
 - `113-readback`: the exposure meter read through occlusion queries against the fence read (readings per second, ms per read, the same `meterLog2`; also on mock data), the sun-bounce relight with the mean albedo taken on the GPU against the read-back (relit probe tiles), and a Target 60 fps `shadowMax` step that does not relight (`R6_113_TAG`). See [unit 113](units/113-readback-relight.md).
 
+## Fallbacks, logs and diagnostics
+
+Every place that silently degrades (a stand-in model, a procedural clip, default lighting, a missing texture or sound) must say so through the fallback registry ([unit 124](units/124-diagnostics.md)):
+
+```ts
+import { recordFallback } from '../diagnostics/fallbacks';
+
+recordFallback('weapons', `${kind} (third person)`, 'proxy gun', reason);
+```
+
+- `area` is one of `weapons`, `optics`, `characters`, `animation`, `equipment`, `map`, `lighting`, `textures`, `sound`, `fx`, `engine` (or a new one). `item` names what is missing (an operator, a weapon kind, a resource uid, a map), `fallback` what is shown instead, `reason` the error or why (an `Error`, a string; only its first line is kept).
+- Call it where the decision is made: on a load, a failed fetch or a state change. **Never per frame**: a repeat only bumps a counter, but the call still costs a map lookup. Aggregate per kind when there can be many (`map textures (BC7)`, not one entry per texture).
+- Never put a player, account or team name in `item` or `reason`. Operators, maps, uids and file names are fine.
+- Don't record expected stand-ins: the mock build, warm-up objects, a feature the user turned off.
+- The first record of an entry logs one `[fallback] …` warning, which reaches the log file; Settings › Diagnostics, the F3 overlay, the loading screen and every report pick it up.
+
+Main-process code logs with `ctx.log(scope, …)`, `console.warn` or `console.error`; worker stderr and renderer warnings and errors are captured too. All of it is rate-limited per message shape and redacted before it is written (`apps/desktop/src/main/log/`). A new report line goes into `formatDiagnostics` (`apps/desktop/src/main/assets/diagnostics.ts`) with a test, and a new self-test check into `SelfTestService` (`apps/desktop/src/main/assets/selftest.ts`, forge reads in `selftest.worker.ts`).
+
 ## Packaging
 
 Configuration: [`apps/desktop/electron-builder.yml`](../apps/desktop/electron-builder.yml). Helpers: [`scripts/release/`](../scripts/release).

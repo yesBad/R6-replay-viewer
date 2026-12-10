@@ -33,6 +33,15 @@ export {
 } from './discovery';
 export { hubVideos, importFovOnce, replayDirInfo } from './gameInfo';
 export { installIdentity } from './identity';
+export { type BuildIdentityCheck, checkBuildIdentity, formatBuildIdentity } from './identityCheck';
+
+declare module '../context' {
+  interface MainServices {
+    /** Unit 124: what the app inferred about the live install (code, season, where the code came from). */
+    installIdentity: { get(): Promise<InstallIdentity | undefined> };
+  }
+}
+
 export { iniGet, parseIni, readDefaultFov } from './ini';
 export { parseAppManifest, parseVdf, steamLibrariesFromVdf, vdfGet } from './vdf';
 
@@ -141,6 +150,7 @@ export function registerInstall(ctx: MainContext): void {
   }
 
   ctx.provide('install', { detect });
+  ctx.provide('installIdentity', { get: async () => (await detected()).identity });
   registerBuilds(ctx, {
     identity: async () => (await detected()).identity,
   });

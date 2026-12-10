@@ -27,6 +27,7 @@ import {
 import * as THREE from 'three';
 import { invoke } from '../../bridge';
 import { markReady, registerTestHook } from '../../test/r6test';
+import { recordFallback } from '../diagnostics/fallbacks';
 import { allocFlags } from '../engine/allocFlags';
 import type { EngineContext } from '../engine/context';
 import { profileMark } from '../engine/EngineProfile';
@@ -648,6 +649,7 @@ class FxSystem {
       ans = await invoke('assets:fxMuzzles', { weapons, barrels });
     } catch (e) {
       console.warn('[fx] muzzle lookup failed', e instanceof Error ? e.message : e);
+      recordFallback('fx', 'muzzle positions', 'estimated muzzle', e); // unit 124
     }
     if (gen !== this.muzzleGen) return;
     if (!ans) {

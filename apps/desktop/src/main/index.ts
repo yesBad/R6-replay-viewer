@@ -15,6 +15,7 @@ import { registerDepot } from './depot';
 import { registerInstall } from './install';
 import { readLaunchOptions, replayFromArgv, replayFromPath, selftestPath } from './launch';
 import { registerLibrary } from './library';
+import { createLogService, type LogService, registerLogs } from './log';
 import { registerProtocolHandlers, registerSchemesAsPrivileged } from './protocol';
 import { registerSettings } from './settings';
 import { registerSound } from './sound';
@@ -108,6 +109,16 @@ else boot();
 function createContext(): MainContext {
   const userData = app.getPath('userData');
   const services: Partial<MainServices> = {};
+  // unit 124: the log files come first, so every domain's log lines (and console errors) reach them. They live in
+  // `ctx.paths.logs` (this one value; a portable build points Electron's logs path elsewhere before start-up).
+  const logDir = path.join(userData, 'logs');
+  const logs: LogService = createLogService(logDir);
+  services.logs = logs;
+  logs.logger.log(
+    'info',
+    'app',
+    `start ${app.getVersion()} (${process.platform} ${process.arch}, Electron ${process.versions.electron})`,
+  );
   const ctx: MainContext = {
     launch,
     mock: launch.mock,
@@ -117,7 +128,7 @@ function createContext(): MainContext {
       userData,
       cacheDir: () => services.settings?.get().assets.cacheDir || path.join(userData, 'assets'),
       dataCache: path.join(userData, 'cache'),
-      logs: path.join(userData, 'logs'),
+      logs: logDir,
     },
     getWindow: () => mainWindow,
     emit: (event, payload) => {
@@ -142,7 +153,10 @@ function createContext(): MainContext {
       parse: new WorkerClient('parse', createParseWorker),
       extract: new WorkerClient('extract', createExtractWorker),
     },
-    log: (scope, msg, ...rest) => console.log(`[${scope}]`, msg, ...rest),
+    log: (scope, msg, ...rest) => {
+      console.log(`[${scope}]`, msg, ...rest);
+      logs.logger.logArgs('info', scope, [msg, ...rest]);
+    },
   };
   return ctx;
 }
@@ -220,6 +234,7 @@ function boot(): void {
   app.whenReady().then(() => {
     const c = createContext();
     registerSettings(c);
+    registerLogs(c);
     registerInstall(c);
     registerApp(c);
     registerLibrary(c);
@@ -227,6 +242,8 @@ function boot(): void {
     registerDepot(c);
     registerSound(c);
     registerProtocolHandlers(c);
+    // unit 124: renderer warnings and errors of every window go to the log
+    app.on('web-contents-created', (_e, wc) => c.use('logs').attach(wc));
     mainWindow = createWindow(c);
     ctx = c;
     if (selftest) void runSelftest(mainWindow, selftest);
@@ -234,6 +251,8 @@ function boot(): void {
       if (BrowserWindow.getAllWindows().length === 0) mainWindow = createWindow(c);
     });
     app.on('before-quit', () => {
+      c.use('logs').logger.log('info', 'app', 'quit');
+      c.use('logs').logger.flush();
       void c.workers.parse.terminate();
       void c.workers.extract.terminate();
     });

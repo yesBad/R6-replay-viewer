@@ -41,6 +41,8 @@ import { charCpuState, resetCharCpuFlags, setCharCpuFlags } from '../characters/
 import { vmPass } from '../characters/viewmodel';
 import { vmWarmFlags } from '../characters/vmWarm';
 import { applyRebindExperiment, rebindExperimentState } from '../destruction/rebindFlags';
+import { recordFallback } from '../diagnostics/fallbacks';
+import { noteExperiment } from '../diagnostics/switches';
 import { getSceneAt, ScenePool } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
 import { overheadSwitches } from '../tactical/overheadFlags';
@@ -745,6 +747,7 @@ export class Engine {
       e.preventDefault();
       this.contextLost = true;
       console.warn('[engine] WebGL context lost');
+      recordFallback('engine', 'WebGL context', 'lost (restored when the GPU allows)'); // unit 124
     };
     const onRestored = () => {
       this.contextLost = false;
@@ -1639,6 +1642,7 @@ export class Engine {
    * restores all. Returns the resulting state.
    */
   experiment(o: Record<string, unknown>): Record<string, unknown> {
+    noteExperiment(o); // unit 124: the report lists switches set since the last reset
     const q = qualityOf(this.ctx.settings);
     experimentEpoch.value++;
     const cpu = cpuSwitches(o); // unit 106: lightUniformCache, cullGrid, scanEvents (./EngineCpuSwitches.ts)

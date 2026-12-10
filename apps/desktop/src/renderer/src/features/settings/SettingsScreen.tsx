@@ -10,6 +10,7 @@ import { useInstall } from '../../shell/install';
 import { markReady } from '../../test/r6test';
 import { Button, Heading, Kbd, Modal, playUiSound, Tabs, toast } from '../../ui';
 import { BuildsSection } from '../builds/BuildsSection';
+import { DiagnosticsSection } from '../diagnostics/DiagnosticsSection';
 import { redetectQuality } from './autoQuality';
 import { SECTION_INTRO, sectionDefaults } from './model';
 import { HintPanel, useHint } from './rows';
@@ -83,14 +84,16 @@ export function SettingsScreen() {
             <div className="mb-2 font-mono text-xs uppercase tracking-[0.2em] text-slate">Replay viewer</div>
             <Heading level={1}>Settings</Heading>
           </div>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setConfirmReset(true)}
-            data-testid="settings-reset"
-          >
-            Reset section
-          </Button>
+          {section !== 'diagnostics' && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setConfirmReset(true)}
+              data-testid="settings-reset"
+            >
+              Reset section
+            </Button>
+          )}
         </div>
         <Tabs
           items={SETTINGS_SECTIONS}
@@ -118,6 +121,7 @@ export function SettingsScreen() {
           {section === 'hud' && <HudSection {...props} />}
           {section === 'playback' && <PlaybackSection {...props} />}
           {section === 'storage' && <StorageSection {...props} />}
+          {section === 'diagnostics' && <DiagnosticsSection settings={settings} />}
         </div>
         <div className="hidden w-[380px] shrink-0 xl:block">
           <HintPanel title={label} intro={SECTION_INTRO[section]} />

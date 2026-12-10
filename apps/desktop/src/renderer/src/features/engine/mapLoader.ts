@@ -26,6 +26,7 @@
 import type { MapMaterial, MapSceneManifest } from '@r6/shared';
 import * as THREE from 'three';
 import { DestructionGpu, ELEM_MODE } from '../destruction/shader';
+import { recordFallback } from '../diagnostics/fallbacks';
 import { toBufferAttribute } from './map/attributes';
 import type { Category, PlanOptions } from './map/batching';
 import type { BreakableIndex } from './map/batchingBreakables';
@@ -435,6 +436,8 @@ export async function loadMapSceneGroup(
     } catch (e) {
       if (signal?.aborted) throw e;
       console.warn(`[map] texture ${t.id} (${t.format}) failed:`, e);
+      // unit 124: one entry per format, counted per texture
+      recordFallback('textures', `map textures (${t.format})`, 'untextured surfaces', e);
     }
     if (built && (dead || signal?.aborted)) {
       built.texture.dispose(); // load already torn down while this one was decoding

@@ -105,6 +105,18 @@ Keys follow the in-game Match Replay, with a few additions.
 
 Click the view to capture the mouse. Use `W` `A` `S` `D` to move, `Space` or `E` to go up, `Ctrl` or `Q` to go down, `Shift` to move 4× faster and `Alt` to move at 0.25×. The mouse wheel sets the base speed.
 
+## Diagnostics
+
+**Settings › Diagnostics** is for bug reports:
+
+- **Copy diagnostics** copies a report on this PC (app version, graphics card, driver and limits, quality preset and the settings you changed), the game install (its Steam build and whether the app knows it), the game files and the round you opened last. It works without a round too.
+- **Save debug report…** saves the same report and the end of the log files as one `.txt` file. Attach it to a bug report.
+- **Open logs folder** opens `%APPDATA%\R6 Replay Viewer\logs`. The app keeps two log files of up to 2 MB each with its warnings and errors.
+- **Check game files** reads a few representative parts of the game in the background (the file index, one block of each main archive, a map, an operator, a weapon and its scope, a sound bank, the animation sections) and shows what fails and why. It can be cancelled; the result goes into the report.
+- **Fallbacks this session** lists everything that loaded as a stand-in instead of the game's own model, clip, texture or sound (for example a plain gun or scope, a stand-in operator, procedural motion, default lighting), how often, and why. The performance overlay (`F3`) and the loading screen show the count when there is any.
+
+Reports and logs never contain player names, account or Steam names or your Windows user name.
+
 ## Older seasons and game files
 
 What a replay shows depends on its season (the match details in the library list the replay's version):

@@ -11,6 +11,7 @@ import { invoke } from '../../bridge';
 import { assetBuildKey, assetBuildOptions } from '../../data/assetBuild';
 import { type LoadedWeapon, loadPart } from '../characters/assets';
 import type { WeaponKind } from '../characters/rig';
+import { recordFallback } from '../diagnostics/fallbacks';
 import { type ComposedWeapon, composeWeapon, type LoadedAttachment } from './compose';
 import { loadoutUids, partKey, roundWeaponLoadouts, type WeaponLoadout, weaponKey } from './loadout';
 import { clearReticleTextures, loadReticleTexture } from './reticle';
@@ -87,6 +88,7 @@ export class OpticsLibrary {
     this.state = 'loading';
     this.load(gen).catch((e) => {
       console.warn('[optics] load failed', e instanceof Error ? e.message : e);
+      recordFallback('optics', 'replay weapons', 'operator export guns (no attachments)', e); // unit 124
       if (gen === this.gen) this.state = 'ready';
     });
   }
@@ -161,15 +163,18 @@ export class OpticsLibrary {
     const want = keys.filter((u) => !this.assets.has(u));
     if (want.length) {
       let refs: Record<string, AttachmentRef | null> = {};
+      let why: unknown = 'no model could be built for this attachment';
       try {
         refs = (await invoke('assets:ensureAttachments', want, assetBuildOptions(build))) ?? {};
       } catch (e) {
         console.warn('[optics] ensureAttachments failed', e instanceof Error ? e.message : e);
+        why = e;
       }
       await Promise.all(
         want.map(async (u) => {
           const ref = refs[u];
           if (!ref) {
+            recordFallback('optics', `attachment ${u}`, 'left off the weapon', why); // unit 124
             this.assets.set(u, null);
             return;
           }
@@ -184,6 +189,7 @@ export class OpticsLibrary {
             this.assets.set(u, { asset, part });
           } catch (e) {
             console.warn(`[optics] attachment ${u} unavailable`, e instanceof Error ? e.message : e);
+            recordFallback('optics', `attachment ${u}`, 'left off the weapon', e); // unit 124
             this.assets.set(u, null);
           }
         }),
