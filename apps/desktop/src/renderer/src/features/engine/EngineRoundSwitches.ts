@@ -7,7 +7,9 @@
  *  - `roundViewSlice` (../characters/index.ts): those views are built a few per frame;
  *  - `rigShare` (../characters/roundViews.ts): rig part bindings derived once per model, bones as plain records;
  *  - `audioRoundDefer` (../audio/engine.ts): a new round's sound cues are built after the round change's frame;
- *  - `markerDefer` (../tactical/markers.ts): the overhead / minimap markers likewise.
+ *  - `markerDefer` (../tactical/markers.ts): the overhead / minimap markers likewise;
+ *  - `proxyWarm` (../characters/roundViews.ts): the proxy rig's main and shadow-depth programs are compiled under
+ *    the loading screen.
  * They leave the image as it is (A/B timing). `reset` restores the defaults. Returns the switches' state.
  */
 
@@ -24,6 +26,7 @@ export function roundSwitches(o: Record<string, unknown>): Record<string, unknow
     roundViewFlags.rigShare = true;
     audioRoundFlags.defer = true;
     markerBuildFlags.defer = true;
+    roundViewFlags.proxyWarm = true;
   }
   if (typeof o.outlineShare === 'boolean') outlineShareFlags.on = o.outlineShare;
   if (typeof o.roundViewKeep === 'boolean') roundViewFlags.keep = o.roundViewKeep;
@@ -31,6 +34,7 @@ export function roundSwitches(o: Record<string, unknown>): Record<string, unknow
   if (typeof o.rigShare === 'boolean') roundViewFlags.rigShare = o.rigShare;
   if (typeof o.audioRoundDefer === 'boolean') audioRoundFlags.defer = o.audioRoundDefer;
   if (typeof o.markerDefer === 'boolean') markerBuildFlags.defer = o.markerDefer;
+  if (typeof o.proxyWarm === 'boolean') roundViewFlags.proxyWarm = o.proxyWarm;
   return {
     outlineShare: outlineShareFlags.on,
     roundViewKeep: roundViewFlags.keep,
@@ -38,5 +42,6 @@ export function roundSwitches(o: Record<string, unknown>): Record<string, unknow
     rigShare: roundViewFlags.rigShare,
     audioRoundDefer: audioRoundFlags.defer,
     markerDefer: markerBuildFlags.defer,
+    proxyWarm: roundViewFlags.proxyWarm,
   };
 }

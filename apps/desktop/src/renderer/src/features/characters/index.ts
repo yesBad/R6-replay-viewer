@@ -239,6 +239,8 @@ export interface CharactersStats {
    * the running count of pose writes skipped / done because the pose was unchanged.
    */
   cpu: { posed: number; culled: number; rated: number; boneSkips: number; boneWrites: number };
+  /** Unit 111: proxy-rig program warm-ups started (`proxyWarm`). */
+  proxyWarms?: number;
 }
 
 /** Unit 103: what the pose skip of a frame reads (./poseSkip.ts). */
@@ -295,6 +297,10 @@ class CharacterSystem {
   private skinShare = charCpuFlags.skinShare;
   /** Unit 111: the views the round's models replace are built a slice per frame (`rebuildViewsSliced`). */
   private viewSlice = { gen: 0, pending: false };
+  /** Unit 111: the map and quality the proxy rig's programs were compiled for (`warmProxyPrograms`). */
+  private proxyWarmed: { map: unknown; quality: string } | null = null;
+  /** Proxy warm-ups started (stats / tests). */
+  private proxyWarms = 0;
   private aim: AimIndicators | null = null;
   private readonly kills = new KillLines();
   private readonly devices = new DeviceProxies();
@@ -835,6 +841,49 @@ class CharacterSystem {
     return this.createView(want);
   }
 
+  /**
+   * Unit 111 (`proxyWarm`): compile the proxy rig's programs, the main view's and the sun shadow's depth pass
+   * (the engine's `compilePrograms` compiles both, engine/shadowWarm.ts), once per map and quality, through a
+   * proxy view per team that is dropped once compiled. A round change shows a proxy for every player whose
+   * operator is not loaded yet, and the full shadow refresh of that frame draws every caster: a proxy depth
+   * program no frame had built yet was built and linked inside the shadow pass (1.4–2.1 s on real Chalet). The
+   * shadow warm-up keeps its depth stand-ins, so the program stays for the shadow pass to find. Under the
+   * loading screen it is a warm-up it waits for (`proxy`).
+   */
+  private warmProxyPrograms(): void {
+    const ctx = this.ctx;
+    const map = ctx.map;
+    const quality = ctx.settings.render.quality;
+    if (!roundViewFlags.proxyWarm || !map || !ctx.compilePrograms) return;
+    const done = this.proxyWarmed;
+    if (done && done.map === map && done.quality === quality) return;
+    this.proxyWarmed = { map, quality };
+    const tier = selectTier(quality, { bodyGlb: false });
+    if (tier < 2) return; // capsules: no proxy rig
+    this.proxyWarms++;
+    const views = this.team.map(
+      (mats) => new CharacterView({ index: -1, tier, mats, skeleton: this.defaultSkeleton }),
+    );
+    const drop = () => {
+      for (const v of views) v.dispose();
+    };
+    try {
+      const root = new THREE.Group();
+      for (const v of views) root.add(v.root);
+      root.updateMatrixWorld(true);
+      const p = ctx.compilePrograms(root, ctx.activeCamera ?? ctx.camera, { clipped: 'never' });
+      if (!p) {
+        drop();
+        return;
+      }
+      const linked = p.then(drop, drop);
+      if (warmupState.loading) void trackWarmup('proxy', linked).catch(() => undefined);
+    } catch (e) {
+      console.warn('[characters] proxy warm-up', e);
+      drop();
+    }
+  }
+
   /** A new view as `want` describes it (a capsule when its rig fails), hidden, in the group. */
   private createView(want: ViewIdentity<LoadedCharacter | undefined, TeamMaterials>): CharacterView {
     const { index, character, tier, mats } = want;
@@ -909,6 +958,7 @@ class CharacterSystem {
     // unit 120 (`charSkinShare`, ./poseSkip.ts): the rigs pick their skin sharing when built
     if (ctx.settings.render.quality !== this.quality || charCpuFlags.skinShare !== this.skinShare)
       this.rebuildViews();
+    this.warmProxyPrograms();
     if (!snap || !round || !tl) {
       this.hideAll();
       return;
@@ -2078,6 +2128,7 @@ class CharacterSystem {
     const snap = this.ctx.snapshot;
     return {
       players: this.views.length,
+      proxyWarms: this.proxyWarms,
       tiers: this.views.map((v) => v.tier),
       visible: this.views.filter((v) => v.root.visible).length,
       poses: (snap?.players ?? []).map((p) => selectPoseKind(p)),

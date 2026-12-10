@@ -9,11 +9,15 @@
  *    matrices, grip curl, joint hashes) are derived once per model and shared read-only by its views, and its
  *    bones are plain records instead of `THREE.Bone` scene objects; proxy mannequins are shared per skeleton and
  *    part list, counted by the rigs that use them (./character.ts).
- * All three build the same views (A/B timing).
+ *  - `proxyWarm` (`engine.experiment({ proxyWarm })`): the proxy rig's programs (main view and the sun shadow's
+ *    depth pass) are compiled under the loading screen once per map and quality (./index.ts `warmProxyPrograms`).
+ *    A round change shows a proxy for every player whose operator is not loaded yet, and the full shadow refresh
+ *    of that frame drew the proxy's depth program for the first time, built and linked inside the shadow pass.
+ * All of them build the same views (A/B timing).
  */
 import type { Tier } from './pose';
 
-export const roundViewFlags = { keep: true, slice: true, rigShare: true };
+export const roundViewFlags = { keep: true, slice: true, rigShare: true, proxyWarm: true };
 
 /** What a kept view must match (`C`: the model, `M`: the team materials). */
 export interface ViewIdentity<C = unknown, M = unknown> {

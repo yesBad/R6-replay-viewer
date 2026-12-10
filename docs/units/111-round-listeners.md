@@ -102,6 +102,25 @@ The overhead and minimap markers (a canvas disc per player, cones, trails) are b
 other state the round listener resets (auto floors, the followed player, the snap) still resets at once. Until the
 build, the layer holds the old round, and `MarkerLayer.update` draws nothing for the new one.
 
+### The proxy rig's programs ahead (`proxyWarm`, `characters/index.ts` `warmProxyPrograms`)
+
+Unit 110 traced a 1.7–2.4 s round frame on Chalet R04 → R05 to one program: the shadow (depth) program of the
+proxy rig (a `SkinnedMesh` under `characters`), built and linked on first draw in the full sun-shadow refresh right
+after the round change (1,417–2,070 ms of shader stall). A round change shows a proxy for every player whose
+operator is not loaded yet, and that refresh draws every caster. The program gate holds a new object back from the
+main view until its programs link, and compiles its shadow-depth program then (unit 114, `engine/shadowWarm.ts`),
+but the shadow pass in that same render draws the object anyway and waits for the program's link, behind every
+other compile queued in the GPU process. Whether a frame had drawn the proxy's depth program before depends on the
+load: if the first round's models arrived before its first full shadow refresh, no proxy was ever drawn into the
+shadow map, and the round change built the program. The key was never new per round: one depth program per caster
+kind and material side, and three's shared depth material keeps it once built.
+
+Now the characters system compiles the proxy rig's programs once per map and quality (high and ultra: medium and
+low draw capsules) through the engine's `compilePrograms`. It compiles the main-view programs, and the depth
+programs through `shadowWarm`, whose stand-in materials keep them for the shadow pass to find. It builds one proxy
+view per team, compiles it, and drops the views once the programs link. Under the loading screen this is a warm-up
+the loading screen waits for (`proxy`). Stats: `characters` `proxyWarms`.
+
 ### Left as it was
 
 - **Decals.** The library refetch costs 0.4 ms in the listener, and the fetch and parse of a 65 KB
@@ -148,6 +167,23 @@ statistics do not measure this unit:
 | c: new   | 336    | 131.1   | 970.6   | 49   | 4    |
 | c: new   | 355    | 131.6   | 925.8   | 50   | 4    |
 
+### After the rebase on units 112–122, with `proxyWarm`
+
+Three more runs of the same flow with `R6_46_KEYS=1`: k1 before `proxyWarm`, k2 and k3 with it. The listeners took
+13.9–15.7 ms. None of the three runs built a new shadow-depth program in the flow (no unnamed program among the new
+keys), and the round change's frame drew the full shadow refresh in 6 ms. That frame's tick was 281–293 ms, of
+which destruction took 136–142 ms and the minimap 61–66 ms.
+
+| Run | gap max | >250 | longest ticks (section)                  | longest gaps outside the tick      |
+| --- | ------- | ---- | ---------------------------------------- | ---------------------------------- |
+| k1  | 544.9   | 2    | 515.6 (minimap 479), 293.2 (destruction) | 544.9, 352.1                       |
+| k2  | 541.4   | 3    | 485.1 (minimap 450), 283 (destruction)   | 541.4 (GL shader 94), 364.1, 261.0 |
+| k3  | 526.0   | 3    | 496.1 (minimap 461), 281 (destruction)   | 526.0 (GL shader 65), 346.8, 290.1 |
+
+The 1.7–2.4 s round frame did not come back in these runs. What is left over 250 ms is outside this unit: a minimap
+refresh tick of 450–480 ms after the round change, and gaps outside the tick while the GPU process links the new
+round's destruction variants (their compiles: 293 ms and 107 ms).
+
 ## Same look
 
 Every switch builds the same objects:
@@ -161,6 +197,7 @@ Every switch builds the same objects:
   as before, during the loading screen, which waits for them (unit tests for `sameView`, `replaceStale` and
   `runSliced`).
 - `audioRoundDefer` and `markerDefer` delay a build by a frame or so, during the loading screen.
+- `proxyWarm` only compiles programs ahead, from views that are never drawn.
 
 So no spec 86 look run was needed to turn them on. Mock e2e specs 22, 25, 27, 92 and 99 and the spec 46 stress test
 pass.
