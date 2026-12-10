@@ -250,6 +250,8 @@ export function setLoadingEnv(patch: Partial<LoadingEnv>): void {
 }
 export function resetLoadingEnv(): void {
   env = defaultEnv;
+  lastWorld = undefined;
+  worldGuess = undefined;
 }
 
 // every optional field is listed: `setState` merges, and a round must not inherit the last one's (a held
@@ -272,6 +274,27 @@ const idle = (): LoadingState => ({
 export const useLoading = create<LoadingState>(idle);
 
 let feed: RoundFeed = { loaded: false };
+/** The previous session's match and map: the rounds of a match share their map. */
+let lastWorld: { match: string; worldId: string } | undefined;
+/**
+ * The map this session's round is on, guessed before the round arrives: a round switch inside the match keeps
+ * the map, so the time left can use that map's history while the round still parses (unit 96).
+ */
+let worldGuess: string | undefined;
+/** The match part of a round key (`<match>#<round>`); undefined for keys without one (mock, file). */
+const matchOf = (key: string): string | undefined => {
+  if (key.startsWith('file:') || key.startsWith('mock:')) return undefined; // a path may hold a '#'
+  const i = key.lastIndexOf('#');
+  return i > 0 ? key.slice(0, i) : undefined;
+};
+/** Keep the current session's match and map for the next session (a switch ends this one first). */
+function rememberWorld(): void {
+  // the round's own match id (a round opened by file or as `mock:<n>` has no match in its key)
+  const own = (feed.round as { matchId?: unknown } | undefined)?.matchId;
+  const key = useLoading.getState().key;
+  const match = typeof own === 'string' && own ? own : key ? matchOf(key) : undefined;
+  if (match && feed.worldId) lastWorld = { match, worldId: feed.worldId };
+}
 let timer: ReturnType<typeof setInterval> | undefined;
 let unsubSignals: (() => void) | undefined;
 let dismissed = false;
@@ -416,6 +439,9 @@ function startTimer(): void {
 export function beginLoading(key: string): void {
   const cur = useLoading.getState();
   if (cur.key === key && (cur.active || cur.ready)) return;
+  rememberWorld();
+  const match = matchOf(key);
+  worldGuess = match && lastWorld?.match === match ? lastWorld.worldId : undefined;
   feed = { loaded: false };
   dismissed = false;
   held = false;
@@ -461,6 +487,7 @@ export function dismissLoading(): void {
 /** The player closed (or switched away): stop tracking. */
 export function endLoading(key?: string): void {
   if (key !== undefined && useLoading.getState().key !== key) return;
+  rememberWorld();
   env.holdAudio?.(false);
   env.setWarmLoading?.(false);
   stopTimer();
@@ -562,12 +589,14 @@ export function update(): void {
     return { ...s, startedAt, endedAt };
   });
   // time left and shown progress (eased silent steps, never backwards)
+  // before the round arrives, a switch inside the match is on the match's map (estimates only)
+  const worldId = feed.worldId ?? worldGuess;
   const hints = {
     roundSource: deliveredBy(round, cur.startedAt)?.source,
-    worldId: feed.worldId,
+    worldId,
     sameMap:
-      !!feed.worldId &&
-      sig.map?.worldId === feed.worldId &&
+      !!worldId &&
+      sig.map?.worldId === worldId &&
       sig.map.state === 'done' &&
       sig.map.startedAt < cur.startedAt,
   };
@@ -578,7 +607,7 @@ export function update(): void {
   const stages: StageView[] = timed.map((s) => {
     if (completed && s.gate) return s;
     const clock = trackClock(s, t);
-    const expected = expectedDuration(s, stageVariant(s, hints), feed.worldId, timings);
+    const expected = expectedDuration(s, stageVariant(s, hints), worldId, timings);
     const e = estimateStage(s, clock, expected, t);
     if (s.gate) est[s.id] = e;
     const progress = shownProgress(s, prev.get(s.id), clock, e, t);
@@ -636,6 +665,7 @@ export function update(): void {
       recordTimings(
         stageTimings(stages, feed.worldId, hints.roundSource, {
           mapStartedBefore: !!sig.map && sig.map.startedAt < cur.startedAt,
+          sameMap: hints.sameMap,
         }),
       );
   }

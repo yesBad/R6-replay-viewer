@@ -760,6 +760,45 @@ describe('shown progress and time left (unit 96)', () => {
     expect(readTimings()[`map:load:${W}`].n).toBe(2);
   });
 
+  it('a round switch inside the match uses its map before the round arrives (units 93 and 96)', () => {
+    recordTimings({
+      'round:parse': 6000,
+      [`build:cached:${W}`]: 300,
+      [`map:load:${W}`]: 1800,
+      'characters:load': 700,
+      [`equipment:load:${W}`]: 3800,
+      [`scene:settle:${W}`]: 1900,
+    });
+    // a round of match M is shown on map W (opened as `mock:1`: the match comes from the round, not the key)
+    const r0 = { matchId: 'M', roundIndex: 0 };
+    beginLoading(KEY);
+    const round = createMockRound({ seed: 1, matchId: 'M', roundIndex: 0 });
+    round.header.worldId = W;
+    feedLoading(KEY, { loaded: true, round, worldId: W, heroes: [] });
+    attach(round);
+    mapLoadProgress.end(false);
+    endLoading(KEY);
+    /** Switch to `ref` and let its parse report progress for 4 s; the time left seen meanwhile. */
+    const parse = (key: string, ref: { matchId: string; roundIndex: number }) => {
+      t += 1000;
+      beginLoading(key);
+      const shown: number[] = [];
+      for (let i = 1; i <= 40; i++) {
+        t += 100;
+        applyRoundProgress({ ref, phase: 'decode', progress: i / 60, source: 'parse' });
+        update();
+        const e = useLoading.getState().etaSeconds;
+        if (e !== undefined) shown.push(e);
+      }
+      endLoading(key);
+      return shown;
+    };
+    // another match: its map is unknown until the round arrives, the guesses keep the time left hidden
+    expect(parse('N#1', { matchId: 'N', roundIndex: 1 })).toEqual([]);
+    // the same match: map W, already shown (map, build and equipment short), its scene history known
+    expect(parse('M#1', { ...r0, roundIndex: 1 }).length).toBeGreaterThan(20);
+  });
+
   it('a degraded load records nothing', () => {
     beginLoading(KEY);
     const round = createMockRound(1);

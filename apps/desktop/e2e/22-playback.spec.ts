@@ -32,6 +32,10 @@ test('hotkeys, control bar, scrubber and round switcher', async () => {
   try {
     await waitForFeature(page, 'playback');
     await waitForFeature(page, 'hud');
+    // the loading screen covers the player until the scene gate lets the round through (units 93 and 94)
+    await expect(page.getByTestId('player-screen')).toHaveAttribute('data-ready', 'true', {
+      timeout: 120_000,
+    });
     await expect(page.getByTestId('controlbar')).toBeVisible();
     let s = await pb(page);
     expect(s.time).toBeCloseTo(60, 1);

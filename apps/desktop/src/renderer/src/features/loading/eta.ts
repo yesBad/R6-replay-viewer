@@ -38,6 +38,11 @@ export const PRIOR_MS: Partial<Record<StageId, number>> & { other: number } = {
 const SHORT_MS = 300;
 /** A cold map scene build without history (27-56 s measured, docs/units/96-loading-eta.md). */
 export const PRIOR_BUILT_MS = 40_000;
+/**
+ * A same-map round switch's equipment without a record: the compiled groups are reused, only the new round's new
+ * picks compile (0 s on the mock switch, unit 93). A guess, so it never makes the time left look certain.
+ */
+export const PRIOR_EQUIPMENT_SWITCH_MS = 2_000;
 /** Stages whose duration depends on the map (history kept per world id). */
 const PER_MAP: ReadonlySet<string> = new Set(['build', 'map', 'equipment', 'scene']);
 const TERMINAL: ReadonlySet<string> = new Set(['done', 'failed', 'skipped']);
@@ -82,9 +87,9 @@ export function stageVariant(st: Stage, hints: VariantHints = {}): string | unde
       if (st.state === 'pending') return undefined;
       return st.weight === WEIGHTS.charactersExtract ? 'extract' : 'load';
     case 'equipment':
-      // a same-map switch reuses the compiled groups (characters/equipment.ts)
-      if (st.state === 'pending') return undefined;
-      return hints.sameMap ? 'switch' : 'load';
+      // a same-map switch reuses the compiled groups (characters/equipment.ts), known before the stage starts
+      if (hints.sameMap) return 'switch';
+      return st.state === 'pending' ? undefined : 'load';
     case 'scene':
       return 'settle';
     default:
@@ -124,6 +129,7 @@ export function expectedDuration(
     if (any) return { ms: any.ms, source: 'history' };
     // a same-map switch or a cache hit is short: known well enough without a record
     if (variant === 'loaded') return { ms: SHORT_MS, source: 'history' };
+    if (id === 'equipment' && variant === 'switch') return { ms: PRIOR_EQUIPMENT_SWITCH_MS, source: 'prior' };
     if (variant === 'cached') return { ms: PRIOR_MS.build ?? prior, source: 'history' };
     if (id === 'build' && variant === 'built') return { ms: PRIOR_BUILT_MS, source: 'prior' };
     return { ms: prior, source: 'prior' };
@@ -300,6 +306,8 @@ export function stageTimings(
   opts: {
     /** The map load began before this load (a same-map switch while it ran): its time here is partial. */
     mapStartedBefore?: boolean;
+    /** The engine already showed this map (a same-map switch: the equipment is recorded as `switch`). */
+    sameMap?: boolean;
   } = {},
 ): Record<string, number> {
   const out: Record<string, number> = {};
@@ -307,7 +315,7 @@ export function stageTimings(
     if (!st.gate || st.state !== 'done' || st.startedAt === undefined || st.endedAt === undefined) continue;
     if (st.id === 'map' && st.note?.startsWith('Ghost map')) continue;
     if (st.id === 'map' && opts.mapStartedBefore && st.note !== 'Already loaded') continue;
-    const variant = stageVariant(st, { roundSource, worldId });
+    const variant = stageVariant(st, { roundSource, worldId, sameMap: opts.sameMap });
     if (!variant) continue;
     const ms = Math.round(st.endedAt - st.startedAt);
     out[`${st.id}:${variant}`] = ms;

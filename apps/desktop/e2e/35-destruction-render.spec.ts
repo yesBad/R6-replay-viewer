@@ -158,6 +158,10 @@ test('destruction: holes, breaks, barricades, seek both ways, raycasts through h
     await waitForFeature(page, 'engine');
     await waitForFeature(page, 'map');
     await expect.poll(async () => (await destruction(page))?.loaded, { timeout: 30_000 }).toBe(true);
+    // under the loading screen the engine ticks a few times a second (unit 98): seek once it is gone
+    await expect(page.getByTestId('player-screen')).toHaveAttribute('data-ready', 'true', {
+      timeout: 120_000,
+    });
     const s40 = await seek(page, 40);
     expect(s40.source).toBe('manifest');
     expect(s40.objects).toBe(5);

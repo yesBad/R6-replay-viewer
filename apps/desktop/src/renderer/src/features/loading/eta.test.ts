@@ -8,6 +8,7 @@ import {
   formatEtaShort,
   HIDE_AFTER_MS,
   PRIOR_BUILT_MS,
+  PRIOR_EQUIPMENT_SWITCH_MS,
   PRIOR_MS,
   quantizeSeconds,
   type StageEstimate,
@@ -186,6 +187,23 @@ describe('estimateOverall', () => {
     expect(stageVariant(st('equipment'), { worldId: W, sameMap: true })).toBe('switch');
     expect(stageVariant(st('equipment'), { worldId: W })).toBe('load');
     expect(stageVariant(st('equipment', { state: 'pending' }))).toBeUndefined();
+    // a same-map switch reuses the compiled groups: a short guess until a switch is recorded
+    expect(expectedDuration({ id: 'equipment' }, 'switch', W, {})).toEqual({
+      ms: PRIOR_EQUIPMENT_SWITCH_MS,
+      source: 'prior',
+    });
+    expect(
+      expectedDuration({ id: 'equipment' }, 'switch', W, {
+        [`equipment:switch:${W}`]: { ms: 40, n: 1, at: 0 },
+      }),
+    ).toEqual({
+      ms: 40,
+      source: 'history',
+    });
+    expect(expectedDuration({ id: 'equipment' }, 'load', W, {})).toEqual({
+      ms: PRIOR_MS.equipment,
+      source: 'prior',
+    });
   });
 
   it('is not confident when most of the time left is guessed', () => {
@@ -309,6 +327,15 @@ describe('stageTimings', () => {
       'map:loaded': 5,
       [`map:loaded:${W}`]: 5,
     });
+  });
+
+  it("records a same-map switch's equipment as a switch, not as a load (unit 93)", () => {
+    const eq = { ...st('equipment', { state: 'done' }), startedAt: 0, endedAt: 40 };
+    expect(stageTimings([eq], W, undefined, { sameMap: true })).toEqual({
+      'equipment:switch': 40,
+      [`equipment:switch:${W}`]: 40,
+    });
+    expect(stageTimings([eq], W)).toEqual({ 'equipment:load': 40, [`equipment:load:${W}`]: 40 });
   });
 
   it('never records a ghost map', () => {
