@@ -6,14 +6,27 @@ import { ANIM_CLIP_MAGIC, crc32, decodeAnimClip } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
 import {
   CLIP_TRACK_ENTRY,
+  CLIP_TRACK_ENTRY_Y11S4,
   CLIP_TRACK_LIST,
+  CLIP_TRACK_LIST_Y11S4,
   CURVE_PHASE,
   clipPhases,
   KIND_ANIM_CLIP,
   parseClip,
 } from './clip';
-import { namedClipRefs } from './graph';
-import { hipsHeight, meleeStateOf, packClip, selectMeleeClips } from './library';
+import { KIND_STATE_MACHINE, namedClipRefs } from './graph';
+import {
+  type AnimBuildSource,
+  buildAnimLibrary,
+  hipsHeight,
+  MELEE_STATE_MACHINE,
+  meleeStateOf,
+  packClip,
+  type StateMachineScan,
+  searchMeleeMachine,
+  selectMeleeClips,
+} from './library';
+import { LOCO_TABLE } from './locomotion';
 
 class W {
   private b: number[] = [];
@@ -65,22 +78,36 @@ interface SynTrack {
   map?: number[];
 }
 
-/** A clip in the game layout: header, shared time sets, a 0x6F697D77 stub, track list, 35-byte gap, blocks. */
+/**
+ * A clip in the game layout: header, shared time sets, a 0x6F697D77 stub, track list, 35-byte gap, blocks.
+ * `y11s4`: the Y11S4 layout (unit 123): its list marker and entry tag, a channel byte per entry, the track
+ * count twice and a u32 track index before every block.
+ */
 function synClip(o: {
   duration: number;
   setMode: number;
   sets: number[];
   tracks: SynTrack[];
   extra?: number;
+  y11s4?: boolean;
 }) {
   const w = new W();
   w.u32(KIND_ANIM_CLIP).f32(o.duration).u32(0x1234abcd).f32(1).u32(0).u8(o.setMode).u32(o.sets.length);
   for (const s of o.sets) w.u16(s);
   w.u32(0x6f697d77).zeros(29); // the pre-list sub-object (33 bytes in most clips)
-  w.u32(CLIP_TRACK_LIST).u32(0xcafef00d).u32(o.tracks.length).zeros(8);
-  for (const t of o.tracks) w.u32(CLIP_TRACK_ENTRY).u32(t.bone).zeros(8);
-  w.zeros(31 + (o.extra ?? 0)).u32(o.tracks.length);
+  w.u32(o.y11s4 ? CLIP_TRACK_LIST_Y11S4 : CLIP_TRACK_LIST)
+    .u32(0xcafef00d)
+    .u32(o.tracks.length)
+    .zeros(8);
   for (const t of o.tracks) {
+    w.u32(o.y11s4 ? CLIP_TRACK_ENTRY_Y11S4 : CLIP_TRACK_ENTRY).u32(t.bone);
+    if (o.y11s4) w.u8(t.code < 3 ? 5 : 4);
+    w.zeros(8);
+  }
+  w.zeros(31 + (o.extra ?? 0)).u32(o.tracks.length);
+  if (o.y11s4) w.u32(o.tracks.length);
+  for (const [i, t] of o.tracks.entries()) {
+    if (o.y11s4) w.u32(i);
     const V = t.values.length;
     w.u8(t.code).u32(0).u32(t.K).u32(V);
     if (t.code % 3 === 0) for (const x of (t.ticks ?? []).slice(1)) w.u8(x);
@@ -179,6 +206,60 @@ describe('clip decoder', () => {
     expect(c.tracks[2].stored).toBe(1);
     expect(c.layout.sets).toBe(2);
     expect(c.layout.blocks - c.layout.listEnd).toBe(35 + 66);
+  });
+
+  it('unit 123: decodes the Y11S4 layout (own markers, 17-byte entries, indexed blocks) like Y11S3', () => {
+    const o = {
+      duration: 1,
+      setMode: 1,
+      sets: [0b101, 3, 40, 120, 0b010, 2, 120],
+      tracks: [
+        { bone: SPINE, code: 2, K: 3, values: [Q1, Q2, Q1] },
+        {
+          bone: HIPS,
+          code: 5,
+          K: 2,
+          values: [
+            [0, 0, 1],
+            [0, 0, 0.5],
+          ],
+        },
+        { bone: HIPS, code: 0, K: 4, ticks: [0, 10, 20, 120], values: [Q1, Q2], map: [0, 1, 1, 0] },
+        { bone: CURVE_PHASE, code: 15, K: 3, ticks: [0, 28, 120], values: [[1], [2], [3]] },
+      ],
+    };
+    const s3 = parseClip(synClip(o));
+    const s4 = parseClip(synClip({ ...o, y11s4: true }));
+    expect(s3).toBeDefined();
+    expect(s4).toBeDefined();
+    if (!s3 || !s4) return;
+    expect(s4.layout.y11s4).toBe(true);
+    expect(s3.layout.y11s4).toBeUndefined();
+    expect(s4.tracks).toEqual(s3.tracks);
+    expect(s4.trackHash).toBe(s3.trackHash);
+    // the 17-byte entries and the second count + block indices
+    expect(s4.layout.listEnd - s4.layout.trackList).toBe(20 + 17 * 4);
+    expect(s4.layout.blocks - s4.layout.listEnd).toBe(35 + 4); // the count again, then block 0's index
+    expect(packClip(s4)).toEqual(packClip(s3));
+  });
+
+  it('unit 123: rejects a Y11S4 block chain whose track indices are out of order', () => {
+    const p = synClip({
+      duration: 1,
+      setMode: 0,
+      sets: [],
+      y11s4: true,
+      tracks: [
+        { bone: SPINE, code: 0, K: 1, values: [Q1] },
+        { bone: HIPS, code: 0, K: 1, values: [Q2] },
+      ],
+    });
+    expect(parseClip(p)).toBeDefined();
+    const c = parseClip(p);
+    const at = c?.layout.blocks ?? 0; // block 0's track index
+    const bad = p.slice();
+    new DataView(bad.buffer).setUint32(at, 1, true);
+    expect(parseClip(bad)).toBeUndefined();
   });
 
   it('rejects other kinds and truncated payloads', () => {
@@ -298,5 +379,216 @@ describe('animation graph names', () => {
     expect(key('knife', 'proneBack', 'hit')).toBe(20n);
     expect(sel.blocks).toBe(4);
     expect(sel.variants).toBe(1);
+  });
+});
+
+// ── unit 123: library builds that miss a machine, a clip layout or reads ──
+
+/** A state machine of clip states: `0A <u64 clip>`, then the state name 43 bytes later (as in the game). */
+function machine(states: [bigint, string][]): Uint8Array {
+  const w = new W();
+  for (const [clip, name] of states)
+    w.zeros(7)
+      .u8(0x0a)
+      .u64(clip)
+      .zeros(43)
+      .u32(0xffffffff)
+      .u8(name.length)
+      .u8(1)
+      .bytes([...name].map((c) => c.charCodeAt(0)));
+  return w.out();
+}
+
+/** A standing clip (Hips at 0.9 m). */
+const standClip = (y11s4 = false) =>
+  synClip({
+    duration: 1,
+    setMode: 0,
+    sets: [],
+    y11s4,
+    tracks: [
+      { bone: HIPS, code: 3, K: 1, values: [[0, 0, 0.9]] },
+      { bone: SPINE, code: 0, K: 1, values: [Q1] },
+    ],
+  });
+
+const MELEE_STATES: [bigint, string][] = [
+  [1n, 'Knife_Start'],
+  [1n, 'Knife_Hit'],
+  [2n, 'Knife_Missed'],
+  [3n, 'GunButt_Start'],
+  [4n, 'Punch_Missed'],
+];
+
+type Rec = { kind: number; payload: Uint8Array };
+interface SynSource extends AnimBuildSource {
+  records: Map<bigint, Rec>;
+  wideScans: number;
+}
+
+/** Clips 1–4 and the first locomotion clip; the melee machine at the known uid unless `machineAt` says otherwise. */
+function synSource(
+  o: {
+    machineAt?: 'known' | 'none';
+    states?: [bigint, string][];
+    clip?: () => Uint8Array;
+    data?: [bigint, Uint8Array][];
+    dataScan?: Partial<StateMachineScan>;
+    wide?: [bigint, Uint8Array][];
+    explain?: string;
+    readErrors?: { count: number; first?: string };
+  } = {},
+): SynSource {
+  const records = new Map<bigint, Rec>();
+  const clip = o.clip ?? (() => standClip());
+  for (const u of [1n, 2n, 3n, 4n, LOCO_TABLE[0].uid])
+    records.set(u, { kind: KIND_ANIM_CLIP, payload: clip() });
+  if ((o.machineAt ?? 'known') === 'known')
+    records.set(MELEE_STATE_MACHINE, {
+      kind: KIND_STATE_MACHINE,
+      payload: machine(o.states ?? MELEE_STATES),
+    });
+  const scan = (
+    list: [bigint, Uint8Array][],
+    base: Partial<StateMachineScan>,
+    fn: (u: bigint, p: Uint8Array) => void,
+  ) => {
+    for (const [u, p] of list) fn(u, p);
+    return { forges: [], notIndexed: [], assets: 1, failed: 0, machines: list.length, ...base };
+  };
+  const src: SynSource = {
+    records,
+    wideScans: 0,
+    read: (uid) => records.get(uid),
+    kindOf: (uid) => records.get(uid)?.kind,
+    stateMachines: (fn) => scan(o.data ?? [], { forges: ['datapc64.forge'], ...o.dataScan }, fn),
+    moreStateMachines: (fn) => {
+      src.wideScans++;
+      return scan(o.wide ?? [], { forges: ['datapc64_ondemand.forge'] }, fn);
+    },
+    explain: () => o.explain ?? 'not in the forge index',
+    readErrors: () => o.readErrors ?? { count: 0 },
+  };
+  return src;
+}
+
+const meleeWarning = (w: string[] | undefined) => w?.find((x) => x.startsWith('melee:'));
+
+describe('library build without a melee machine (unit 123)', () => {
+  it('builds the melee clips from the known uid without a melee warning', () => {
+    const lib = buildAnimLibrary(synSource()).library;
+    expect(lib.melee.map((m) => `${m.kind}.${m.posture}.${m.outcome}`).sort()).toEqual([
+      'gunButt.stand.hit',
+      'knife.stand.hit',
+      'knife.stand.miss',
+      'punch.stand.miss',
+    ]);
+    expect(lib.stats?.meleeMachine).toBe(Number(MELEE_STATE_MACHINE));
+    expect(meleeWarning(lib.warnings)).toBeUndefined();
+    expect(lib.locomotion?.length).toBe(1);
+    expect(lib.warnings).toContain(
+      `locomotion: 1 of ${LOCO_TABLE.length} clips (clip 0x${LOCO_TABLE[1].uid.toString(16).toUpperCase().padStart(8, '0')}: not in the forge index)`,
+    );
+  });
+
+  it('builds the rest when the machine is nowhere, and says what each step found', () => {
+    const other = machine([[1n, 'Idle']]);
+    const src = synSource({
+      machineAt: 'none',
+      data: [
+        [0x50n, other],
+        [0x51n, other],
+      ],
+      dataScan: { assets: 5 },
+      wide: [[0x52n, other]],
+    });
+    const lib = buildAnimLibrary(src).library;
+    expect(lib.melee).toEqual([]);
+    expect(lib.stats?.meleeMachine).toBe(0);
+    expect(lib.locomotion?.length).toBe(1);
+    expect(meleeWarning(lib.warnings)).toBe(
+      'melee: state machine not found (known uid 0x3465065301: not in the forge index; ' +
+        'datapc64.forge: 2 state machines in 5 assets of 1 forge(s), none with the melee states; ' +
+        'on-demand forges: 1 state machines in 1 assets of 1 forge(s), none with the melee states)',
+    );
+  });
+
+  it('finds a moved machine in the on-demand forges when the data forge has none', () => {
+    const src = synSource({ machineAt: 'none', wide: [[0x99n, machine(MELEE_STATES)]] });
+    const lib = buildAnimLibrary(src).library;
+    expect(src.wideScans).toBe(1);
+    expect(lib.stats?.meleeMachine).toBe(0x99);
+    expect(lib.melee.length).toBe(4);
+    expect(meleeWarning(lib.warnings)).toBeUndefined();
+  });
+
+  it('does not scan wider when the data forge fails to read, and names the read error', () => {
+    const src = synSource({
+      machineAt: 'none',
+      explain: 'read failed in datapc64.forge: Oodle: decompressed 0 of 4096 bytes',
+      dataScan: {
+        assets: 110,
+        failed: 110,
+        firstError: 'datapc64.forge asset 7: Oodle: decompressed 0 of 4096 bytes',
+        skippedTocs: 2,
+        skipError: 'Oodle: chunk 0',
+      },
+    });
+    const w = meleeWarning(buildAnimLibrary(src).library.warnings) ?? '';
+    expect(src.wideScans).toBe(0);
+    expect(w).toContain(
+      'known uid 0x3465065301: read failed in datapc64.forge: Oodle: decompressed 0 of 4096 bytes',
+    );
+    expect(w).toContain('110 assets failed to read (datapc64.forge asset 7: Oodle');
+    expect(w).toContain('the index walk skipped 2 TOCs (Oodle: chunk 0)');
+  });
+
+  it('says when the data forge is not in the index, and when the known uid has another kind', () => {
+    const src = synSource({ machineAt: 'none', dataScan: { notIndexed: ['datapc64.forge'] } });
+    src.records.set(MELEE_STATE_MACHINE, { kind: 0x1234, payload: new Uint8Array(8) });
+    const s = searchMeleeMachine(src);
+    expect(s.found).toBeUndefined();
+    expect(s.why).toEqual([
+      'known uid 0x3465065301: kind 0x00001234, not a state machine',
+      'datapc64.forge: datapc64.forge not in the forge index',
+    ]);
+    expect(src.wideScans).toBe(0);
+  });
+
+  it('accepts a machine holding Knife_Start and some of the melee names, and says so', () => {
+    const three = MELEE_STATES.slice(0, 3);
+    const s = searchMeleeMachine(synSource({ states: three }));
+    expect(s.partial).toBe(true);
+    expect(s.names).toBe(3);
+    const lib = buildAnimLibrary(synSource({ states: three })).library;
+    expect(lib.melee.map((m) => `${m.kind}.${m.outcome}`).sort()).toEqual(['knife.hit', 'knife.miss']);
+    expect(meleeWarning(lib.warnings)).toMatch(/^melee: machine 0x3465065301 holds 3 of 5 melee state names/);
+    // two names, or no Knife_Start: not a melee machine
+    expect(searchMeleeMachine(synSource({ states: MELEE_STATES.slice(0, 2) })).found).toBeUndefined();
+    expect(searchMeleeMachine(synSource({ states: MELEE_STATES.slice(1) })).found).toBeUndefined();
+  });
+
+  it('names a clip layout it cannot decode, and the reads that failed', () => {
+    const junk = new W().u32(KIND_ANIM_CLIP).zeros(60).out();
+    const lib = buildAnimLibrary(
+      synSource({ clip: () => junk, readErrors: { count: 2, first: 'datapc64.forge asset 3: EIO' } }),
+    ).library;
+    expect(lib.clips).toEqual([]);
+    expect(lib.warnings).toContain(
+      'melee: no clip (5 clip refs, 1 blocks; clip 0x00000001: 64 B in an unknown clip layout)',
+    );
+    expect(lib.warnings?.find((w) => w.startsWith('locomotion:'))).toMatch(
+      /^locomotion: 0 of \d+ clips \(clip 0x[0-9A-F]+: 64 B in an unknown clip layout\)$/,
+    );
+    expect(lib.stats?.readErrors).toBe(2);
+    expect(lib.warnings).toContain('reads: 2 assets failed to read (first: datapc64.forge asset 3: EIO)');
+  });
+
+  it('builds the Y11S4 clip layout like the Y11S3 one', () => {
+    const a = buildAnimLibrary(synSource());
+    const b = buildAnimLibrary(synSource({ clip: () => standClip(true) }));
+    expect(b.library.melee).toEqual(a.library.melee);
+    expect(b.library.locomotion).toEqual(a.library.locomotion);
+    expect(b.bin).toEqual(a.bin);
   });
 });

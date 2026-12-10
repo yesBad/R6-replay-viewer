@@ -117,6 +117,24 @@ Corpus totals:
 - 4,348 single-key tracks;
 - up to 491 tracks in one clip.
 
+### 2.3a Y11S4 layout (unit 123)
+
+Y11S4 (10050079) changed the track list and the block chain. The header, the shared time sets and the blocks
+themselves are as above. Every one of the 23,478 clips of that build decodes with it (`anim scan --all`), and 216 of
+the 220 clips of the library are bit-identical to Y11S3 after packing.
+
+- The track list marker is `0xAE8E6EBA` and the entry tag is `0x7A685EF7`. Both are re-hashed class ids that
+  the class-id table (`core/classIds.ts`) cannot pair: every clip changed length, so no positional pairs exist.
+- A track entry is 17 bytes: tag, bone id, a u8 channel (5 for a rotation, 4 for a translation in the examples),
+  then 8 bytes 0. `listEnd = list + 20 + 17T`.
+- After the gap, u32 T comes twice. Each block is preceded by its u32 track index (0, 1, … T−1).
+- The decoder picks the layout by the list marker and checks the indices. `AnimClip.layout.y11s4` marks it.
+
+`Knife_Hit` `0x75683002` in Y11S4: 38,031 B (Y11S3: 37,422 B; +121 for the entry bytes, +4 for the second
+count, +484 for the indices), list at `0x208`, T = 121, the two counts at `0xA44`, block 0 at `0xA4C`. The class-id translation rewrites
+exactly two words of every clip: the kind at +0 and the `0x6F697D77` sub-object id; no float of the 222 library
+clips matched a table id by chance.
+
 ### 2.4 Shared time sets
 
 - **`setMode` 0.** One set: u16 n, then (n−1) × u16 ticks (tick 0 implicit). Every shared-tick track uses

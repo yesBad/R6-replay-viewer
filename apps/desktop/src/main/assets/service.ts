@@ -94,6 +94,7 @@ import {
   listKeys,
   lookupIndexUid,
   mtimeOf,
+  READ_FAILURES,
   readIndexHeader,
   removeDir,
   removeStamp,
@@ -283,6 +284,8 @@ export interface AssetDiagnosis {
   };
   builds: { key: string; label?: string; source?: string; scopes?: string[]; complete?: boolean }[];
   mock?: boolean;
+  /** Unit 123: the last job of this build whose asset reads failed (decompression, I/O), and when. */
+  readFailures?: { job: string; message: string; at: number };
 }
 
 /** What `onBuildChanged` did. */
@@ -298,6 +301,8 @@ export class AssetService {
   /** Forge listing per game dir (fingerprint / index freshness), reused for `installCacheMs`. */
   private forgeCache = new Map<string, { at: number; forges: ForgeStat[]; fingerprint: string }>();
   private failures = new Map<string, number>();
+  /** Unit 123: the last job per build whose asset reads failed (see `READ_FAILURES`). */
+  private readFailures = new Map<string, { job: string; message: string; at: number }>();
   private memo = new Map<string, { mtimeMs: number; size: number; value: unknown }>();
   private sizes: {
     dirty: boolean;
@@ -320,7 +325,16 @@ export class AssetService {
       },
       onProgress: (p) => this.d.emit('assets:progress', p),
       onStateChange: (job) => this.onJobState(job),
-      onLog: (job, msg) => this.d.log(`[${job.kind}${job.key ? ` ${job.key}` : ''}] ${msg}`),
+      onLog: (job, msg) => {
+        // unit 123: failed asset reads a job skipped (the extract worker's count), for the diagnostics report
+        if (msg.startsWith(READ_FAILURES))
+          this.readFailures.set(job.buildKey ?? LIVE_BUILD_KEY, {
+            job: `${job.kind}${job.key ? ` ${job.key.slice(0, 40)}` : ''}`,
+            message: msg.slice(READ_FAILURES.length).trim(),
+            at: Date.now(),
+          });
+        this.d.log(`[${job.kind}${job.key ? ` ${job.key}` : ''}] ${msg}`);
+      },
     });
   }
 
@@ -1484,6 +1498,8 @@ export class AssetService {
       builds,
     };
     if (this.d.mock) return { ...out, mock: true };
+    const rf = this.readFailures.get(scope.buildKey ?? LIVE_BUILD_KEY);
+    if (rf) out.readFailures = rf;
     const stats = await this.forgeStats(scope.gameDir).catch(() => undefined);
     if (stats)
       out.forges = { count: stats.forges.length, bytes: stats.forges.reduce((a, f) => a + f.size, 0) };

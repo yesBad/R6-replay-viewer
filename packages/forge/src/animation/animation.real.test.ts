@@ -66,6 +66,7 @@ describe.skipIf(!env.real || !env.hasOodle || !env.hasForgeIndex)('animation cli
     publishAnimLibrary(path.join(out, 'anims'), build);
     const lib = build.library;
     fs.writeFileSync(path.join(out, 'stats.json'), JSON.stringify(lib.stats, null, 1));
+    expect(lib.warnings).toBeUndefined(); // unit 123: every section built
     for (const posture of ['stand', 'prone'] as const)
       for (const outcome of ['hit', 'miss'] as const) {
         const m = lib.melee.find((x) => x.kind === 'knife' && x.posture === posture && x.outcome === outcome);
@@ -120,3 +121,36 @@ describe.skipIf(!env.real || !env.hasOodle || !env.hasForgeIndex)('animation cli
     expect(pos(lying, 'Head')[2]).toBeLessThan(0.7);
   });
 });
+
+/**
+ * Unit 123: the Y11S4 build (10050079) and its clip layout. Opt-in: R6_GAME_DIR_Y11S4 (the build's folder) and
+ * R6_FORGE_INDEX_Y11S4 (an index of it, built once with `R6_FORGE_INDEX=… R6_GAME_DIR=… bun src/cli.ts index`).
+ */
+const y11s4 = { dir: process.env.R6_GAME_DIR_Y11S4, index: process.env.R6_FORGE_INDEX_Y11S4 };
+describe.skipIf(!env.real || !env.hasOodle || !y11s4.dir || !y11s4.index || !fs.existsSync(y11s4.index))(
+  'animation library on Y11S4 (real install, unit 123)',
+  () => {
+    let forge: Forge;
+    beforeAll(async () => {
+      forge = await openForge({
+        gameDir: y11s4.dir as string,
+        indexPath: y11s4.index,
+        oodlePath: env.oodleDll,
+        refresh: false,
+      });
+    });
+    afterAll(() => forge?.close());
+
+    it('decodes the Y11S4 clip layout and builds every section', () => {
+      const lib = buildAnimLibrary(forgeAnimSource(forge)).library;
+      expect(lib.warnings).toBeUndefined();
+      expect(lib.melee.length).toBe(22);
+      expect(lib.locomotion?.length).toBe(24);
+      expect(lib.deaths?.length).toBeGreaterThan(100);
+      expect(Object.keys(lib.fp?.clips ?? {}).length).toBeGreaterThan(5);
+      const knife = parseClip(readSub(forge, 0x75683002n)?.payload ?? new Uint8Array());
+      expect(knife?.layout.y11s4).toBe(true);
+      expect(knife?.tracks.length).toBe(121);
+    });
+  },
+);

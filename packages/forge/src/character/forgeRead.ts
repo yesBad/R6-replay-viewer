@@ -29,8 +29,19 @@ function subOf(subs: SubFile[], hint: number, uid: bigint): SubFile | undefined 
   return m.get(uid);
 }
 
-/** Read the sub-file `uid` (newest forge first, optionally preferring forges matching `prefer`). */
-export function readSub(forge: Forge, uid: bigint, prefer?: (forgeName: string) => boolean): Sub | undefined {
+/** A read of an asset that threw (decompression, I/O); unit 123 reports them instead of skipping silently. */
+export type ReadErrorFn = (error: unknown, forgeName: string, asset: number) => void;
+
+/**
+ * Read the sub-file `uid` (newest forge first, optionally preferring forges matching `prefer`). An asset that
+ * fails to read is skipped (the next location is tried) and reported to `onError`.
+ */
+export function readSub(
+  forge: Forge,
+  uid: bigint,
+  prefer?: (forgeName: string) => boolean,
+  onError?: ReadErrorFn,
+): Sub | undefined {
   if (uid === 0n) return undefined;
   const locs = forge.index.locations(uid);
   if (!locs.length) return undefined;
@@ -42,7 +53,8 @@ export function readSub(forge: Forge, uid: bigint, prefer?: (forgeName: string) 
     let subs: SubFile[];
     try {
       subs = forge.reader.readAsset(loc.asset).subs;
-    } catch {
+    } catch (e) {
+      onError?.(e, loc.forgeName, loc.asset);
       continue;
     }
     const s = subOf(subs, loc.sub, uid);
@@ -69,9 +81,15 @@ export function kindOf(forge: Forge, uid: bigint): number | undefined {
 
 /**
  * Iterate every sub-file of one forge file (each asset decompressed once). Used to index operator
- * records in `datapc64.forge` (~0.3 s).
+ * records in `datapc64.forge` (~0.3 s). False when the forge is not in the index; an asset that fails to
+ * read is skipped and reported to `onError`.
  */
-export function forEachSubOfForge(forge: Forge, forgeName: string, fn: (s: SubFile) => void): boolean {
+export function forEachSubOfForge(
+  forge: Forge,
+  forgeName: string,
+  fn: (s: SubFile) => void,
+  onError?: ReadErrorFn,
+): boolean {
   const fi = forge.index.forgeIndexOf(forgeName);
   if (fi < 0) return false;
   const { assetForge } = forge.index.d;
@@ -80,7 +98,8 @@ export function forEachSubOfForge(forge: Forge, forgeName: string, fn: (s: SubFi
     let subs: SubFile[];
     try {
       subs = forge.reader.readAsset(a).subs;
-    } catch {
+    } catch (e) {
+      onError?.(e, forgeName, a);
       continue;
     }
     for (const s of subs) fn(s);

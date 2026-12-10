@@ -14,7 +14,7 @@
  * MODELS_CAP_MS in all (the library build included). Whatever arrives later still replaces the stand-ins.
  * Progress and failures go to `setCharacterLoad` (./readiness.ts) while the load is the current one.
  */
-import type { RoundData } from '@r6/shared';
+import type { AnimLibrary, RoundData } from '@r6/shared';
 import { invoke } from '../../bridge';
 import { ipcErrorMessage } from '../../data';
 import type { AnimLibraryStore } from './anim';
@@ -71,6 +71,24 @@ export function animLibraryComplete(store: AnimLibraryStore, round: RoundData): 
   return isMockRound(round) ? store.ready : locoLibraryComplete(store);
 }
 
+/**
+ * Unit 123: why the library in the store can't serve a real round: the sections it lacks, its builder
+ * version, the game build it was made from and the round's, and the builder's warnings (which machine or
+ * clip was missing, read errors).
+ */
+export function animLibraryGap(lib: AnimLibrary | null | undefined, round: RoundData): string {
+  if (!lib) return 'unreadable';
+  const missing: string[] = [];
+  if (!lib.locomotion?.length) missing.push('locomotion');
+  if (!lib.deaths) missing.push('deaths');
+  if (!lib.fp) missing.push('first person');
+  const from = [`library v${lib.version}`];
+  if (lib.gameBuild) from.push(`built from game build ${lib.gameBuild}`);
+  if (round.header?.code) from.push(`round game build ${round.header.code}`);
+  const w = lib.warnings?.length ? `: ${lib.warnings.join('; ')}` : '';
+  return `out of date, without ${missing.join(', ') || 'nothing'} (${from.join(', ')})${w}`;
+}
+
 /** Ensure and read the animation library; never throws. */
 async function ensureAnimations(
   store: AnimLibraryStore,
@@ -88,7 +106,7 @@ async function ensureAnimations(
   if (reason && !store.ready) return { ok: false, reason };
   await store.refresh();
   if (animLibraryComplete(store, round)) return { ok: true };
-  return { ok: false, reason: reason ?? (store.ready ? 'out of date, without locomotion' : 'unreadable') };
+  return { ok: false, reason: reason ?? animLibraryGap(store.ready ? store.lib : undefined, round) };
 }
 
 const duration = (ms: number) =>

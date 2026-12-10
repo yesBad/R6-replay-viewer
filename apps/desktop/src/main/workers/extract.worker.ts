@@ -15,7 +15,7 @@ import {
   runJob,
 } from '@r6/forge';
 import type { JobRequest } from '@r6/shared';
-import { readIndexHeader } from '../assets/cache';
+import { READ_FAILURES, readIndexHeader } from '../assets/cache';
 import { serveWorker } from './serve';
 
 export interface ExtractWorkerOptions {
@@ -80,6 +80,9 @@ serveWorker({
     // unit 108: a World the index left out (its package forge is in the build) is indexed again first
     if (r.kind === 'mapScene' && r.key)
       f = await ensureWorldIndexed(f, r.key, (rewalk) => getForge(o, progress, rewalk), log);
+    // unit 123: asset reads that fail are skipped by most builders (stand-ins, missing clips): count them per job
+    const reads = f.reader.readErrors;
+    const before = reads.count;
     const ctx: JobContext = {
       forge: f,
       cacheDir: o.cacheDir,
@@ -91,16 +94,27 @@ serveWorker({
       progress: (p) => progress(p),
       log,
     };
-    // unit 36: gadget models (key = comma-separated spawn resource uids); core/jobs.ts is frozen
-    if (r.kind === 'gadgets') {
-      const assets = await buildGadgets(ctx, (r.key ?? '').split(',').filter(Boolean));
-      return { gadgets: assets.length, models: assets.filter((a) => a.model).length };
+    const failed = () => {
+      const n = reads.count - before;
+      if (n) log(`${READ_FAILURES} ${n} assets (first since the index opened: ${reads.first})`);
+      return n ? { readErrors: n, readError: reads.first } : {};
+    };
+    let result: unknown;
+    try {
+      // unit 36: gadget models (key = comma-separated spawn resource uids); core/jobs.ts is frozen
+      if (r.kind === 'gadgets') {
+        const assets = await buildGadgets(ctx, (r.key ?? '').split(',').filter(Boolean));
+        result = { gadgets: assets.length, models: assets.filter((a) => a.model).length };
+      } else if (r.kind === 'attachments') {
+        // unit 55: weapon attachments (key = comma-separated loadout attachment uids)
+        const assets = await buildAttachments(ctx, (r.key ?? '').split(',').filter(Boolean));
+        result = { attachments: assets.length, models: assets.filter((a) => a.model).length };
+      } else result = await runJob(r, ctx);
+    } catch (e) {
+      failed();
+      throw e;
     }
-    // unit 55: weapon attachments (key = comma-separated loadout attachment uids)
-    if (r.kind === 'attachments') {
-      const assets = await buildAttachments(ctx, (r.key ?? '').split(',').filter(Boolean));
-      return { attachments: assets.length, models: assets.filter((a) => a.model).length };
-    }
-    return runJob(r, ctx);
+    const extra = failed();
+    return result && typeof result === 'object' && extra.readErrors ? { ...result, ...extra } : result;
   },
 });

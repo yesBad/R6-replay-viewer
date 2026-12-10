@@ -17,6 +17,13 @@ export const KIND_ANIM_CLIP = 0x47b2697d;
 /** Track list marker and per-track entry tag. */
 export const CLIP_TRACK_LIST = 0x4cae02cb;
 export const CLIP_TRACK_ENTRY = 0x6fc3b59d;
+/**
+ * Unit 123: the Y11S4 (10050079) clip layout. Its track list has its own marker and entry tag (re-hashed
+ * class ids the dialect table can't pair, since every clip changed length), 17-byte entries (a channel byte
+ * after the bone id), and every block is preceded by its u32 track index (the count is written twice).
+ */
+export const CLIP_TRACK_LIST_Y11S4 = 0xae8e6eba;
+export const CLIP_TRACK_ENTRY_Y11S4 = 0x7a685ef7;
 /** Key ticks per second. */
 export const CLIP_TICK_RATE = 120;
 /** Curve ids (track "bone" ids ≥ 0xFFFFFF00). */
@@ -87,8 +94,11 @@ export interface AnimClip extends ClipHeader {
   /** Track-list hash (marker +4). */
   trackHash: number;
   tracks: ClipTrack[];
-  /** Offsets (for docs / tests): track list marker, end of the track entries, first block. */
-  layout: { trackList: number; listEnd: number; blocks: number; sets: number };
+  /**
+   * Offsets (for docs / tests): track list marker, end of the track entries, first block (Y11S4: its track
+   * index); `y11s4` marks the Y11S4 layout (unit 123).
+   */
+  layout: { trackList: number; listEnd: number; blocks: number; sets: number; y11s4?: boolean };
 }
 
 interface Block {
@@ -158,42 +168,57 @@ export function parseClip(p: Uint8Array): AnimClip | undefined {
   const setsEnd = 0x19 + 2 * h.setWords;
   if (setsEnd > p.length) return undefined;
 
-  // track list: marker, hash, count T, 8 bytes, then T × { entry tag, bone id, 8 bytes }
+  // track list: marker, hash, count T, 8 bytes, then T × { entry tag, bone id, 8 bytes } (Y11S3), or
+  // T × { entry tag, bone id, u8 channel, 8 bytes } under the Y11S4 marker
   let tl = -1;
   let T = 0;
+  let y11s4 = false;
   for (let s = setsEnd; s + 20 <= p.length; s++) {
-    if (d.getUint32(s, true) !== CLIP_TRACK_LIST) continue;
+    const m = d.getUint32(s, true);
+    const v2 = m === CLIP_TRACK_LIST_Y11S4;
+    if (m !== CLIP_TRACK_LIST && !v2) continue;
     const t = d.getUint32(s + 8, true);
-    if (t > 0 && (s + 20 + 16 * t > p.length || d.getUint32(s + 20, true) !== CLIP_TRACK_ENTRY)) continue;
+    const stride = v2 ? 17 : 16;
+    const tag = v2 ? CLIP_TRACK_ENTRY_Y11S4 : CLIP_TRACK_ENTRY;
+    if (t > 0 && (s + 20 + stride * t > p.length || d.getUint32(s + 20, true) !== tag)) continue;
     tl = s;
     T = t;
+    y11s4 = v2;
     break;
   }
   if (tl < 0) return undefined;
+  const stride = y11s4 ? 17 : 16;
   const bones: number[] = [];
   let q = tl + 20;
   for (let i = 0; i < T; i++) {
     bones.push(d.getUint32(q + 4, true));
-    q += 16;
+    q += stride;
   }
   const listEnd = q;
 
   // blocks: a u32 track count (= T) then T blocks that end exactly at the end of the payload. Usually
-  // 35 bytes after the list; some clips carry extra data in between, so search for the chain.
+  // 35 bytes after the list; some clips carry extra data in between, so search for the chain. Y11S4:
+  // u32 T twice, then T × { u32 track index, block }.
   let start = -1;
   let blocks: Block[] = [];
   for (let s = listEnd; s + 4 <= p.length; s++) {
     if (d.getUint32(s, true) !== T) continue;
-    let b = s + 4;
+    if (y11s4 && (s + 8 > p.length || d.getUint32(s + 4, true) !== T)) continue;
+    const first = s + (y11s4 ? 8 : 4);
+    let b = first;
     const bl: Block[] = [];
     for (let i = 0; i < T; i++) {
+      if (y11s4) {
+        if (b + 4 > p.length || d.getUint32(b, true) !== i) break;
+        b += 4;
+      }
       const blk = readBlock(p, d, b);
       if (!blk) break;
       bl.push(blk);
       b = blk.end;
     }
     if (bl.length === T && b === p.length) {
-      start = s + 4;
+      start = first;
       blocks = bl;
       break;
     }
@@ -263,7 +288,7 @@ export function parseClip(p: Uint8Array): AnimClip | undefined {
     ...h,
     trackHash: d.getUint32(tl + 4, true),
     tracks,
-    layout: { trackList: tl, listEnd, blocks: start, sets: sets.length },
+    layout: { trackList: tl, listEnd, blocks: start, sets: sets.length, ...(y11s4 ? { y11s4 } : {}) },
   };
 }
 

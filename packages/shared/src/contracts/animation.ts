@@ -397,6 +397,11 @@ export interface AnimLibrary {
    */
   reference?: { hips: number };
   stats?: Record<string, number>;
+  /**
+   * Unit 123: the sections that came out empty or partial and why (`melee: state machine not found (…)`,
+   * `locomotion: 0 of 24 clips (…)`, `reads: N assets failed to read (…)`); absent when everything built.
+   */
+  warnings?: string[];
 }
 
 /** Track channel of a packed clip. */

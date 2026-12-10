@@ -36,6 +36,11 @@ export class ForgeReader {
   private lruBytes = 0;
   private kinds = new Map<bigint, number>();
   readonly cacheBytes: number;
+  /**
+   * Unit 123: asset reads that threw (decompression, I/O) since the reader opened, with the first error. Most
+   * callers skip such an asset and fall back, so a job compares the count before and after to report them.
+   */
+  readonly readErrors: { count: number; first?: string } = { count: 0 };
 
   constructor(
     readonly index: ForgeIndex,
@@ -54,8 +59,21 @@ export class ForgeReader {
     return fd;
   }
 
-  /** Decompressed asset (all sub-files) for an asset number. */
+  /** Decompressed asset (all sub-files) for an asset number. Throws when it can't be read (counted, unit 123). */
   readAsset(asset: number): CachedAsset {
+    try {
+      return this.readAssetOnce(asset);
+    } catch (e) {
+      this.readErrors.count++;
+      if (this.readErrors.first === undefined) {
+        const forge = this.index.forges[this.index.d.assetForge[asset]]?.name ?? '?';
+        this.readErrors.first = `${forge} asset ${asset}: ${e instanceof Error ? e.message : String(e)}`;
+      }
+      throw e;
+    }
+  }
+
+  private readAssetOnce(asset: number): CachedAsset {
     const hit = this.lru.get(asset);
     if (hit) {
       this.lru.delete(asset);
