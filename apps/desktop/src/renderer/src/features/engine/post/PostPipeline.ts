@@ -14,10 +14,11 @@
  */
 import * as THREE from 'three';
 import { registerTestHook } from '../../../test/r6test';
-import { FrameReadback, frameReadbackFlags } from '../frameReadback';
+import { FrameReadback, frameReadbackFlags, type ReadbackStats } from '../frameReadback';
 import { EV_MAX, EV_MIN, EV_SCALE, GAME_EXPO_SCALE_LOG2 } from '../lightingExposure';
 import { lookFlags } from '../lightingLook';
 import type { PostPreset } from '../quality';
+import { QUERY_RING, QueryReadback, type QueryReadbackStats } from '../queryReadback';
 import { getPostLook, type HableParams, hable } from './look';
 import {
   BLOOM_PRE_FRAG,
@@ -64,6 +65,10 @@ export interface PostStats {
   toneScale?: number;
   /** Unit 60: the last frame's SSAO had a viewmodel layer (first person). */
   vmAo?: boolean;
+  /** Unit 113: the meter's read-back counters and timings since the chain was made (../frameReadback.ts). */
+  readback?: ReadbackStats;
+  /** Unit 113: the same for the occlusion-query read (`meterQuery`, ../queryReadback.ts). */
+  queryReadback?: QueryReadbackStats;
 }
 
 /** Metered frame luminance and the caller's tag for that frame (e.g. the light scale in use). */
@@ -73,6 +78,8 @@ export interface MeterReading {
   at: number;
   /** Chain frame the reading was metered on. */
   frame: number;
+  /** Unit 113: performance.now() when it was metered (a camera cut counts the readings after it). */
+  meteredAt: number;
 }
 
 /**
@@ -215,6 +222,8 @@ export class PostPipeline {
   private meterPending = false;
   /** The meter's read-backs, finished at the start of a frame (../frameReadback.ts). */
   private readonly readback: FrameReadback;
+  /** Unit 113: the meter's read through occlusion queries (../queryReadback.ts). */
+  private readonly queries: QueryReadback;
   /** Frames rendered through the chain (meter age). */
   private chainFrames = 0;
   private reading: MeterReading | null = null;
@@ -227,6 +236,7 @@ export class PostPipeline {
 
   constructor(private renderer: THREE.WebGLRenderer) {
     this.readback = new FrameReadback(renderer);
+    this.queries = new QueryReadback(renderer);
     this.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
     this.quad.frustumCulled = false;
     this.black = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
@@ -526,7 +536,11 @@ export class PostPipeline {
   }
 
   private measure(color: THREE.Texture, tag: number) {
+    // unit 113 (`meterQuery`): read through occlusion queries, never a round trip to the GPU process; a
+    // reading per frame, up to QUERY_RING in flight (../queryReadback.ts)
+    const query = frameReadbackFlags.on && frameReadbackFlags.query;
     if (!this.lumRT || !this.meterRT || this.meterPending) return;
+    if (query && this.queries.size >= QUERY_RING) return;
     const lu = this.lumMat.uniforms;
     lu.tColor.value = color;
     lu.gameMeter.value = lookFlags.meter ? 1 : 0;
@@ -548,13 +562,17 @@ export class PostPipeline {
     };
     const rt = this.meterRT;
     const frame = this.chainFrames;
-    const take = (b: Float32Array | Uint8Array) => {
-      if (rt === this.meterRT && Number.isFinite(b[0]) && b[1] > 0)
-        this.reading = { luminance: 2 ** b[0], tag, at: performance.now(), frame };
+    const meteredAt = performance.now();
+    const takeLog2 = (l2: number | null) => {
+      if (rt === this.meterRT && l2 !== null)
+        this.reading = { luminance: 2 ** l2, tag, at: performance.now(), frame, meteredAt };
     };
+    const take = (b: Float32Array | Uint8Array) => takeLog2(Number.isFinite(b[0]) && b[1] > 0 ? b[0] : null);
     const settle = () => {
       this.meterPending = false;
     };
+    // the next frame meters again while this read is in flight
+    if (query && this.queries.read(rt.texture, takeLog2)) return;
     if (frameReadbackFlags.on) {
       this.meterPending = this.readback.read(
         rt,
@@ -792,16 +810,20 @@ export class PostPipeline {
       lut: this.compMat.uniforms.useLut.value === 1,
       toneScale: this.hableKey ? Math.round(this.hableS * 1e3) / 1e3 : undefined,
       vmAo: this.vmLayer && !!this.ao,
+      readback: this.readback.stats(),
+      queryReadback: this.queries.stats(),
     };
   }
 
   /** Finish the read-backs whose GPU work is done; the engine calls it first thing in a frame. */
   pollReadbacks(): void {
     this.readback.poll();
+    this.queries.poll();
   }
 
   dispose(): void {
     this.readback.clear();
+    this.queries.dispose();
     if (chains.get(this.renderer) === this) chains.delete(this.renderer);
     this.unhook();
     this.release();

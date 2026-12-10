@@ -26,6 +26,7 @@ vi.mock('../../data/gadgets', () => ({
     return m && m !== 'never' ? { template: m } : null;
   },
   instantiateGadget: (m: { template: THREE.Object3D }) => m.template.clone(true),
+  gadgetInfo: () => undefined,
 }));
 vi.mock('../../test/r6test', () => ({ registerTestHook: () => () => {} }));
 
@@ -99,6 +100,7 @@ afterEach(() => {
   resetEquipmentProgress();
   warmFlags.equipment = true;
   warmFlags.equipmentClip = true;
+  warmFlags.midround = true;
   setEquipmentCaps(null);
   resetLoadSignals();
   vi.restoreAllMocks();
@@ -311,6 +313,42 @@ describe('EquipmentPrefetch', () => {
     expect((tpl.children[0] as THREE.Mesh).material).toBe(wood);
     expect(eq.stats().materials).toContain('g800_wood+holes');
     expect(equipmentSignal(r)).toMatchObject({ warmTotal: 4, warmDone: 4, complete: true });
+  });
+
+  it('a reinforcement a hard breach cuts this round is compiled holed, metal style (unit 114)', async () => {
+    reportLibrary('fx', 'off');
+    reportLibrary('decals', 'loaded');
+    scene = { map: true, lighting: true, ghost: false };
+    const steel = new THREE.MeshStandardMaterial({ name: 'g417_steel' });
+    const tpl = new THREE.Group();
+    tpl.add(new THREE.Mesh(new THREE.BoxGeometry(), steel));
+    const W = '417911061563'; // a wall reinforcement (forge name range)
+    models.set(W, tpl);
+    models.set('417911061564', new THREE.Group());
+    const thermite = String(0x94688197c); // Exothermic Charge, damage category 5
+    const r = roundWith([W, '417911061564']);
+    r.events = [
+      { kind: 'destruction', action: 'hole', t: 40, entityId: 'd0', damageUid: thermite, pos: [0, 0, 1] },
+      { kind: 'destruction', action: 'hole', t: 41, entityId: 'd1', damageUid: '1', pos: [0, 0, 1] },
+    ] as unknown as RoundData['events'];
+    eq.setRound(r);
+    await settle();
+    expect(eq.stats().warm.keys).toContain(`rholes:${W}`);
+    expect(eq.stats().warm.keys).not.toContain('rholes:417911061564'); // only shot: no cut
+    expect(eq.stats().materials).toContain('g417_steel+holes');
+    const holed = compiled.find((c) =>
+      c.children.some(
+        (m) => ((m as THREE.Mesh).material as THREE.Material | undefined)?.name === 'g417_steel+holes',
+      ),
+    );
+    expect(holed).toBeDefined();
+    // the template keeps its material
+    expect((tpl.children[0] as THREE.Mesh).material).toBe(steel);
+    // switched off: nothing of the kind is planned for the next round
+    warmFlags.midround = false;
+    eq.setRound({ ...r });
+    await settle();
+    expect(eq.stats().warm.keys.filter((k) => k.startsWith('rholes:'))).toEqual([]);
   });
 
   it('world groups compile their overhead (clipped) variants now, or later as the map does when switched off', async () => {

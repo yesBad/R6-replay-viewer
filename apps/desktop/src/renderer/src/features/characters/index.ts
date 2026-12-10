@@ -566,6 +566,7 @@ class CharacterSystem {
       // unit 99: the engine outlives the open, so the other build's operators are released, not just dropped
       for (const c of this.loaded.values()) releaseCharacter(c);
       this.loaded.clear();
+      this.viewmodel.forget(); // unit 115: the kept arms rigs were built from them
       this.unavailable.clear();
       this.failed.clear();
       this.animMissing = undefined;
@@ -580,6 +581,7 @@ class CharacterSystem {
       ),
     );
     this.optics.setRound(round);
+    this.viewmodel.forgetWeapons(); // unit 115: the replay weapons are composed per round
     this.equipment.setRound(round);
     this.vmWarm.reset();
     this.drive = (round?.players ?? []).map(() => newDriveState());
@@ -607,7 +609,10 @@ class CharacterSystem {
       ? [...new Set(round.players.map((p) => p.operator.heroName).filter((h): h is string => !!h))]
       : [];
     // memory unit: free the GLBs of operators neither this round nor the previous one uses
-    for (const h of evictStaleCharacters(this.loaded, heroes)) this.failed.delete(h);
+    for (const h of evictStaleCharacters(this.loaded, heroes)) {
+      this.failed.delete(h);
+      this.viewmodel.forgetHero(h); // unit 115: a kept arms rig of a released operator
+    }
     if (!round) {
       this.heroesSettled = true;
       setCharacterLoad(null);

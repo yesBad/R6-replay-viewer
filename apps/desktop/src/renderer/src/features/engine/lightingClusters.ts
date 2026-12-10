@@ -30,6 +30,7 @@
  *  - [INDEX_BASE, …): light indices, four per texel, each cluster's list starting on a texel.
  */
 import * as THREE from 'three';
+import { lightCostFlags } from './lightingCostFlags';
 
 /** Screen tiles across / down and log-depth slices of the cluster grid. */
 export const CLUSTER_X = 16;
@@ -80,6 +81,12 @@ export interface ClusterLight {
   /** Influence box (replay frame): range sphere ∩ clip box (+ CLIP_FADE). */
   boxMin: THREE.Vector3;
   boxMax: THREE.Vector3;
+  /**
+   * Unit 119: the light's weight in a full cluster (any common scale of the luminance of `color`: the cap keeps
+   * the same lights). Unset: the luminance of `color`. The light pool passes it without the adaptation, so the
+   * cluster lists do not change while the exposure moves.
+   */
+  rank?: number;
 }
 
 export interface ClusterStats {
@@ -93,11 +100,15 @@ export interface ClusterStats {
   meanPerCluster: number;
   /** (light, cluster) pairs dropped by the per-cluster cap. */
   clusterDropped: number;
+  /** (light, cluster) pairs tested this frame (unit 119; 0 when the lists were reused). */
+  visited: number;
   /** Index slots written; texels uploaded this frame. */
   indices: number;
   uploadTexels: number;
   /** CPU time of the binning and packing (ms). */
   ms: number;
+  /** Unit 119 (`lightCost`): the lists are last frame's (same camera, projection and light inputs). */
+  reused?: boolean;
 }
 
 /** Shared uniforms of the clustered lights (merged into `lightingUniforms`). */
@@ -221,10 +232,40 @@ export class LightClusters {
   /** Bounding sphere of each cell: view-space centre and radius (per projection), replay-frame centre (per frame). */
   private readonly cellView = new Float32Array(CLUSTER_COUNT * 4);
   private readonly cellWorld = new Float32Array(CLUSTER_COUNT * 3);
-  private readonly cellProj = new Float32Array(19);
+  /**
+   * The projection the cells were built for. Unit 65 kept it in a Float32Array, so the float64 elements never
+   * compared equal and the cells were rebuilt every frame; unit 119 (`lightCost`) keeps it at full precision.
+   */
+  private readonly cellProj = new Float64Array(19);
   private readonly corner = new THREE.Vector3();
   private readonly clip = new THREE.Vector4();
   private readonly toWorld = new THREE.Matrix4();
+  /** `updateCells` scratch (per projection change). */
+  private readonly invProj = new THREE.Matrix4();
+  private readonly rays = new Float32Array((CLUSTER_X + 1) * (CLUSTER_Y + 1) * 2);
+  private readonly cornerXyz = new Float32Array(24);
+  /**
+   * Unit 119 (`lightCost`): each slice's cell-centre view z (every cell of a slice has the same one, as stored
+   * in `cellView`) and its largest cell radius; `sliceOk` = the z is shared (else no slice is skipped).
+   */
+  private readonly sliceZ = new Float64Array(CLUSTER_Z);
+  private readonly sliceR = new Float64Array(CLUSTER_Z);
+  /**
+   * Unit 119: per slice the cells' centre x per column and y per row (as stored). `cutOk`: every cell of a slice
+   * shares its z, of a column (in a slice) its x, of a row its y, and x / y are monotone across the columns /
+   * rows (three's cameras: no skew); else every cell of the box's rectangle is tested.
+   */
+  private readonly colX = new Float64Array(CLUSTER_Z * CLUSTER_X);
+  private readonly rowY = new Float64Array(CLUSTER_Z * CLUSTER_Y);
+  private cutOk = false;
+  /**
+   * Unit 119: the weakest slot of each full cluster (`NO_SLOT` = scan again): the legacy scan, rerun only after a
+   * slot changed instead of on every drop.
+   */
+  private readonly minSlot = new Uint8Array(CLUSTER_COUNT);
+  /** Unit 119: the last binning's inputs (`KEY_HEAD` + `KEY_LIGHT` per light); valid until `clear` / a legacy build. */
+  private readonly key = new Float64Array(KEY_HEAD + MAX_FRAME_LIGHTS * KEY_LIGHT);
+  private keyValid = false;
 
   constructor() {
     this.data = new Float32Array(TEX_W * TEX_H * 4);
@@ -245,17 +286,19 @@ export class LightClusters {
   private updateCells(proj: THREE.Matrix4, ortho: boolean, near: number, far: number): void {
     const key = this.cellProj;
     const e = proj.elements;
-    let same = key[16] === (ortho ? 1 : 0) && key[17] === near && key[18] === far;
+    // `lightCost` off: rebuilt every frame, as unit 65's float32 key did
+    let same = lightCostFlags.on && key[16] === (ortho ? 1 : 0) && key[17] === near && key[18] === far;
     for (let i = 0; i < 16 && same; i++) same = key[i] === e[i];
     if (same) return;
     for (let i = 0; i < 16; i++) key[i] = e[i];
     key[16] = ortho ? 1 : 0;
     key[17] = near;
     key[18] = far;
-    const inv = new THREE.Matrix4().copy(proj).invert();
-    const v = new THREE.Vector3();
+    this.keyValid = false;
+    const inv = this.invProj.copy(proj).invert();
+    const v = this.corner;
     // view-space ray (z = −1) or ortho offset through each tile corner
-    const rays = new Float32Array((CLUSTER_X + 1) * (CLUSTER_Y + 1) * 2);
+    const rays = this.rays;
     for (let y = 0; y <= CLUSTER_Y; y++)
       for (let x = 0; x <= CLUSTER_X; x++) {
         v.set((x / CLUSTER_X) * 2 - 1, (y / CLUSTER_Y) * 2 - 1, 0).applyMatrix4(inv);
@@ -266,9 +309,9 @@ export class LightClusters {
       }
     const ln = Math.log(CLUSTER_NEAR);
     const step = Math.log(CLUSTER_FAR / CLUSTER_NEAR) / CLUSTER_Z;
-    const cx = new Float32Array(8);
-    const cy = new Float32Array(8);
-    const cz = new Float32Array(8);
+    const cx = this.cornerXyz.subarray(0, 8);
+    const cy = this.cornerXyz.subarray(8, 16);
+    const cz = this.cornerXyz.subarray(16, 24);
     for (let z = 0; z < CLUSTER_Z; z++) {
       const dn = z === 0 ? Math.max(1e-3, near) : Math.exp(ln + z * step);
       const df = z === CLUSTER_Z - 1 ? Math.max(CLUSTER_FAR, far) : Math.exp(ln + (z + 1) * step);
@@ -301,6 +344,29 @@ export class LightClusters {
           this.cellView[o + 3] = Math.sqrt(r2);
         }
     }
+    // unit 119: per slice the cells' common z, column x and row y, and the largest radius (as stored, float32)
+    const cv = this.cellView;
+    let ok = true;
+    for (let z = 0; z < CLUSTER_Z; z++) {
+      const c0 = z * CLUSTER_Y * CLUSTER_X;
+      const sz = cv[c0 * 4 + 2];
+      for (let x = 0; x < CLUSTER_X; x++) this.colX[z * CLUSTER_X + x] = cv[(c0 + x) * 4];
+      for (let y = 0; y < CLUSTER_Y; y++) this.rowY[z * CLUSTER_Y + y] = cv[(c0 + y * CLUSTER_X) * 4 + 1];
+      let r = 0;
+      for (let y = 0; y < CLUSTER_Y; y++)
+        for (let x = 0; x < CLUSTER_X; x++) {
+          const c = c0 + y * CLUSTER_X + x;
+          if (cv[c * 4 + 2] !== sz) ok = false;
+          if (cv[c * 4] !== this.colX[z * CLUSTER_X + x]) ok = false;
+          if (cv[c * 4 + 1] !== this.rowY[z * CLUSTER_Y + y]) ok = false;
+          r = Math.max(r, cv[c * 4 + 3]);
+        }
+      ok =
+        ok && monotone(this.colX, z * CLUSTER_X, CLUSTER_X) && monotone(this.rowY, z * CLUSTER_Y, CLUSTER_Y);
+      this.sliceZ[z] = sz;
+      this.sliceR[z] = r;
+    }
+    this.cutOk = ok;
   }
 
   /** Keep the GI volume table (`r6GiVol`, swapped by the sun-bounce relight) in the texture's first row. */
@@ -338,7 +404,19 @@ export class LightClusters {
     toView: THREE.Matrix4,
     perCluster: number,
   ): void {
+    if (lightCostFlags.on) this.buildFast(lights, camera, toView, perCluster);
+    else this.buildLegacy(lights, camera, toView, perCluster);
+  }
+
+  /** Unit 65's build: every list re-binned and every used row uploaded each frame (`lightCost: false`). */
+  private buildLegacy(
+    lights: readonly ClusterLight[],
+    camera: THREE.Camera,
+    toView: THREE.Matrix4,
+    perCluster: number,
+  ): void {
     const t0 = performance.now();
+    this.keyValid = false;
     const cap = Math.max(1, Math.min(32, perCluster | 0));
     const n = Math.min(lights.length, MAX_FRAME_LIGHTS);
     const proj = (camera as THREE.PerspectiveCamera).projectionMatrix;
@@ -367,6 +445,7 @@ export class LightClusters {
     counts.fill(0);
     const slots = this.slots;
     let clusterDropped = 0;
+    let visited = 0;
     for (let i = 0; i < n; i++) {
       const l = lights[i];
       const o = (LIGHT_BASE + i * LIGHT_TEXELS) * 4;
@@ -417,7 +496,7 @@ export class LightClusters {
       const py = l.pos.y;
       const pz = l.pos.z;
       const range = l.pos.w;
-      const lum = 0.2126 * l.color.x + 0.7152 * l.color.y + 0.0722 * l.color.z;
+      const lum = rankOf(l);
       const bmin = l.boxMin;
       const bmax = l.boxMax;
       for (let z = s0; z <= s1; z++)
@@ -425,6 +504,7 @@ export class LightClusters {
           const row = (z * CLUSTER_Y + y) * CLUSTER_X;
           for (let x = tx0; x <= tx1; x++) {
             const c = row + x;
+            visited++;
             // the cell's bounding sphere against the range sphere (view space) and the influence box (replay frame)
             const r = cv[c * 4 + 3];
             const dx = cv[c * 4] - px;
@@ -500,14 +580,332 @@ export class LightClusters {
       maxPerCluster: maxPer,
       meanPerCluster: used ? Math.round((sum / used) * 100) / 100 : 0,
       clusterDropped,
+      visited,
       indices: off,
       uploadTexels: upto * TEX_W - LIGHT_BASE,
       ms: Math.round((performance.now() - t0) * 1000) / 1000,
     };
   }
 
+  /**
+   * Unit 119 (`lightCost`): the same records, headers and index lists as `buildLegacy`, for less CPU and upload:
+   *  - the lists are re-binned only when an input changed (projection, near / far, `toView`, the cap, each
+   *    listed light's view position, range, influence box and rank): a paused or still camera reuses them;
+   *  - per depth slice, cells are visited only inside the screen rectangle of the range sphere's cross-section
+   *    (grown by the slice's largest cell radius, plus a tile each side), and slices the grown sphere misses are
+   *    skipped: every skipped cell fails the sphere test, so the same cells take the light;
+   *  - a full cell keeps the index of its weakest slot (the same scan, rerun only when a slot is replaced);
+   *  - every texel is compared as it is written, and only the span of changed texels is uploaded (nothing when
+   *    nothing changed). Texels past the last index list are left as they were: the headers never point there.
+   */
+  private buildFast(
+    lights: readonly ClusterLight[],
+    camera: THREE.Camera,
+    toView: THREE.Matrix4,
+    perCluster: number,
+  ): void {
+    const t0 = performance.now();
+    const cap = Math.max(1, Math.min(32, perCluster | 0));
+    const n = Math.min(lights.length, MAX_FRAME_LIGHTS);
+    const proj = (camera as THREE.PerspectiveCamera).projectionMatrix;
+    const ortho = (camera as THREE.OrthographicCamera).isOrthographicCamera === true;
+    const u = clusterUniforms;
+    u.r6ClusterProj.value.copy(proj);
+    const cam = camera as THREE.PerspectiveCamera;
+    const near = cam.near ?? 0.1;
+    const far = cam.far ?? 2000;
+    this.updateCells(proj, ortho, near, far);
+    const kz = CLUSTER_Z / Math.log(CLUSTER_FAR / CLUSTER_NEAR);
+    u.r6ClusterZ.value.set(kz, -Math.log(CLUSTER_NEAR) * kz, ortho ? 1 : 0, 0);
+    const d = this.data;
+    // light records (view-space parts and colours change with the camera and the exposure)
+    let lo = Number.POSITIVE_INFINITY;
+    let hi = -1;
+    for (let i = 0; i < n; i++) {
+      const l = lights[i];
+      const o = (LIGHT_BASE + i * LIGHT_TEXELS) * 4;
+      if (
+        put4(d, o, l.pos) +
+        put4(d, o + 4, l.color) +
+        put4(d, o + 8, l.dir) +
+        put4(d, o + 12, l.min) +
+        put4(d, o + 16, l.max)
+      ) {
+        if (o < lo) lo = o;
+        hi = o + LIGHT_TEXELS * 4;
+      }
+    }
+    if (hi > 0) this.uploadSpan(lo, hi);
+    let uploaded = hi > 0 ? (hi - lo) >> 2 : 0;
+    const reused = this.sameInputs(lights, n, toView, proj, cap, ortho, near, far);
+    if (!reused) uploaded += this.bin(lights, n, camera, toView, cap, ortho);
+    const st = this.stats;
+    st.lights = n;
+    st.frameDropped = Math.max(0, lights.length - n);
+    st.uploadTexels = uploaded;
+    st.reused = reused;
+    // reused lists: the list stats stand (they describe the lists drawn), but no cell was tested
+    if (reused) st.visited = 0;
+    st.ms = Math.round((performance.now() - t0) * 1000) / 1000;
+  }
+
+  /** Compare the binning inputs with the last build's and store them; true = the same. */
+  private sameInputs(
+    lights: readonly ClusterLight[],
+    n: number,
+    toView: THREE.Matrix4,
+    proj: THREE.Matrix4,
+    cap: number,
+    ortho: boolean,
+    near: number,
+    far: number,
+  ): boolean {
+    const k = this.key;
+    let diff = this.keyValid ? 0 : 1;
+    diff |= kset(k, 0, cap) | kset(k, 1, n) | kset(k, 2, ortho ? 1 : 0) | kset(k, 3, near) | kset(k, 4, far);
+    const pe = proj.elements;
+    const te = toView.elements;
+    for (let i = 0; i < 16; i++) diff |= kset(k, 5 + i, pe[i]) | kset(k, 21 + i, te[i]);
+    for (let i = 0; i < n; i++) {
+      const l = lights[i];
+      const o = KEY_HEAD + i * KEY_LIGHT;
+      diff |=
+        kset(k, o, l.pos.x) |
+        kset(k, o + 1, l.pos.y) |
+        kset(k, o + 2, l.pos.z) |
+        kset(k, o + 3, l.pos.w) |
+        kset(k, o + 4, l.boxMin.x) |
+        kset(k, o + 5, l.boxMin.y) |
+        kset(k, o + 6, l.boxMin.z) |
+        kset(k, o + 7, l.boxMax.x) |
+        kset(k, o + 8, l.boxMax.y) |
+        kset(k, o + 9, l.boxMax.z) |
+        kset(k, o + 10, rankOf(l));
+    }
+    this.keyValid = true;
+    return diff === 0;
+  }
+
+  /** Bin the first `n` lights and write the headers and index lists; returns the texels uploaded. */
+  private bin(
+    lights: readonly ClusterLight[],
+    n: number,
+    camera: THREE.Camera,
+    toView: THREE.Matrix4,
+    cap: number,
+    ortho: boolean,
+  ): number {
+    const proj = (camera as THREE.PerspectiveCamera).projectionMatrix;
+    const d = this.data;
+    // cell centres in the replay frame (the clip boxes are there)
+    const tw = this.toWorld.copy(toView).invert().elements;
+    const cv = this.cellView;
+    const cw = this.cellWorld;
+    for (let c = 0; c < CLUSTER_COUNT; c++) {
+      const x = cv[c * 4];
+      const y = cv[c * 4 + 1];
+      const z = cv[c * 4 + 2];
+      cw[c * 3] = tw[0] * x + tw[4] * y + tw[8] * z + tw[12];
+      cw[c * 3 + 1] = tw[1] * x + tw[5] * y + tw[9] * z + tw[13];
+      cw[c * 3 + 2] = tw[2] * x + tw[6] * y + tw[10] * z + tw[14];
+    }
+    const score = this.slotScore;
+    const counts = this.counts;
+    counts.fill(0);
+    const slots = this.slots;
+    const minSlot = this.minSlot;
+    minSlot.fill(NO_SLOT);
+    const cut = this.cutOk;
+    const X = this.colX;
+    const Y = this.rowY;
+    let clusterDropped = 0;
+    let visited = 0;
+    for (let i = 0; i < n; i++) {
+      const l = lights[i];
+      // cluster range of the influence box (as buildLegacy)
+      let x0 = Number.POSITIVE_INFINITY;
+      let x1 = Number.NEGATIVE_INFINITY;
+      let y0 = Number.POSITIVE_INFINITY;
+      let y1 = Number.NEGATIVE_INFINITY;
+      let z0 = Number.POSITIVE_INFINITY;
+      let z1 = Number.NEGATIVE_INFINITY;
+      let behind = false;
+      for (let c = 0; c < 8; c++) {
+        const p = this.corner
+          .set(
+            c & 1 ? l.boxMax.x : l.boxMin.x,
+            c & 2 ? l.boxMax.y : l.boxMin.y,
+            c & 4 ? l.boxMax.z : l.boxMin.z,
+          )
+          .applyMatrix4(toView);
+        const depth = -p.z;
+        z0 = Math.min(z0, depth);
+        z1 = Math.max(z1, depth);
+        if (!ortho && depth <= 1e-3) {
+          behind = true;
+          continue;
+        }
+        const q = this.clip.set(p.x, p.y, p.z, 1).applyMatrix4(proj);
+        const w = ortho ? 1 : q.w;
+        x0 = Math.min(x0, q.x / w);
+        x1 = Math.max(x1, q.x / w);
+        y0 = Math.min(y0, q.y / w);
+        y1 = Math.max(y1, q.y / w);
+      }
+      if (z1 <= 0 && !ortho) continue; // wholly behind the camera
+      const tx0 = behind ? 0 : tile(x0, CLUSTER_X);
+      const tx1 = behind ? CLUSTER_X - 1 : tile(x1, CLUSTER_X);
+      const ty0 = behind ? 0 : tile(y0, CLUSTER_Y);
+      const ty1 = behind ? CLUSTER_Y - 1 : tile(y1, CLUSTER_Y);
+      if (tx1 < tx0 || ty1 < ty0) continue;
+      const s0 = clusterSlice(Math.max(1e-4, z0));
+      const s1 = clusterSlice(Math.max(1e-4, z1));
+      const px = l.pos.x;
+      const py = l.pos.y;
+      const pz = l.pos.z;
+      const range = l.pos.w;
+      const lum = rankOf(l);
+      const bx0 = l.boxMin.x;
+      const by0 = l.boxMin.y;
+      const bz0 = l.boxMin.z;
+      const bx1 = l.boxMax.x;
+      const by1 = l.boxMax.y;
+      const bz1 = l.boxMax.z;
+      for (let z = s0; z <= s1; z++) {
+        // the cut (see buildFast): a cell is tested only where its centre's squared distance to the light, summed
+        // as the cell test sums it, is under (range + the slice's largest radius)²; the sum grows away from the
+        // column and the row nearest the light, so the cells that pass are one run of rows, one run per row
+        let rr = 0;
+        let zz = 0;
+        let xm = tx0;
+        let ya = ty0;
+        let yb = ty1;
+        const xo = z * CLUSTER_X;
+        const yo = z * CLUSTER_Y;
+        if (cut) {
+          const sdz = this.sliceZ[z] - pz;
+          const R = range + this.sliceR[z];
+          rr = R * R;
+          zz = sdz * sdz;
+          if (zz >= rr) continue;
+          const ym = nearest(Y, yo, ty0, ty1, py);
+          if (!reach(Y, yo, ym, py, zz, 0, rr)) continue;
+          ya = runStart(Y, yo, ty0, ym, py, zz, 0, rr);
+          yb = runEnd(Y, yo, ym, ty1, py, zz, 0, rr);
+          xm = nearest(X, xo, tx0, tx1, px);
+        }
+        for (let y = ya; y <= yb; y++) {
+          let ax0 = tx0;
+          let ax1 = tx1;
+          if (cut) {
+            const sdy = Y[yo + y] - py;
+            const yy = sdy * sdy;
+            if (!reach(X, xo, xm, px, yy, zz, rr)) continue;
+            ax0 = runStart(X, xo, tx0, xm, px, yy, zz, rr);
+            ax1 = runEnd(X, xo, xm, tx1, px, yy, zz, rr);
+          }
+          const row = (z * CLUSTER_Y + y) * CLUSTER_X;
+          for (let x = ax0; x <= ax1; x++) {
+            const c = row + x;
+            visited++;
+            // the cell's bounding sphere against the range sphere (view space) and the influence box (replay frame)
+            const r = cv[c * 4 + 3];
+            const dx = cv[c * 4] - px;
+            const dy = cv[c * 4 + 1] - py;
+            const dz = cv[c * 4 + 2] - pz;
+            const d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 >= (range + r) * (range + r)) continue;
+            const wx = cw[c * 3];
+            const wy = cw[c * 3 + 1];
+            const wz = cw[c * 3 + 2];
+            const ox = Math.max(0, bx0 - wx, wx - bx1);
+            const oy = Math.max(0, by0 - wy, wy - by1);
+            const oz = Math.max(0, bz0 - wz, wz - bz1);
+            if (ox * ox + oy * oy + oz * oz >= r * r) continue;
+            const sc = lum / Math.max(d2, 0.09);
+            const k = counts[c];
+            const b = c * 32;
+            if (k < cap) {
+              slots[b + k] = i;
+              score[b + k] = sc;
+              counts[c] = k + 1;
+              continue;
+            }
+            // full: the weakest light here makes way for a stronger one
+            clusterDropped++;
+            let m = minSlot[c];
+            if (m === NO_SLOT) m = minSlot[c] = weakest(score, b, k);
+            if (sc > score[b + m]) {
+              slots[b + m] = i;
+              score[b + m] = sc;
+              minSlot[c] = NO_SLOT;
+            }
+          }
+        }
+      }
+    }
+    // headers and compact, texel-aligned index lists, compared as written
+    let off = 0;
+    let used = 0;
+    let maxPer = 0;
+    let sum = 0;
+    let lo = Number.POSITIVE_INFINITY;
+    let hi = -1;
+    const hb = HEAD_BASE * 4;
+    const ib = INDEX_BASE * 4;
+    for (let c = 0; c < CLUSTER_COUNT; c++) {
+      const k = counts[c];
+      const h = hb + (c >> 1) * 4 + (c & 1) * 2;
+      const none = !k || off + k > INDEX_CAPACITY;
+      if (put2(d, h, none ? 0 : off, none ? 0 : k)) {
+        if (h < lo) lo = h;
+        if (h + 2 > hi) hi = h + 2;
+      }
+      if (none) continue;
+      let changed = false;
+      for (let j = 0; j < k; j++) {
+        const v = slots[c * 32 + j];
+        if (d[ib + off + j] !== v) {
+          d[ib + off + j] = v;
+          changed = true;
+        }
+      }
+      if (changed) {
+        if (ib + off < lo) lo = ib + off;
+        if (ib + off + k > hi) hi = ib + off + k;
+      }
+      off += (k + 3) & ~3;
+      used++;
+      sum += k;
+      if (k > maxPer) maxPer = k;
+    }
+    if (hi > 0) this.uploadSpan(lo, hi);
+    this.lastRows = Math.min(TEX_H, Math.ceil((INDEX_BASE + (off >> 2)) / TEX_W));
+    const st = this.stats;
+    st.clusters = used;
+    st.maxPerCluster = maxPer;
+    st.meanPerCluster = used ? Math.round((sum / used) * 100) / 100 : 0;
+    st.clusterDropped = clusterDropped;
+    st.visited = visited;
+    st.indices = off;
+    return hi > 0 ? ((hi + 3) >> 2) - (lo >> 2) : 0;
+  }
+
+  /** Upload floats [lo, hi) of the data: whole texels, one range per texture row. */
+  private uploadSpan(lo: number, hi: number): void {
+    let t = lo >> 2;
+    const end = (hi + 3) >> 2;
+    while (t < end) {
+      const e = Math.min(end, ((t >> TEX_SHIFT) + 1) << TEX_SHIFT);
+      this.tex.addUpdateRange(t * 4, (e - t) * 4);
+      t = e;
+    }
+    this.tex.needsUpdate = true;
+  }
+
   /** No lights this frame (headers zeroed once). */
   clear(): void {
+    this.keyValid = false;
     if (this.stats.clusters === 0 && this.lastRows === 0) return;
     this.counts.fill(0);
     this.data.fill(0, LIGHT_BASE * 4, Math.max(1, this.lastRows) * TEX_W * 4);
@@ -524,6 +922,122 @@ export class LightClusters {
     if (clusterUniforms.r6LightTex.value === this.tex) clusterUniforms.r6LightTex.value = null;
     this.tex.dispose();
   }
+}
+
+/** Key layout of `LightClusters.sameInputs`: cap, n, ortho, near, far, projection (16), toView (16); per light
+ * view position + range, influence box min, max, rank. */
+const KEY_HEAD = 37;
+const KEY_LIGHT = 11;
+/** `LightClusters.minSlot`: not known. */
+const NO_SLOT = 255;
+
+function kset(k: Float64Array, j: number, v: number): number {
+  if (k[j] === v) return 0;
+  k[j] = v;
+  return 1;
+}
+
+/** A light's weight in a full cluster (`ClusterLight.rank`, else the luminance of its colour). */
+function rankOf(l: ClusterLight): number {
+  return l.rank ?? 0.2126 * l.color.x + 0.7152 * l.color.y + 0.0722 * l.color.z;
+}
+
+/** `V[o .. o + n)` is monotone (either way). */
+function monotone(V: Float64Array, o: number, n: number): boolean {
+  let up = true;
+  let down = true;
+  for (let i = 1; i < n; i++) {
+    if (V[o + i] < V[o + i - 1]) up = false;
+    if (V[o + i] > V[o + i - 1]) down = false;
+  }
+  return up || down;
+}
+
+/** In monotone `V[o + lo .. o + hi]`, the index nearest `p`. */
+function nearest(V: Float64Array, o: number, lo: number, hi: number, p: number): number {
+  const inc = V[o + hi] >= V[o + lo];
+  let a = lo;
+  let b = hi;
+  while (a < b) {
+    const m = (a + b) >> 1;
+    if (V[o + m] < p === inc) a = m + 1;
+    else b = m;
+  }
+  return a > lo && Math.abs(V[o + a - 1] - p) <= Math.abs(V[o + a] - p) ? a - 1 : a;
+}
+
+/** (V[o + i] − p)² + a + b < rr, summed in that order (the cell test's order for x, y, z). */
+function reach(V: Float64Array, o: number, i: number, p: number, a: number, b: number, rr: number): boolean {
+  const d = V[o + i] - p;
+  return d * d + a + b < rr;
+}
+
+/** First index of `[lo, m]` within reach (`reach` holds at `m` and grows towards it). */
+function runStart(
+  V: Float64Array,
+  o: number,
+  lo: number,
+  m: number,
+  p: number,
+  a: number,
+  b: number,
+  rr: number,
+): number {
+  let hi = m;
+  while (lo < hi) {
+    const k = (lo + hi) >> 1;
+    if (reach(V, o, k, p, a, b, rr)) hi = k;
+    else lo = k + 1;
+  }
+  return lo;
+}
+
+/** Last index of `[m, hi]` within reach. */
+function runEnd(
+  V: Float64Array,
+  o: number,
+  m: number,
+  hi: number,
+  p: number,
+  a: number,
+  b: number,
+  rr: number,
+): number {
+  let lo = m;
+  while (lo < hi) {
+    const k = (lo + hi + 1) >> 1;
+    if (reach(V, o, k, p, a, b, rr)) lo = k;
+    else hi = k - 1;
+  }
+  return lo;
+}
+
+/** The weakest of a full cluster's `k` slots from `b` (the first of equal ones, as the legacy scan). */
+function weakest(score: Float32Array, b: number, k: number): number {
+  let m = 0;
+  for (let j = 1; j < k; j++) if (score[b + j] < score[b + m]) m = j;
+  return m;
+}
+
+/** Write `v` at `o` if it differs (as float32); 1 = changed. */
+function put4(d: Float32Array, o: number, v: THREE.Vector4): number {
+  const x = Math.fround(v.x);
+  const y = Math.fround(v.y);
+  const z = Math.fround(v.z);
+  const w = Math.fround(v.w);
+  if (d[o] === x && d[o + 1] === y && d[o + 2] === z && d[o + 3] === w) return 0;
+  d[o] = x;
+  d[o + 1] = y;
+  d[o + 2] = z;
+  d[o + 3] = w;
+  return 1;
+}
+
+function put2(d: Float32Array, o: number, a: number, b: number): boolean {
+  if (d[o] === a && d[o + 1] === b) return false;
+  d[o] = a;
+  d[o + 1] = b;
+  return true;
 }
 
 function tile(ndc: number, n: number): number {
@@ -545,6 +1059,7 @@ function emptyStats(): ClusterStats {
     maxPerCluster: 0,
     meanPerCluster: 0,
     clusterDropped: 0,
+    visited: 0,
     indices: 0,
     uploadTexels: 0,
     ms: 0,
