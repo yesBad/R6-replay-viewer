@@ -699,6 +699,13 @@ From phase 5 on, work landed as pull requests into `master` (merge commits, type
 | #89 | Weapon models: Y11S4 class-26 reticles, failed forge reads no longer cached, missing parts retried                     | [unit 129](docs/units/129-weapon-models.md)                                                                                    |
 | #90 | Rappelling: rope spans decoded, the game's rappel clips, rope from hook to waist (`rappel`)                            | [unit 127](docs/units/127-rappel.md)                                                                                           |
 | #91 | Round-change shader stall: destruction depth per map, gated and paced compiles                                         | [unit 130](docs/units/130-round-shader-stall.md)                                                                               |
+| #92 | Merge log for #84–#91                                                                                                  | [fixes from another PC](#fixes-from-another-pc-84-to-91)                                                                       |
+| #93 | Looped sounds follow the game's parameter curves: one drone motor per driving span (`soundRtpc`)                       | [unit 131](docs/units/131-looped-sounds.md)                                                                                    |
+| #94 | Look: the game's bloom form, a white balance, the game's specular (`look`)                                             | [unit 132](docs/units/132-bloom-grade.md)                                                                                      |
+| #95 | Animated operators at every quality preset (`charTiers`), pose audit and a ranked triage                               | [unit 136](docs/units/136-anim-model-quality.md)                                                                               |
+| #96 | Only the World layers a round's mode switches on (`mapLoad: { roundLayers }`)                                          | [unit 135](docs/units/135-breakable-shells.md)                                                                                 |
+| #97 | Free-camera frame pacing: fewer and cheaper minimap tile renders (`tileSettle`, `clipUseAuto`)                         | [unit 133](docs/units/133-frame-pacing.md)                                                                                     |
+| #98 | Hole edges: torn outline, exposed layers, soot, rubble (`holeEdges`)                                                   | [unit 134](docs/units/134-hole-edges.md)                                                                                       |
 
 ### Per-frame CPU and GPU attribution (#30, #31)
 
@@ -754,6 +761,27 @@ Details: [unit 46 § CPU frame time and hitches](docs/units/46-frame-cost.md#cpu
 - **0.2.0-beta.4 (#40).** Version bump and regenerated README shots. #41 then retook the shots without x-ray outlines, aim indicators or name tags (the reference round's follow moment is picked by eye, `PICKS` in the spec), and added `CLAUDE.md` with the agent conventions ([RELEASING.md](docs/RELEASING.md#readme-screenshots)).
 - **0.2.0-beta.5 (#45).** Version bump and regenerated README shots. #46 then retook the library shot once the match scoreboard had filled in.
 - **0.2.0-beta.6 (#67).** Version bump and regenerated README shots after [the 60 fps batch](#the-60-fps-batch-47-to-64) (#66) and the r6-dissect patches (#65, [unit 109](docs/units/109-r6-dissect-patches.md)).
+
+### User feedback round (#92 to #98)
+
+Six points from the user (drone sound, bloom and warmth, uneven frames, animations and models, clean holes,
+breakables seen from outside) ran as units 131–136 in parallel worktrees; each PR merged after green CI, one at a
+time. Conflicts were only the shared lists (`DEVELOPMENT.md` switch table and spec list, `Engine.ts` `experiment()`),
+resolved by union.
+
+- #93: the drone motor is one Wwise blend of 11 loops driven by velocity, RPM and slope; the viewer had played all
+  11 at full gain and restarted them per movement segment. Starts per moving minute 104–175 → 41–64, motor 11–12 dB
+  quieter (Chalet R01–R04). Sound map v3.
+- #94: bloom share of the mean on exteriors 4–6 % → under 1 %; colour-temperature gap to the in-game reference
+  frames 41.8 → 27.0 mired RMS. Bloom gain and the 5400 K white point are fitted, not read from the game.
+- #95: Low drew capsules and Medium frozen meshes, so the user (on Low) never saw the animated operators. Every
+  preset now animates them, at +2.6–3.7 ms submission CPU on Low; merging far operators is the follow-up.
+- #96: the grey panels over breakable windows and the basement soft walls sit in optional World layers that ranked
+  Bomb never loads; 0 replay hits land on content only those layers hold (43 rounds). Map scene version 11.
+- #97: every long free-camera frame on Low was a minimap tile render. Chalet R04 gaps over 50 ms 14–15 → 1, p99
+  38–54 → 19 ms; Clubhouse R02 26–30 → 2–3.
+- #98: procedural rims, layers, soot and rubble (the game files hold no edge or scorch material); frame cost within
+  run-to-run noise, rubble programs warmed at load.
 
 ### Fixes from another PC (#84 to #91)
 
