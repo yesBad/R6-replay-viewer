@@ -675,6 +675,22 @@ From phase 5 on, work landed as pull requests into `master` (merge commits, type
 | #65 | r6-dissect: 17 patches on upstream `e6c2ca8` (Siege X operators and maps, one winner, kill credit, plants, no panics)  | [unit 109](docs/units/109-r6-dissect-patches.md)                                                                               |
 | #66 | Integration of #47–#64 (one PR): reconciliations and the quiet-machine A/B                                             | [60 fps batch](#the-60-fps-batch-47-to-64)                                                                                     |
 | #67 | Release 0.2.0-beta.6: the 60 fps batch, the r6-dissect patches                                                         | [Releases](#releases-32-40)                                                                                                    |
+| #68 | Lighting cost: light pool and cluster memo, GI `pow` skip, sky dome last                                               | [unit 119](docs/units/119-lighting-cost.md)                                                                                    |
+| #69 | Read-backs without a GPU round trip: exposure meter by occlusion queries, bounce albedo on the GPU                     | [unit 113](docs/units/113-readback-relight.md)                                                                                 |
+| #70 | Mid-round programs compiled before the reveal (holed reinforcements, effects, shadow depth)                            | [unit 114](docs/units/114-midround-programs.md)                                                                                |
+| #71 | Follow switches, seeks and HUD: minimap tiles paced per floor, viewmodel cache                                         | [unit 115](docs/units/115-follow-seek-ui.md)                                                                                   |
+| #72 | Map chunks of one material in one multi-draw                                                                           | [unit 116](docs/units/116-chunk-submit.md)                                                                                     |
+| #73 | Rust / WASM kernels for the pose blend and light clusters (off: not the bottleneck)                                    | [unit 122](docs/units/122-rust-kernels.md)                                                                                     |
+| #74 | Map culler: chunk bins, groups wholly inside skip per-instance tests                                                   | [unit 117](docs/units/117-culler.md)                                                                                           |
+| #75 | Character CPU: pose allocations, bones out of three’s traversal, shared skins                                          | [unit 120](docs/units/120-character-cpu.md)                                                                                    |
+| #76 | Round change, destruction side: lean rebind, door-fit cache, shadow depth warm-up                                      | [unit 110](docs/units/110-round-destruction.md)                                                                                |
+| #77 | Overhead: merged caps, floor-slab depth pre-pass (both off until timed)                                                | [unit 118](docs/units/118-overhead.md)                                                                                         |
+| #78 | Static sun shadow cache: destruction refreshes redraw only the breakables                                              | [unit 112](docs/units/112-shadow-refresh.md)                                                                                   |
+| #79 | Render wrapper: program-id memo, gate memo, one HDR clear, shadow-kind variants (`leanCanvas` off at merge)            | [unit 121](docs/units/121-render-wrapper.md)                                                                                   |
+| #80 | Round listeners 175 → 16 ms; proxy-rig shadow programs warmed at load                                                  | [unit 111](docs/units/111-round-listeners.md)                                                                                  |
+| #81 | Animation library: Y11S4 clip layout, missing melee non-fatal, forge read errors counted                               | [unit 123](docs/units/123-anim-library-builds.md)                                                                              |
+| #82 | Portable builds keep all their data next to the exe                                                                    | [USER_GUIDE](docs/USER_GUIDE.md#portable-data)                                                                                 |
+| #83 | Fix of #79’s regression: clip variants removed (prototype-chained materials made three’s per-draw code megamorphic)    | [unit 121](docs/units/121-render-wrapper.md)                                                                                   |
 
 ### Per-frame CPU and GPU attribution (#30, #31)
 
@@ -730,6 +746,42 @@ Details: [unit 46 § CPU frame time and hitches](docs/units/46-frame-cost.md#cpu
 - **0.2.0-beta.4 (#40).** Version bump and regenerated README shots. #41 then retook the shots without x-ray outlines, aim indicators or name tags (the reference round's follow moment is picked by eye, `PICKS` in the spec), and added `CLAUDE.md` with the agent conventions ([RELEASING.md](docs/RELEASING.md#readme-screenshots)).
 - **0.2.0-beta.5 (#45).** Version bump and regenerated README shots. #46 then retook the library shot once the match scoreboard had filled in.
 - **0.2.0-beta.6 (#67).** Version bump and regenerated README shots after [the 60 fps batch](#the-60-fps-batch-47-to-64) (#66) and the r6-dissect patches (#65, [unit 109](docs/units/109-r6-dissect-patches.md)).
+
+### The round-change batch (#68 to #83)
+
+Units 110–122 ran as parallel worktree agents (one PR each), with real-data runs serialised by a GPU lock. The
+coordinator merged them one at a time after green CI, resolving the shared hot spots (`Engine.ts` `experiment()`,
+the `DEVELOPMENT.md` switch table, spec 46's result fields) by union.
+
+Reconciliations at merge:
+
+- #76 against #78: unit 110's held shadow refresh now sets `shadowDestruction` (unit 112's cached static layer).
+  Units 110 and 115 had both added a `DestructionRuntime.written`; unit 110's set became `dirtyObjects`.
+- #79: `leanCanvas` turned off by default (spec 86: about twice the foliage pixel noise of a repeat run).
+
+**Regression caught after the merges.** The integrated A/B against the pre-batch commit `d66d35b` showed master
+about 50 % slower in scene CPU (fpv t30 12.5 → 22.5 ms). A bisect of the merges on draw count and scene CPU named #79.
+Its clip variants created about 2,100 `Object.create` copies of map materials (the minimap's clipped tiles). V8 gives
+every object used as a prototype its own hidden class, so three's per-draw property reads went megamorphic in every
+view, and switching the variants off at runtime did not undo it. #83 removed them; scene CPU is back at the base.
+#79's own numbers had been measured on the regressed build and blamed on machine load.
+
+Final A/B (real Chalet R04, GPU lock, order base, master, master, base, the machine busy with other agents; spec 46
+hitches, frame gaps in ms):
+
+| Flow   | Metric       | Base d66d35b  | Master 1ddda4f |
+| ------ | ------------ | ------------- | -------------- |
+| play   | frames > 50  | 613 / 584     | 392 / 422      |
+| play   | frames > 100 | 86 / 104      | 40 / 42        |
+| seek   | max          | 328 / 344     | 310 / 327      |
+| follow | frames > 100 | 42 / 37       | 24 / 39        |
+| round  | max          | 1,776 / 2,003 | 1,033 / 1,035  |
+| round  | frames > 250 | 10 / 6        | 3 / 4          |
+
+Steady state (per-pass while playing) is equal or slightly better: overhead t30 40–47 → 51 fps, first person and
+follow within run-to-run noise. **Not reached:** CPU and GPU p50 ≤ 16.6 ms (draw submission still dominates) and a
+round change under 250 ms; the remaining ~1 s is `destruction-depth-holes` drawn before it has linked (unit 111),
+assigned to unit 130. Rust/WASM: measured, not the lever (unit 122).
 
 ### The 60 fps batch (#47 to #64)
 
