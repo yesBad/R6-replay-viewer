@@ -17,6 +17,7 @@
 import type { AnimLibrary, RoundData } from '@r6/shared';
 import { invoke } from '../../bridge';
 import { ipcErrorMessage } from '../../data';
+import { recordFallback } from '../diagnostics/fallbacks';
 import type { AnimLibraryStore } from './anim';
 import { locoLibraryComplete } from './animLoco';
 import { type LoadedCharacter, loadRoundCharacters } from './assets';
@@ -103,7 +104,10 @@ async function ensureAnimations(
     reason = ipcErrorMessage(e instanceof Error ? e.message : String(e));
   }
   // nothing to read when the main process has none (a fetch of a missing file is a console 404)
-  if (reason && !store.ready) return { ok: false, reason };
+  if (reason && !store.ready) {
+    recordFallback('animation', 'library', 'procedural motion', reason); // unit 124
+    return { ok: false, reason };
+  }
   await store.refresh();
   if (animLibraryComplete(store, round)) return { ok: true };
   return { ok: false, reason: reason ?? animLibraryGap(store.ready ? store.lib : undefined, round) };

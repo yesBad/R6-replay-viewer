@@ -19,8 +19,10 @@ import {
 } from '@r6/shared';
 import { app, clipboard } from 'electron';
 import type { MainContext } from '../context';
+import { checkBuildIdentity } from '../install/identityCheck';
+import type { LogService } from '../log';
 import { WorkerClient } from '../workers/client';
-import { AnimLibraryService } from './anim';
+import { AnimLibraryService, readAnimLibraryHeader } from './anim';
 import createAnimWorker from './anim.worker?nodeWorker';
 import { buildCacheDir, normalizeBuildKey, perBuild } from './builds';
 import { DecalLibraryService, installFingerprint } from './decals';
@@ -31,9 +33,46 @@ import { createFxLibrary } from './fx';
 import createFxWorker from './fx.worker?nodeWorker';
 import { workerOodleBackend } from './oodle';
 import createOodleWorker from './oodle.worker?nodeWorker';
+import { SelfTestService } from './selftest';
+import createSelftestWorker from './selftest.worker?nodeWorker';
 import { AssetService } from './service';
 
 export { AssetService } from './service';
+
+/** Unit 124: the GPU adapter and driver as Chromium's GPU process reports them (one line; undefined when unknown). */
+async function gpuDriverLine(): Promise<string | undefined> {
+  try {
+    const info = (await Promise.race([
+      app.getGPUInfo('basic'),
+      new Promise((r) => setTimeout(() => r(undefined), 2000)),
+    ])) as
+      | {
+          gpuDevice?: {
+            active?: boolean;
+            vendorId?: number;
+            deviceId?: number;
+            driverVersion?: string;
+            driverVendor?: string;
+          }[];
+        }
+      | undefined;
+    const devices = info?.gpuDevice ?? [];
+    const d = devices.find((x) => x.active) ?? devices[0];
+    if (!d) return undefined;
+    const hex = (n: number | undefined) => (n === undefined ? '?' : `0x${n.toString(16).padStart(4, '0')}`);
+    return [
+      d.driverVersion
+        ? `driver ${d.driverVendor ? `${d.driverVendor} ` : ''}${d.driverVersion}`
+        : 'driver unknown',
+      `adapter ${hex(d.vendorId)}:${hex(d.deviceId)}`,
+      devices.length > 1 ? `${devices.length} adapters` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  } catch {
+    return undefined;
+  }
+}
 
 declare module '../context' {
   interface MainServices {
@@ -144,6 +183,27 @@ export function registerAssets(ctx: MainContext): void {
       return null; // malformed key: the service call returns null refs and logs it
     }
   };
+  // unit 124: "Check game files": its own worker (the index opened read-only), one run at a time
+  const selftestWorker = new WorkerClient('selftest', (options) => {
+    const w = createSelftestWorker(options);
+    w.unref();
+    return w;
+  });
+  const selfTest = new SelfTestService({
+    mock: ctx.mock,
+    canExtract: (key) => service.canExtract(key),
+    indexInfo: (key) => service.indexInfo(key),
+    animLibrary: (key) => {
+      const libs = libraries(key);
+      return {
+        lib: readAnimLibraryHeader(buildCacheDir(ctx.paths.cacheDir(), key)),
+        reason: libs.anims.reason ?? libs.anims.lastError,
+      };
+    },
+    worker: selftestWorker,
+    log: (m) => ctx.log('assets', m),
+  });
+
   /** Unit 108: the diagnostics report (redacted), optionally copied to the clipboard. */
   const diagnostics = async (q: AssetDiagnosticsQuery = {}): Promise<AssetDiagnostics> => {
     const query: AssetDiagnosticsQuery = q && typeof q === 'object' ? q : {};
@@ -172,7 +232,8 @@ export function registerAssets(ctx: MainContext): void {
         : undefined;
     const input: DiagnosticsInput = {
       appVersion: app.getVersion(),
-      platform: `${process.platform} ${process.arch}`,
+      // unit 124 + 125: where the app keeps its data (portable, env or the default profile folder)
+      platform: `${process.platform} ${process.arch}${dataModeText(ctx.dataRoot)}`,
       query,
       install,
       installIdentity: live
@@ -183,13 +244,37 @@ export function registerAssets(ctx: MainContext): void {
       animLibrary: ctx.mock ? undefined : libraries(undefined).anims.describe(),
       now: Date.now(),
     };
+    // unit 124: build identity (Steam vs catalog vs inferred), the GPU driver, the last self-test, the last errors
+    if (!ctx.mock && install?.exists) {
+      const identity = await safe(() => ctx.use('installIdentity').get());
+      input.identity = checkBuildIdentity({
+        buildId: install.buildId,
+        manifests: install.manifests,
+        identity,
+        replay: query.code ? { code: query.code, version: query.version } : undefined,
+      });
+      if (input.installIdentity && identity?.codeFrom) input.installIdentity.codeFrom = identity.codeFrom;
+    }
+    input.gpuDriver = await gpuDriverLine();
+    input.selfTest = selfTest.last;
+    let logs: LogService | undefined;
+    try {
+      logs = ctx.use('logs');
+    } catch {
+      logs = undefined;
+    }
+    if (logs) {
+      input.recentErrors = logs.logger.recent(20);
+      input.logDir = logs.dir;
+    }
     let userName: string | undefined;
     try {
       userName = os.userInfo().username;
     } catch {
       userName = undefined;
     }
-    const text = redactUserPaths(formatDiagnostics(input), os.homedir(), userName);
+    const formatted = formatDiagnostics(input);
+    const text = logs ? logs.redact(formatted) : redactUserPaths(formatted, os.homedir(), userName);
     let copied: boolean | undefined;
     if (query.copy) {
       try {
@@ -233,6 +318,7 @@ export function registerAssets(ctx: MainContext): void {
   };
 
   ctx.provide('assets', { ensureMapScene });
+  ctx.provide('diagnostics', { report: async (q) => (await diagnostics({ ...q, copy: false })).text });
   ctx.provide('assetService', service);
   ctx.handle('assets', {
     'assets:getStatus': () => service.status(),
@@ -258,9 +344,21 @@ export function registerAssets(ctx: MainContext): void {
     },
     'assets:ensureGadgets': (assetUids, opts) => service.ensureGadgets(assetUids, opts),
     'assets:ensureAttachments': (uids, opts) => service.ensureAttachments(uids, opts),
+    'assets:attachmentFailures': (uids, opts) => service.attachmentFailures(uids, opts), // unit 124
     'assets:fxMuzzles': (req) => live.fx.muzzles(req), // unit 59 (live install)
     'assets:getSoundMap': () => service.getSoundMap(),
     'assets:diagnostics': (q) => diagnostics(q),
+    'assets:selfTest': async (req) => {
+      let buildKey: string | undefined;
+      try {
+        buildKey = normalizeBuildKey(req?.buildKey);
+      } catch {
+        buildKey = undefined;
+      }
+      return selfTest.run(buildKey ? { buildKey } : {}, (p) => ctx.emit('assets:selfTestProgress', p));
+    },
+    'assets:cancelSelfTest': () => selfTest.cancel(),
+    'assets:lastSelfTest': () => selfTest.last,
     'assets:clearCache': async (what, opts) => {
       const root = await service.clearCache(what, opts);
       // the animation library is character data: clearing characters rebuilds it too
@@ -292,4 +390,10 @@ export function registerAssets(ctx: MainContext): void {
   if (!ctx.e2e) setTimeout(() => void decals.ensure(), 5000).unref();
   if (!ctx.e2e) setTimeout(() => void fxLib.ensure(), 5000).unref();
   if (!ctx.e2e) setTimeout(() => void anims.ensure(), 6000).unref();
+}
+
+/** ` · portable data` (and why a portable build fell back), for the report's App line. */
+function dataModeText(root: MainContext['dataRoot']): string {
+  if (!root) return '';
+  return ` · ${root.mode} data${root.fallback ? ` (${root.fallback})` : ''}`;
 }

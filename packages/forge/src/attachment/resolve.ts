@@ -14,7 +14,7 @@ import {
 } from '../character/records';
 import { collectModel, type ModelParts, resolveItem } from '../character/resolve';
 import type { Forge } from '../core/forge';
-import { AKIND, isNoneName, NODE, ROLE_OF_KIND, recordStrings, sightCategory } from './records';
+import { AKIND, hex8, isNoneName, NODE, ROLE_OF_KIND, recordStrings, sightCategory } from './records';
 import { nodeOf, type Xform, xcompose, xinverse } from './xform';
 
 export interface ResolvedAttachment {
@@ -205,11 +205,17 @@ export function resolveAttachment(forge: Forge, uid: bigint): ResolvedAttachment
   };
   const it = readSub(forge, uid);
   if (!it) {
-    out.error = 'record not found';
+    // unit 129: an indexed record that can't be read (decompression, I/O) is not "not found"
+    out.error = forge.index.has(uid) ? 'record could not be read' : 'record not found';
     return out;
   }
   out.kind = it.kind;
   out.role = ROLE_OF_KIND[it.kind >>> 0] ?? 'unknown';
+  if (out.role === 'unknown') {
+    // unit 129: reported, not an empty model (a game build whose class ids this app doesn't know yet)
+    out.error = `record kind ${hex8(it.kind)} is not an attachment item`;
+    return out;
+  }
   if (out.role === 'weapon') {
     const item = refsOfKind(forge, it.payload, KIND.itemWeapon, uid)[0];
     if (item === undefined) {
@@ -224,7 +230,7 @@ export function resolveAttachment(forge: Forge, uid: bigint): ResolvedAttachment
     if (!out.weaponModel?.bindings.some((b) => b.meshUid)) out.error = 'weapon has no model';
     return out;
   }
-  if (out.role === 'skin' || out.role === 'unknown') return out;
+  if (out.role === 'skin') return out;
   const { name, category } = attachmentName(forge, uid, it.payload);
   out.name = name;
   out.category = category;

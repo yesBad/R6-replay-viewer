@@ -6,6 +6,7 @@
  *   export <file.rec> [out.json]  (unit 05)
  *   calibrate-eye <folder…>       (unit 03)
  *   versions <dir> [--parse] [--json]  (unit 78: version / season / build / profile / support / failures per match)
+ *   weapon-parts <dir…> [--out parts.json] [--code <build>]  (unit 129: every loadout weapon's part uids)
  * Never prints player names unless --names is given.
  */
 import fs from 'node:fs';
@@ -13,6 +14,7 @@ import { PNG } from 'pngjs';
 import { calibrateEyeCli } from './channels/entities/cli';
 import { exportCli, matchCli } from './cli/index';
 import { versionsCli } from './cli/versions';
+import { weaponPartsCli } from './cli/weaponParts';
 import type { DecodeContext, DecoderName } from './contracts';
 import { channelName } from './core/container';
 import { PacketStream } from './core/PacketStream';
@@ -253,8 +255,12 @@ async function main(argv: string[]): Promise<number> {
       return calibrateEyeCli(args);
     case 'versions':
       return versionsCli(args);
+    case 'weapon-parts':
+      return weaponPartsCli(args);
     default:
-      console.error('commands: dump | plot-tracks | match | export | calibrate-eye | versions');
+      console.error(
+        'commands: dump | plot-tracks | match | export | calibrate-eye | versions | weapon-parts',
+      );
       return 2;
   }
 }

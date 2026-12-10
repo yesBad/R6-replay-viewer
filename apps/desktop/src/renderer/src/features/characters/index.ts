@@ -106,6 +106,7 @@ import {
   itemClips3p,
   itemWeapon,
 } from './fpItems';
+import { type FpKick, fpKickAt, fpRecoilFlags, kickClassOf } from './fpRecoil';
 import {
   heldFlags,
   heldStats,
@@ -277,6 +278,8 @@ class CharacterSystem {
   private drive: DriveState[] = [];
   private timeline: RoundTimeline | null = null;
   private weapons = new Map<string, WeaponTrack>();
+  /** Unit 126: scratch kick of the procedural viewmodel. */
+  private readonly kickTmp: FpKick = { pitch: 0, back: 0, drop: 0, roll: 0 };
   /** Unit 68: players with a primary (slot 2) weapon track; the others carry a shield in its place. */
   private primaryOwners = new Set<number>();
   /** Loaded characters by hero, kept across rounds (operators repeat within a match). */
@@ -1473,16 +1476,25 @@ class CharacterSystem {
       return;
     }
     this.vmLast = { path: 'procedural', reason: fpStats.reason, weapon: fp.d.weapon };
+    const shots = this.timeline.players[p.index]?.shots;
+    // unit 126: the weapon's own kick by class (no pitch over an aimed sight), bob and sway cut aimed
     const pose = solveViewmodel(
       this.viewmodel.skeleton,
       fp.d.input.weapon,
       fp.d.motion,
       this.viewmodel.sightHeight,
+      fpRecoilFlags.on ? this.fpKick(fp.d, shots, ctx.time) : undefined,
     );
-    const shots = this.timeline.players[p.index]?.shots;
     const quiet = this.viewmodel.weapon.info.suppressed;
     this.viewmodel.setHeld(undefined, null);
     this.viewmodel.update(ctx.activeCamera, pose, shots && !quiet ? flashAt(shots, ctx.time) : null);
+  }
+
+  /** Unit 126: the procedural viewmodel's kick at t for the held weapon's class. */
+  private fpKick(d: DriveResult, shots: Float64Array | undefined, t: number): FpKick {
+    const wt = d.weapon.entityId ? this.weapons.get(d.weapon.entityId) : undefined;
+    const cls = kickClassOf(wt ?? { slot: d.weapon.slot }, d.weapon.kind);
+    return fpKickAt(shots, t, d.input.weapon.ads, cls, this.kickTmp);
   }
 
   /**

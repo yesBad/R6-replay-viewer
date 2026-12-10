@@ -46,6 +46,9 @@ optional fields, new union members via interface augmentation). Report any contr
   width 110). Tests are colocated `*.test.ts` (Vitest). Real-data tests are gated by `testEnv().real`
   (`R6_REAL=1`) and must never write into the game folder.
 - `@r6/shared` is browser-safe; Node-only helpers are in `@r6/shared/node`.
+- Every silent fallback (stand-in model, procedural clip, default lighting, missing texture or sound) records itself
+  once per item with `recordFallback(area, item, fallback, reason)` on its load or state path, never per frame and
+  never with a player name (`docs/DEVELOPMENT.md` "Fallbacks, logs and diagnostics", unit 124).
 - Mocks (`src/mock/`) are the stand-ins for other units' work: `createMockRound`, `createMockMapScene`,
   `createMockCharacter`, `createMockSoundMap`, `mockMediaWav`, `createMockLibrary`.
 

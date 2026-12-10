@@ -17,6 +17,7 @@ import {
   type Vec3,
 } from '@r6/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fallbacks } from '../diagnostics/fallbacks';
 import { getSceneAt, ScenePool } from '../playback/scene';
 import { MediaFetchError } from './bufferCache';
 import { AudioEngine, type AudioEngineOptions, type AudioFrame, audioRoundFlags } from './engine';
@@ -136,6 +137,7 @@ const started = (ctx: FakeAudioContext): FakeBufferSource[] => ctx.sources.filte
 let warn: ReturnType<typeof vi.spyOn>;
 beforeEach(() => {
   warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  fallbacks.clear();
 });
 afterEach(() => {
   warn.mockRestore();
@@ -482,7 +484,11 @@ describe('AudioEngine voices', () => {
     const st = h.eng.stats();
     expect(st.cuesUnavailable).toBe(2);
     expect(st.voicesActive).toBe(0);
-    expect(warn).toHaveBeenCalledTimes(1);
+    // one warning for the file (plus, once, the unit 124 fallback line)
+    expect(warn.mock.calls.filter((c: unknown[]) => String(c[0]).startsWith('[audio]'))).toHaveLength(1);
+    expect(
+      warn.mock.calls.filter((c: unknown[]) => String(c[0]).startsWith('[fallback] sound: sound media')),
+    ).toHaveLength(1);
   });
 });
 

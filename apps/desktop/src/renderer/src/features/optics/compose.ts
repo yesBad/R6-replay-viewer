@@ -41,6 +41,8 @@ export interface ComposeStats {
 
 export interface ComposedWeapon extends LoadedWeapon {
   stats: ComposeStats;
+  /** Unit 124: attachments with a model but no socket on this weapon (not drawn). */
+  unplacedParts?: AttachmentAsset[];
 }
 
 interface Reticle {
@@ -270,6 +272,7 @@ export function composeWeapon(
   const wa = weapon.asset;
   if (!weapon.part || !wa.weapon) return undefined;
   const stats: ComposeStats = { real: 0, unplaced: 0, fallbackOptic: false, draws: 0, triangles: 0 };
+  const unplacedParts: AttachmentAsset[] = [];
   const rigid: RigidSource[] = [];
   const box = new THREE.Box3();
   const addBox = (g: THREE.BufferGeometry, m: THREE.Matrix4, into: THREE.Box3) => {
@@ -314,6 +317,7 @@ export function composeWeapon(
     const socket = socketOf(wa, asset);
     if (!socket) {
       stats.unplaced++;
+      unplacedParts.push(asset);
       continue;
     }
     const sm = nodeMatrix(socket);
@@ -474,5 +478,6 @@ export function composeWeapon(
     eyepiece,
     suppressed,
     stats,
+    ...(unplacedParts.length ? { unplacedParts } : {}),
   };
 }

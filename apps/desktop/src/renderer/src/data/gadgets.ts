@@ -33,6 +33,15 @@ export const gadgetKey = (u: string): string => BigInt(u).toString();
 /** Model / manifest cache key: the uid within the current game build (older-season builds have their own models). */
 const cacheKey = (u: string): string => `${buildTag()}:${gadgetKey(u)}`;
 
+/** Unit 124: why a uid has no model (the last error), for the fallback registry (devices.ts). */
+const errors = new Map<string, string>();
+export function gadgetError(assetUid: U64): string | undefined {
+  return isUid(assetUid) ? errors.get(gadgetKey(assetUid)) : undefined;
+}
+const noteError = (uid: string, e: unknown) => {
+  if (isUid(uid)) errors.set(gadgetKey(uid), e instanceof Error ? e.message : String(e));
+};
+
 async function fetchManifest(ref: GadgetRef | null | undefined): Promise<GadgetAsset | null> {
   if (!ref) return null;
   try {
@@ -44,6 +53,7 @@ async function fetchManifest(ref: GadgetRef | null | undefined): Promise<GadgetA
     return a;
   } catch (e) {
     console.warn(`[gadgets] ${ref.assetUid} manifest unavailable`, e instanceof Error ? e.message : e);
+    noteError(ref.assetUid, e);
     return null;
   }
 }
@@ -64,11 +74,15 @@ export async function loadGadgets(assetUids: readonly U64[]): Promise<Record<U64
       } catch (e) {
         // older main process / mock bridge without the channel: no models, proxies stay
         console.warn('[gadgets] ensureGadgets failed', e instanceof Error ? e.message : e);
+        for (const k of todo) noteError(k, e);
         return {};
       }
     })();
     for (const k of todo) {
-      const p = refs.then((r) => fetchManifest(r[k]));
+      const p = refs.then((r) => {
+        if (r[k] === null) noteError(k, 'no model could be built for this spawn resource');
+        return fetchManifest(r[k]);
+      });
       manifests.set(ck(k), p);
       // a missing manifest may become available later (extraction enabled, Oodle found): retry next round
       p.then((a) => {
@@ -120,6 +134,7 @@ export function gadgetModel(assetUid: U64): Promise<GadgetModel | null> {
       return { asset: asset as GadgetModel['asset'], template };
     } catch (e) {
       console.warn(`[gadgets] ${k} model unavailable`, e instanceof Error ? e.message : e);
+      noteError(k, e);
       return null;
     }
   })();

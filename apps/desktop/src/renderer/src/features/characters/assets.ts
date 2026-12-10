@@ -11,6 +11,7 @@ import * as THREE from 'three';
 import { type GLTF, GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { invoke } from '../../bridge';
 import { assetBuildOptions, getSettings, ipcErrorMessage } from '../../data';
+import { recordFallback } from '../diagnostics/fallbacks';
 import { memoryFlags } from '../engine/memoryFlags';
 import { qualityOf } from '../engine/quality';
 import { releaseOutlines } from './outlineShare';
@@ -360,6 +361,8 @@ export async function loadPart(
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     console.warn(`[characters] ${what} failed to load`, msg);
+    // unit 124 (weapon attachments are reported by the optics library with the failed step)
+    if (!what.startsWith('attachment ')) recordFallback('characters', what, 'procedural proxy part', msg);
     done?.(msg);
     return undefined;
   }
@@ -545,13 +548,22 @@ export async function loadRoundCharacters(
   } catch (e) {
     const msg = ipcErrorMessage(e instanceof Error ? e.message : String(e));
     console.warn('[characters] ensureCharacters failed', msg);
+    recordFallback('characters', 'operator models', 'stand-in mannequins', msg); // unit 124
     report?.ensured(undefined, msg);
     return out;
   }
   report?.ensured(refs ?? {});
   await Promise.all(
     Object.entries(refs ?? {}).map(async ([hero, ref]) => {
-      if (!ref) return;
+      if (!ref) {
+        recordFallback(
+          'characters',
+          `operator ${hero}`,
+          'stand-in mannequin',
+          'its model could not be extracted',
+        );
+        return;
+      }
       try {
         const res = await fetch(ref.manifestUrl);
         if (!res.ok) throw new Error(`manifest ${res.status}`);
@@ -565,6 +577,7 @@ export async function loadRoundCharacters(
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         console.warn(`[characters] ${hero} unavailable`, msg);
+        recordFallback('characters', `operator ${hero}`, 'stand-in mannequin', msg); // unit 124
         report?.failed(hero, msg);
       }
     }),

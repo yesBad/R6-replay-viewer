@@ -9,6 +9,7 @@
 
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { useLaunchOptions, useSettings } from '../data';
+import { muteFallbacks } from '../features/diagnostics/fallbacks';
 import { navigate, useScreen } from '../screens';
 import { MOTION } from '../theme';
 import { ToastHost } from '../ui';
@@ -47,6 +48,8 @@ export function AppShell({ children, bare, background = 'video' }: AppShellProps
   // '' / null = "auto-detect" (optional paths are cleared with null; older builds stored '').
   const gameDir = settings.core.gameDir || install.info?.gameDir;
   const realRun = !!launch && !launch.e2e && !launch.mock;
+  // unit 124: the mock build's stand-ins (synthetic operators without weapons, no game sound) are not fallbacks
+  useEffect(() => muteFallbacks(!!launch?.mock), [launch?.mock]);
 
   // Re-detect when the game folder setting changes (after the first detection).
   const lastDir = useRef(settings.core.gameDir);
