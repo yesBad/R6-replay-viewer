@@ -86,7 +86,7 @@ type Props = {
   needsLights?: boolean;
 };
 
-/** `m` is `drawn` or a variant of it (up to two levels: a clip variant of a side variant). */
+/** `m` is `drawn` or a variant of it (up to two levels: a variant of a variant). */
 function drawnAs(drawn: THREE.Material | null, m: THREE.Material): boolean {
   if (!drawn) return false;
   let p: unknown = m;
@@ -101,7 +101,7 @@ function reasonOf(d: Diag, m: THREE.Material): string {
   const seen = d.versions.get(m);
   d.versions.set(m, m.version);
   if (p.programs === undefined) return 'new';
-  // a variant drawn in place of the draw's material (side / clip / shadow-kind variants, or a variant of one)
+  // a variant drawn in place of the draw's material (side, instancing or shadow-kind variants, or a variant of one)
   // is that draw's
   if (!drawnAs(d.material, m)) return 'compile';
   if (seen !== undefined && seen !== m.version) return 'version';
