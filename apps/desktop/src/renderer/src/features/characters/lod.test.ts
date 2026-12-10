@@ -1,9 +1,10 @@
 import * as THREE from 'three';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { LoadedPart, SkinnedSource } from './assets';
 import { outlineFlags, SkinnedRig } from './character';
 import { CHARACTER_HEIGHT, CharacterLodPicker, charLodFlags, charLodQuality, lodForHeight } from './lod';
 import { createTeamMaterials } from './materials';
+import { resetCharCpuFlags, setCharCpuFlags } from './poseSkip';
 import { resolveSkeleton } from './skeleton';
 
 /** A skinned source of `tris` triangles on joints Hips / Spine with a named material. */
@@ -12,6 +13,7 @@ function source(
   node: string,
   material: string,
   lod?: { level: number; node: string },
+  spineZ = 1.2,
 ): SkinnedSource {
   const n = tris * 3;
   const g = new THREE.BufferGeometry();
@@ -32,7 +34,7 @@ function source(
     geometry: g,
     material: m,
     jointNames: ['Hips', 'Spine'],
-    boneInverses: [new THREE.Matrix4(), new THREE.Matrix4().makeTranslation(0, 0, -1.2)],
+    boneInverses: [new THREE.Matrix4(), new THREE.Matrix4().makeTranslation(0, 0, -spineZ)],
     node,
     lod,
   };
@@ -40,7 +42,12 @@ function source(
 
 function part(): LoadedPart {
   return {
-    skinned: [source(8, 'body_0', 'skin'), source(4, 'body_0', 'gear'), source(2, 'body_1', 'strap')],
+    skinned: [
+      source(8, 'body_0', 'skin'),
+      source(4, 'body_0', 'gear'),
+      // another binding: its own skeleton also with `charSkinShare` (unit 120)
+      source(2, 'body_1', 'strap', undefined, 1.25),
+    ],
     rigid: [],
     lods: {
       rigid: [],
@@ -57,58 +64,65 @@ function part(): LoadedPart {
 
 const tris = (m: THREE.Mesh) => (m.geometry.index?.count ?? 0) / 3;
 
+afterEach(() => resetCharCpuFlags());
+
 describe('character LODs', () => {
-  it('draws the level asked for on the LOD0 skeletons, with the outline following', () => {
-    const tm = createTeamMaterials('#3388ff');
-    const rig = new SkinnedRig(resolveSkeleton(), {
-      outline: tm,
-      material: (m) => m.clone(),
-      renderOrder: 0,
-    });
-    rig.addPart(part(), 0);
-    rig.mergeOutlines();
-    rig.setOutline(true, true);
-    const meshes = rig.group.children as THREE.SkinnedMesh[];
-    const bodies = () =>
-      meshes.filter(
-        (m) => m.visible && m.name !== 'outline' && m.material !== tm.hull && m.material !== tm.xray,
-      );
-    const outline = meshes.find((m) => m.name === 'outline') as THREE.SkinnedMesh;
-    const lod0 = bodies();
-    expect(rig.lodLevels).toBe(2);
-    expect(lod0.map(tris)).toEqual([8, 4, 2]);
-    expect(outline.geometry.index?.count).toBe((8 + 4 + 2) * 3);
+  it.each([true, false])(
+    'draws the level asked for on the LOD0 skeletons, with the outline following (skin share %s)',
+    (share) => {
+      setCharCpuFlags({ charSkinShare: share });
+      const tm = createTeamMaterials('#3388ff');
+      const rig = new SkinnedRig(resolveSkeleton(), {
+        outline: tm,
+        material: (m) => m.clone(),
+        renderOrder: 0,
+      });
+      rig.addPart(part(), 0);
+      rig.mergeOutlines();
+      rig.setOutline(true, true);
+      const meshes = rig.group.children as THREE.SkinnedMesh[];
+      const bodies = () =>
+        meshes.filter(
+          (m) => m.visible && m.name !== 'outline' && m.material !== tm.hull && m.material !== tm.xray,
+        );
+      const outline = meshes.find((m) => m.name === 'outline') as THREE.SkinnedMesh;
+      const lod0 = bodies();
+      expect(rig.lodLevels).toBe(2);
+      expect(lod0.map(tris)).toEqual([8, 4, 2]);
+      expect(outline.geometry.index?.count).toBe((8 + 4 + 2) * 3);
 
-    rig.setLod(1);
-    expect(rig.lod).toBe(1);
-    const l1 = bodies();
-    // body_0 at LOD1 (both primitives), body_1 has no LODs: its LOD0
-    expect(l1.map(tris).sort()).toEqual([2, 2, 4]);
-    const skin1 = l1.find((m) => tris(m) === 4) as THREE.SkinnedMesh;
-    const skin0 = lod0[0];
-    expect(skin1.skeleton).toBe(skin0.skeleton);
-    expect(skin1.material).toBe(skin0.material);
-    expect(skin1.castShadow).toBe(skin0.castShadow);
-    expect(outline.geometry.index?.count).toBe((4 + 2 + 2) * 3);
-    // bone indices of body_1 stay offset past body_0's two primitives' bones (2 joints each)
-    const si = outline.geometry.attributes.skinIndex.array as Uint16Array;
-    expect(si[si.length - 1]).toBe(1 + 4);
+      rig.setLod(1);
+      expect(rig.lod).toBe(1);
+      const l1 = bodies();
+      // body_0 at LOD1 (both primitives), body_1 has no LODs: its LOD0
+      expect(l1.map(tris).sort()).toEqual([2, 2, 4]);
+      const skin1 = l1.find((m) => tris(m) === 4) as THREE.SkinnedMesh;
+      const skin0 = lod0[0];
+      expect(skin1.skeleton).toBe(skin0.skeleton);
+      expect(skin1.material).toBe(skin0.material);
+      expect(skin1.castShadow).toBe(skin0.castShadow);
+      expect(outline.geometry.index?.count).toBe((4 + 2 + 2) * 3);
+      // bone indices of body_1 stay offset past body_0's bones (2 joints; once with the primitives sharing a
+      // skeleton, unit 120, else once per primitive)
+      const si = outline.geometry.attributes.skinIndex.array as Uint16Array;
+      expect(si[si.length - 1]).toBe(1 + (share ? 2 : 4));
 
-    rig.setLod(9); // clamped to 2; the stray material is skipped
-    expect(rig.lod).toBe(2);
-    expect(bodies().map(tris).sort()).toEqual([1, 2]);
-    expect(outline.geometry.index?.count).toBe((1 + 2) * 3);
+      rig.setLod(9); // clamped to 2; the stray material is skipped
+      expect(rig.lod).toBe(2);
+      expect(bodies().map(tris).sort()).toEqual([1, 2]);
+      expect(outline.geometry.index?.count).toBe((1 + 2) * 3);
 
-    // per-part outlines cannot follow a level: LOD0
-    outlineFlags.merge = false;
-    rig.setLod(2);
-    expect(rig.lod).toBe(0);
-    expect(bodies().length).toBe(3);
-    outlineFlags.merge = true;
-    rig.setLod(0);
-    expect(bodies().map(tris)).toEqual([8, 4, 2]);
-    rig.dispose();
-  });
+      // per-part outlines cannot follow a level: LOD0
+      outlineFlags.merge = false;
+      rig.setLod(2);
+      expect(rig.lod).toBe(0);
+      expect(bodies().length).toBe(3);
+      outlineFlags.merge = true;
+      rig.setLod(0);
+      expect(bodies().map(tris)).toEqual([8, 4, 2]);
+      rig.dispose();
+    },
+  );
 
   it('picks the level from the projected height', () => {
     expect(lodForHeight(1000, [480, 320, 200, 120, 64])).toBe(0);

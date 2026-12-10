@@ -25,15 +25,18 @@
  *    sweep and no mirror (the tree has one one-handed node, the master and lean sweeps two each).
  */
 import type { AnimMirrorTable, Quat, RoundData, TpWeaponRole, Vec3 } from '@r6/shared';
+import { quatMultiply, quatRotate } from '@r6/shared';
 import { buildEaseKeys, type EaseKeys, evalEaseKeys } from '../camera/curves';
 import { leanKeys } from '../camera/sampler';
 import {
   type ClipSkeleton,
+  canonChain,
   clipCanonDeltas,
   clipSkeleton,
   clipSocketLocal,
   sampleClipWorld,
   socketWorld,
+  worldScratch,
 } from './anim';
 import { applyFlinch } from './animLoco';
 import type { FpClip } from './fpanim';
@@ -42,6 +45,7 @@ import {
   type Delta,
   deltaApply,
   deltaBlend,
+  hypot3,
   qconj,
   qmul,
   qrot,
@@ -101,6 +105,8 @@ export interface TpAimLast {
 }
 
 const PITCH_SAMPLES = 400;
+/** Unit 120: `tpAimStats.last` keys of the replay's player indices (not a new string per frame). */
+const PLAYER_KEYS = Array.from({ length: 16 }, (_, i) => String(i));
 
 const emptyPitch = (): TpAimStats['pitch'] => ({ stand: [], crouch: [], prone: [], sprint: [], lowered: [] });
 
@@ -346,9 +352,16 @@ export interface Sample {
 
 const lq = new Float64Array(4);
 const lp = new Float64Array(3);
+/** Unit 120: the ADS offset's socket samples (read within `tpAimLayer`). */
+const adsQ0 = new Float64Array(4);
+const adsP0 = new Float64Array(3);
+const adsQ1 = new Float64Array(4);
+const adsP1 = new Float64Array(3);
 
 function sample(sk: RigSkeleton, cs: ClipSkeleton, c: FpClip, t: number): Sample {
-  const world = sampleClipWorld(cs, c.data, t);
+  // unit 120: only the canonical bones and their ancestors (all this reads, Spine2 included), into a reused pose:
+  // the deltas and the socket are copied out of it before the next sample
+  const world = sampleClipWorld(cs, c.data, t, worldScratch(cs), canonChain(cs));
   const C = clipCanonDeltas(sk, cs, world);
   const sp2 = cs.canonBone[B.Spine2];
   if (sp2 < 0 || !clipSocketLocal(c.data, t, lq, lp))
@@ -393,6 +406,41 @@ const UPPER: readonly number[] = [
 ];
 
 const rotZ = (yaw: number): Quat => [0, 0, Math.sin(yaw / 2), Math.cos(yaw / 2)];
+
+/** Unit 120: `layUpper`'s scratch (`deltaBlend` copies what it keeps, never its inputs). */
+const luDelta: Delta = { q: [0, 0, 0, 1], p: [0, 0, 0], b: [0, 0, 0] };
+const luSub: Vec3 = [0, 0, 0];
+const luRot: Vec3 = [0, 0, 0];
+
+/**
+ * D[c] = blend(base[c], the sample's bone turned by R and re-rooted from its Spine onto `to`, w) for the upper
+ * body: what `deltaBlend(base[c], { q: qmul(R, d.q), p: vadd(qrot(R, vsub(d.p, from)), to), b: d.b }, w)` gives,
+ * the same operations in the same order, without the intermediate arrays and objects per bone.
+ */
+export function layUpper(
+  D: Delta[],
+  base: readonly Delta[],
+  s: Sample,
+  R: Readonly<Quat>,
+  to: Readonly<Vec3>,
+  w: number,
+) {
+  const from = s.C[B.Spine].p;
+  const t = luDelta;
+  for (const c of UPPER) {
+    const d = s.C[c];
+    quatMultiply(R, d.q, t.q);
+    luSub[0] = d.p[0] - from[0];
+    luSub[1] = d.p[1] - from[1];
+    luSub[2] = d.p[2] - from[2];
+    quatRotate(R, luSub, luRot);
+    t.p[0] = luRot[0] + to[0];
+    t.p[1] = luRot[1] + to[1];
+    t.p[2] = luRot[2] + to[2];
+    t.b = d.b;
+    D[c] = deltaBlend(base[c], t, w);
+  }
+}
 
 /** Pitch (deg) of a weapon frame's barrel (+Y). */
 export function barrelPitch(q: Readonly<Quat>): number {
@@ -463,20 +511,17 @@ export function tpAimLayer(
     return (p: Readonly<Vec3>): Vec3 => vadd(qrot(R, vsub(p, from)), to);
   };
   const move = mover(acc);
-  for (const c of UPPER) {
-    const d = acc.C[c];
-    D[c] = deltaBlend(base[c], { q: qmul(R, d.q), p: move(d.p), b: d.b }, aim);
-  }
+  layUpper(D, base, acc, R, to, aim);
   let weapon: RigPose['weapon'] = acc.socket ? { q: qmul(R, acc.sq), p: move(acc.sp) } : null;
 
   // ADS: the theater offset on the socket (Spine2 frame), the hands following by IK
   let adsShift = 0;
   const off = clips.adsOffset;
   if (weapon && off && a.ads > 0.001 && aim > 0.001) {
-    const q0 = new Float64Array(4);
-    const p0 = new Float64Array(3);
-    const q1 = new Float64Array(4);
-    const p1 = new Float64Array(3);
+    const q0 = adsQ0;
+    const p0 = adsP0;
+    const q1 = adsQ1;
+    const p1 = adsP1;
     if (
       clipSocketLocal(off.data, 0, q0, p0) &&
       clipSocketLocal(off.data, clamp(a.ads, 0, 1) * off.data.duration, q1, p1)
@@ -490,7 +535,7 @@ export function tpAimLayer(
       const dw = qrot(qmul(D[B.Spine2].q, bind), [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]);
       const k = aim;
       const shift: Vec3 = [dw[0] * k, dw[1] * k, dw[2] * k];
-      adsShift = Math.hypot(shift[0], shift[1], shift[2]);
+      adsShift = hypot3(shift[0], shift[1], shift[2]);
       weapon = { q: weapon.q, p: vadd(weapon.p, shift) };
       handsFollow(sk, D, shift);
     }
@@ -514,10 +559,7 @@ export function tpAimLayer(
     S = mirror(S);
     const w = clamp(layers[0].w, 0, 1);
     const mv = mover(S);
-    for (const c of UPPER) {
-      const d = S.C[c];
-      D[c] = deltaBlend(D[c], { q: qmul(R, d.q), p: mv(d.p), b: d.b }, w);
-    }
+    layUpper(D, D, S, R, to, w);
     if (S.socket) {
       const sq = qmul(R, S.sq);
       const sp = mv(S.sp);
@@ -583,22 +625,46 @@ export function tpAimRecord(
   at?: { player: number; t: number; a: TpAimInput; pos: Readonly<Vec3>; yaw: number; weapon?: string },
 ) {
   tpAimStats.frames++;
-  if (at)
-    tpAimStats.last[String(at.player)] = {
-      t: at.t,
-      cat,
-      pitch: (viewPitch * 180) / Math.PI,
-      weapon: weapon ? barrelPitch(weapon.q) : null,
-      lean: at.a.lean,
-      mirrored: r.mirrored,
-      ads: at.a.ads,
-      adsShift: r.adsShift,
-      aim: at.a.aim,
-      pos: [at.pos[0], at.pos[1], at.pos[2]],
-      yaw: at.yaw,
-      sw: r.sw,
-      shield: r.shield,
-    };
+  if (at) {
+    // unit 120: the player's entry is updated in place (the hook hands out a copy and starts a new record)
+    const key = PLAYER_KEYS[at.player] ?? String(at.player);
+    const e = tpAimStats.last[key];
+    const pitch = (viewPitch * 180) / Math.PI;
+    const wp = weapon ? barrelPitch(weapon.q) : null;
+    if (!e)
+      tpAimStats.last[key] = {
+        t: at.t,
+        cat,
+        pitch,
+        weapon: wp,
+        lean: at.a.lean,
+        mirrored: r.mirrored,
+        ads: at.a.ads,
+        adsShift: r.adsShift,
+        aim: at.a.aim,
+        pos: [at.pos[0], at.pos[1], at.pos[2]],
+        yaw: at.yaw,
+        sw: r.sw,
+        shield: r.shield,
+      };
+    else {
+      e.t = at.t;
+      e.cat = cat;
+      e.pitch = pitch;
+      e.weapon = wp;
+      e.lean = at.a.lean;
+      e.mirrored = r.mirrored;
+      e.ads = at.a.ads;
+      e.adsShift = r.adsShift;
+      e.aim = at.a.aim;
+      e.pos[0] = at.pos[0];
+      e.pos[1] = at.pos[1];
+      e.pos[2] = at.pos[2];
+      e.yaw = at.yaw;
+      e.sw = r.sw;
+      e.shield = r.shield;
+    }
+  }
   if (at && Math.abs(at.a.lean) > 0.001) tpAimStats.lean++;
   if (r.mirrored > MIRROR_MIN) tpAimStats.mirrored++;
   if (r.adsShift > 0) tpAimStats.ads++;

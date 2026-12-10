@@ -42,13 +42,15 @@ function fakeRenderer(value: number) {
   return { renderer, gl, calls };
 }
 
+const RT = {} as THREE.WebGLRenderTarget;
+
 describe('FrameReadback', () => {
   it('reads only from poll, once the fence has passed', () => {
     const { renderer, gl, calls } = fakeRenderer(2.5);
     const rb = new FrameReadback(renderer);
     const out = new Float32Array(4);
     let got = -1;
-    expect(rb.read({} as THREE.WebGLRenderTarget, 0, 0, 1, 1, out, (b) => (got = b[0]))).toBe(true);
+    expect(rb.read(RT, 0, 0, 1, 1, out, (b) => (got = b[0]))).toBe(true);
     expect(renderer.getRenderTarget()).toBe(null); // restored
     expect(calls).toEqual(['readPixels']);
     rb.poll(); // GPU not done: no read
@@ -59,6 +61,7 @@ describe('FrameReadback', () => {
     expect(got).toBe(2.5);
     expect(calls).toEqual(['readPixels', 'getBufferSubData']);
     expect(rb.size).toBe(0);
+    expect(rb.stats()).toMatchObject({ issued: 1, read: 1, failed: 0 });
   });
 
   it('clear() fails the reads in flight', () => {
@@ -66,7 +69,7 @@ describe('FrameReadback', () => {
     const rb = new FrameReadback(renderer);
     let failed = 0;
     rb.read(
-      {} as THREE.WebGLRenderTarget,
+      RT,
       0,
       0,
       1,
@@ -77,6 +80,44 @@ describe('FrameReadback', () => {
     );
     rb.clear();
     expect(failed).toBe(1);
+    expect(rb.size).toBe(0);
+  });
+
+  it('a read whose GL call throws still runs its fail', () => {
+    const { renderer, gl } = fakeRenderer(1);
+    const rb = new FrameReadback(renderer);
+    let failed = 0;
+    rb.read(
+      RT,
+      0,
+      0,
+      1,
+      1,
+      new Float32Array(4),
+      () => undefined,
+      () => failed++,
+    );
+    gl.getBufferSubData = () => {
+      throw new Error('lost');
+    };
+    gl.gpuDone = true;
+    expect(() => rb.poll()).toThrow('lost');
+    expect(failed).toBe(1);
+    expect(rb.stats().failed).toBe(1);
+  });
+
+  it('a throwing callback does not stop the other reads', () => {
+    const { renderer, gl } = fakeRenderer(1);
+    const rb = new FrameReadback(renderer);
+    let second = 0;
+    const out = new Float32Array(4);
+    rb.read(RT, 0, 0, 1, 1, out, () => {
+      throw new Error('boom');
+    });
+    rb.read(RT, 0, 0, 1, 1, out, () => second++);
+    gl.gpuDone = true;
+    expect(() => rb.poll()).toThrow('boom');
+    expect(second).toBe(1);
     expect(rb.size).toBe(0);
   });
 });

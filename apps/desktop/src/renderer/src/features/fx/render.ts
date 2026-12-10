@@ -530,6 +530,19 @@ void main() {
 }
 `;
 
+/**
+ * Unit 114: a stand-in drawing `src`'s geometry with its material, for compiling its programs ahead (never drawn,
+ * never added to the scene). The real meshes are hidden until their first effect, and the overlay is a scene
+ * child the scene sweep never visits, so their programs were built in the frame of the first smoke or stun.
+ */
+export function programProxy(src: THREE.Mesh): THREE.Mesh {
+  const m = new THREE.Mesh(src.geometry, src.material);
+  m.name = `${src.name}:warm`;
+  m.frustumCulled = false;
+  m.renderOrder = src.renderOrder;
+  return m;
+}
+
 export class ScreenOverlay {
   readonly mesh: THREE.Mesh;
   private readonly mat: THREE.ShaderMaterial;

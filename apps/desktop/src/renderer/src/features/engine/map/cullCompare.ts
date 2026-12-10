@@ -3,6 +3,11 @@
  * of a culler's inputs driven through the same random camera walk. Used by the unit test (synthetic maps) and
  * the `engine.cullCheck` hook (the loaded real map). The copies own their instance buffers, mesh flags, chunk
  * indices and destruction state, so the live map is not touched.
+ *
+ * Unit 117 (`cullBins`): the grid copy leaves the LOD picks of chunks outside its frustum for other views. After
+ * every pass the check compares what its own view can draw (everything but the left chunks' indices); on about a
+ * third of the steps it then finishes them, as a render of another view does (`prepareRender`), and compares
+ * everything.
  */
 import * as THREE from 'three';
 import { cullGridFlags, NO_SLACK } from './cullGrid';
@@ -72,8 +77,14 @@ export function cloneCuller(src: MapCuller): MapCuller {
   return new MapCuller(cells, groups, chunks);
 }
 
-/** Differences between two cullers' visible state (empty = identical). */
-export function cullDiff(a: MapCuller, b: MapCuller, max = 20): string[] {
+/**
+ * Differences between two cullers' visible state (empty = identical). Both are first made to finish the LOD picks
+ * their last pass left for other views (unit 117; this changes them), so this is the state every view draws; with
+ * `ownView`, `a` keeps them and the left chunks' indices are not compared (its own view cannot draw them).
+ */
+export function cullDiff(a: MapCuller, b: MapCuller, max = 20, ownView = false): string[] {
+  if (!ownView) a.finishDeferred();
+  b.finishDeferred();
   const out: string[] = [];
   const push = (s: string) => {
     if (out.length < max) out.push(s);
@@ -117,14 +128,16 @@ export function cullDiff(a: MapCuller, b: MapCuller, max = 20): string[] {
     const cl = c.lod;
     const dl = d.lod;
     if (!cl || !dl) return;
-    if (cl.level.join() !== dl.level.join()) push(`chunk ${i} levels`);
-    // what a drawn chunk draws: its index (LOD0 or the per-item one) and range
-    if (!c.mesh.visible) return;
+    // what a drawn chunk draws: its index (LOD0 or the per-item one), range and, per item, levels. Levels not
+    // drawn (a hidden chunk, or one drawn at LOD0) are the ones of the last pick, which (unit 117) may have been
+    // left for other views and never finished
+    if (!c.mesh.visible || (ownView && a.isDeferred(i))) return;
     const ia = c.mesh.geometry.index === cl.dyn ? 'dyn' : c.mesh.geometry.index === cl.lod0 ? 'lod0' : '?';
     const ib = d.mesh.geometry.index === dl.dyn ? 'dyn' : d.mesh.geometry.index === dl.lod0 ? 'lod0' : '?';
     if (ia !== ib) push(`chunk ${i} index ${ia} vs ${ib}`);
     if (c.mesh.geometry.drawRange.count !== d.mesh.geometry.drawRange.count) push(`chunk ${i} draw range`);
     if (ia === 'dyn' && ib === 'dyn') {
+      if (cl.level.join() !== dl.level.join()) push(`chunk ${i} levels`);
       const x = cl.dyn.array;
       const y = dl.dyn.array;
       for (let k = 0; k < cl.len; k++) {
@@ -158,6 +171,15 @@ export interface CullCheckResult {
   meanGroupsVisited: number;
   meanChunksVisited: number;
   slackSkips: number;
+  /**
+   * Unit 117: drawn chunks whose LOD pick the grid pass left for other views (mean), steps that finished them and
+   * the mean ms of a finish (not in `gridMs`: the app pays it only in frames another view renders), groups wholly
+   * in view (mean).
+   */
+  meanChunksDeferred?: number;
+  finishes?: number;
+  finishMs?: number;
+  meanGroupsInside?: number;
   groups: number;
   chunks: number;
   cells: number;
@@ -205,6 +227,10 @@ export function runCullCheck(
   let gv = 0;
   let cv = 0;
   let slack = 0;
+  let deferred = 0;
+  let finishes = 0;
+  let finishMs = 0;
+  let inside = 0;
   let gridMs = 0;
   let fullMs = 0;
   const elemArrays = (c: MapCuller) => [...new Set(c.groups.map((g) => g.elemVisible).filter((x) => !!x))];
@@ -298,8 +324,22 @@ export function runCullCheck(
       gv += g.groupsVisited;
       cv += g.chunksVisited;
       slack += g.slackSkips;
-      const d = cullDiff(A, B, 5);
-      for (const x of d) if (mismatches.length < 40) mismatches.push(`step ${s}: ${x}`);
+      deferred += g.chunksDeferred ?? 0;
+      inside += g.groupsInside ?? 0;
+      // what the grid copy's own view draws, before any other view finishes what it left
+      for (const x of cullDiff(A, B, 5, true))
+        if (mismatches.length < 40) mismatches.push(`step ${s} (view): ${x}`);
+      // another view renders: everything
+      if (rand() < 0.35) {
+        t = performance.now();
+        const n = A.finishDeferred();
+        const ms = performance.now() - t;
+        if (n > 0) {
+          finishes++;
+          finishMs += ms;
+        }
+        for (const x of cullDiff(A, B, 5)) if (mismatches.length < 40) mismatches.push(`step ${s}: ${x}`);
+      }
     }
   } finally {
     cullGridFlags.on = flag;
@@ -312,6 +352,10 @@ export function runCullCheck(
     meanGroupsVisited: Math.round(gv / steps),
     meanChunksVisited: Math.round(cv / steps),
     slackSkips: slack,
+    meanChunksDeferred: Math.round(deferred / steps),
+    finishes,
+    finishMs: finishes ? finishMs / finishes : 0,
+    meanGroupsInside: Math.round(inside / steps),
     groups: src.groups.length,
     chunks: src.chunks.length,
     cells: src.cells.length,

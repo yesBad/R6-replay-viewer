@@ -18,12 +18,25 @@
  * (`gameK <= 0`, which includes the default overhead / minimap) run the full pass. Ortho passes with
  * `gameLodOrtho` run incrementally: their per-item pick does not depend on the camera position.
  */
+import type * as THREE from 'three';
 import type { ChunkLodRt, ChunkRt, InstancedGroupRt } from './culling';
 
 export const CULL_GRID_DEFAULT = true;
 export const CULL_FAST_DIST_DEFAULT = true;
-/** `on`: switch `cullGrid`; `fastDist`: switch `cullFastDist` (distances by `Math.sqrt`, see `sqrtLen`). */
-export const cullGridFlags = { on: CULL_GRID_DEFAULT, fastDist: CULL_FAST_DIST_DEFAULT };
+/** Unit 117 switches, on by default (exact: the cull check compares them against the full pass). */
+export const CULL_BINS_DEFAULT = true;
+export const CULL_INSIDE_DEFAULT = true;
+/**
+ * `on`: switch `cullGrid`; `fastDist`: switch `cullFastDist` (distances by `Math.sqrt`, see `sqrtLen`);
+ * `bins`: switch `cullBins` (chunk bins, chunks outside the view left for other views, see `ChunkBins`);
+ * `inside`: switch `cullInside` (no per-instance frustum test in a group wholly inside it, see `groupReach`).
+ */
+export const cullGridFlags = {
+  on: CULL_GRID_DEFAULT,
+  fastDist: CULL_FAST_DIST_DEFAULT,
+  bins: CULL_BINS_DEFAULT,
+  inside: CULL_INSIDE_DEFAULT,
+};
 
 /**
  * |(x, y, z)| for the culler's per-instance and per-item distances (switch `cullFastDist`). `Math.hypot` is
@@ -136,3 +149,147 @@ export const NO_SLACK: Readonly<LodSlack> = {
 
 /** `ChunkLodRt` with the slack fields (kept on the same object). */
 export type ChunkLodSlack = ChunkLodRt & Partial<LodSlack>;
+
+/**
+ * Unit 117: the merged chunks in spatial bins of their own, built from the chunks' bounding spheres (whatever
+ * cell the chunks were cut by: Chalet's chunks all sit in one map-wide cell). Each bin keeps the box around its
+ * members' spheres; a bin whose box lies outside the view's frustum holds no chunk the view can draw. Chunks
+ * much larger than a bin, or far outside the span of most chunk centres, go to the last bin, whose box is never
+ * tested (each is tested on its own).
+ */
+export interface ChunkBins {
+  /** Bins, the large-chunk bin last. */
+  count: number;
+  /** Bin edge (m, root-local XY). */
+  size: number;
+  /** Per bin: min x, y, z, max x, y, z of its members' sphere boxes (the last bin: unused). */
+  box: Float64Array;
+  /** Members of bin b: `items[start[b]]` to `items[start[b + 1] - 1]` (chunk indices). */
+  start: Int32Array;
+  items: Int32Array;
+  /** Bin of each chunk. */
+  binOf: Int32Array;
+}
+
+/** Chunks per bin aimed for, and the bin edge's range (m). */
+const BIN_TARGET = 8;
+const BIN_MIN_M = 4;
+const BIN_MAX_M = 64;
+/** A chunk whose radius exceeds this many bin edges goes to the large-chunk bin. */
+const BIN_LARGE = 1.5;
+/** Share of chunk centres left out of the grid's span on each side, and the most bins along an axis. */
+const BIN_TRIM = 0.02;
+const BIN_MAX_N = 64;
+
+export function buildChunkBins(spheres: readonly (readonly number[])[]): ChunkBins {
+  const n = spheres.length;
+  const finite = (s: readonly number[]) =>
+    Number.isFinite(s[0]) && Number.isFinite(s[1]) && Number.isFinite(s[2]) && Number.isFinite(s[3]);
+  // the grid spans the 2nd to 98th percentile of the centres: a few far chunks (backdrop rings) would stretch
+  // it into coarse bins; chunks outside it go to the large-chunk bin
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const s = spheres[i];
+    if (!finite(s)) continue;
+    xs.push(s[0]);
+    ys.push(s[1]);
+  }
+  xs.sort((a, b) => a - b);
+  ys.sort((a, b) => a - b);
+  const q = (a: number[], f: number) =>
+    a[Math.min(a.length - 1, Math.max(0, Math.floor(f * (a.length - 1))))];
+  const x0 = xs.length ? q(xs, BIN_TRIM) : 0;
+  const y0 = ys.length ? q(ys, BIN_TRIM) : 0;
+  const x1 = xs.length ? q(xs, 1 - BIN_TRIM) : 0;
+  const y1 = ys.length ? q(ys, 1 - BIN_TRIM) : 0;
+  const w = Math.max(x1 - x0, 1);
+  const h = Math.max(y1 - y0, 1);
+  const want = Math.max(1, n / BIN_TARGET);
+  const size = Math.max(
+    Math.min(BIN_MAX_M, Math.max(BIN_MIN_M, Math.sqrt((w * h) / want))),
+    Math.max(w, h) / BIN_MAX_N,
+  );
+  const nx = Math.max(1, Math.ceil(w / size));
+  const ny = Math.max(1, Math.ceil(h / size));
+  const large = nx * ny;
+  const count = large + 1;
+  const binOf = new Int32Array(n);
+  const per = new Int32Array(count);
+  for (let i = 0; i < n; i++) {
+    const s = spheres[i];
+    let b = large;
+    if (finite(s) && s[3] <= BIN_LARGE * size) {
+      const bx = Math.floor((s[0] - x0) / size);
+      const by = Math.floor((s[1] - y0) / size);
+      // the edge row / column also takes centres just past the trimmed span
+      if (bx >= -1 && bx <= nx && by >= -1 && by <= ny)
+        b = Math.min(ny - 1, Math.max(0, by)) * nx + Math.min(nx - 1, Math.max(0, bx));
+    }
+    binOf[i] = b;
+    per[b]++;
+  }
+  const start = new Int32Array(count + 1);
+  for (let b = 0; b < count; b++) start[b + 1] = start[b] + per[b];
+  const fill = start.slice(0, count);
+  const items = new Int32Array(n);
+  for (let i = 0; i < n; i++) items[fill[binOf[i]]++] = i;
+  const box = new Float64Array(count * 6);
+  for (let b = 0; b < count; b++) {
+    box.fill(Number.POSITIVE_INFINITY, b * 6, b * 6 + 3);
+    box.fill(Number.NEGATIVE_INFINITY, b * 6 + 3, b * 6 + 6);
+  }
+  for (let i = 0; i < n; i++) {
+    const b = binOf[i];
+    if (b === large) continue;
+    const s = spheres[i];
+    const o = b * 6;
+    for (let a = 0; a < 3; a++) {
+      box[o + a] = Math.min(box[o + a], s[a] - s[3]);
+      box[o + 3 + a] = Math.max(box[o + 3 + a], s[a] + s[3]);
+    }
+  }
+  return { count, size, box, start, items, binOf };
+}
+
+/**
+ * Margin (m) by which a sphere or box must lie outside a frustum plane before the culler leaves it to other
+ * views: three's own test (world space, the same sphere) must agree, whatever the rounding.
+ */
+export const OUTSIDE_EPS = 1e-3;
+
+/** True when the box (min x, y, z, max x, y, z at `o`) lies more than `OUTSIDE_EPS` outside one of the planes. */
+export function boxOutside(planes: readonly THREE.Plane[], box: Float64Array, o: number): boolean {
+  for (let k = 0; k < 6; k++) {
+    const p = planes[k];
+    const n = p.normal;
+    // the box corner furthest along the plane normal
+    const x = n.x > 0 ? box[o + 3] : box[o];
+    const y = n.y > 0 ? box[o + 4] : box[o + 1];
+    const z = n.z > 0 ? box[o + 5] : box[o + 2];
+    if (n.x * x + n.y * y + n.z * z + p.constant < -OUTSIDE_EPS) return true;
+  }
+  return false;
+}
+
+/**
+ * Per instanced group: the largest `|instance centre − group centre| − instance radius` (unit 117). A group
+ * whose centre lies at least that far inside every frustum plane has every instance sphere inside the frustum,
+ * so the per-instance frustum test (`sphere outside a plane`) cannot fail and is skipped.
+ */
+export function groupReach(sphere: readonly number[], spheres: Float32Array, count: number): number {
+  let m = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < count; i++) {
+    const dx = spheres[i * 4] - sphere[0];
+    const dy = spheres[i * 4 + 1] - sphere[1];
+    const dz = spheres[i * 4 + 2] - sphere[2];
+    const v = Math.sqrt(dx * dx + dy * dy + dz * dz) - spheres[i * 4 + 3];
+    // NaN in the data: never skip the test
+    if (Number.isNaN(v)) return Number.POSITIVE_INFINITY;
+    if (v > m) m = v;
+  }
+  return m;
+}
+
+/** Margin (m) kept on top of `groupReach` (the plane distances are recomputed per instance in floating point). */
+export const INSIDE_EPS = 1e-6;

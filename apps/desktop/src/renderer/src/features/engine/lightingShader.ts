@@ -25,6 +25,7 @@
  */
 import * as THREE from 'three';
 import { CLUSTER_LOOP, CLUSTER_PARS, clusterUniforms, VOL_BOUNDS, VOL_FETCH } from './lightingClusters';
+import { GI_GAMMA_SKIP_DEFAULT } from './lightingCostFlags';
 
 /** Max volumes the shader loops over (more are dropped, coarsest last). */
 export const MAX_GI_VOLUMES = 32;
@@ -102,6 +103,12 @@ export const lightingUniforms = {
    * saving was within noise (±1 ms). 0: every volume's rows are read, as before.
    */
   r6GiBounds: { value: 0 },
+  /**
+   * Unit 119 (`engine.experiment({ giGammaSkip })`): 1 = a volume stored at irradiance gamma 2 (the sun-bounce
+   * atlas, `BOUNCE_GAMMA`) skips the per-probe `pow( rgb, gamma / 2 )`, which is then `pow( rgb, 1 )`. A uniform,
+   * not a define: switching it compiles nothing. Unset (0, other GI shaders): `pow` as before.
+   */
+  r6GiGammaSkip: { value: GI_GAMMA_SKIP_DEFAULT ? 1 : 0 },
   /**
    * Unit 70: surfaces rougher than this read the probes along the normal instead of the reflection vector
    * (unit 38: 0.6, half the fetches). The game reflects along R at every roughness; above 1 every surface does.
@@ -212,6 +219,7 @@ uniform vec2 r6GiTexels;
 uniform float r6GiScale;
 uniform float r6GiBiasData;
 uniform float r6GiBounds;
+uniform float r6GiGammaSkip;
 
 vec2 r6OctEncode( vec3 d ) {
 	d /= ( abs( d.x ) + abs( d.y ) + abs( d.z ) );
@@ -266,6 +274,9 @@ void r6SampleVolume__S__( int v, vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, o
 	vec3 sumN = vec3( 0.0 );
 	vec3 sumR = vec3( 0.0 );
 	float wsum = 0.0;
+	float gh = t0.w * 0.5;
+	// unit 119: gamma 2 (the relit atlas) needs no pow
+	bool r6Pow = gh != 1.0 || r6GiGammaSkip < 0.5;
 	for ( int i = 0; i < 8; i ++ ) {
 		ivec3 off = ivec3( i, i >> 1, i >> 2 ) & 1;
 		ivec3 pc = clamp( base + off, ivec3( 0 ), ic );
@@ -294,9 +305,14 @@ void r6SampleVolume__S__( int v, vec3 pos, vec3 n, vec3 r, vec3 V, bool wantR, o
 		weight = max( 1e-6, weight );
 		if ( weight < 0.2 ) weight *= weight * weight * 25.0;
 		weight *= max( 0.001, tri.x * tri.y * tri.z );
-		float gh = t0.w * 0.5;
-		sumN += weight * pow( textureLod( __IRR__, r6ProbeUV( tile, octN, r6GiTexels.x, r6GiAtlas.xy ), 0.0 ).rgb, vec3( gh ) );
-		if ( wantR ) sumR += weight * pow( textureLod( __IRR__, r6ProbeUV( tile, octR, r6GiTexels.x, r6GiAtlas.xy ), 0.0 ).rgb, vec3( gh ) );
+		vec3 r6In = textureLod( __IRR__, r6ProbeUV( tile, octN, r6GiTexels.x, r6GiAtlas.xy ), 0.0 ).rgb;
+		if ( r6Pow ) r6In = pow( r6In, vec3( gh ) );
+		sumN += weight * r6In;
+		if ( wantR ) {
+			vec3 r6Ir = textureLod( __IRR__, r6ProbeUV( tile, octR, r6GiTexels.x, r6GiAtlas.xy ), 0.0 ).rgb;
+			if ( r6Pow ) r6Ir = pow( r6Ir, vec3( gh ) );
+			sumR += weight * r6Ir;
+		}
 		wsum += weight;
 	}
 	if ( wsum <= 0.0 ) { blend = 0.0; return; }
