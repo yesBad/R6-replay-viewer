@@ -4,7 +4,7 @@
  */
 import type { TeamIndex, Vec3 } from '../contracts/common';
 import type { DeviceTrack, GameEvent, PlantEvent } from '../contracts/replay';
-import type { SoundCategory } from '../contracts/sound';
+import type { SoundCategory, SoundRecipe } from '../contracts/sound';
 import { type CueContext, catRecipe, devicePos, emit, firstRecipe, ownBoost, playerPos } from './context';
 import { gadgetRecipe } from './destruction';
 
@@ -218,37 +218,48 @@ export function buildGadgetCues(ctx: CueContext): void {
 
 // ─────────────────────────────── drones ───────────────────────────────
 
-/** Movement segments [start, end] of a device track (engine running while driven). */
+/**
+ * Movement segments [start, end] of a device track (engine running while driven). A segment ends `tail`
+ * seconds after its last move; moves before `spawn + grace` are ignored.
+ */
 export function movingSegments(
   d: DeviceTrack,
   moveSpeed: number,
   hang: number,
   end: number,
+  tail = 0.25,
+  grace = 0,
 ): [number, number][] {
   const out: [number, number][] = [];
   const { t, pos } = d;
   let segStart: number | undefined;
   let lastMove = 0;
   const stopAt = Math.min(d.despawn ?? end, end);
+  const from0 = d.spawn + grace;
   for (let i = 1; i < t.length; i++) {
     const dt = t[i] - t[i - 1];
-    if (!(dt > 0)) continue;
+    if (!(dt > 0) || t[i] <= from0) continue;
     const dd = Math.hypot(
       pos[i * 3] - pos[i * 3 - 3],
       pos[i * 3 + 1] - pos[i * 3 - 2],
       pos[i * 3 + 2] - pos[i * 3 - 1],
     );
     if (dd < 0.005 || dd / dt < moveSpeed) continue;
-    const from = Math.max(t[i - 1], t[i] - 0.1, d.spawn);
+    const from = Math.max(t[i - 1], t[i] - 0.1, from0);
     if (segStart === undefined) segStart = from;
     else if (from - lastMove > hang) {
-      out.push([segStart, Math.min(lastMove + 0.25, stopAt)]);
+      out.push([segStart, Math.min(lastMove + tail, stopAt)]);
       segStart = from;
     }
     lastMove = t[i];
   }
-  if (segStart !== undefined) out.push([segStart, Math.min(lastMove + 0.25, stopAt)]);
+  if (segStart !== undefined) out.push([segStart, Math.min(lastMove + tail, stopAt)]);
   return out.filter(([a, b]) => b > a);
+}
+
+/** Unit 131: the recipe's loop layers follow the drone's velocity (the engine shapes them; see `CueOptions.rtpc`). */
+export function velocityDriven(r: SoundRecipe | undefined): boolean {
+  return !!r?.variants.some((v) => v.some((l) => l.rtpc?.some((c) => c.input === 'drone.velocity')));
 }
 
 /** Hops are ignored this long after spawn (the deployment throw arc is not a jump). */
@@ -290,11 +301,17 @@ export function buildDroneCues(ctx: CueContext): void {
   const jump = catRecipe(ctx, 'drone.jump');
   const land = catRecipe(ctx, 'drone.land');
   const end = ctx.round.duration;
+  // unit 131: a motor shaped by the drone's game parameters runs over whole driving spans (no restarts)
+  const motor = ctx.opts.rtpc !== false && velocityDriven(engine ? ctx.map.recipes[engine] : undefined);
+  const tn = ctx.tune;
   for (const d of ctx.round.devices) {
     if (d.kind !== 'drone' || d.t.length < 2) continue;
     const boost = ownBoost(ctx, d.ownerPlayerIndex);
     if (engine) {
-      movingSegments(d, ctx.tune.droneMoveSpeed, ctx.tune.droneHang, end).forEach(([a, b], n) => {
+      const segs = motor
+        ? movingSegments(d, tn.droneMoveSpeed, tn.droneMotorHang, end, tn.droneMotorTail, tn.droneMotorGrace)
+        : movingSegments(d, tn.droneMoveSpeed, tn.droneHang, end);
+      segs.forEach(([a, b], n) => {
         const loopKey = `drone:${d.entityId}:${n}`;
         const base = {
           recipe: engine,

@@ -127,7 +127,16 @@ import {
 import { clamp, qrot } from './math3';
 import { isMockRound, mockMeleeEvents } from './mockMelee';
 import { releaseOutlines } from './outlineShare';
-import { isBodyVisible, isSelfHidden, selectPoseKind, selectTier, stanceIndex, type Tier } from './pose';
+import {
+  isBodyVisible,
+  isSelfHidden,
+  selectPoseKind,
+  selectTier,
+  stanceIndex,
+  type Tier,
+  tierKey,
+} from './pose';
+import { poseAudit, poseAuditHook, recordPose } from './poseAudit';
 import {
   ANIM_RATE_STEP,
   animRateEvery,
@@ -420,7 +429,7 @@ class CharacterSystem {
     this.overlay.name = 'character-overlays';
     this.team = [createTeamMaterials(ctx.teamColors[0]), createTeamMaterials(ctx.teamColors[1])];
     this.colours = ctx.teamColors.join();
-    this.quality = ctx.settings.render.quality;
+    this.quality = tierKey(ctx.settings.render.quality);
     this.overlay.add(this.kills.group, this.devices.group);
     this.group.add(this.ropes.mesh);
     this.equipment = new EquipmentPrefetch(ctx, {
@@ -504,6 +513,8 @@ class CharacterSystem {
       registerTestHook('characters.animReload', () => animLibrary.load()),
       // unit 49: clip locomotion on / off (A/B shots) and its cost counters
       registerTestHook('characters.animLoco', animLocoHook),
+      // unit 136: the pose audit (pose paths, foot and aim errors) of the animation triage
+      registerTestHook('characters.poseAudit', poseAuditHook as () => unknown),
       // unit 54: first-person clips on / off (A/B shots) and their cost / layer counters
       registerTestHook('characters.animFp', animFpHook),
       // unit 56: ADS polish switches (A/B shots) and the first-person sight diagnostics of this frame
@@ -735,9 +746,12 @@ class CharacterSystem {
     const old = this.views;
     const quality = this.ctx.settings.render.quality;
     const reuse =
-      keep && roundViewFlags.keep && quality === this.quality && charCpuFlags.skinShare === this.skinShare;
+      keep &&
+      roundViewFlags.keep &&
+      tierKey(quality) === this.quality &&
+      charCpuFlags.skinShare === this.skinShare;
     this.views = [];
-    this.quality = quality;
+    this.quality = tierKey(quality);
     this.skinShare = charCpuFlags.skinShare;
     const round = this.ctx.round;
     const kept = new Set<CharacterView>();
@@ -813,7 +827,7 @@ class CharacterSystem {
     const round = this.ctx.round;
     if (!round) return true;
     const quality = this.ctx.settings.render.quality;
-    if (quality !== this.quality) {
+    if (tierKey(quality) !== this.quality) {
       this.rebuildViews();
       return true;
     }
@@ -881,8 +895,8 @@ class CharacterSystem {
     const quality = ctx.settings.render.quality;
     if (!roundViewFlags.proxyWarm || !map || !ctx.compilePrograms) return;
     const done = this.proxyWarmed;
-    if (done && done.map === map && done.quality === quality) return;
-    this.proxyWarmed = { map, quality };
+    if (done && done.map === map && done.quality === tierKey(quality)) return;
+    this.proxyWarmed = { map, quality: tierKey(quality) };
     const tier = selectTier(quality, { bodyGlb: false });
     if (tier < 2) return; // capsules: no proxy rig
     this.proxyWarms++;
@@ -981,7 +995,8 @@ class CharacterSystem {
       }
     }
     // unit 120 (`charSkinShare`, ./poseSkip.ts): the rigs pick their skin sharing when built
-    if (ctx.settings.render.quality !== this.quality || charCpuFlags.skinShare !== this.skinShare)
+    // unit 136 (`charTiers`, ./pose.ts): the tier switch rebuilds them like a preset change
+    if (tierKey(ctx.settings.render.quality) !== this.quality || charCpuFlags.skinShare !== this.skinShare)
       this.rebuildViews();
     this.warmProxyPrograms();
     if (!snap || !round || !tl) {
@@ -1078,6 +1093,7 @@ class CharacterSystem {
         );
         if (rp) this.rope(rp, p.pos, t);
         view.flash.visible = false;
+        if (poseAudit.on) recordPose({ operator: p.operator.name ?? '?', source: 'capsule' });
       } else if (!visible && !(followed && p.present)) {
         // not driven while hidden: snap the smoothed stance / lean / gait when the player reappears
         st.init = false;
@@ -1111,6 +1127,7 @@ class CharacterSystem {
             d.yaw,
           );
           view.flash.visible = false;
+          if (poseAudit.on) recordPose({ operator: p.operator.name ?? '?', source: 'capsule' });
         } else {
           // unit 127: the hanging pose from the rappel clips (tier 2; null: an upright stand-in hangs instead)
           const hang =
@@ -1260,6 +1277,44 @@ class CharacterSystem {
           view.applyPose(pose, rp && !hang ? this.hungPos(d.pos, rp) : d.pos, d.yaw);
           // the followed player (third person) draws LOD0; the rest by projected size
           view.setLod(followed ? 0 : this.lodPicker.level(d.pos));
+          // unit 136: the triage's pose audit (e2e hook `characters.poseAudit`)
+          if (poseAudit.on) {
+            const act = info.action as LocoInfoAction['action'];
+            const source =
+              view.tier === 1
+                ? 'static'
+                : play
+                  ? 'melee'
+                  : held3p
+                    ? 'held'
+                    : act === 'death' || act === 'down' || act === 'rappel'
+                      ? act
+                      : !clipPose
+                        ? 'procedural'
+                        : aimRes
+                          ? 'clipAim'
+                          : 'clipProcAim';
+            const aimW = aimRes
+              ? this.tpAimIn.aim
+              : (1 - clamp(input.weapon.lower, 0, 1)) * (1 - (info.sprint ?? 0));
+            recordPose({
+              operator: p.operator.name ?? '?',
+              source,
+              sk: view.skeleton,
+              pose,
+              input,
+              aim: aimW,
+              t,
+              switching: !!aimRes?.sw,
+              layered: !!aimRes && pose !== aimRes.pose,
+              why:
+                source !== 'clipProcAim'
+                  ? undefined
+                  : d.weapon.kind !== 'none'
+                    ? `noAimClips:${d.weapon.kind}`
+                    : `empty:${heldItemAt(round, p.index, t, tl.players[p.index]?.throws)?.kind ?? 'nothing'}`,
+            });
+          }
           const fl =
             !held3p && p.alive && pose.weapon && shots && !view.weapon.info.suppressed
               ? flashAt(shots, t)

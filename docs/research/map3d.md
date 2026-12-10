@@ -111,6 +111,51 @@ Group refs to **`0x2FDE1A62`** are per-material impact profiles: sound `0x1AF9DE
 - **Pieces in a MapScene**: emitting them as hidden `fragment: true` groups costs (Clubhouse) +4,957 placements, +2,294 meshes, +2.7 M triangles and +14 MiB of geometry.
 - **What a hole's rim can use** (unit 134, Y11S3 install, 7 cached MapScenes): nothing made for it. There is no edge, "destroyed" or cross-section material for drywall faces or floor tops (unit 34). The 101 decal definitions next to the corpus seeds (unit 41) are 0.06–0.12 m impact decals, the blood family (1–2 m) and one 0.3 m timed decal: no scorch or blast decal. The impact profiles of walls are coarse: on every map a wall's first resolved profile is one of two fx families, `wood` (`3867602270`, also the most common profile of props) or `dust` (`3275350630`, `35024938118`), and 69–113 walls per map resolve none, so they cannot tell drywall from plank walls. The rim, the soot and the rubble are therefore procedural (`destruction/edges.ts`, `rubble.ts`).
 
+## 8b. World layers: what a round loads (unit 135, Y11S3)
+
+The World payload lists its layers in 24-byte records `u16 index, u16 0xFBF8, u32 0, u32 class, u64 layer`. Two
+classes:
+
+| Class        | Record                 | Meaning                                                                                                                                   |
+| ------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `0xC5B68CCF` | `… u64 layer`          | Main layer, always loaded. 1–3 per map; Chalet's first holds 10,150 entities.                                                             |
+| `0x25CEE2BE` | `… u64 layer, u64 tag` | Optional layer, loaded when the round switches its **tag** on. 50–71 per map (16 maps); some point to layers this install does not index. |
+
+A tag is an empty resource of kind `0x841B1EBA`; tags are global (the same uids on every map). A round switches a
+tag on when one of its header values lists it among its references:
+
+- `gamemodeid` (kind `0xDE321FA3`): its own tags and those of what it references. Bomb (327933806, 400168582901)
+  lists 2448843976 and 198088348895 (the bomb sites), Secure Area (1983085217, 400321940654) 890563061, Hostage
+  (2838806006, 400321939999) 466195353, plus a dozen tags no map layer uses.
+- `gmsetting` (kind `0x6AFAEBBF`, three per round): the same way. In the corpus they only repeat the mode's tags.
+- `playlistcategory` (kind `0x3DB8F610`): its own tags only (it also lists its 17–25 worlds, modes and settings).
+  All three playlists in the corpus list 423855620.
+- `additionaltags`: a tag uid itself (423855620 in every corpus round).
+
+Entities reached only from optional layers (members may be layers, entities or group entities, whose children
+inherit) are what one mode needs, and set dressing the game never loads in these playlists:
+
+- **Chalet**: of 52 optional layers holding instances, ranked Bomb switches on three: the two bomb-site
+  layers (2448843976: 22 instances; 198088348895: helper volumes only) and the playlist-wide 423855620 layer
+  (252 instances). Left off: 141 instances,
+  among them the **closed window panels** (wrapper 411701415554, mesh 411701415557 and a 1.97 × 2 m variant,
+  material 409928107927, tintable grey) in the layers tagged 285544544414 and 387870817572. They sit 0.12 m
+  outside the breakable glass and its barricade slot, so a viewer that draws every layer shows them from outside
+  instead of the breakable window.
+- **Border**: 33 cubes of 18.5–32 m (material 741555173, tag 423855621) around 185 breakable walls; Clubhouse:
+  67 flat 1.2 m cards (tag 423855621); every map: the objective props of the other modes (e.g. 412306359575).
+- **Lights**: 404 of Chalet's 489 lights sit only in optional layers, 385 of them in 423855620 (on); 19 are in
+  layers the round leaves off (423855621, 457147765943). The lighting build still keeps them.
+
+**Evidence.** 43 rounds on Chalet, Outback, Clubhouse, Border and Lair (ranked and unranked, Bomb, Secure Area
+and Hostage): 35,755 replay hits (impact, decal and blood `entityId`, destruction targets) on entities in a main
+or switched-on layer, **0** on the 932 placed entities that only switched-off layers hold. Across 16 maps the rule
+gives each mode its own objective layer and the same playlist-wide layer.
+
+The walker records each instance's optional layers (`PlacementInstance.layers`), the MapScene keeps them per
+placement group (`MapPlacementGroup.layers`, `manifest.layers`) with what switches each on (`layerSources`), and the
+renderer leaves out the groups a round does not load (`engine/map/roundLayers.ts`).
+
 ## 9. Map materials (unit 37)
 
 Measured on Y11S3 data (Outback 647 and Clubhouse 673 map materials; 85,423 materials across all forges for the layout). Code: `packages/forge/src/material/{layout,material,tints}.ts`; real-data checks in `map-materials.real.test.ts` (`R6_REAL=1`).

@@ -22,6 +22,21 @@ export interface WwiseAttenuation {
   cone?: { inside: number; outside: number; outsideVolume: number };
 }
 
+/**
+ * Unit 131: a game-parameter (RTPC) curve that applies to a voice: from the voice's own node, a parent's, or
+ * a blend track of a parent layer container the voice's branch belongs to. Points are converted to the
+ * engine's units: volume / make-up gain and blend → linear gain factor (dB-scaled curves store gain − 1),
+ * pitch → cents, LPF / HPF → Wwise 0..100.
+ */
+export interface WwiseRtpc {
+  /** Game parameter id. */
+  gp: number;
+  param: 'volume' | 'pitch' | 'lpf' | 'hpf' | 'blend';
+  points: [number, number][];
+  /** Constant interpolation (curve shape 9). */
+  step?: boolean;
+}
+
 declare module '../../contracts' {
   interface WwiseVoice {
     /** Leaf Sound (or MusicTrack) object id. */
@@ -47,6 +62,8 @@ declare module '../../contracts' {
      * weight / sum of sibling weights, 1/n per sequence parent. Absent = 1 (always plays).
      */
     weight?: number;
+    /** Unit 131: game-parameter curves along the chain (loop voices only). */
+    rtpc?: WwiseRtpc[];
   }
 }
 

@@ -110,12 +110,17 @@ void main() {
 	gl_FragColor = vec4( ao, ao, ao, 1.0 );
 }`;
 
-/** Bloom prefilter: soft-knee threshold on exposed luminance (13-tap-free 4-tap box). */
+/**
+ * Bloom prefilter: soft-knee threshold on exposed luminance (13-tap-free 4-tap box). Unit 132 (look switch
+ * `gameBloom`, `curve.x` = 1): the game's bright pass instead, per channel x · saturate(curve.y · x)^curve.z with
+ * no threshold (post/grade.ts).
+ */
 export const BLOOM_PRE_FRAG = /* glsl */ `
 uniform sampler2D tColor;
 uniform vec2 texel;
 uniform float exposure;
 uniform float threshold;
+uniform vec3 curve;
 varying vec2 vUv;
 void main() {
 	vec3 c = 0.25 * (
@@ -128,7 +133,8 @@ void main() {
 	float knee = threshold * 0.5;
 	float soft = clamp( l - threshold + knee, 0.0, 2.0 * knee );
 	soft = soft * soft / ( 4.0 * knee + 1e-4 );
-	float w = max( soft, l - threshold ) / max( l, 1e-4 );
+	vec3 w = vec3( max( soft, l - threshold ) / max( l, 1e-4 ) );
+	if ( curve.x > 0.5 ) w = pow( clamp( c * curve.y, 0.0, 1.0 ), vec3( curve.z ) );
 	gl_FragColor = vec4( min( c * w, vec3( 64.0 ) ), 1.0 );
 }`;
 
@@ -238,6 +244,9 @@ uniform float aoStrength;
 uniform float aoPower;
 uniform float useBloom;
 uniform float bloomStrength;
+// unit 132 (look switch gameBloom): x = on, y = k, z = p, w = intensity; bloomNorm = 1 / the chain energy (post/grade.ts)
+uniform vec4 bloomGame;
+uniform float bloomNorm;
 uniform float exposure;
 uniform float saturation;
 uniform float contrast;
@@ -253,6 +262,9 @@ uniform vec4 hableA;
 uniform vec4 hableB;
 uniform float useLut;
 uniform sampler2D tLut;
+// unit 132 (look switch whiteBalance): a white balance on the exposed HDR colour, before the curve
+uniform float useWb;
+uniform mat3 wb;
 // 0 while the frame is rendered below the output size: the upscale pass dithers at output resolution instead
 uniform float dither;
 varying vec2 vUv;
@@ -296,7 +308,13 @@ void main() {
 	// AO = lerp(1, ssao^p, strength), the game's world-resolve form (p = 1 shipped; engine.tune aoPower)
 	if ( useAo > 0.5 ) c *= mix( 1.0, pow( max( texture2D( tAo, vUv ).r, 1e-4 ), aoPower ), aoStrength );
 	c *= exposure;
-	if ( useBloom > 0.5 ) c += texture2D( tBloom, vUv ).rgb * bloomStrength;
+	if ( useBloom > 0.5 ) {
+		vec3 b = texture2D( tBloom, vUv ).rgb;
+		// the game's composite: a pixel gains only what the blur brings beyond the share it gave to the bloom
+		if ( bloomGame.x > 0.5 ) c += bloomGame.w * max( b * bloomNorm - c * pow( clamp( c * bloomGame.y, 0.0, 1.0 ), vec3( bloomGame.z ) ), 0.0 );
+		else c += b * bloomStrength;
+	}
+	if ( useWb > 0.5 ) c = max( wb * c, vec3( 0.0 ) );
 	vec2 q = vUv - 0.5;
 	q.x *= resolution.x / resolution.y;
 	float vig = 1.0 - vignette * smoothstep( 0.35, 1.1, length( q ) );

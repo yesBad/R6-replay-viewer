@@ -8,9 +8,12 @@ import {
   isBodyVisible,
   isSelfHidden,
   leanSide,
+  resetCharTierFlags,
   selectPoseKind,
   selectTier,
+  setCharTierFlags,
   stanceIndex,
+  tierKey,
 } from './pose';
 
 describe('pose selection', () => {
@@ -41,12 +44,37 @@ describe('pose selection', () => {
     expect(leanSide(3)).toBe(0);
   });
 
-  it('tiers follow quality and asset availability', () => {
-    expect(selectTier('low', { bodyGlb: true })).toBe(0);
-    expect(selectTier('medium', { bodyGlb: true })).toBe(1);
-    expect(selectTier('medium', { bodyGlb: false })).toBe(0);
-    expect(selectTier('high', { bodyGlb: false })).toBe(2);
-    expect(selectTier('ultra', { bodyGlb: true })).toBe(2);
+  it('unit 136: every preset draws the animated operators (charTiers on, the default)', () => {
+    resetCharTierFlags();
+    for (const q of ['low', 'medium', 'high', 'ultra'] as const) {
+      expect(selectTier(q, { bodyGlb: true })).toBe(2);
+      expect(selectTier(q, { bodyGlb: false })).toBe(2);
+    }
+  });
+
+  it('charTiers off: unit 26 tiers follow quality and asset availability', () => {
+    setCharTierFlags({ charTiers: false });
+    try {
+      expect(selectTier('low', { bodyGlb: true })).toBe(0);
+      expect(selectTier('medium', { bodyGlb: true })).toBe(1);
+      expect(selectTier('medium', { bodyGlb: false })).toBe(0);
+      expect(selectTier('high', { bodyGlb: false })).toBe(2);
+      expect(selectTier('ultra', { bodyGlb: true })).toBe(2);
+    } finally {
+      resetCharTierFlags();
+    }
+  });
+
+  it('the views are rebuilt when the preset or the tier switch changes', () => {
+    const on = tierKey('low');
+    expect(tierKey('medium')).not.toBe(on);
+    setCharTierFlags({ charTiers: false });
+    try {
+      expect(tierKey('low')).not.toBe(on);
+    } finally {
+      resetCharTierFlags();
+    }
+    expect(tierKey('low')).toBe(on);
   });
 });
 

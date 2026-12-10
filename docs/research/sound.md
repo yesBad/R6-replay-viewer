@@ -96,6 +96,34 @@ Plugin ids: `0x00040001` Vorbis 300,076 · `0x00010001` PCM 3,180 · `0x03200802
 Reference: wwiser `wparser.py`/`wdefs.py`/`wmodel.py` — **no licence: documentation only, reimplement**.
 Parent-id tree is enough for a first pass (event → Play → target → children by parentId). AK-12 bank 712306394 (in `datapc64_merged_set02_bnk_soundbank.forge` @0x1A31000): event `172843064` → Layer [3-ch PCM 0.96 s, 3-ch PCM 0.94 s, gunfire plugin]. Global_Foley: 59 biggest events have 1,600–8,400 leaves under 10–24 switch containers (depth ≤ 6) → footsteps sit behind surface switches; explosion layers are RTPC/distance-blended (Frag `Play_S_G_Grenade_Frag_Explo` → Layer [2-ch PCM 1.78 s, 1.39 s, 1.77 s + streamed]).
 
+### 3.1 Game parameters (RTPC curves, unit 131)
+
+- **Curve fields.** Each node's RTPC list entry holds `rtpcId` (a game parameter: FNV-1 of its lowercase
+  name), `rtpcType` (0 = game parameter), `paramId`, `scaling` and points `(from, to, interp)`. In bank v154,
+  `paramId` means 0 Volume, 1 Pitch (cents), 2 LPF and 3 HPF (Wwise 0–100), and 5 Make-up gain. 12, 42 and
+  others are not audio levels and are ignored. Scaling 2 (dB) curves store **linear gain − 1** (`-1` = silent,
+  `0` = 0 dB, `-0.51` ≈ −6.2 dB). Interp 9 is constant (a step), and the others are linear, log, exp and S
+  shapes.
+- **Blend (Layer) containers.** A blend track (`~layer`) cross-fades its children on its own `rtpcId`: each
+  child association has points `[x, gain]` (0..1). The track also carries its own RTPCs (pitch, filters, volume)
+  on top. A sound's level is the product along its chain: its own curves, its parents' curves, and the track it
+  sits in.
+- **Drone engine.** `Play_S_G_GDrone_Engine` (3077717406, bank `BNK_G_GDrone` 2386954882) is one Layer of 11
+  looping sounds (table in [unit 131](../units/131-looped-sounds.md)). Its parameters:
+
+  | Name                     | Id         | Range  | Use                                                                                             |
+  | ------------------------ | ---------- | ------ | ----------------------------------------------------------------------------------------------- |
+  | `GP_S_G_GDrone_Velocity` | 979953254  | 0..200 | idle → drive cross-fades at 10–60, pitch rises above 100                                        |
+  | `GP_S_G_GDrone_RPM`      | 1356236082 | 0..1   | the two RPM grains' volume and LPF                                                              |
+  | `GP_S_G_GDrone_Yaxis`    | 374085927  | −1..1  | the RPM grains' pitch (−400 cents reversing, +559 forward); idle and drive −4 dB unless forward |
+  | `GP_S_G_GDrone_Slope`    | 742009464  | 0..1   | climbing: the strain pair in, idle and drive out, grain pitch down                              |
+  | (unnamed)                | 686111808  | 0..1   | first person: 1P layers above 0.5, 3P layers below                                              |
+  | (unnamed)                | 2250739140 | 0..1   | barbed wire: the scrape layers above 0.5                                                        |
+  | (unnamed)                | 1124325299 | 0..100 | most banks' mixers: volume down and LPF up with the value (occlusion?)                          |
+
+  A drone at velocity 0 in third person is the idle layer alone. The defaults of unnamed parameters live in
+  the Init bank's STMG `RTPCRamping` table, which the viewer does not read yet.
+
 ## 4. Names
 
 - wwnames list: `https://raw.githubusercontent.com/bnnm/wwiser-utils/master/wwnames/Tom%20Clancy's%20Rainbow%20Six%20Siege%20(PC).txt` (81,563 lines; repo no licence → download at first run with attribution, never bundle). Coverage: **548/654 banks**, 826/74,663 events — incl. ~200 menu events (`Play_S_Menu_MP_CountdownBeep`, `Play_S_Menu_MF_PlayerDeath`, `Play_S_Menu_Nav_Move`), `Play_S_Damage_NPC`/`Play_S_Damage_Player`, most gadgets (`Play_S_G_Grenade_Frag_Explo`, `Play_S_G_Nitrocell_Explo`, `Play_S_G_Claymore_Explo`, `Play_S_G_GDrone_Engine`/`Stop_S_G_GDrone_Engine`, …). `Play_S_Menu_MF_EndOfRound` not in current banks.

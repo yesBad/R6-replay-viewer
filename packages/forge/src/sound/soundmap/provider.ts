@@ -3,7 +3,7 @@
  * resolved to media with channels/duration and the container path), so tests inject synthetic banks
  * and the real build adapts unit 14 (MediaIndex) + unit 16 (parseBank/resolveEvent) — see forgeProvider.ts.
  */
-import type { MediaKind, PlugInfo, SoundCategory } from '@r6/shared';
+import type { MediaKind, PlugInfo, SoundCategory, SoundRtpc } from '@r6/shared';
 
 /** Container kinds that shape variants (Wwise RanSeq / Switch / Layer; everything else groups). */
 export type ContainerKind = 'random' | 'sequence' | 'switch' | 'layer' | 'group';
@@ -22,6 +22,8 @@ export interface SoundVoiceInfo {
   plugin?: { id: number; name?: string };
   /** Containers from the Play target down to the voice (outermost first). */
   path?: { id: number; kind: ContainerKind }[];
+  /** Unit 131: game-parameter curves (loop voices; `input` set for the parameters the viewer drives). */
+  rtpc?: SoundRtpc[];
   /** Max distance (metres) of the voice's Wwise attenuation, when the model knows it. */
   maxDistance?: number;
 }

@@ -31,6 +31,7 @@ export function voiceToLayer(v: SoundVoiceInfo): SoundLayer {
   };
   if (v.lpfHz !== undefined) layer.lpfHz = Math.round(v.lpfHz);
   if (v.durationSec !== undefined) layer.durationSec = round3(v.durationSec);
+  if (v.rtpc?.length) layer.rtpc = v.rtpc;
   return layer;
 }
 

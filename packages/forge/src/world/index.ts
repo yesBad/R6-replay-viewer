@@ -22,6 +22,16 @@ export {
   parseGroupSurfaces,
 } from './breakables';
 export {
+  entityLayers,
+  LAYER_RECORD,
+  layerActivators,
+  layerSources,
+  referencedTags,
+  TAG_KIND,
+  type WorldLayerRef,
+  worldLayerRefs,
+} from './layers';
+export {
   ensureWorldIndexed,
   parseWorldMissing,
   type WorldMissingDetail,

@@ -3,7 +3,14 @@
  * attenuation defaults. Named events are looked up by FNV-1 id (no wwnames list needed); unnamed banks
  * (Global_Foley, PlantBomb_Diffuser, Bullets, ambience) are picked by structure.
  */
-import type { DestructionSoundCategory, SoundBus, SoundCategory, SoundLayer, SoundRecipe } from '@r6/shared';
+import type {
+  DestructionSoundCategory,
+  SoundBus,
+  SoundCategory,
+  SoundLayer,
+  SoundRecipe,
+  SoundRtpcInput,
+} from '@r6/shared';
 
 export const ALL_CATEGORIES: SoundCategory[] = [
   'ui.click',
@@ -293,6 +300,18 @@ export const RULE_BANKS = {
   hardBreacher: 'BNK_G_SecondaryHardBreacher',
   grenadeImpact: 'BNK_G_Grenade_Impact',
 } as const;
+
+/**
+ * Unit 131: Wwise game parameters the viewer drives (by name; the build hashes them). The drone engine's blend
+ * containers cross-fade idle / drive / strain loops on these (`Play_S_G_GDrone_Engine`); every other game
+ * parameter stays at 0.
+ */
+export const GAME_PARAM_INPUTS: Readonly<Record<string, SoundRtpcInput>> = {
+  GP_S_G_GDrone_Velocity: 'drone.velocity',
+  GP_S_G_GDrone_RPM: 'drone.rpm',
+  GP_S_G_GDrone_Yaxis: 'drone.yaxis',
+  GP_S_G_GDrone_Slope: 'drone.slope',
+};
 
 /** Ambience bank names of the current install (`BNK_A_<suffix>`), so they are named without wwnames. */
 export const AMBIENCE_BANKS = [

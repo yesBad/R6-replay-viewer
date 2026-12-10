@@ -32,6 +32,7 @@ import * as THREE from 'three';
 import { getSettings, setAssetBuild, updateSettings, useSettingsStore } from '../../data';
 import type { EngineStats } from '../../test/r6test';
 import { markReady, registerTestHook } from '../../test/r6test';
+import { loopRtpcFlagState, setLoopRtpcFlags } from '../audio/loopRtpc';
 import { deviceViewFlags } from '../camera/deviceView';
 import { outlineFlags } from '../characters/character';
 import { charCullFlags } from '../characters/cull';
@@ -39,6 +40,7 @@ import { deviceDrawFlags, deviceMergeStats, setDeviceMerge } from '../characters
 import { fpItemFlags } from '../characters/fpItems';
 import { fpRecoilFlags } from '../characters/fpRecoil';
 import { CHAR_LOD_PX, charLodFlags, charLodQuality } from '../characters/lod';
+import { charTierFlagState, resetCharTierFlags, setCharTierFlags } from '../characters/pose';
 import { charCpuState, resetCharCpuFlags, setCharCpuFlags } from '../characters/poseSkip';
 import { rappelFlagState, resetRappelFlags, setRappelFlags } from '../characters/rappelState';
 import { vmPass } from '../characters/viewmodel';
@@ -155,6 +157,7 @@ import { cameraPoseFlags, changeOnlyMatricesInstalled, installChangeOnlyMatrices
 import { memoryDefaults, pinMemorySwitch, unpinMemorySwitches } from './memoryDefaults';
 import { memoryFlags, setMemoryFlags } from './memoryFlags';
 import { installMemoryHooks } from './memoryStats';
+import { applyPacingExperiment, clipWarmNeeded, pacingExperimentState } from './pacingFlags';
 import { PostPipeline, type PostStats, postFlags } from './post/PostPipeline';
 import { startKeyDiag, stopKeyDiag } from './programKeyDiag';
 import { qualityOf, shadowsOn } from './quality';
@@ -485,7 +488,8 @@ export class Engine {
       try {
         render(obj, cam);
         this.gate.flush();
-        if (other && this.clipUseOn) {
+        // unit 133 (`clipUseAuto`): only while a view still draws the clipped programs (./pacingFlags.ts)
+        if (other && this.clipUseOn && clipWarmNeeded(minimapTuning.overheadNearCut)) {
           minimapTuning.clipNext = this.clipUse.track(
             renderer.renderLists.get(scene, 0),
             clipped,
@@ -1694,7 +1698,9 @@ export class Engine {
    * `frameScratch`, `snapshotPoison`: ./allocFlags.ts, unit 104), the chunk pre-pass through a few batch meshes
    * (`prepassBatch`, map/depthBatch.ts), per-side variants of transparent double-sided materials (`sideVariants`,
    * ./EngineSideVariants.ts), device models merged per material (`deviceMerge`, characters/deviceMerge.ts), the
-   * rappel poses, ropes and first-person eye (`rappel`, characters/rappelState.ts, unit 127); `reset`
+   * rappel poses, ropes and first-person eye (`rappel`, characters/rappelState.ts, unit 127), animated operators
+   * at every quality preset (`charTiers`, characters/pose.ts, unit 136), the loops shaped by game parameters
+   * (`soundRtpc`, audio/loopRtpc.ts, unit 131); `reset`
 
    * restores all. Returns the resulting state.
    */
@@ -1757,6 +1763,7 @@ export class Engine {
       charLodFlags.px = [...CHAR_LOD_PX];
       resetCharCpuFlags();
       resetRappelFlags(); // unit 127
+      resetCharTierFlags(); // unit 136
       setWasmKernels({ reset: true }); // unit 122
       outlineFlags.merge = true;
       programSortFlags.on = true;
@@ -1823,6 +1830,8 @@ export class Engine {
     setWasmKernels(o); // unit 122: wasmKernels (./wasm/index.ts)
     setCharCpuFlags(o); // unit 103: charPoseCull, charAnimRate, boneUploadDirty (characters/poseSkip.ts)
     setRappelFlags(o); // unit 127: rappel (characters/rappelState.ts)
+    setCharTierFlags(o); // unit 136: charTiers (characters/pose.ts)
+    setLoopRtpcFlags(o); // unit 131: soundRtpc (audio/loopRtpc.ts)
     if (typeof o.programSort === 'boolean') programSortFlags.on = o.programSort;
     if (typeof o.occluderFirst === 'boolean') programSortFlags.occluderFirst = o.occluderFirst;
     if (typeof o.frameReadback === 'boolean') frameReadbackFlags.on = o.frameReadback;
@@ -1898,6 +1907,7 @@ export class Engine {
     applyScrubExperiment(o);
     applyRebindExperiment(o);
     applyFollowExperiment(o); // unit 115: tilePace, tileRescale, tileRegions, vmCache (./followSwitches.ts)
+    applyPacingExperiment(o); // unit 133: tileSettle, clipUseAuto (./pacingFlags.ts)
     // unit 128: the device POV model (lens offsets, Black Eye / gadget camera gimbal); false = unit 25's
     if (typeof o.deviceViews === 'boolean') deviceViewFlags.model = o.deviceViews;
     if (typeof o.changeOnlyMatrices === 'boolean') {
@@ -1908,6 +1918,7 @@ export class Engine {
       post: this.post.stats(),
       dynres: this.adaptive.stats(),
       minimap: { ...minimapTuning, clipUse: this.clipUseOn },
+      pacing: pacingExperimentState(),
       variants: this.variantsOn,
       programGate: this.gate.enabled,
       compilePace: compilePaceFlags.on,
@@ -1951,6 +1962,8 @@ export class Engine {
       charLod: { on: charLodFlags.on, px: [...charLodFlags.px] },
       ...charCpuState(),
       ...rappelFlagState(),
+      ...charTierFlagState(),
+      ...loopRtpcFlagState(),
       wasmKernels: wasmKernelState(),
       outlineMerge: outlineFlags.merge,
       programSort: programSortFlags.on,

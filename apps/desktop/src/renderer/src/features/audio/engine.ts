@@ -22,6 +22,7 @@ import {
   buildSoundCues,
   type CameraMode,
   type DeviceSnapshot,
+  type DeviceTrack,
   type FloorInfo,
   type FloorKey,
   type ListenerPose,
@@ -50,11 +51,25 @@ import {
 } from './bufferCache';
 import { TimelineClock } from './clock';
 import { CueTimeline, loopKeyOf } from './cueTimeline';
+import {
+  drivenLayer,
+  droneInputs,
+  hpfHz,
+  type LayerShape,
+  liveLayers,
+  loopRtpcFlags,
+  lpfHz,
+  lpfValue,
+  type RtpcInputs,
+  shapeLayer,
+} from './loopRtpc';
 import { mediaUrl, plugUrl } from './media';
 import { parseMediaMeta } from './mediaMeta';
 import {
   cueAllowed,
   DISCONTINUITY_S,
+  FADE_LOOP_END_S,
+  FADE_LOOP_START_S,
   FADE_LOOP_STOP_S,
   FADE_PAUSE_S,
   FADE_SEEK_S,
@@ -110,6 +125,9 @@ const DEFAULT_RAYS_PER_FRAME = 12;
 const PERSPECTIVE_DEBOUNCE_MS = 300;
 /** A resume re-arms from the playhead where the clock started when that is at most this far back (s). */
 const RESUME_CATCHUP_S = 0.5;
+/** Unit 131: game-parameter updates of a loop at most this often (timeline s), smoothed with this time constant. */
+const RTPC_STEP_S = 0.03;
+const RTPC_TAU_S = 0.08;
 
 /** Everything the engine reads from the host per call (built from EngineContext in index.ts). */
 export interface AudioFrame {
@@ -275,6 +293,12 @@ interface Layer {
   state: 'pending' | 'started' | 'ended' | 'skipped';
   loops: boolean;
   pinned: boolean;
+  /** Unit 131: game-parameter shaping (loop layers with driven curves, `soundRtpc` on). */
+  shape?: LayerShape;
+  /** The layer's static gain (layer + cue dB) the shape's factor multiplies. */
+  baseGain?: number;
+  /** High-pass for the shape's HPF (created only when a curve drives it). */
+  hp?: BiquadFilterNode;
 }
 
 interface Voice extends PoolVoice {
@@ -309,6 +333,8 @@ interface Voice extends PoolVoice {
   hrtf: boolean;
   releasing: boolean;
   done: boolean;
+  /** Unit 131: the loop's game parameters, from its followed device's track. */
+  rtpc?: { track?: DeviceTrack; inputs: RtpcInputs; lastT: number };
 }
 
 interface LoopInst {
@@ -358,6 +384,11 @@ function setParam(p: AudioParam, v: number, now: number, tau: number, snap: bool
     p.cancelScheduledValues(now);
     p.setValueAtTime(v, now);
   } else p.setTargetAtTime(v, now, tau);
+}
+
+/** Fade of a loop at its loopStop (unit 131: longer with `soundRtpc`). */
+function loopEndFade(): number {
+  return loopRtpcFlags.on ? FADE_LOOP_END_S : FADE_LOOP_STOP_S;
 }
 
 function emitHeight(stance: number): number {
@@ -472,6 +503,9 @@ export class AudioEngine {
   private deviceIdx = new Map<string, DeviceSnapshot>();
   private deviceIdxOf: SceneSnapshot | null = null;
   private deviceIdxSerial = -1;
+  /** Unit 131: device tracks of the round by entity (the loops' game parameters), and the switch epoch the cues were built at. */
+  private deviceTracks = new Map<string, DeviceTrack>();
+  private rtpcEpoch = loopRtpcFlags.epoch;
   private warnedResume = false;
   private recent: RecentCue[] = [];
   lastCueT: number | undefined;
@@ -540,6 +574,7 @@ export class AudioEngine {
 
   setRound(round: RoundData | null): void {
     this.round = round;
+    this.deviceTracks = new Map((round?.devices ?? []).map((d) => [d.entityId, d]));
     if (!this.roundSchedule || !audioRoundFlags.defer || !round || !this.map) {
       this.rebuild();
       return;
@@ -596,6 +631,8 @@ export class AudioEngine {
     this.frame = f;
     // unit 111: playing before the round's deferred cue build ran: build it now, before anything is scheduled
     if (this.rebuildPending && f.playing) this.rebuild();
+    // unit 131: `soundRtpc` switched: the drone spans differ, so the cues are built again
+    else if (this.rtpcEpoch !== loopRtpcFlags.epoch && !this.rebuildPending) this.rebuild();
     // the loading overlay let go: the reveal is a resume (cues wait for the head of the window)
     const hold = !!f.hold;
     if (this.held && !hold) this.armResync();
@@ -676,6 +713,7 @@ export class AudioEngine {
       return;
     }
     this.retryLoops(perf, policy, f);
+    this.updateRtpc(t);
     const horizon = t + this.lookahead * f.speed;
     this.horizonT = horizon;
     const staleT = STALE_S * f.speed;
@@ -745,7 +783,10 @@ export class AudioEngine {
       const r = map.recipes[cue.recipe];
       if (r && cue.kind !== 'loopStop') {
         if (r.plug && !r.plug.slices?.length) this.plugInfo(r.plug.mediaId);
-        const layers = r.variants[tl.variants[j]] ?? r.variants[0] ?? [];
+        const layers = liveLayers(
+          r.variants[tl.variants[j]] ?? r.variants[0] ?? [],
+          cue.kind === 'loopStart',
+        );
         for (const l of layers) {
           const res = this.cache.prefetch(mediaUrl(l.mediaId, l.kind));
           // queue full: retry this cue on a later pump (don't skip past it)
@@ -1007,7 +1048,7 @@ export class AudioEngine {
   ) {
     const key = this.timeline?.loopKeyAt.get(i) ?? loopKeyOf(cue);
     const prev = this.loops.get(key);
-    if (prev?.voice) this.releaseVoice(prev.voice, this.clock.toCtx(cue.t), FADE_LOOP_STOP_S);
+    if (prev?.voice) this.releaseVoice(prev.voice, this.clock.toCtx(cue.t), loopEndFade());
     const inst: LoopInst = { key, cueIndex: i, cue, recipe, startT: cue.t, retryAt: 0 };
     this.loops.set(key, inst);
     if (this.realizeLoop(inst, perf, policy, f)) this.noteScheduled(cue, t, this.clock.toCtx(cue.t));
@@ -1031,7 +1072,7 @@ export class AudioEngine {
     const inst = this.loops.get(key);
     if (!inst) return;
     this.loops.delete(key);
-    if (inst.voice) this.releaseVoice(inst.voice, this.clock.toCtx(cue.t), FADE_LOOP_STOP_S);
+    if (inst.voice) this.releaseVoice(inst.voice, this.clock.toCtx(cue.t), loopEndFade());
   }
 
   private restoreLoops(t: number, perf: number, policy: SpeedPolicy, f: AudioFrame) {
@@ -1071,6 +1112,32 @@ export class AudioEngine {
     }
   }
 
+  /**
+   * Unit 131: follow each shaped loop's game parameters (drone velocity, RPM, …) at playback time `t`: every
+   * layer's gain, pitch and filters glide to the curves' values, so the motor swells, sustains and dies away
+   * with the drone instead of being restarted.
+   */
+  private updateRtpc(t: number) {
+    const now = this.ctx.currentTime;
+    for (const v of this.pool.voices) {
+      const r = v.rtpc;
+      if (!r || v.releasing || v.done || Math.abs(t - r.lastT) < RTPC_STEP_S) continue;
+      r.lastT = t;
+      if (r.track) droneInputs(r.track, t, r.inputs);
+      for (const L of v.layers) {
+        const s = L.shape;
+        const curves = L.spec.rtpc;
+        if (!s || !curves || L.baseGain === undefined) continue;
+        shapeLayer(curves, r.inputs, s);
+        setParam(L.gain.gain, L.baseGain * s.gain, now, RTPC_TAU_S, false);
+        if (L.src) setParam(L.src.detune, (L.spec.pitchCents ?? 0) + s.cents, now, RTPC_TAU_S, false);
+        if (L.hp) setParam(L.hp.frequency, Math.max(10, hpfHz(s.hpf)), now, RTPC_TAU_S, false);
+        if (L.filter)
+          setParam(L.filter.frequency, lpfHz(lpfValue(L.spec.lpfHz) + s.lpf), now, RTPC_TAU_S, false);
+      }
+    }
+  }
+
   // ── voices ──
 
   private startVoice(
@@ -1084,7 +1151,10 @@ export class AudioEngine {
   ): Voice | null {
     const tl = this.timeline;
     const variants = recipe.variants;
-    const layers = variants[Math.min(tl?.variants[i] ?? 0, variants.length - 1)] ?? variants[0];
+    const picked = variants[Math.min(tl?.variants[i] ?? 0, variants.length - 1)] ?? variants[0];
+    // unit 131: a loop's layers muted by a game parameter held at 0 (first person, barbed wire) never start
+    const shaped = !!loop && loopRtpcFlags.on;
+    const layers = picked && liveLayers(picked, !!loop);
     if (!layers?.length) {
       this.counters.missing++;
       return null;
@@ -1205,22 +1275,56 @@ export class AudioEngine {
       // spatial recipe without a resolvable emitter: play unspatialised, a little quieter
       if (recipe.spatial) env.gain.value = dbToGain(-3);
     }
+    if (shaped) {
+      // unit 131: a loop fades in (restored mid-file, it would start on a click)
+      const g = env.gain;
+      const target = g.value;
+      const t0 = Math.max(when, ctx.currentTime);
+      g.setValueAtTime(0, t0);
+      g.linearRampToValueAtTime(target, t0 + FADE_LOOP_START_S);
+    }
     this.pool.add(v);
     if (cue.kind === 'destruction') this.invalidateOcclusion();
 
+    // unit 131: the loop's game parameters at its start (the layers start at their shaped level)
+    if (shaped && layers.some((l) => drivenLayer(l.rtpc))) {
+      const track = cue.followEntity !== undefined ? this.deviceTracks.get(cue.followEntity) : undefined;
+      const t0 = this.clock.toTimeline(Math.max(when, ctx.currentTime));
+      v.rtpc = { track, inputs: track ? droneInputs(track, t0) : {}, lastT: t0 };
+    }
     const anyLoopLayer = layers.some((l) => l.loop);
     for (const spec of layers) {
       const url = mediaUrl(spec.mediaId, spec.kind);
       const gain = ctx.createGain();
-      gain.gain.value = dbToGain((spec.gainDb ?? 0) + cueDb);
+      const baseGain = dbToGain((spec.gainDb ?? 0) + cueDb);
+      gain.gain.value = baseGain;
+      const shape = v.rtpc && spec.rtpc?.length ? shapeLayer(spec.rtpc, v.rtpc.inputs) : undefined;
       let filter: BiquadFilterNode | undefined;
-      if (spec.lpfHz && spec.lpfHz > 0 && spec.lpfHz < OPEN_CUTOFF_HZ) {
+      let hp: BiquadFilterNode | undefined;
+      let out: AudioNode = gain;
+      if (shape) {
+        gain.gain.value = baseGain * shape.gain;
+        if (spec.rtpc?.some((c) => c.param === 'hpf')) {
+          hp = ctx.createBiquadFilter();
+          hp.type = 'highpass';
+          hp.frequency.value = Math.max(10, hpfHz(shape.hpf));
+          out.connect(hp);
+          out = hp;
+        }
+      }
+      if (
+        (spec.lpfHz && spec.lpfHz > 0 && spec.lpfHz < OPEN_CUTOFF_HZ) ||
+        (shape && spec.rtpc?.some((c) => c.param === 'lpf'))
+      ) {
         filter = ctx.createBiquadFilter();
         filter.type = 'lowpass';
-        filter.frequency.value = spec.lpfHz;
-        gain.connect(filter);
-        filter.connect(env);
-      } else gain.connect(env);
+        filter.frequency.value = shape
+          ? lpfHz(lpfValue(spec.lpfHz) + shape.lpf)
+          : (spec.lpfHz ?? OPEN_CUTOFF_HZ);
+        out.connect(filter);
+        out = filter;
+      }
+      out.connect(env);
       const L: Layer = {
         spec,
         url,
@@ -1230,6 +1334,11 @@ export class AudioEngine {
         loops: !!loop && (anyLoopLayer ? spec.loop : true),
         pinned: false,
       };
+      if (shape) {
+        L.shape = shape;
+        L.baseGain = baseGain;
+        L.hp = hp;
+      }
       v.layers.push(L);
       const mb = this.cache.get(url);
       if (mb) this.startLayer(v, L, mb);
@@ -1274,7 +1383,8 @@ export class AudioEngine {
     const src = ctx.createBufferSource();
     src.buffer = buf;
     src.playbackRate.value = v.rate;
-    if (L.spec.pitchCents) src.detune.value = L.spec.pitchCents;
+    const cents = (L.spec.pitchCents ?? 0) + (L.shape?.cents ?? 0);
+    if (cents) src.detune.value = cents;
     const delay = (L.spec.delayMs ?? 0) / 1000;
     const at = Math.max(v.when + delay / v.rate, ctx.currentTime + MIN_LEAD_S);
     const segStart = slice?.offset ?? 0;
@@ -1453,7 +1563,7 @@ export class AudioEngine {
         this.cache.unpin(L.url);
         L.pinned = false;
       }
-      for (const n of [L.src, L.gain, L.filter]) {
+      for (const n of [L.src, L.gain, L.filter, L.hp]) {
         try {
           n?.disconnect();
         } catch {
@@ -1773,14 +1883,14 @@ export class AudioEngine {
   private rebuild(soft = false) {
     this.clearTimeline(soft);
     this.rebuildPending = false;
+    this.rtpcEpoch = loopRtpcFlags.epoch;
     let cues: SoundCue[] = [];
     if (this.round && this.map) {
       try {
-        cues = this.buildCues(
-          this.round,
-          this.map,
-          this.perspective !== undefined ? { perspectivePlayer: this.perspective } : {},
-        );
+        cues = this.buildCues(this.round, this.map, {
+          ...(this.perspective !== undefined ? { perspectivePlayer: this.perspective } : {}),
+          rtpc: loopRtpcFlags.on, // unit 131: game-parameter loops run over whole driving spans
+        });
       } catch (e) {
         console.warn('[audio] buildSoundCues failed', errText(e));
         recordFallback('sound', 'round sound cues', 'no positional sound', errText(e)); // unit 124

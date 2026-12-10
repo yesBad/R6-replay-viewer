@@ -88,7 +88,7 @@ Parts play by role: out = `reload[0]`, in / shell = `reload[1]`, end of a magazi
 - **Gadget events:** throw → `gadget.throw` (follows the thrower); deploy / activate → `gadget.deploy`; destroy → `gadget.destroy`.
 - **Explosions:** `explosion.frag`, `breach`, `c4` or `claymore` chosen from the gadget name, else `explosion.generic`. Bomb `detonate` → `explosion.c4`.
 - **Projectile fallback:** projectile devices with no decoded event produce a throw cue at spawn and, for frags, a blast at despawn (de-duplicated by entity, or by time and distance).
-- **Drones:** one `loopStart` / `loopStop` pair (`drone.engine`, `followEntity`, `loopKey` = `drone:<id>:<n>`) per movement segment. A segment holds 0.6 s after the last move, is clamped to spawn / despawn, and the loop spins down 0.25 s after the last move. `drone.jump` and `drone.land` come from vertical velocity, ignoring the first second (the deployment throw).
+- **Drones:** one `loopStart` / `loopStop` pair (`drone.engine`, `followEntity`, `loopKey` = `drone:<id>:<n>`) per movement segment. A segment holds 0.6 s after the last move, is clamped to spawn / despawn, and the loop spins down 0.25 s after the last move. `drone.jump` and `drone.land` come from vertical velocity, ignoring the first second (the deployment throw). With `soundRtpc` on (unit 131) and a velocity-driven `drone.engine`, the loop spans whole driving stretches instead (`droneMotorHang` 3 s, `droneMotorTail` 1.5 s, `droneMotorGrace` 1 s) and the engine shapes it with the drone's speed ([unit 131](131-looped-sounds.md)).
 
 ### Defuser
 
