@@ -381,6 +381,7 @@ describe('merged caps (unit 118)', () => {
 
   /** A map with chunks covered by the depth batches, plus an instanced prop, and its caps. */
   function scene(n: number) {
+    overheadSwitches({ capMerge: true });
     const w = world();
     const root = new THREE.Group();
     w.add(root);

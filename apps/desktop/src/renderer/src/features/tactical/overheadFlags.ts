@@ -13,7 +13,11 @@ export interface OverheadFlags {
   overheadPrepass: boolean;
 }
 
-export const OVERHEAD_FLAGS: Readonly<OverheadFlags> = { capMerge: true, overheadPrepass: true };
+/**
+ * Both off until real-data timing (spec 46, Chalet R04 and Clubhouse R03) and the image diff (spec 91) are in: see
+ * docs/units/118-overhead.md.
+ */
+export const OVERHEAD_FLAGS: Readonly<OverheadFlags> = { capMerge: false, overheadPrepass: false };
 export const overheadFlags: OverheadFlags = { ...OVERHEAD_FLAGS };
 
 /** Apply the switches in an `engine.experiment` call; returns the resulting state. */
