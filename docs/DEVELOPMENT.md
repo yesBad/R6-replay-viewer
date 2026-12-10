@@ -194,6 +194,7 @@ In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<
 | `snapshotPool`, `frameScratch`                                                            | on          | Per-frame allocations ([unit 104](units/104-frame-alloc.md)): `ctx.snapshot` in reused objects (valid until the next tick), one reused raycast hit, listener pose, fx scratch.                             |
 | `snapshotPoison`                                                                          | off         | Tests: the previous tick's pooled snapshot throws on any read or write. `R6_EXPERIMENT='{"snapshotPoison":true}'` turns it on for a whole e2e run.                                                         |
 | `lightUniformCache`, `cullGrid`, `cullFastDist`, `scanEvents`                             | on          | Per-frame CPU ([unit 106](units/106-uniforms-culling.md)): array uniforms sent only when they change, incremental map culling, culler distances by `Math.sqrt`, scene scans driven by add / remove events. |
+| `meterQuery`, `bounceGpuAlbedo`                                                           | on          | Read-backs without a GPU-process round trip ([unit 113](units/113-readback-relight.md)): the exposure meter through occlusion-query bits, every frame; the sun bounce's mean albedo on the GPU.            |
 
 ¹ `mapLoad.worker` and `prepassBatch` start off on memory-tight PCs: the hardware detection's low tier (unit 107) or
 8 GB of RAM or less (unit 99's threshold). The worker raises the load's peak by 290–770 MB; the pre-pass batches hold
@@ -217,6 +218,7 @@ Real-data specs need `R6_REAL=1`, take their round from `R6_SHOTS_ROUND` or thei
 - `102-perf-overlay`: Target 60 fps off against on, interleaved, on played segments of a real round: fps p10 / p50 and the engaged steps (`R6_102_TIMES`, `R6_102_VIEWS`, `R6_102_PLAY_S`, `R6_102_SETTLE_S`).
 - `103-character-cpu`: the characters' CPU per frame while playing, variants interleaved from the same seek (`R6_103_EXP`, `R6_103_TIMES`, `R6_103_VIEWS`, `R6_103_REPS`, `R6_103_TRACE`; `R6_103_UD` keeps the app profile and its GPU program cache across runs). Its mock part also diffs the image with the unit's switches on, off and on again. See [unit 103](units/103-character-cpu.md).
 - `104-frame-alloc`: allocation rate (MB/s, KB per frame) with the top allocating functions, GC count and pause, dropped frames and tick p50 during 1× play, variants interleaved (`R6_104_EXP`, `R6_104_WINDOWS`, `R6_104_SECONDS`, `R6_104_VIEWS`, `R6_104_HEAP`). See [unit 104](units/104-frame-alloc.md).
+- `113-readback`: the exposure meter read through occlusion queries against the fence read (readings per second, ms per read, the same `meterLog2`; also on mock data), the sun-bounce relight with the mean albedo taken on the GPU against the read-back (relit probe tiles), and a Target 60 fps `shadowMax` step that does not relight (`R6_113_TAG`). See [unit 113](units/113-readback-relight.md).
 
 ## Packaging
 

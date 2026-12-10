@@ -42,7 +42,9 @@ import { worldToThree } from '@r6/shared';
 import * as THREE from 'three';
 import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext, LoadedMap } from './context';
+import { CutSnap } from './cutSnap';
 import { profileMark, profileResume } from './EngineProfile';
+import { frameReadbackFlags } from './frameReadback';
 import { type BounceFill, roomFills, SunBounce, type SunBounceStats } from './lightingBounce';
 import { loadMapLighting, type MapLightingState, type ProbeSummary } from './lightingData';
 import {
@@ -494,12 +496,12 @@ export class LightingRig {
   private logAdapt = 0;
   private adaptInit = false;
   /**
-   * Frames left in which the adaptation snaps to its target instead of easing: set on a camera cut
-   * (seek, new round, camera mode, followed player, a teleport) so the new view does not open at the
-   * previous view's exposure. Several frames, because the meter reads back ~2 frames late: the first
-   * snaps land on the GI estimate (or the last view's reading), the later ones on the new view's own.
+   * The adaptation snaps to its target instead of easing after a camera cut (seek, new round, camera
+   * mode, followed player, a teleport) so the new view does not open at the previous view's exposure.
+   * Several frames, because the meter reads back late: the first snaps land on the GI estimate (or the
+   * last view's reading), the later ones on the new view's own (./cutSnap.ts; unit 113 counts readings).
    */
-  private snapFrames = 0;
+  private readonly snap = new CutSnap();
   /** Cuts a timeline drag deferred to its end (unit 101). */
   private readonly dragCut = new DragDeferred();
   private ctx: EngineContext | null = null;
@@ -867,13 +869,21 @@ export class LightingRig {
     if (sm.enabled !== on) sm.enabled = on;
     sm.type = THREE.PCFShadowMap;
     sm.autoUpdate = false;
+    // unit 113: the relight reads the sun's camera, not its map, so only turning the shadow on or off
+    // relights (a Target 60 fps `shadowMax` step or a preset's map size alone does not)
+    if (this.sun.castShadow !== on) this.bounceDirty = true;
     this.sun.castShadow = on;
-    this.bounceDirty = true;
     if (on && this.sun.shadow.mapSize.x !== mapSize) {
       this.sun.shadow.mapSize.set(mapSize, mapSize);
       this.sun.shadow.map?.dispose();
       this.sun.shadow.map = null as never;
     }
+    this.shadowPending = true;
+  }
+
+  /** Unit 113: relight the probes in the next shadow-map frame (context restored, `bounceGpuAlbedo` switched). */
+  requestRelight(): void {
+    this.bounceDirty = true;
     this.shadowPending = true;
   }
 
@@ -1009,12 +1019,12 @@ export class LightingRig {
     this.metered = !!fresh && !ortho;
     const lt = Math.log(target);
     this.detectCut(camera);
-    if (!this.adaptInit || this.snapFrames > 0) {
+    const snapping = this.snap.step(fresh);
+    if (!this.adaptInit || snapping) {
       this.logAdapt = lt;
       this.spring.x = lt / Math.LN2;
       this.spring.v = 0;
       this.adaptInit = true;
-      if (this.snapFrames > 0) this.snapFrames--;
     } else if (spring && this.expoData) {
       // the game's spring in log2 exposure, with the map's adaptation times (0 = instant)
       springStep(this.spring, lt / Math.LN2, this.expoData.adaptTimes, Math.min(0.25, dt));
@@ -1163,7 +1173,7 @@ export class LightingRig {
 
   /** Camera cut: the next frames take the new view's exposure at once instead of adapting to it. */
   cut(): void {
-    this.snapFrames = CUT_SNAP_FRAMES;
+    this.snap.cut(frameReadbackFlags.on && frameReadbackFlags.query);
   }
 
   /** Cuts no event reports: another camera object, another followed player, a teleport. */
@@ -1333,8 +1343,6 @@ export class LightingRig {
  */
 const LAMP_EST_K = 0.02;
 
-/** Frames the adaptation snaps after a camera cut: the meter's read-back lag (~2) plus margin. */
-const CUT_SNAP_FRAMES = 6;
 /** A camera step longer than this in one frame is a cut (m): teleports, device views, far switches. */
 const CUT_JUMP_M = 4;
 
