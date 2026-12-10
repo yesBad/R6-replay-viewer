@@ -44,6 +44,7 @@ import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext, LoadedMap } from './context';
 import { profileMark, profileResume } from './EngineProfile';
 import { type BounceFill, roomFills, SunBounce, type SunBounceStats } from './lightingBounce';
+import { lightCostFlags } from './lightingCostFlags';
 import { loadMapLighting, type MapLightingState, type ProbeSummary } from './lightingData';
 import {
   GAME_EXPO_KEY_LOG2,
@@ -366,6 +367,15 @@ export const DEFAULT_TUNE: LightingTune = {
   specRough: 0.6,
 };
 
+/**
+ * Unit 119 (`skyLate`): the sky dome's render order when it is drawn after the opaque world (at the far plane,
+ * depth-tested: only pixels nothing covers run its shader). Below the first-person viewmodel's hooks (1000+),
+ * above every other opaque draw; transparent draws come after the opaque list anyway.
+ */
+export const SKY_LATE_ORDER = 999;
+/** The sky dome's render order when drawn first, under everything (unit 38). */
+const SKY_FIRST_ORDER = -1000;
+
 /** Height of the casters whose shadows the sun shadow map must hold around the core (trees, two storeys). */
 export const SHADOW_CASTER_HEIGHT = 12;
 /** Margin added around the core box before the shadow map grows (m): high suns keep the core fit. */
@@ -571,7 +581,8 @@ export class LightingRig {
     this.sky = new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), this.skyMat);
     this.sky.name = 'sky';
     this.sky.frustumCulled = false;
-    this.sky.renderOrder = -1000;
+    this.sky.renderOrder = SKY_FIRST_ORDER;
+    this.applySkyOrder();
     this.sky.raycast = () => {};
     this.group.add(this.sky);
     this.fog = new THREE.FogExp2(SKY.horizon.getHex(), this.fogDensity);
@@ -594,6 +605,16 @@ export class LightingRig {
           ? this.bounce.readProbe(this.renderer, vol, i, j, k)
           : null) as unknown as () => unknown),
     );
+  }
+
+  /** Unit 119 (`skyLate`): draw the dome first, under everything, or last among the opaque draws, depth-tested. */
+  private applySkyOrder() {
+    const late = lightCostFlags.skyLate;
+    if (this.skyMat.depthTest === late) return;
+    // GL state only: the program is the same either way
+    this.skyMat.depthTest = late;
+    this.skyMat.depthFunc = THREE.LessEqualDepth;
+    this.sky.renderOrder = late ? SKY_LATE_ORDER : SKY_FIRST_ORDER;
   }
 
   private applyNear(camera: THREE.Camera) {
@@ -960,6 +981,7 @@ export class LightingRig {
       }
     }
     this.sky.visible = !ortho;
+    this.applySkyOrder();
     if (this.nearOverride > 0 || this.nearSaved) this.applyNear(camera);
     camera.updateMatrixWorld();
     camera.getWorldPosition(this.sky.position);
@@ -1119,6 +1141,7 @@ export class LightingRig {
   private buildEnv() {
     this.envDirty = false;
     const mat = this.skyMat.clone();
+    mat.depthTest = false; // unit 119: the env bake draws the dome alone
     mat.uniforms.sunDir.value.copy(this.skyMat.uniforms.sunDir.value);
     mat.uniforms.pano.value = this.skyMat.uniforms.pano.value; // clone() copies textures: keep the one upload
     mat.uniforms.panoRot.value = this.skyMat.uniforms.panoRot.value;

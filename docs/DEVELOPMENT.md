@@ -194,6 +194,7 @@ In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<
 | `snapshotPool`, `frameScratch`                                                            | on          | Per-frame allocations ([unit 104](units/104-frame-alloc.md)): `ctx.snapshot` in reused objects (valid until the next tick), one reused raycast hit, listener pose, fx scratch.                             |
 | `snapshotPoison`                                                                          | off         | Tests: the previous tick's pooled snapshot throws on any read or write. `R6_EXPERIMENT='{"snapshotPoison":true}'` turns it on for a whole e2e run.                                                         |
 | `lightUniformCache`, `cullGrid`, `cullFastDist`, `scanEvents`                             | on          | Per-frame CPU ([unit 106](units/106-uniforms-culling.md)): array uniforms sent only when they change, incremental map culling, culler distances by `Math.sqrt`, scene scans driven by add / remove events. |
+| `lightCost`, `giGammaSkip`, `skyLate`                                                     | on          | Lighting cost ([unit 119](units/119-lighting-cost.md)): the light pool and cluster lists for less CPU and upload (same lists), the GI `pow` skipped at gamma 2, the sky dome drawn last, depth-tested. |
 
 ¹ `mapLoad.worker` and `prepassBatch` start off on memory-tight PCs: the hardware detection's low tier (unit 107) or
 8 GB of RAM or less (unit 99's threshold). The worker raises the load's peak by 290–770 MB; the pre-pass batches hold
