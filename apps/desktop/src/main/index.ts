@@ -1,6 +1,6 @@
 /**
  * Electron main entry (coordinator-owned). Boot order:
- *   userData isolation → switches → privileged schemes → single-instance lock (a second launch hands
+ *   data folder (R6_USER_DATA_DIR / portable, unit 125) → switches → privileged schemes → single-instance lock (a second launch hands
  *   its argv over and exits) → ready → context → domains → protocols → window.
  * Domain modules: app (here), settings/install/library (unit 18), assets (19), sound (14).
  */
@@ -15,6 +15,7 @@ import { registerDepot } from './depot';
 import { registerInstall } from './install';
 import { readLaunchOptions, replayFromArgv, replayFromPath, selftestPath } from './launch';
 import { registerLibrary } from './library';
+import { applyDataRoot, canWriteDir, resolveDataRoot } from './portable';
 import { registerProtocolHandlers, registerSchemesAsPrivileged } from './protocol';
 import { registerSettings } from './settings';
 import { registerSound } from './sound';
@@ -22,7 +23,15 @@ import { WorkerClient } from './workers/client';
 import createExtractWorker from './workers/extract.worker?nodeWorker';
 import createParseWorker from './workers/parse.worker?nodeWorker';
 
-if (process.env.R6_USER_DATA_DIR) app.setPath('userData', path.resolve(process.env.R6_USER_DATA_DIR));
+// unit 125: R6_USER_DATA_DIR, else the portable build's folder next to its exe, else the default profile folder
+const dataRoot = resolveDataRoot({
+  env: process.env,
+  execPath: process.execPath,
+  isPackaged: app.isPackaged,
+  exists: (p) => fs.existsSync(p),
+  writable: canWriteDir,
+});
+applyDataRoot(app, dataRoot);
 const launch = readLaunchOptions();
 const selftest = selftestPath();
 
@@ -113,11 +122,12 @@ function createContext(): MainContext {
     mock: launch.mock,
     e2e: launch.e2e,
     isPackaged: app.isPackaged,
+    dataRoot,
     paths: {
       userData,
       cacheDir: () => services.settings?.get().assets.cacheDir || path.join(userData, 'assets'),
       dataCache: path.join(userData, 'cache'),
-      logs: path.join(userData, 'logs'),
+      logs: dataRoot.mode === 'portable' ? app.getPath('logs') : path.join(userData, 'logs'),
     },
     getWindow: () => mainWindow,
     emit: (event, payload) => {
