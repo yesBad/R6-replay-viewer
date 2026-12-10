@@ -93,10 +93,35 @@ turret model would keep its head out of the merge.
 
 ## In the app (spec 128)
 
-Measured on real rounds with all three runs per case in one launch: unit 25 (`deviceViews` off), unit 128
-(`deviceViews` on, unit 152 off) and unit 152 (all on). See the results below.
+Measured on real rounds, with all three runs per case in one launch:
 
-RESULTS
+- unit 25: `deviceViews` off;
+- unit 128: `deviceViews` on, the unit 152 switches off;
+- unit 152: everything on.
+
+Two rounds, 6 cases per device kind (mid-span times, spans with look angles first):
+
+- **Evil Eye round**: Match-2026-11-24_19-34-47 R04 (24 cases; the gadget cameras are all Evil Eyes). Passed,
+  4.8 min.
+- **Drone pan round**: Match-2026-11-22_16-44-50 R01 (6 drone cases; the 3 gadget cameras are Bulletproof Cameras).
+  Passed, 4.1 min.
+
+| Kind                       | Eye to device, unit 128 → 152       | Heading change from unit 128  | Blocked, 128 → 152 | Median clearance, 128 → 152 | Heads turned   |
+| -------------------------- | ----------------------------------- | ----------------------------- | ------------------ | --------------------------- | -------------- |
+| Evil Eye                   | 0.090 → 0.198 m (median, max 0.228) | 0 of 6                        | 0 → 0              | 5.93 → 5.92 m               | 5 of 6         |
+| Bulletproof Camera         | 0.090 → 0.109 m (max)               | 0 of 3                        | 0 → 0              | 4.61 → 4.36 m               | none (no head) |
+| Drone (pan round)          | 0.026 → 0.026 m                     | 5 of 6, up to 20°             | 2 → 2              | 1.16 → 1.16 m               | n/a            |
+| Drone (Evil Eye round)     | 0.026 → 0.026 m                     | 0 of 6 (no pans in its spans) | 0 → 0              | 4.18 → 4.18 m               | n/a            |
+| Black Eye, security camera | unchanged                           | 0                             | unchanged          | unchanged                   | n/a            |
+
+How the views changed (the screenshots were checked by eye; they stay in `%TEMP%` and are never committed):
+
+- **Evil Eye.** Unit 128 and 152 show the same view, moved slightly by the parallax of the new lens position.
+- **Drones.** The view pans sideways, the way the player panned the parked drone.
+- Nothing else in the picture changed.
+
+The heads switch only changes Evil Eye models in the world, and only two corpus rounds have one (the two above;
+none of spec 86's look-parity rounds). So spec 86 was not rerun for this unit.
 
 ## Tests
 
