@@ -79,17 +79,24 @@ stand-in's cache key against the depth material's). Spec 84 (destruction parity)
 
 ## Measurements
 
-Real Chalet R04, spec 46 `-g "real round: hitches"`, flows `play,round`, on the shared machine (other units' apps
-running).
+Real Chalet R04, spec 46 `-g "real round: hitches"`, flows `play,round` (20 s of play, then the change to R05).
+The four runs were interleaved in one GPU-lock hold, old / new / new / old. "Old" is
+`R6_46_HEXP={"destructionRebind":false,"destructionShadowWarm":false}`. The machine was shared with other units'
+apps. The round flow's longest frame:
 
-| Round frame                              | Master        | This unit |
-| ---------------------------------------- | ------------- | --------- |
-| `sys:destruction`                        | 99.4–118.6 ms | 7.3 ms    |
-| Barricade layer bind                     | 93–122 ms     | 1 ms      |
-| Engine tick (round frame)                | 1,816 ms      | 1,707 ms  |
-| Of it: character skinned depth first use | 1.43–1.81 s   | 1.43 s    |
+| Run | Switches | Tick (ms) | `scene` | GL shader | `sys:destruction` | Frames > 250 ms (round flow) |
+| --- | -------- | --------- | ------- | --------- | ----------------- | ---------------------------- |
+| 1   | old      | 1,732     | 1,495   | 1,417     | 99.2              | 4                            |
+| 2   | new      | 1,686     | 1,531   | 1,452     | 6.5               | 4                            |
+| 3   | new      | 2,415     | 2,182   | 2,070     | 9.6               | 7                            |
+| 4   | old      | 1,780     | 1,510   | 1,433     | 126.7             | 3                            |
 
-AB_RESULTS
+- **`sys:destruction` in the round frame:** 99–127 ms becomes 6.5–9.6 ms.
+- **What is left of the frame:** one program, the character skinned depth program. It links in the shadow pass in
+  every run, old and new: GL shader 1.4–2.1 s. Run 3's larger stall is that same link under heavier load from the
+  other apps.
+- **Barricade layer bind:** 93–122 ms becomes 1 ms. This is from an earlier traced run with a per-step breakdown.
+- **Spec 84 real** (destruction parity, both switches on) passes.
 
 Mock e2e: spec 101 (scrub systems), 35 (destruction render, main and stress) and 94 (scene gate: no program built
 after the reveal; the warm-up registry shows `destruction` done) pass. Unit tests: 12 destruction files, 80 tests.
