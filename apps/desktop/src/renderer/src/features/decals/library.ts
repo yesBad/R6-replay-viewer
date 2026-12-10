@@ -6,6 +6,7 @@
 import type { DecalDefInfo, DecalLibrary, DecalMaterialInfo, MapTexture } from '@r6/shared';
 import { decalLibraryUrl } from '@r6/shared';
 import * as THREE from 'three';
+import { recordFallback } from '../diagnostics/fallbacks';
 import { buildMapTexture, type TextureCaps } from '../engine/map/textures';
 import { reportLibrary } from '../equipment/progress';
 import { type DecalMaterialPlan, planDecalMaterial } from './material';
@@ -133,6 +134,7 @@ export class DecalTextureStore {
           }
         } catch (e) {
           console.warn('[decals] texture', id, e);
+          recordFallback('textures', 'decal textures', 'decal left out', e); // unit 124
         }
       }
       if (!tex) this.failed++;

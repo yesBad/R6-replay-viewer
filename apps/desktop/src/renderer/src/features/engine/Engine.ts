@@ -32,16 +32,20 @@ import * as THREE from 'three';
 import { getSettings, setAssetBuild, updateSettings, useSettingsStore } from '../../data';
 import type { EngineStats } from '../../test/r6test';
 import { markReady, registerTestHook } from '../../test/r6test';
+import { deviceViewFlags } from '../camera/deviceView';
 import { outlineFlags } from '../characters/character';
 import { charCullFlags } from '../characters/cull';
 import { deviceDrawFlags, deviceMergeStats, setDeviceMerge } from '../characters/deviceMerge';
 import { fpItemFlags } from '../characters/fpItems';
+import { fpRecoilFlags } from '../characters/fpRecoil';
 import { CHAR_LOD_PX, charLodFlags, charLodQuality } from '../characters/lod';
 import { charCpuState, resetCharCpuFlags, setCharCpuFlags } from '../characters/poseSkip';
 import { rappelFlagState, resetRappelFlags, setRappelFlags } from '../characters/rappelState';
 import { vmPass } from '../characters/viewmodel';
 import { vmWarmFlags } from '../characters/vmWarm';
 import { applyRebindExperiment, rebindExperimentState } from '../destruction/rebindFlags';
+import { recordFallback } from '../diagnostics/fallbacks';
+import { noteExperiment } from '../diagnostics/switches';
 import { getSceneAt, ScenePool } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
 import { overheadSwitches } from '../tactical/overheadFlags';
@@ -739,6 +743,7 @@ export class Engine {
       e.preventDefault();
       this.contextLost = true;
       console.warn('[engine] WebGL context lost');
+      recordFallback('engine', 'WebGL context', 'lost (restored when the GPU allows)'); // unit 124
     };
     const onRestored = () => {
       this.contextLost = false;
@@ -1612,7 +1617,8 @@ export class Engine {
   /**
    * e2e / profiling switches (unit 46): post preset fields, minimap interval (ms; 0 = off), near-plane
    * floor cut, ClipUse, instancing variants, aux cull, sky env map, lighting shader config, shadows,
-   * the viewmodel's own near plane (`vmNear`), first-person items (`fpItems`, unit 58) and change-only
+   * the viewmodel's own near plane (`vmNear`), first-person items (`fpItems`, unit 58), the first-person kick
+   * and aimed hold (`fpRecoil`, characters/fpRecoil.ts, unit 126) and change-only
    * matrix updates (`changeOnlyMatrices`, ./matrixUpdates.ts), character culling as one sphere (`charCull`,
    * characters/cull.ts), character LODs by projected size (`charLod`: boolean or `{ on, px }`,
    * characters/lod.ts), the character pose skip (`charPoseCull`, `charAnimRate`, `boneUploadDirty`,
@@ -1634,6 +1640,7 @@ export class Engine {
    * restores all. Returns the resulting state.
    */
   experiment(o: Record<string, unknown>): Record<string, unknown> {
+    noteExperiment(o); // unit 124: the report lists switches set since the last reset
     const q = qualityOf(this.ctx.settings);
     experimentEpoch.value++;
     const cpu = cpuSwitches(o); // unit 106: lightUniformCache, cullGrid, scanEvents (./EngineCpuSwitches.ts)
@@ -1685,6 +1692,7 @@ export class Engine {
       vmPass.ownNear = true;
       vmWarmFlags.on = true;
       fpItemFlags.items = true;
+      fpRecoilFlags.on = true;
       charCullFlags.on = true;
       charLodFlags.on = true;
       charLodFlags.px = [...CHAR_LOD_PX];
@@ -1711,6 +1719,7 @@ export class Engine {
       applyScrubExperiment({ reset: true });
       applyRebindExperiment({ reset: true });
       applyFollowExperiment({ reset: true });
+      deviceViewFlags.model = true; // unit 128
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
       o = { env: true };
@@ -1820,6 +1829,7 @@ export class Engine {
     if (typeof o.vmNear === 'boolean') vmPass.ownNear = o.vmNear;
     if (typeof o.vmWarm === 'boolean') vmWarmFlags.on = o.vmWarm;
     if (typeof o.fpItems === 'boolean') fpItemFlags.items = o.fpItems;
+    if (typeof o.fpRecoil === 'boolean') fpRecoilFlags.on = o.fpRecoil;
     const look = setLookFlags((o.look as Record<string, unknown> | undefined) ?? {});
 
     if (o.memory) setMemoryFlags(o.memory as Parameters<typeof setMemoryFlags>[0]);
@@ -1827,6 +1837,8 @@ export class Engine {
     applyScrubExperiment(o);
     applyRebindExperiment(o);
     applyFollowExperiment(o); // unit 115: tilePace, tileRescale, tileRegions, vmCache (./followSwitches.ts)
+    // unit 128: the device POV model (lens offsets, Black Eye / gadget camera gimbal); false = unit 25's
+    if (typeof o.deviceViews === 'boolean') deviceViewFlags.model = o.deviceViews;
     if (typeof o.changeOnlyMatrices === 'boolean') {
       installChangeOnlyMatrices(o.changeOnlyMatrices);
       this.ctx.scene.updateMatrixWorld(true);
@@ -1872,6 +1884,7 @@ export class Engine {
       vmNear: vmPass.ownNear,
       vmWarm: vmWarmFlags.on,
       fpItems: fpItemFlags.items,
+      fpRecoil: fpRecoilFlags.on,
       charCull: charCullFlags.on,
       charLod: { on: charLodFlags.on, px: [...charLodFlags.px] },
       ...charCpuState(),
@@ -1904,6 +1917,7 @@ export class Engine {
       ...scrubExperimentState(),
       ...rebindExperimentState(),
       ...followExperimentState(),
+      deviceViews: deviceViewFlags.model,
     };
   }
 

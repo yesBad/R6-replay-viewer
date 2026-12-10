@@ -132,6 +132,14 @@ Eye height (to calibrate, estimates): stand 1.60–1.70 (Head bone 1.641), crouc
 
 Drones: masks `1c0`/`1e0` (position), `3c0`/`3e0` (position + yaw quat), ~28 Hz. Black Eye: `3c0`/`3e0` in flight then `0x280` full-quat updates. Fixed cams (e.g. `f00cea9a`) mostly send `0x420` (no pose) — position must come from map data or spawn records. Gadget spawn counters (research note from sound agent: 142 thrown/placed, 146 deployed, 98/266 projectile), flags `0x0380/0x07C0/0x3FC0`. Same position rule is 95.6 % plausible on non-pawn entities.
 
+Device frames and views (unit 128, measured on 148 rounds of 7 built maps; [units/128-device-cameras.md](../units/128-device-cameras.md)):
+
+- **Map security cameras** (`725A7F58`, uid 0): the position is the mount point on the ceiling; on every built map the map's camera prop (meshes `22439858489` / `22439858518`, a dome reaching 0.115 / 0.215 m down) sits at exactly that position with the same rotation. The view is mount × Rz(yaw) · Rx(pitch) from possession `0x1000`: 0 % of forward rays blocked, against 32 % with the pitch flipped and 50 % in the world frame. Each map also has one camera entity with an identity rotation and no prop that nobody views (a placeholder).
+- **Black Eye** (`725A7F58+B2133B51+16F69084`): device +Z points out of the surface it sticks to (the surface is 0.05 m along −Z). The look angles are gravity-levelled, not mount-relative: rest direction = +Z, yaw adds to the heading of +Z (on floors and ceilings, of −Y), pitch adds to its elevation (walls look down with negative pitch, ceilings sit at +57..+77°, a floor at −90°). 6 % of forward rays blocked within 1 m over 3899 samples, against 86 % for the device quaternion.
+- **Placed gadget cameras** (Bulletproof Camera, Evil Eye, …): the same gimbal as Black Eye (0–9 % blocked against 7–93 % mount-relative).
+- **Drones**: the origin is 0.067 m above the floor (median); the quaternion is yaw only. Look angles exist in 10–30 % of drone viewing spans (yaw ±45°, pitch −35..+20°).
+- Viewing spans resolve to a device track in nearly every round, and switching between cameras leaves no gap (median 0 s). There is no zoom or FOV field for device views.
+
 ### 2.4 Destruction: the destructible component (unit 33)
 
 **Update framing.** The "u16 mask" of §2 is really `u8 compMask` at +4 and, when component `0x80` (transform) is set, `u8 propMask` at +5. Component bits follow the entity's spawn tag list: tag _i_ owns bit `0x80 >> (1 + i)`. Component data follows in descending bit order. Transform props: `0x01` pos (16 B: xyz + pad), `0x02` rot (16 B quat), `0x04` (1 B), `0x08` (2 B), `0x10` (1 B). `(mask & 0x180) == 0x180` is "transform with position".
@@ -304,7 +312,7 @@ Static = `u64 len, u8 count`; records = `u8 count; count × {u64 playerId, u16 f
 | `0x80`                                                                                                                                                              | u8                 | view type                                                                     |
 | `0x100`                                                                                                                                                             | u64                | drone/camera being viewed (0 = none)                                          |
 | `0x400`                                                                                                                                                             | u64                | the player's body (pawn) entity; 0 after death; set for attackers at prep end |
-| `0x1000`                                                                                                                                                            | f32 yaw, f32 pitch | radians; yaw ±1.57, pitch −1.44..0.49 (camera look angles)                    |
+| `0x1000`                                                                                                                                                            | f32 yaw, f32 pitch | radians; yaw ±1.57, pitch −1.44..0.49 (camera look angles, §2.3)              |
 | `0x01`, `0x02`                                                                                                                                                      | none               | —                                                                             |
 | 1592/1604 records parse exactly; failures are entries with flags `0x2001`. Dead players view entities like `66ded60957` (world cameras).                            |
 | Robust fallback for pawn↔player: find each pawn id's 8 bytes in possession records and assign to the nearest preceding header playerid (10/10 correct on 3 rounds). |

@@ -28,6 +28,8 @@ export type WeaponParts = Partial<Record<AttachmentRole, string>>;
 export interface WeaponLoadout {
   player: number;
   slot: number;
+  /** Unit 124: the weapon's game name from the loadout items (diagnostics only). */
+  name?: string;
   parts: WeaponParts;
   /** Unit 85: the equipped skin record (`33E7DDEF` part), built into every part (`<uid>-<skin>` keys). */
   skin?: string;
@@ -51,6 +53,8 @@ export function roundWeaponLoadouts(
       let w = out.get(k);
       if (!w) {
         w = { player: lo.playerIndex, slot: a.slot, parts: {} };
+        const name = lo.items?.find((i) => i.slot === a.slot)?.name;
+        if (name) w.name = name;
         out.set(k, w);
       }
       if (role === 'skin') w.skin ??= a.uid;

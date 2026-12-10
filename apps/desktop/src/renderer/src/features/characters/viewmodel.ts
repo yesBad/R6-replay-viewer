@@ -23,6 +23,7 @@ import {
   createFlashSprite,
   type JointPose,
   pickWeapon,
+  proxyWeaponReason,
   SkinnedRig,
   showFlash,
   WeaponHolder,
@@ -182,6 +183,7 @@ export class Viewmodel {
     );
     const keep = () => (vmCacheFlags.on ? VM_WEAPON_CACHE : 0);
     this.weapon = new WeaponHolder(true, (m) => asViewmodelMaterial(m.clone()), RENDER_ORDER.viewmodel, keep);
+    this.weapon.proxyWhy = () => proxyWeaponReason(this.character); // unit 124
     this.held = new WeaponHolder(true, (m) => asViewmodelMaterial(m.clone()), RENDER_ORDER.viewmodel, keep);
     // the window glass (unit 83 `shieldGlass`) keeps its opacity: the viewmodel pass sees through it
     this.shield = new WeaponHolder(

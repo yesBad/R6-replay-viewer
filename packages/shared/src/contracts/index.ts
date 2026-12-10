@@ -7,6 +7,7 @@ export * from './common';
 export * from './decals';
 export * from './depot';
 export * from './destruction';
+export * from './diagnostics';
 export * from './fx';
 export * from './gadget';
 export * from './hotkeys';

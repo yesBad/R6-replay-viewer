@@ -8,7 +8,15 @@
  * has the Windows user folder replaced (`C:\Users\<user>\…`, the home folder → `%USERPROFILE%`), and the OS
  * account name is replaced wherever else it appears.
  */
-import type { AssetDiagnosticsQuery, InstallInfo, ReplayBuildNeed } from '@r6/shared';
+import {
+  type AssetDiagnosticsQuery,
+  type ClientDiagnostics,
+  formatFallback,
+  type InstallInfo,
+  type ReplayBuildNeed,
+  type SelfTestReport,
+} from '@r6/shared';
+import { type BuildIdentityCheck, formatBuildIdentity } from '../install/identityCheck';
 import type { AssetDiagnosis } from './service';
 import { mapLabel } from './world';
 
@@ -24,6 +32,16 @@ export interface DiagnosticsInput {
   assets: AssetDiagnosis;
   /** Unit 123: the live animation library: why it is unavailable or incomplete, or its warnings. */
   animLibrary?: string;
+  /** Unit 124: Steam's build identity against the catalog and what the app inferred. */
+  identity?: BuildIdentityCheck;
+  /** Unit 124: the GPU as main sees it (`app.getGPUInfo`): adapter ids and driver. */
+  gpuDriver?: string;
+  /** Unit 124: the last "Check game files" run this session. */
+  selfTest?: SelfTestReport | null;
+  /** Unit 124: the last warnings and errors of the log (main, workers, renderer), redacted. */
+  recentErrors?: string[];
+  /** Unit 124: where the log files are (redacted like every path). */
+  logDir?: string;
   now: number;
 }
 
@@ -167,7 +185,83 @@ export function formatDiagnostics(d: DiagnosticsInput): string {
       ]),
     );
   }
+  lines.push(...formatUnit124(d));
   return lines.join('\n');
+}
+
+/** Most fallback lines and recent errors a report lists. */
+export const REPORT_MAX_FALLBACKS = 60;
+export const REPORT_MAX_ERRORS = 20;
+
+/**
+ * Unit 124: build identity, GPU, quality and switches, the fallback registry, the last "Check game files" run and
+ * the last errors. Empty sections are left out, so a report without renderer data reads as before.
+ */
+function formatUnit124(d: DiagnosticsInput): string[] {
+  const out: string[] = [];
+  const add = (label: string, value: string | undefined) => {
+    if (value) out.push(`${label}: ${value}`);
+  };
+  if (d.identity) out.push(...formatBuildIdentity(d.identity));
+  const c: ClientDiagnostics = d.query.client ?? {};
+  const g = c.gpu;
+  if (g || d.gpuDriver)
+    add(
+      'GPU',
+      join([
+        g?.renderer ?? 'renderer unknown',
+        g?.version,
+        g?.contextLost ? `${g.contextLost} context losses` : '',
+        d.gpuDriver,
+      ]),
+    );
+  if (g?.limits && Object.keys(g.limits).length)
+    add(
+      'GPU limits',
+      Object.entries(g.limits)
+        .map(([k, v]) => `${k} ${v}`)
+        .join(' · '),
+    );
+  if (g?.extensions) {
+    const missing = Object.entries(g.extensions)
+      .filter(([, on]) => !on)
+      .map(([k]) => k);
+    add('GPU extensions missing', missing.length ? missing.join(', ') : 'none');
+  }
+  add('Quality', c.quality);
+  if (c.switches) add('Changed switches', c.switches.length ? c.switches.join('; ') : 'none (all defaults)');
+  if (c.fallbacks) {
+    const f = c.fallbacks;
+    const total = f.reduce((a, e) => a + e.count, 0);
+    out.push(`Fallbacks: ${f.length ? `${f.length} (${total} times)` : 'none'}`);
+    for (const e of f.slice(0, REPORT_MAX_FALLBACKS)) out.push(`  - ${formatFallback(e)}`);
+    if (f.length > REPORT_MAX_FALLBACKS) out.push(`  - … ${f.length - REPORT_MAX_FALLBACKS} more`);
+  }
+  const t = d.selfTest;
+  if (t) {
+    const n = (s: string) => t.checks.filter((x) => x.state === s).length;
+    out.push(
+      `Check game files: ${join([
+        `${n('pass')} pass`,
+        n('fail') ? `${n('fail')} FAIL` : '',
+        n('skip') ? `${n('skip')} skipped` : '',
+        t.cancelled ? 'cancelled' : '',
+        `${(t.ms / 1000).toFixed(1)} s`,
+        ago(d.now - t.at),
+      ])}`,
+    );
+    for (const x of t.checks)
+      out.push(
+        `  - ${x.state.toUpperCase()} ${x.label}${x.ms !== undefined ? ` (${x.ms} ms)` : ''}${x.detail ? `: ${x.detail}` : ''}`,
+      );
+  }
+  add('Logs', d.logDir);
+  const errors = [...(d.recentErrors ?? []), ...(c.errors ?? [])].slice(-REPORT_MAX_ERRORS);
+  if (d.recentErrors || c.errors) {
+    out.push(`Recent warnings and errors: ${errors.length ? errors.length : 'none'}`);
+    for (const e of errors) out.push(`  ${e.split('\n')[0]}`);
+  }
+  return out;
 }
 
 function escapeRe(s: string): string {

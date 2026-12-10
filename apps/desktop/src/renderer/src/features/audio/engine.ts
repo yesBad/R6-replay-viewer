@@ -39,6 +39,7 @@ import {
   type Vec3,
 } from '@r6/shared';
 import type { AudioGraphStats } from '../../test/r6test';
+import { recordFallback } from '../diagnostics/fallbacks';
 import { snapshotSerial } from '../playback/scene';
 import {
   BufferCache,
@@ -522,7 +523,10 @@ export class AudioEngine {
       budgetBytes: opts.budgetBytes,
       maxConcurrent: opts.maxConcurrentFetches ?? 4,
       now: this.now,
-      onError: (url, e) => console.warn('[audio] media unavailable', url, errText(e)),
+      onError: (url, e) => {
+        console.warn('[audio] media unavailable', url, errText(e));
+        recordFallback('sound', 'sound media', 'silent cue', errText(e)); // unit 124: counted per file
+      },
     });
     this.pool = new VoicePool<Voice>(opts.caps ?? DEFAULT_CAPS);
   }
@@ -1408,6 +1412,7 @@ export class AudioEngine {
         (e) => {
           this.plugInfos.set(id, null);
           console.warn('[audio] plug table unavailable', id, errText(e));
+          recordFallback('sound', 'sound plug tables', 'first variation', errText(e)); // unit 124
         },
       );
     }
@@ -1778,6 +1783,7 @@ export class AudioEngine {
         );
       } catch (e) {
         console.warn('[audio] buildSoundCues failed', errText(e));
+        recordFallback('sound', 'round sound cues', 'no positional sound', errText(e)); // unit 124
       }
     }
     this.timeline = this.map && cues.length ? new CueTimeline(cues, this.map) : null;

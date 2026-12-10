@@ -31,6 +31,9 @@ The kept exports `register`, `sampleView`, `eyeHeight`, `EYE_HEIGHT` and `LEAN_O
   - Drones use the device yaw plus the look pitch, 0.12 m above the device.
   - Cameras use the mount rotation times the look angles.
   - Black Eye uses its full quaternion.
+  - [Unit 128](128-device-cameras.md) replaced these with lens offsets per device kind and a gravity-levelled
+    gimbal for Black Eyes and placed gadget cameras (`engine.experiment({ deviceViews })`, on by default; off
+    restores the rules above).
 - **free**:
   - W/A/S/D move along the view; X goes up and Z down.
   - Shift moves ×4; the mouse wheel scales the base speed from ×0.1 to ×16.

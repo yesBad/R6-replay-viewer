@@ -212,3 +212,31 @@ loadout part 02302D3D → weapon part 7FF0E4DF
 - **Not in the install.** Version-0 weapon-part appearances, weapon-skin appearances, and charm models (a
   charm item's u64 @8 is not an installed uid; the "no charm" item names `!NONE`). The game probably
   streams these cosmetics; we found no forge that holds them.
+
+## 9. Y11S4 reticles: shader class 26 and MSDF masks (unit 129)
+
+Code: `reticleMask` and `msdfMask` in `packages/forge/src/attachment/build.ts`. Evidence: the Y11S4 install
+(10050079) and its 381 loadout weapons from `MatchReplay/` (2,783 part keys with skins).
+
+Two sights changed. On Glaz's OTs-03 EosHolo (`379128554145`) the reticle quad's material is now
+`410419915720`, shader class **26** (Y11S3: class 25, texture `285665011321`, a 256² alpha mask). Class 26
+has an empty albedo slot (texture-slot spec ref 0). In the material, at +138, where class 25 has
+`u32 0xA2F206E1`, class 26 has:
+
+```text
+u32 0xCB9A78CE, u64 → component 610370C5, f32 −0.15, f32 0.15
+component 610370C5  {u32 kind, u64 texture spec 87CE3D94, u8}
+texture spec → map (`410419909526`, 128², RGB)
+```
+
+- **The map is a multi-channel signed distance field (MSDF):** the reticle is where the median of R, G and
+  B is above 0.5. Decoded at 4× (512²) with a one-texel-wide edge, it matches the Y11S3 mask (ring, four
+  ticks, centre dot) at the same quad size (6 × 6 mm), colour (1, 0, 0) and cutoff (0.992). The −0.15 and
+  0.15 floats are probably the distance range; they are not used.
+- **The Bearing 9's EosHolo** (`379793656710`) has both: the class-25 quad (texture `285665011321`) and a
+  class-26 quad with the MSDF, at the same place and size. Both are exported as reticles.
+- **All other sights** (RedDot, Reflex, the 2.5x scopes, the iron-sight placeholders and every other
+  EosHolo) are still class 25 on Y11S4.
+- **No other attachment changed format.** Every Y11S4 weapon body, barrel, grip, under-barrel and magazine
+  in the corpus builds with the Y11S3 code; the class-id dialect is chosen per sub-file
+  (`core/classIds.ts`), not from the build label.

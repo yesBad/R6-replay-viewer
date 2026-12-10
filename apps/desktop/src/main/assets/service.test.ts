@@ -1085,3 +1085,21 @@ describe('AssetService demand tokens (unit 97)', () => {
     expect(svc.demand.size.tokens).toBe(0);
   });
 });
+
+describe('AssetService attachment failures (unit 124)', () => {
+  it('names the extraction step for keys without a model, and nothing for built ones', async () => {
+    const off = setup({ autoExtract: false });
+    expect(await off.svc.attachmentFailures(['445716566863', 'x'])).toEqual({
+      '445716566863': 'automatic extraction is off (Settings › Assets)',
+      x: 'not an attachment id (x)',
+    });
+    const dir = path.join(off.cacheDir, 'attachments', '445716566863');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'manifest.json'), '{}');
+    expect(await off.svc.attachmentFailures(['445716566863'])).toEqual({});
+    const none = setup({ noOodle: true });
+    expect((await none.svc.attachmentFailures(['445716566863']))['445716566863']).toMatch(
+      /^cannot extract: No Oodle DLL/,
+    );
+  });
+});

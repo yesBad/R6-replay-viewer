@@ -57,6 +57,15 @@ function buildId(): string {
 }
 
 export function registerLibrary(ctx: MainContext): void {
+  // unit 124: every player / team name that passes through the library is scrubbed from logs and reports
+  const learn = <T>(payload: T): T => {
+    try {
+      ctx.use('logs').learn(payload);
+    } catch {
+      /* no log service (tests) */
+    }
+    return payload;
+  };
   const store = ctx.mock ? undefined : ctx.use('settingsStore');
   // unit 97: one worker per round parse / cache decode, so a cancelled one is stopped without side effects
   const rounds = new WorkerPool('rounds', (options) => {
@@ -77,15 +86,18 @@ export function registerLibrary(ctx: MainContext): void {
     updateSettings: (p) => ctx.use('settings').update(p),
     onSettingsChange: store ? (cb) => store.onChange(cb) : undefined,
     detectInstall: () => ctx.use('install').detect(),
-    summarize: (folder, source) => ctx.workers.parse.call<MatchSummary>('summarizeMatch', [folder, source]),
+    summarize: (folder, source) =>
+      ctx.workers.parse.call<MatchSummary>('summarizeMatch', [folder, source]).then(learn),
     parse: (file, onProgress, signal) =>
-      rounds.call<RoundData>('parseRound', [file], {
-        onProgress: onProgress as ((p: unknown) => void) | undefined,
-        signal,
-      }),
-    decodeCached: (file, signal) => rounds.call<RoundData>('decodeRoundFile', [file], { signal }),
+      rounds
+        .call<RoundData>('parseRound', [file], {
+          onProgress: onProgress as ((p: unknown) => void) | undefined,
+          signal,
+        })
+        .then(learn),
+    decodeCached: (file, signal) => rounds.call<RoundData>('decodeRoundFile', [file], { signal }).then(learn),
     prewarm: () => rounds.warm(),
-    emit: (e, p) => ctx.emit(e, p),
+    emit: (e, p) => ctx.emit(e, learn(p)),
     log: (m) => ctx.log('library', m),
     // e2e of the loading screen (unit 32): a mock round load that takes this long, with progress
     mockParseMs: ctx.mock ? Number(process.env.R6_MOCK_PARSE_MS) || 0 : 0,
@@ -95,12 +107,12 @@ export function registerLibrary(ctx: MainContext): void {
     waitDownload: (jobId) => ctx.use('depot').waitFor(jobId),
   });
 
-  ctx.provide('library', { getRound: (ref) => service.getRound(ref) });
+  ctx.provide('library', { getRound: (ref) => service.getRound(ref).then(learn) });
   ctx.provide('libraryService', service);
   ctx.handle('library', {
-    'library:list': () => service.list(),
-    'library:getMatch': (matchId) => service.getMatch(matchId),
-    'library:getRound': (ref, opts) => service.getRound(ref, opts ?? {}),
+    'library:list': () => service.list().then(learn),
+    'library:getMatch': (matchId) => service.getMatch(matchId).then(learn),
+    'library:getRound': (ref, opts) => service.getRound(ref, opts ?? {}).then(learn),
     'library:releaseRound': (handle) => service.releaseRound(handle),
     'library:rescan': async () => {
       await service.rescan();

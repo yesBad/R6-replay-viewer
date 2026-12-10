@@ -310,6 +310,20 @@ describe('solveFp', () => {
     near(solveFp(rig, fp, store, w, frame({ t: 2.5, shots: [1] })).weapon.p, HIP);
   });
 
+  it('unit 126: a new shot cross-fades its kick in instead of snapping back to the base', () => {
+    const { fp, store, heroes, rig } = fixture();
+    const w = heroes.weapon('9', '77')!;
+    const shots = [1, 1.1];
+    // unit 54 (recoil off): the second round restarts the kick from its first key, the weapon jumps to HIP
+    near(solveFp(rig, fp, store, w, frame({ t: 1.1, shots, recoil: false })).weapon.p, HIP);
+    // on: at the round the first kick still holds (KICK at 0.1 s into its clip), then hands over
+    near(solveFp(rig, fp, store, w, frame({ t: 1.1, shots, recoil: true })).weapon.p, KICK);
+    const later = solveFp(rig, fp, store, w, frame({ t: 1.2, shots, recoil: true })).weapon.p;
+    near(later, KICK, 1e-3);
+    // a lone shot is unit 54's kick exactly
+    near(solveFp(rig, fp, store, w, frame({ t: 1.1, shots: [1], recoil: true })).weapon.p, KICK);
+  });
+
   it('plays the reload with its ammo event on the replay reload time', () => {
     const { fp, store, heroes, rig } = fixture();
     const w = heroes.weapon('9', '77')!;
@@ -320,6 +334,25 @@ describe('solveFp', () => {
     expect(
       solveFp(rig, fp, store, w, frame({ t: 7.9, reloads: [{ start: 8.9, t: 10, end: 11 }] })).layers.reload,
     ).toBeUndefined();
+  });
+
+  it('unit 126: a reload yields to the aimed pose by the ADS ramp (unit 54: played over it)', () => {
+    const { fp, store, heroes, rig } = fixture();
+    const w = heroes.weapon('9', '77')!;
+    const reloads = [{ start: 8.9, t: 10, end: 11 }];
+    const aimed = solveFp(
+      rig,
+      fp,
+      store,
+      w,
+      frame({ t: 9.5, ads: 1, sightHeight: 0.08, reloads, recoil: true }),
+    );
+    expect(aimed.layers.reload).toBeUndefined();
+    near(aimed.weapon.p, ADS);
+    const half = solveFp(rig, fp, store, w, frame({ t: 9.5, ads: 0.5, reloads, recoil: true }));
+    expect(half.layers.reload).toBeCloseTo(0.5, 9);
+    const old = solveFp(rig, fp, store, w, frame({ t: 9.5, ads: 1, reloads, recoil: false }));
+    expect(old.layers.reload).toBe(1);
   });
 
   it('lays sprint over the base and drops it while aimed', () => {

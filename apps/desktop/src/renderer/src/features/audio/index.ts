@@ -13,6 +13,7 @@
 import type { SoundMap } from '@r6/shared';
 import { invoke } from '../../bridge';
 import { type AudioGraphStats, markReady, registerTestHook } from '../../test/r6test';
+import { recordFallback } from '../diagnostics/fallbacks';
 import type { EngineContext } from '../engine/context';
 import { profileMark } from '../engine/EngineProfile';
 import { afterNextFrame, roundWork } from '../engine/EngineRoundCost';
@@ -179,6 +180,7 @@ export function register(): void {
           })
           .catch((err: unknown) => {
             console.warn('[audio] no sound map', err instanceof Error ? err.message : err);
+            recordFallback('sound', 'sound map', 'no game sound', err); // unit 124
             if (!alive || seq !== fetchSeq) return;
             pub.map = 'none';
             markReady('audio');

@@ -21,6 +21,7 @@ export * from './core/oodle';
 export * from './core/png';
 export * from './core/preview';
 export * from './core/reader';
+export * from './core/selfCheck';
 export * from './core/texture';
 export * from './core/walker';
 export * from './decal';

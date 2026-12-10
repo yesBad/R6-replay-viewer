@@ -303,6 +303,8 @@ export class AssetService {
   private failures = new Map<string, number>();
   /** Unit 123: the last job per build whose asset reads failed (see `READ_FAILURES`). */
   private readFailures = new Map<string, { job: string; message: string; at: number }>();
+  /** Unit 124: the build error of each attachment key per build (`<build>|<key>` → the job's log line). */
+  private attachmentErrors = new Map<string, string>();
   private memo = new Map<string, { mtimeMs: number; size: number; value: unknown }>();
   private sizes: {
     dirty: boolean;
@@ -333,6 +335,12 @@ export class AssetService {
             message: msg.slice(READ_FAILURES.length).trim(),
             at: Date.now(),
           });
+        // unit 124: why one attachment of a batch got no model (`attachment <key>: <error>`)
+        if (job.kind === 'attachments') {
+          const m = /^attachment (\d+(?:-\d+)?): (.+)$/.exec(msg);
+          if (m?.[1] && m[2] && !/^(?:reticle texture|mesh )/.test(m[2]) && this.attachmentErrors.size < 2000)
+            this.attachmentErrors.set(`${job.buildKey ?? LIVE_BUILD_KEY}|${m[1]}`, m[2]);
+        }
         this.d.log(`[${job.kind}${job.key ? ` ${job.key}` : ''}] ${msg}`);
       },
     });
@@ -1274,6 +1282,49 @@ export class AssetService {
       return out;
     }
     return ensureAttachmentsWith(this.attachHost(scope, demandToken(opts)), uidList);
+  }
+
+  /**
+   * Unit 124: why attachment keys have no model in a build's cache, for the fallback registry: the extraction
+   * step that failed and its error. Keys that have a manifest are left out. Read-only (no job is started).
+   */
+  async attachmentFailures(uidList: unknown, opts?: AssetBuildOptions): Promise<Record<string, string>> {
+    const uids = (Array.isArray(uidList) ? uidList : [])
+      .filter((u): u is string => typeof u === 'string')
+      .slice(0, 500);
+    const out: Record<string, string> = {};
+    let scope: BuildScope;
+    try {
+      scope = await this.scope(opts?.buildKey);
+    } catch (e) {
+      const why = `the game build is not available: ${e instanceof Error ? e.message : String(e)}`;
+      for (const u of uids) out[u] = why;
+      return out;
+    }
+    const b = scope.buildKey;
+    const can = await this.canExtractIn(scope);
+    const auto = this.d.settings.get().assets.autoExtract;
+    const jobs = this.runner.list().filter((j) => j.kind === 'attachments' && j.buildKey === b);
+    for (const u of uids) {
+      if (!attachmentKeyOf(u)) {
+        out[u] = `not an attachment id (${u.slice(0, 40)})`;
+        continue;
+      }
+      if (exists(assetMainFile(scope.cacheDir, 'attachments', u))) continue;
+      const logged = this.attachmentErrors.get(`${b ?? LIVE_BUILD_KEY}|${u}`);
+      let job: JobRecord | undefined;
+      for (const j of jobs) if ((j.key ?? '').split(',').includes(u)) job = j;
+      if (logged) out[u] = logged;
+      else if (job && (job.state === 'queued' || job.state === 'running'))
+        out[u] = 'pending: the extraction job is still running';
+      else if (job?.state === 'error') out[u] = `job error: ${job.error ?? 'unknown'}`;
+      else if (!can.ok) out[u] = `cannot extract: ${can.reason ?? 'unknown reason'}`;
+      else if (!auto) out[u] = 'automatic extraction is off (Settings › Assets)';
+      else if (this.inCooldown('attachments', u, b))
+        out[u] = 'an extraction failed recently; it is retried later';
+      else out[u] = 'no model was built (the extraction job wrote no manifest)';
+    }
+    return out;
   }
 
   /** Join an active job at `priority`, held by `token` (unit 97; a closed session's request boosts nothing). */
