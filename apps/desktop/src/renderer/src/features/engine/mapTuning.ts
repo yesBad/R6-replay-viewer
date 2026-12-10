@@ -49,6 +49,13 @@ export interface MapLoadTuning {
   worker: boolean;
   /** Texture fetch / build / upload jobs in flight during a map load. */
   textureConcurrency: number;
+  /**
+   * Unit 135: draw only the map layers the round loads: main layers, and the optional layers its game mode,
+   * game-mode settings, playlist or `additionaltags` switch on (map/roundLayers.ts). Leaves out other modes'
+   * objective props and set dressing the game never shows, such as the closed panels over Chalet's breakable
+   * windows (false: every layer, as before).
+   */
+  roundLayers: boolean;
   /** Test aid (unit 98): `stats.digest`, a hash of the built map and seeded rays (map/mapDigest.ts). */
   digest: boolean;
 }
@@ -64,6 +71,7 @@ export const MAP_LOAD_TUNING: Readonly<MapLoadTuning> = {
   chunkShare: true,
   worker: true,
   textureConcurrency: 12,
+  roundLayers: true,
   digest: false,
 };
 

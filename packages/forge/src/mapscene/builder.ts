@@ -115,6 +115,8 @@ interface Inst {
   baseLod: number;
   materials: number[];
   cellKey: string;
+  /** Unit 135: the optional World layers holding the instance (`MapPlacementGroup.layers`, joined); '' = main. */
+  layerKey: string;
 }
 
 interface Group {
@@ -126,6 +128,7 @@ interface Group {
   fragment: boolean;
   cellKey: string;
   materials: number[];
+  layerKey: string;
 }
 
 interface PendingPlacement {
@@ -184,6 +187,15 @@ function cellKeyOf(aabb: Box3, kind: Kind, o: ResolvedBuildOptions): string {
     return `b:${Math.floor(cx / s)}:${Math.floor(cy / s)}`;
   }
   return `p:${Math.floor(cx / o.cellSize)}:${Math.floor(cy / o.cellSize)}`;
+}
+
+/** Unit 135: main-layer content ('') first, then by layer list. */
+function compareLayerKeys(a: string, b: string): number {
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
+function layerList(key: string): number[] {
+  return key.split(',').map(Number);
 }
 
 function compareCellKeys(a: string, b: string): number {
@@ -334,6 +346,7 @@ export async function buildSceneData(
       baseLod: 0,
       materials: [],
       cellKey: '',
+      layerKey: src.layers?.length ? [...new Set(src.layers)].sort((a, b) => a - b).join(',') : '',
     });
   }
   const playable = o.playableBounds ?? derivePlayableBounds(all, o.playableMargin);
@@ -528,6 +541,7 @@ export async function buildSceneData(
       flip ? 1 : 0,
       it.baseLod,
       it.materials.join(','),
+      it.layerKey,
     ].join('|');
     let g = groups.get(key);
     if (!g) {
@@ -540,13 +554,17 @@ export async function buildSceneData(
         fragment: it.fragment,
         cellKey: it.cellKey,
         materials: it.materials,
+        layerKey: it.layerKey,
       };
       groups.set(key, g);
     }
     g.insts.push(it);
   }
   const instanced: Group[] = [];
-  const buckets = new Map<string, { cellKey: string; kind: Kind; material: number; parts: MergePart[] }>();
+  const buckets = new Map<
+    string,
+    { cellKey: string; kind: Kind; material: number; layerKey: string; parts: MergePart[] }
+  >();
   for (const g of groups.values()) {
     const mergeable =
       o.merge &&
@@ -559,10 +577,10 @@ export async function buildSceneData(
     for (const it of g.insts) {
       for (let s = 0; s < g.mesh.slotCount; s++) {
         const material = g.materials[s];
-        const bk = `${g.cellKey}|${g.kind}|${material}`;
+        const bk = `${g.cellKey}|${g.kind}|${material}|${g.layerKey}`;
         let b = buckets.get(bk);
         if (!b) {
-          b = { cellKey: g.cellKey, kind: g.kind, material, parts: [] };
+          b = { cellKey: g.cellKey, kind: g.kind, material, layerKey: g.layerKey, parts: [] };
           buckets.set(bk, b);
         }
         b.parts.push({
@@ -588,11 +606,15 @@ export async function buildSceneData(
     (a, b) =>
       a.materials[0] - b.materials[0] ||
       (a.mesh.key < b.mesh.key ? -1 : a.mesh.key > b.mesh.key ? 1 : 0) ||
-      compareCellKeys(a.cellKey, b.cellKey),
+      compareCellKeys(a.cellKey, b.cellKey) ||
+      compareLayerKeys(a.layerKey, b.layerKey),
   );
   const bucketList = [...buckets.values()].sort(
     (a, b) =>
-      a.material - b.material || compareCellKeys(a.cellKey, b.cellKey) || a.kind.localeCompare(b.kind),
+      a.material - b.material ||
+      compareCellKeys(a.cellKey, b.cellKey) ||
+      a.kind.localeCompare(b.kind) ||
+      compareLayerKeys(a.layerKey, b.layerKey),
   );
   const packTotal = instanced.length + bucketList.length;
   let packDone = 0;
@@ -621,6 +643,7 @@ export async function buildSceneData(
       bounds: finiteBox(bounds),
     };
     if (g.fragment) p.fragment = true;
+    if (g.layerKey) p.layers = layerList(g.layerKey);
     // the game's LOD switch distances (the first instance's selector; a group shares mesh and wrapper)
     const sel = g.insts[0].src.lodDistances;
     const lodDistances = gameLodFactors(g.mesh, sel, g.baseLod);
@@ -651,6 +674,7 @@ export async function buildSceneData(
           kind: b.kind,
           bounds: { min: [...chunk.bounds.min], max: [...chunk.bounds.max] },
           ...(chunk.gameLod ? { lodDistances: chunk.gameLod } : {}),
+          ...(b.layerKey ? { layers: layerList(b.layerKey) } : {}),
         },
         cellKey: b.cellKey,
       });
@@ -818,6 +842,19 @@ export async function buildSceneData(
   if (name) manifest.name = name;
   if (floors?.length) manifest.floors = floors.map((f) => ({ ...f }));
   if (placements.breakables || br.breakables.length) manifest.breakables = br.breakables;
+  // unit 135: the optional layers the placements refer to, and what switches them on
+  if (placementsOut.some((p) => p.layers)) {
+    manifest.layers = (placements.worldLayers ?? []).map((l) => ({
+      uid: l.uid.toString(),
+      tag: l.tag.toString(),
+    }));
+    if (placements.layerSources) manifest.layerSources = { ...placements.layerSources };
+    report.optionalLayers = {
+      layers: manifest.layers.length,
+      groups: placementsOut.filter((p) => p.layers).length,
+      instances: insts.reduce((a, it) => a + (it.layerKey ? 1 : 0), 0),
+    };
+  }
   if (lighting) manifest.lighting = lighting.ref;
   const cacheInfo: MapSceneCacheInfo | undefined =
     cacheable && stamps
