@@ -2,13 +2,15 @@
  * Character asset loading: `assets:ensureCharacters` (unit 19) → CharacterAsset manifests → GLB parts
  * (body.glb, head.glb, fparms.glb, weapon_<slot>.glb; unit 13) via GLTFLoader. GLBs are in the game model
  * frame (Z up, +Y forward); joints are matched to manifest bones by name/hash, never by index.
- * Failures degrade silently (console.warn) to the procedural proxies.
+ * A part that fails keeps the procedural proxy in its place (console.warn); unit 92: `loadRoundCharacters`
+ * reports every manifest and file to the readiness tracker (./readiness.ts), so the loading screen waits for
+ * them and names what failed.
  */
 import type { CharacterAsset, CharacterRef, Vec3 } from '@r6/shared';
 import * as THREE from 'three';
 import { type GLTF, GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { invoke } from '../../bridge';
-import { assetBuildOptions, getSettings } from '../../data';
+import { assetBuildOptions, getSettings, ipcErrorMessage } from '../../data';
 import { memoryFlags } from '../engine/memoryFlags';
 import { qualityOf } from '../engine/quality';
 import { type RigSkeleton, resolveSkeleton } from './skeleton';
@@ -340,18 +342,23 @@ function resolveUrl(url: string, base: string): string {
   }
 }
 
+/** `done` (unit 92) is called once the file finished, with the error message when it failed. */
 export async function loadPart(
   url: string | undefined,
   base: string,
   what: string,
+  done?: (error?: string) => void,
 ): Promise<LoadedPart | undefined> {
   if (!url) return undefined;
   try {
     const g = await loadGltf(resolveUrl(url, base));
     const part = extractPart(g.scene);
+    done?.();
     return part.skinned.length || part.rigid.length ? part : undefined;
   } catch (e) {
-    console.warn(`[characters] ${what} failed to load`, e instanceof Error ? e.message : e);
+    const msg = e instanceof Error ? e.message : String(e);
+    console.warn(`[characters] ${what} failed to load`, msg);
+    done?.(msg);
     return undefined;
   }
 }
@@ -450,14 +457,33 @@ function pointsBounds(points: Float32Array): THREE.Box3 {
   return box;
 }
 
-export async function loadCharacter(asset: CharacterAsset, manifestUrl: string): Promise<LoadedCharacter> {
+/** Every GLB file a character manifest lists (body, head, their LOD files, first-person arms, weapons). */
+export function characterUrls(asset: CharacterAsset): string[] {
+  return [
+    asset.body?.url,
+    asset.head?.url,
+    asset.fpArms?.url,
+    asset.body?.lods?.url,
+    asset.head?.lods?.url,
+    ...asset.weapons.map((w) => w.url),
+  ].filter((u): u is string => !!u);
+}
+
+/** `file` (unit 92) is called as each GLB file finishes (`what`: body, head, arms, body LODs, weapon 2…). */
+export async function loadCharacter(
+  asset: CharacterAsset,
+  manifestUrl: string,
+  file?: (what: string, error?: string) => void,
+): Promise<LoadedCharacter> {
+  const part = (url: string | undefined, what: string) =>
+    loadPart(url, manifestUrl, `${asset.heroName} ${what}`, file && ((e) => file(what, e)));
   const [body, head, fpArms, bodyLods, headLods, ...weapons] = await Promise.all([
-    loadPart(asset.body?.url, manifestUrl, `${asset.heroName} body`),
-    loadPart(asset.head?.url, manifestUrl, `${asset.heroName} head`),
-    loadPart(asset.fpArms?.url, manifestUrl, `${asset.heroName} fpArms`),
-    loadPart(asset.body?.lods?.url, manifestUrl, `${asset.heroName} body LODs`),
-    loadPart(asset.head?.lods?.url, manifestUrl, `${asset.heroName} head LODs`),
-    ...asset.weapons.map((w) => loadPart(w.url, manifestUrl, `${asset.heroName} weapon ${w.slot}`)),
+    part(asset.body?.url, 'body'),
+    part(asset.head?.url, 'head'),
+    part(asset.fpArms?.url, 'arms'),
+    part(asset.body?.lods?.url, 'body LODs'),
+    part(asset.head?.lods?.url, 'head LODs'),
+    ...asset.weapons.map((w) => part(w.url, `weapon ${w.slot}`)),
   ]);
   // a part's LODs: copies of its source lists (the cached GLTF part may be shared by other loads)
   const withLods = (p: LoadedPart | undefined, lods: LoadedPart | undefined): LoadedPart | undefined =>
@@ -484,34 +510,43 @@ export async function loadCharacter(asset: CharacterAsset, manifestUrl: string):
   };
   holdGlbs(
     character,
-    [
-      asset.body?.url,
-      asset.head?.url,
-      asset.fpArms?.url,
-      asset.body?.lods?.url,
-      asset.head?.lods?.url,
-      ...asset.weapons.map((w) => w.url),
-    ]
-      .filter((u): u is string => !!u)
-      .map((u) => resolveUrl(u, manifestUrl)),
+    characterUrls(asset).map((u) => resolveUrl(u, manifestUrl)),
   );
   return character;
+}
+
+/** Unit 92: what `loadRoundCharacters` reports while it loads (the readiness tracker, ./readiness.ts). */
+export interface CharacterLoadReport {
+  /** `assets:ensureCharacters` answered with `refs`, or failed with `error`. */
+  ensured(refs: Record<string, CharacterRef | null> | undefined, error?: string): void;
+  /** A hero's manifest arrived, listing `files` GLB files. */
+  manifest(hero: string, files: number, name?: string): void;
+  /** One GLB file of a hero finished (`error`: it failed to load). */
+  file(hero: string, what: string, error?: string): void;
+  /** A hero with a ref could not be loaded at all (manifest missing or unreadable). */
+  failed(hero: string, reason: string): void;
 }
 
 /**
  * Same chain as the `useCharacters` data hook (engine systems cannot use hooks): ensure, fetch manifests,
  * then load every GLB part. Resolves to the characters that loaded (possibly none).
  */
-export async function loadRoundCharacters(heroes: string[]): Promise<Map<string, LoadedCharacter>> {
+export async function loadRoundCharacters(
+  heroes: string[],
+  report?: CharacterLoadReport,
+): Promise<Map<string, LoadedCharacter>> {
   const out = new Map<string, LoadedCharacter>();
   if (!heroes.length) return out;
   let refs: Record<string, CharacterRef | null>;
   try {
     refs = await invoke('assets:ensureCharacters', heroes, assetBuildOptions());
   } catch (e) {
-    console.warn('[characters] ensureCharacters failed', e instanceof Error ? e.message : e);
+    const msg = ipcErrorMessage(e instanceof Error ? e.message : String(e));
+    console.warn('[characters] ensureCharacters failed', msg);
+    report?.ensured(undefined, msg);
     return out;
   }
+  report?.ensured(refs ?? {});
   await Promise.all(
     Object.entries(refs ?? {}).map(async ([hero, ref]) => {
       if (!ref) return;
@@ -520,9 +555,15 @@ export async function loadRoundCharacters(heroes: string[]): Promise<Map<string,
         if (!res.ok) throw new Error(`manifest ${res.status}`);
         const asset = (await res.json()) as CharacterAsset;
         if (asset?.format !== 'r6-character') throw new Error('not an r6-character manifest');
-        out.set(hero, await loadCharacter(asset, ref.manifestUrl));
+        report?.manifest(hero, characterUrls(asset).length, asset.name);
+        out.set(
+          hero,
+          await loadCharacter(asset, ref.manifestUrl, report && ((what, e) => report.file(hero, what, e))),
+        );
       } catch (e) {
-        console.warn(`[characters] ${hero} unavailable`, e instanceof Error ? e.message : e);
+        const msg = e instanceof Error ? e.message : String(e);
+        console.warn(`[characters] ${hero} unavailable`, msg);
+        report?.failed(hero, msg);
       }
     }),
   );

@@ -6,7 +6,10 @@
  */
 
 import type {
+  AnimLibraryEnsure,
   AssetBuildOptions,
+  AssetDiagnostics,
+  AssetDiagnosticsQuery,
   AssetManifest,
   AssetStatus,
   CharacterRef,
@@ -17,9 +20,15 @@ import type {
 } from './assets';
 import type { CameraMode } from './camera';
 import type { DeepPartial, MatchId, RoundRef, U64 } from './common';
-import type { MatchDetail, MatchSummary, RoundLoadProgress } from './library';
+import type {
+  MatchDetail,
+  MatchSummary,
+  RoundLoadCancelled,
+  RoundLoadOptions,
+  RoundLoadProgress,
+} from './library';
 import type { RoundData } from './replay';
-import type { Settings } from './settings';
+import type { HardwareTier, Settings } from './settings';
 import type { SoundCatalogPage, SoundCatalogQuery, SoundMap, SoundTagPatch } from './sound';
 
 export type ScreenId = 'library' | 'player' | 'settings' | 'firstRun' | 'soundlab';
@@ -35,6 +44,11 @@ export interface LaunchOptions {
   mock: boolean;
   /** e2e: engine switches applied before the first load (R6_EXPERIMENT=<json>, e.g. {"memory":{…}}). */
   experiment?: Record<string, unknown>;
+  /**
+   * Unit 107: hardware tier forced by R6_HW_TIER (low / medium / high) instead of the detected one. The
+   * only way the detection runs under e2e or mock.
+   */
+  hwTier?: HardwareTier;
 }
 
 export interface AppInfo {
@@ -45,6 +59,13 @@ export interface AppInfo {
   platform: string;
   userData: string;
   isPackaged: boolean;
+}
+
+/** Unit 99: physical memory of the machine (main process `os.totalmem` / `os.freemem`). */
+export interface SystemMemoryInfo {
+  totalBytes: number;
+  /** Memory available to programs now (bytes). */
+  freeBytes: number;
 }
 
 export interface InstallInfo {
@@ -75,13 +96,17 @@ export interface OpenDialogOptions {
 export interface IpcInvokeMap {
   'app:getLaunchOptions': { args: []; result: LaunchOptions };
   'app:getInfo': { args: []; result: AppInfo };
+  'app:getMemoryInfo': { args: []; result: SystemMemoryInfo };
   'app:showOpenDialog': { args: [OpenDialogOptions]; result: string[] | null };
   'app:openExternal': { args: [string]; result: void };
   'app:openPath': { args: [string]; result: void };
   'install:detect': { args: []; result: InstallInfo };
   'library:list': { args: []; result: MatchSummary[] };
   'library:getMatch': { args: [MatchId]; result: MatchDetail | null };
-  'library:getRound': { args: [RoundRef | { mock: number }]; result: RoundData };
+  /** `opts.handle` (unit 97): `library:releaseRound(handle)` cancels this request. */
+  'library:getRound': { args: [RoundRef | { mock: number }, RoundLoadOptions?]; result: RoundData };
+  /** Unit 97: the renderer no longer waits for the `library:getRound` with this handle (unknown handles: no-op). */
+  'library:releaseRound': { args: [string]; result: void };
   'library:rescan': { args: []; result: void };
   'library:addReplayDir': { args: [string]; result: void };
   'library:archiveMatch': { args: [MatchId]; result: void };
@@ -93,11 +118,20 @@ export interface IpcInvokeMap {
   'assets:setOodlePath': { args: [string | null]; result: AssetStatus };
   'assets:startJob': { args: [JobRequest]; result: { jobId: string } };
   'assets:cancelJob': { args: [string]; result: void };
+  /** Unit 97: the player session `token` (`AssetBuildOptions.demand`) no longer waits for its asset jobs. */
+  'assets:releaseDemand': { args: [string]; result: void };
   /** Resolves when the MapScene for worldId is available (building it if needed); null if impossible. */
   'assets:ensureMapScene': { args: [U64, AssetBuildOptions?]; result: MapSceneRef | null };
   /** Resolves when character assets for the given heroName uids are available. */
   'assets:ensureCharacters': { args: [U64[], AssetBuildOptions?]; result: Record<U64, CharacterRef | null> };
+  /**
+   * Resolves when the animation library is in the cache, building it if needed (it joins the build that
+   * `assets:ensureCharacters` starts); the loading screen waits for it (unit 92).
+   */
+  'assets:ensureAnimLibrary': { args: []; result: AnimLibraryEnsure };
   'assets:getSoundMap': { args: []; result: SoundMap | null };
+  /** Unit 108: a redacted plain-text report on the game files behind a map (optionally copied to the clipboard). */
+  'assets:diagnostics': { args: [AssetDiagnosticsQuery]; result: AssetDiagnostics };
   /**
    * `opts.buildKey` (phase 5, unit 77): clear that build's cache (`<cacheDir>/builds/<key>/…`); default = the live
    * install. `all` on a build that no longer exists removes its whole cache folder, forge index included.
@@ -123,6 +157,8 @@ export interface IpcEventMap {
   'library:matchUpdated': MatchDetail;
   /** Progress of an interactive `library:getRound` (cache hits, parse worker steps, transfer; unit 32). */
   'library:roundProgress': RoundLoadProgress;
+  /** Unit 97: a `library:getRound` was cancelled by `library:releaseRound` (after its last progress event). */
+  'library:roundCancelled': RoundLoadCancelled;
   'settings:changed': Settings;
   'assets:progress': ExtractionProgress;
   'assets:status': AssetStatus;

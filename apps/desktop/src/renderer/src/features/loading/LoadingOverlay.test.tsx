@@ -2,7 +2,7 @@ import { createMockMatchDetail, createMockRound, defaultSettings } from '@r6/sha
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useSettingsStore } from '../../data';
-import { applyRoundProgress, resetLoadSignals } from '../../data/loading';
+import { applyRoundProgress, mapLoadProgress, resetLoadSignals, trackMapScene } from '../../data/loading';
 import { loadInfo } from './info';
 import { FADE_MS, formatElapsed, LoadingOverlay } from './LoadingOverlay';
 import { beginLoading, endLoading, feedLoading, resetLoadingEnv, setLoadingEnv, useLoading } from './session';
@@ -120,6 +120,67 @@ describe('<LoadingOverlay/>', () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByTestId('loading-back'));
     expect(onBack).toHaveBeenCalledTimes(2);
+  });
+
+  it('a map that failed to build says which build the replay needs and copies diagnostics (unit 108)', async () => {
+    const round = createMockRound(1);
+    round.build = {
+      version: 'Y11S3_Alpha04',
+      season: 'Y11S3',
+      code: 10030685,
+      available: false,
+      missing: 'map',
+    };
+    // the map scene job failed; the ghost map is in the scene (a degraded load)
+    setLoadingEnv({
+      engine: () => true,
+      engineRound: () => round,
+      featureReady: () => true,
+      frames: () => ({ lastFrameAt: performance.now(), lastLongAt: Number.NEGATIVE_INFINITY }),
+      settleMs: 0,
+      // the operators' report (unit 92) and the equipment prefetch (unit 93) are not tracked here
+      charactersLoad: undefined,
+      equipment: undefined,
+    });
+    const w = round.header.worldId;
+    act(() => {
+      beginLoading(KEY);
+      feedLoading(KEY, { loaded: true, round, worldId: w, heroes: [] });
+      mapLoadProgress.begin(w);
+      trackMapScene(w, 'ensuring');
+      trackMapScene(w, 'error', 'Clubhouse is not in the game files of Y11S4');
+      mapLoadProgress.end(true);
+    });
+    render(<LoadingOverlay roundKey={KEY} roundRef={REF} round={round} onBack={() => undefined} />);
+    expect(screen.getByTestId('loading-overlay').dataset.state).toBe('degraded');
+    expect(screen.getByTestId('loading-failure').textContent).not.toMatch(/0x|kind/i);
+    expect(screen.getByTestId('loading-failure-hint').textContent).toBe(
+      'This replay is Y11S3 (build 10030685). Download its map files in Settings › Game files.',
+    );
+    expect(screen.getByTestId('loading-continue').textContent).toMatch(/Watch without map \(\d+\)/);
+    const own = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const writeText = vi.fn(async (_: string) => undefined);
+    try {
+      // no page clipboard and main did not copy (the browser bridge): it says so
+      Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('loading-copy-diagnostics'));
+      });
+      expect(screen.getByTestId('loading-copy-diagnostics').textContent).toBe('Copy failed');
+      // with the page's clipboard, the report lands there
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('loading-copy-diagnostics'));
+      });
+    } finally {
+      if (own) Object.defineProperty(navigator, 'clipboard', own);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    }
+    expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/^R6 Replay Viewer diagnostics/));
+    expect(screen.getByTestId('loading-copy-diagnostics').textContent).toBe('Diagnostics copied');
+    // copying holds the screen: no countdown any more
+    expect(useLoading.getState().continueAt).toBe(Number.POSITIVE_INFINITY);
+    expect(screen.getByTestId('loading-continue').textContent).toBe('Watch without map');
   });
 
   it('a file that failed shows its name, not "Loading"', () => {

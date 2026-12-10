@@ -80,6 +80,46 @@ function volume(b: { min: number[]; max: number[] }): number {
   return Math.max(1e-6, (b.max[0] - b.min[0]) * (b.max[1] - b.min[1]) * (b.max[2] - b.min[2]));
 }
 
+type RuntimeStats = DestructionRuntime['stats'];
+
+function freshStats(): RuntimeStats {
+  return {
+    events: 0,
+    unresolved: 0,
+    byPosition: 0,
+    synthetic: 0,
+    melee: 0,
+    blastPieces: 0,
+    blastHoles: 0,
+    elsewhere: 0,
+    instancedHoled: 0,
+  };
+}
+
+/**
+ * A round resolved against one map's breakables (`DestructionRuntime.planRound`): no renderer state, so the
+ * next round can be planned during the current one (its variants compiled ahead, ./nextRoundWarm.ts).
+ */
+export interface RoundPlan {
+  round: RoundData | null;
+  subjects: FoldSubject[];
+  barricades: BarricadeSubject[];
+  entitySubject: Map<string, number>;
+  events: ResolvedEvent[];
+  /** Melee swing times, ascending. */
+  melee: Float64Array;
+  meleeHits: number;
+  stats: RuntimeStats;
+  /** Per map object: 0 = intact all round, 1 = breaks / is repaired, 2 = gets holes (procedural). */
+  active: Uint8Array;
+}
+
+/** Destruction variant of one breakable chunk for a round (`null` = the plain map material). */
+export interface ChunkVariant {
+  chunk: number;
+  mode: VariantMode | null;
+}
+
 export class DestructionRuntime {
   readonly atlas = new HoleAtlas();
   fold: DestructionFold;
@@ -113,6 +153,13 @@ export class DestructionRuntime {
   /** Set when something visible changed since the last `takeVisibilityChange()`. */
   private visChanged = false;
   private atlasBound = false;
+  /**
+   * Map objects whose folded state changed but is not written to the renderer yet (an `update` with a
+   * budget, unit 101): written by later updates, from the fold's state at that time.
+   */
+  private pending = new Set<number>();
+  /** The last `planRound` result (reused by `bindRound` for the same round). */
+  private planned: RoundPlan | null = null;
 
   constructor(readonly map: MapBreakables) {
     this.fold = new DestructionFold([], []);
@@ -155,6 +202,52 @@ export class DestructionRuntime {
     extra: DestructionEvent[] = [],
     elsewhere: ReadonlySet<string> = new Set(),
   ): void {
+    // planned ahead (the next round's warm-up, ./nextRoundWarm.ts): the same round object, no stress extras
+    const reuse = this.planned;
+    const plan =
+      reuse && round !== null && reuse.round === round && !extra.length
+        ? reuse
+        : this.planRound(round, extra, elsewhere);
+    this.planned = null;
+    const n = this.objects.length;
+    this.barricades = plan.barricades;
+    this.entitySubject = plan.entitySubject;
+    this.stats = plan.stats;
+    this.meleeTimes = plan.melee;
+    this.meleeHits = plan.meleeHits;
+    this.fold = new DestructionFold(plan.subjects, plan.events);
+    const active = plan.active;
+    this.assignChunkMaterials(active);
+    // holes are cut in the merged shader path only; procedural placements are always merged (batching.ts), so
+    // this stays 0 unless a plan change routes one through the culler
+    for (let o = 0; o < n; o++)
+      if (active[o] === 2 && this.objects[o].intact.some((e) => this.map.instanced[e]))
+        this.stats.instancedHoled++;
+    // every hole-bearing surface of the round gets its atlas tile now (seek-path independent sizes)
+    const holed: { obj: number; frame: SurfaceFrame }[] = [];
+    for (let o = 0; o < n; o++) if (active[o] === 2) holed.push({ obj: o, frame: this.frameOf(o) });
+    this.atlas.plan(holed);
+    // reset the renderer to the intact state (clears hole tiles, gates piece chunks off); the next update
+    // folds to the playhead
+    this.pending.clear();
+    this.motions.clear();
+    for (let o = 0; o < n; o++) this.applyObject(o, null);
+    this.tiles.clear();
+    this.covered.clear();
+    this.gateChunks(new Set(Array.from({ length: this.map.index.elemCount }, (_, e) => e)));
+    this.map.gpu.flush();
+    this.visChanged = true;
+  }
+
+  /**
+   * Resolve a round's events against this map (subjects, blasts, despawns, which objects change), without
+   * touching the renderer or the bound round. The result is kept: `bindRound` of the same round reuses it.
+   */
+  planRound(
+    round: RoundData | null,
+    extra: DestructionEvent[] = [],
+    elsewhere: ReadonlySet<string> = new Set(),
+  ): RoundPlan {
     const objs = this.objects;
     const n = objs.length;
     const subjects: FoldSubject[] = objs.map((o) => ({
@@ -162,21 +255,21 @@ export class DestructionRuntime {
       pieces: o.pieces.length,
       covers: o.procedural ? (pos, r) => discCovers(this.frameOf(o.index), pos, r) : undefined,
     }));
-    this.barricades = [];
-    this.entitySubject.clear();
+    const barricades: BarricadeSubject[] = [];
+    const entitySubject = new Map<string, number>();
     const misc: MiscObject[] = round?.misc ?? [];
     for (const m of misc) {
       if (m.kind !== 'barricade' || !m.entityId || !m.pos) continue;
       const id = String(m.entityId);
-      if (this.entitySubject.has(id)) continue;
+      if (entitySubject.has(id)) continue;
       const host = this.mapBarricadeAt(m.pos);
       if (host >= 0) {
-        this.entitySubject.set(id, host);
+        entitySubject.set(id, host);
         continue;
       }
-      const subject = n + this.barricades.length;
+      const subject = n + barricades.length;
       subjects.push({ procedural: false, pieces: 0 });
-      this.barricades.push({
+      barricades.push({
         subject,
         entityId: id,
         assetUid: m.assetUid !== undefined ? String(m.assetUid) : undefined,
@@ -184,39 +277,29 @@ export class DestructionRuntime {
         spawn: m.t,
         data: m.data,
       });
-      this.entitySubject.set(id, subject);
+      entitySubject.set(id, subject);
     }
     const events: ResolvedEvent[] = [];
     const melee: number[] = [];
-    this.stats = {
-      events: 0,
-      unresolved: 0,
-      byPosition: 0,
-      synthetic: 0,
-      melee: 0,
-      blastPieces: 0,
-      blastHoles: 0,
-      elsewhere: 0,
-      instancedHoled: 0,
-    };
-    this.meleeHits = 0;
+    const stats = freshStats();
+    let meleeHits = 0;
     for (const ev of [...(round?.events ?? []), ...extra]) {
       if (ev.kind === 'melee') {
         const me = ev as MeleeEvent;
         melee.push(me.t);
-        if (me.hit) this.meleeHits++;
+        if (me.hit) meleeHits++;
         continue;
       }
       if (ev.kind !== 'destruction') continue;
       const d = ev as DestructionEvent;
-      this.stats.events++;
+      stats.events++;
       if (d.entityId !== undefined && elsewhere.has(String(d.entityId))) {
-        this.stats.elsewhere++;
+        stats.elsewhere++;
         continue;
       }
-      const s = this.resolve(d);
+      const s = this.resolve(d, entitySubject, stats);
       if (s < 0) {
-        this.stats.unresolved++;
+        stats.unresolved++;
         continue;
       }
       // travel direction; the surface normal faces the shooter, so the hit travels against it
@@ -248,49 +331,42 @@ export class DestructionRuntime {
             player: d.player,
           });
     }
-    this.expandBlasts(events);
+    this.expandBlasts(events, stats);
     // barricade despawn = broken (unit 04), unless a decoded event broke it already
     for (const m of misc) {
       if (m.kind !== 'barricade' || !m.entityId) continue;
       const t = Number(m.data?.despawn);
       if (!Number.isFinite(t)) continue;
-      const s = this.entitySubject.get(String(m.entityId));
+      const s = entitySubject.get(String(m.entityId));
       if (s === undefined) continue;
       // unit 33: a despawn is not itself a break signal; a decoded break before it (often seconds before)
       // already broke it, so only an unexplained despawn becomes one
       if (events.some((e) => e.subject === s && e.action === 'break' && e.t <= t + 1)) continue;
       events.push({ t, subject: s, action: 'break', cause: 'unknown', synthetic: true });
-      this.stats.synthetic++;
+      stats.synthetic++;
     }
     melee.sort((a, b) => a - b);
-    this.meleeTimes = Float64Array.from(melee);
-    this.stats.melee = melee.length;
-    this.fold = new DestructionFold(subjects, events);
+    stats.melee = melee.length;
     const active = new Uint8Array(n); // 1 = changes this round, 2 = gets holes
     for (const e of events) {
       if (e.subject >= n) continue;
       if (e.action === 'hole' && this.objects[e.subject].procedural) active[e.subject] = 2;
       else active[e.subject] = Math.max(active[e.subject], 1);
     }
-    this.assignChunkMaterials(active);
-    // holes are cut in the merged shader path only; procedural placements are always merged (batching.ts), so
-    // this stays 0 unless a plan change routes one through the culler
-    for (let o = 0; o < n; o++)
-      if (active[o] === 2 && this.objects[o].intact.some((e) => this.map.instanced[e]))
-        this.stats.instancedHoled++;
-    // every hole-bearing surface of the round gets its atlas tile now (seek-path independent sizes)
-    const holed: { obj: number; frame: SurfaceFrame }[] = [];
-    for (let o = 0; o < n; o++) if (active[o] === 2) holed.push({ obj: o, frame: this.frameOf(o) });
-    this.atlas.plan(holed);
-    // reset the renderer to the intact state (clears hole tiles, gates piece chunks off); the next update
-    // folds to the playhead
-    this.motions.clear();
-    for (let o = 0; o < n; o++) this.applyObject(o, null);
-    this.tiles.clear();
-    this.covered.clear();
-    this.gateChunks(new Set(Array.from({ length: this.map.index.elemCount }, (_, e) => e)));
-    this.map.gpu.flush();
-    this.visChanged = true;
+    const plan: RoundPlan = {
+      round,
+      subjects,
+      barricades,
+      entitySubject,
+      events,
+      melee: Float64Array.from(melee),
+      meleeHits,
+      stats,
+      active,
+    };
+    // kept for `bindRound` of the same round (no synthetic extras)
+    this.planned = extra.length ? null : plan;
+    return plan;
   }
 
   /**
@@ -300,7 +376,7 @@ export class DestructionRuntime {
    * procedural layers that the same shot crossed (a hit on them within `SAME_SHOT_S` and near the blast) get a
    * hole of the blast radius. Pellet-size hits (< `BLAST_MIN`) stay as they are.
    */
-  private expandBlasts(events: ResolvedEvent[]): void {
+  private expandBlasts(events: ResolvedEvent[], stats: RuntimeStats): void {
     const objs = this.objects;
     const n = objs.length;
     const box = this.map.elemBox;
@@ -326,7 +402,7 @@ export class DestructionRuntime {
       });
       if (pieces.length) {
         extra.push({ ...e, action: 'break', pieces });
-        this.stats.blastPieces += pieces.length;
+        stats.blastPieces += pieces.length;
       }
       const layers = new Set<number>();
       for (const h of layerHits) {
@@ -335,7 +411,7 @@ export class DestructionRuntime {
         if (Math.hypot(p[0] - c[0], p[1] - c[1], p[2] - c[2]) > r + SAME_SHOT_S) continue;
         layers.add(h.subject);
         extra.push({ ...e, t: Math.max(e.t, h.t), subject: h.subject });
-        this.stats.blastHoles++;
+        stats.blastHoles++;
       }
     }
     events.push(...extra);
@@ -348,25 +424,19 @@ export class DestructionRuntime {
    * programs. Piece chunks always use `solid` (they are only drawn once something breaks).
    */
   private assignChunkMaterials(active: Uint8Array): void {
-    const { gpu, index } = this.map;
+    const { gpu } = this.map;
     let solid = 0;
     let holes = 0;
-    for (const c of this.map.chunks) {
-      if (c.pieces) continue;
-      let mode = 0;
-      for (const e of c.elems) {
-        mode = Math.max(mode, active[index.elemObject[e]] ?? 0);
-        if (mode === 2) break;
-      }
+    for (const { chunk, mode } of this.chunkVariants(active)) {
+      const c = this.map.chunks[chunk];
       const mesh = c.rt.mesh;
-      if (mode === 0) {
+      if (mode === null) {
         mesh.material = c.base;
         mesh.customDepthMaterial = undefined;
       } else {
-        const m: VariantMode = mode === 2 ? 'holes' : 'solid';
-        mesh.material = gpu.variant(c.base, m, c.procedural);
-        mesh.customDepthMaterial = gpu.depthMaterial(m);
-        if (m === 'holes') holes++;
+        mesh.material = gpu.variant(c.base, mode, c.procedural);
+        mesh.customDepthMaterial = gpu.depthMaterial(mode);
+        if (mode === 'holes') holes++;
         else solid++;
       }
     }
@@ -376,6 +446,36 @@ export class DestructionRuntime {
       plain: this.map.chunks.filter((c) => !c.pieces).length - solid - holes,
     };
     this.visChanged = true; // shadow casters changed material
+  }
+
+  /** Material mode of every destruction (non-piece) chunk for a round's `RoundPlan.active`. */
+  chunkVariants(active: Uint8Array): ChunkVariant[] {
+    const { index } = this.map;
+    const out: ChunkVariant[] = [];
+    this.map.chunks.forEach((c, chunk) => {
+      if (c.pieces) return;
+      let mode = 0;
+      for (const e of c.elems) {
+        mode = Math.max(mode, active[index.elemObject[e]] ?? 0);
+        if (mode === 2) break;
+      }
+      out.push({ chunk, mode: mode === 0 ? null : mode === 2 ? 'holes' : 'solid' });
+    });
+    return out;
+  }
+
+  /**
+   * The chunk meshes a planned round draws with a destruction variant, each with that variant (created now
+   * if it is new; cached by base material and mode, so the round's `bindRound` assigns the same material).
+   */
+  plannedVariants(plan: RoundPlan): { mesh: THREE.Mesh; material: THREE.Material }[] {
+    const out: { mesh: THREE.Mesh; material: THREE.Material }[] = [];
+    for (const { chunk, mode } of this.chunkVariants(plan.active)) {
+      if (mode === null) continue;
+      const c = this.map.chunks[chunk];
+      out.push({ mesh: c.rt.mesh, material: this.map.gpu.variant(c.base, mode, c.procedural) });
+    }
+    return out;
   }
 
   /** Chunk meshes drawn with a destruction variant this round (to pre-compile after `bindRound`). */
@@ -399,15 +499,15 @@ export class DestructionRuntime {
   }
 
   /** Subject of an event: map uid, else replay entity, else the breakable containing its position. */
-  private resolve(d: DestructionEvent): number {
+  private resolve(d: DestructionEvent, entitySubject: Map<string, number>, stats: RuntimeStats): number {
     if (d.target !== undefined) {
       const o = this.map.index.byUid.get(String(d.target));
       if (o !== undefined) return o;
-      const s = this.entitySubject.get(String(d.target));
+      const s = entitySubject.get(String(d.target));
       if (s !== undefined) return s;
     }
     if (d.entityId !== undefined) {
-      const s = this.entitySubject.get(String(d.entityId));
+      const s = entitySubject.get(String(d.entityId));
       if (s !== undefined) return s;
       const o = this.map.index.byUid.get(String(d.entityId));
       if (o !== undefined) return o;
@@ -427,24 +527,47 @@ export class DestructionRuntime {
           best = o.index;
         }
       }
-      if (best >= 0) this.stats.byPosition++;
+      if (best >= 0) stats.byPosition++;
       return best;
     }
     return -1;
   }
 
-  /** Fold to `now` and push every change to the GPU / culler / raycaster. Returns changed subjects. */
-  update(now: number, renderer?: THREE.WebGLRenderer): number {
+  /** Map objects whose new state is folded but not written to the renderer yet (see `update`'s budget). */
+  get pendingCount(): number {
+    return this.pending.size;
+  }
+
+  /**
+   * Fold to `now` and push the changes to the GPU / culler / raycaster. Returns the subjects written now.
+   *
+   * `budgetMs` (unit 101, timeline drags): stop writing map objects once this much main-thread time is
+   * spent (at least one per call). The rest stay pending and are written by the next calls from the fold's
+   * state at that time, so the renderer always converges on the exact folded state; an update without a
+   * budget writes everything pending.
+   */
+  update(now: number, renderer?: THREE.WebGLRenderer, budgetMs = Number.POSITIVE_INFINITY): number {
     const changed = this.fold.seek(now);
-    if (!changed.size) return 0;
+    if (!changed.size && !this.pending.size) return 0;
     const n = this.objects.length;
-    const touched = new Set<number>();
+    let written = 0;
     for (const s of changed) {
-      if (s < n) {
-        this.applyObject(s, this.fold.states[s]);
-        for (const e of this.objects[s].intact) touched.add(e);
-        for (const e of this.objects[s].pieces) if (e >= 0) touched.add(e);
-      } else this.visChanged = true; // barricade layer reads the fold directly
+      if (s < n) this.pending.add(s);
+      else {
+        this.visChanged = true; // barricade layer reads the fold directly
+        written++;
+      }
+    }
+    const touched = new Set<number>();
+    const limited = Number.isFinite(budgetMs);
+    const t0 = limited ? performance.now() : 0;
+    for (const s of this.pending) {
+      this.pending.delete(s);
+      this.applyObject(s, this.fold.states[s]);
+      for (const e of this.objects[s].intact) touched.add(e);
+      for (const e of this.objects[s].pieces) if (e >= 0) touched.add(e);
+      written++;
+      if (limited && performance.now() - t0 >= budgetMs) break;
     }
     this.gateChunks(touched);
     this.map.gpu.flush();
@@ -456,7 +579,7 @@ export class DestructionRuntime {
       } else this.map.gpu.updateAtlas(this.atlas.takeDirty(), renderer);
     }
     if (this.visChanged) this.map.culler.invalidate();
-    return changed.size;
+    return written;
   }
 
   takeVisibilityChange(): boolean {

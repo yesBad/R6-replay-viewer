@@ -41,6 +41,7 @@ import {
 import { registerTestHook } from '../../test/r6test';
 import { warmFlags } from '../engine/warmFlags';
 import { playbackClock, usePlayback } from '../playback/store';
+import { mergedDeviceSource, prepareDeviceInstance } from './deviceMerge';
 import { RENDER_ORDER } from './materials';
 
 interface Shared {
@@ -145,7 +146,13 @@ function attachModel(
   model: GadgetModel,
   accent: THREE.Material | null,
 ): { inst: THREE.Object3D; spins: SpinNode[] } {
-  const inst = instantiateGadget(model);
+  // unit 105: a copy of the model with its static parts merged per material (a reinforcement: 110 draws → 2)
+  const merged = mergedDeviceSource(model.template, {
+    skinned: model.asset.model.skinned,
+    spinNodes: model.asset.model.spin?.map((s) => s.node),
+  });
+  const inst = merged ? merged.clone(true) : instantiateGadget(model);
+  prepareDeviceInstance(inst);
   inst.name = 'model';
   const spins: SpinNode[] = [];
   for (const sp of model.asset.model.spin ?? []) {
@@ -190,6 +197,19 @@ interface Item {
 
 function newAccent(c: THREE.Color): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({ color: c, emissive: c, emissiveIntensity: 1.4, roughness: 0.4 });
+}
+
+/**
+ * Unit 93: an ownership light as a device draws it (shared LED geometry, an accent material), never drawn:
+ * the equipment prefetch compiles its program before the first device appears (characters/equipment.ts).
+ */
+export function accentProbe(): { root: THREE.Object3D; dispose: () => void } {
+  const accent = newAccent(new THREE.Color(1, 1, 1));
+  const led = new THREE.Mesh(getShared().led, accent);
+  led.name = 'team-light';
+  const root = new THREE.Group();
+  root.add(led);
+  return { root, dispose: () => accent.dispose() };
 }
 
 // ── barricades ──
@@ -237,12 +257,32 @@ export const barricades = {
     return active ? active.barricadeStates() : [];
   },
   get(entityId: U64): BarricadeState | undefined {
-    return active?.barricadeStates().find((b) => b.entityId === entityId);
+    return active?.barricadeState(entityId);
+  },
+  /**
+   * The drawn model of barricade `entityId` (visible, model loaded), else null: what `get(id)` gives as
+   * `visible && object`, without building its state. Raycasts ask this for every barricade on every ray (unit 104).
+   */
+  drawn(entityId: U64): THREE.Object3D | null {
+    return active?.barricadeDrawn(entityId) ?? null;
   },
   setHidden(entityId: U64, hidden: boolean | undefined): void {
     active?.setBarricadeHidden(entityId, hidden);
   },
 };
+
+function barricadeState(b: Barricade): BarricadeState {
+  return {
+    entityId: b.entityId,
+    assetUid: b.uid,
+    pos: b.pos,
+    q: b.q,
+    despawn: b.despawn,
+    intactAt: (t: number) => intactAt(b, t),
+    visible: b.obj.visible,
+    object: b.model ? b.obj : null,
+  };
+}
 
 function intactAt(b: Barricade, t: number): boolean {
   if (b.despawn !== undefined && t >= b.despawn) return false;
@@ -359,7 +399,8 @@ export class DeviceProxies {
       for (const [u, a] of Object.entries(assets)) {
         if (!a?.model) continue;
         void gadgetModel(u).then((m) => {
-          if (m && gen === this.gen && warmFlags.gadgets) this.warm?.(m.template);
+          // unit 93: the equipment prefetch compiles the round's templates once the map's lighting is in
+          if (m && gen === this.gen && warmFlags.gadgets && !warmFlags.equipment) this.warm?.(m.template);
         });
       }
     });
@@ -470,16 +511,22 @@ export class DeviceProxies {
   }
 
   barricadeStates(): BarricadeState[] {
-    return this.bars.map((b) => ({
-      entityId: b.entityId,
-      assetUid: b.uid,
-      pos: b.pos,
-      q: b.q,
-      despawn: b.despawn,
-      intactAt: (t: number) => intactAt(b, t),
-      visible: b.obj.visible,
-      object: b.model ? b.obj : null,
-    }));
+    return this.bars.map(barricadeState);
+  }
+
+  private barricade(entityId: U64): Barricade | undefined {
+    for (const b of this.bars) if (b.entityId === entityId) return b;
+    return undefined;
+  }
+
+  barricadeState(entityId: U64): BarricadeState | undefined {
+    const b = this.barricade(entityId);
+    return b && barricadeState(b);
+  }
+
+  barricadeDrawn(entityId: U64): THREE.Object3D | null {
+    const b = this.barricade(entityId);
+    return b?.obj.visible && b.model ? b.obj : null;
   }
 
   setBarricadeHidden(entityId: U64, hidden: boolean | undefined): void {

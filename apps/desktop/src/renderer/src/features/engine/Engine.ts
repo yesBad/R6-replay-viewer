@@ -2,7 +2,8 @@
  * Engine (unit 24): one WebGL2 renderer, a scene with the Z-up `world` group, the system loop,
  * camera-mode dispatch, raycasts, events, quality / DPR / context-loss handling and e2e stats.
  *
- * Per frame: t = playbackClock.getTime() → snapshot = getSceneAt(round, t) → systems.update (by order)
+ * Per frame: t = playbackClock.getTime() → snapshot = scenePool.sample(round, t) (unit 104: reused objects,
+ * valid until the next tick; `getSceneAt` with `snapshotPool` off) → systems.update (by order)
  * → active camera controller.update → (test camera override) → 'frame' event (map culling / LOD)
  * → lighting (adaptation, light pool, GI transforms) → render through the post chain (unit 38:
  * HDR target, SSAO, bloom, ACES, grade) or straight to the canvas on the low preset.
@@ -33,12 +34,29 @@ import type { EngineStats } from '../../test/r6test';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { outlineFlags } from '../characters/character';
 import { charCullFlags } from '../characters/cull';
+import { deviceDrawFlags, deviceMergeStats, setDeviceMerge } from '../characters/deviceMerge';
 import { fpItemFlags } from '../characters/fpItems';
-import { CHAR_LOD_PX, charLodFlags } from '../characters/lod';
+import { CHAR_LOD_PX, charLodFlags, charLodQuality } from '../characters/lod';
+import { charCpuState, resetCharCpuFlags, setCharCpuFlags } from '../characters/poseSkip';
 import { vmPass } from '../characters/viewmodel';
 import { vmWarmFlags } from '../characters/vmWarm';
-import { getSceneAt } from '../playback/scene';
+import { getSceneAt, ScenePool } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
+import {
+  ADAPTIVE_TUNING,
+  AdaptiveQuality,
+  type AdaptiveStats,
+  adaptiveTuning,
+  baseOverrides,
+  MINIMAP_STEP_MS,
+  type PerfSummary,
+  type PerfWindowSummary,
+  type QualityEnv,
+  type QualityOverrides,
+  qualityOverrides,
+  setQualityLadder,
+} from './AdaptiveQuality';
+import { allocFlags, setAllocFlags } from './allocFlags';
 import {
   applyCameraPose,
   type CameraModeController,
@@ -48,10 +66,10 @@ import {
   type EngineSystem,
   type RaycastHit,
 } from './context';
-import { DynamicResolution } from './DynamicResolution';
 import { AuxCull, type AuxCullStats } from './EngineAuxCull';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
+import { cpuSwitches } from './EngineCpuSwitches';
 import { drawStats, drawStatsActive } from './EngineDrawStats';
 import { FrameTrace, type TraceResult } from './EngineFrameTrace';
 import {
@@ -73,7 +91,20 @@ import {
   whenLinked,
 } from './EngineProgramGate';
 import { ProgramKeep } from './EngineProgramKeep';
+import { SceneWarm } from './EngineSceneWarm';
+import {
+  installSideVariants,
+  type SideVariantStats,
+  SideVariants,
+  sideVariantFlags,
+} from './EngineSideVariants';
 import { programSort, programSortFlags } from './EngineSort';
+import {
+  installUniformCache,
+  resetUniformCacheCounts,
+  type UniformCacheStats,
+  uniformCacheStats,
+} from './EngineUniformCache';
 import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineVariants';
 import { frameReadbackFlags } from './frameReadback';
 import { LightingRig, type LightingStats, setLightingRig } from './lighting';
@@ -88,7 +119,9 @@ import {
   setGiLoop,
   setLightingShaderConfig,
 } from './lightingShader';
+import { cullCheckHook } from './map/cullCompare';
 import { LOD_TUNING, lodTuning, type MapCuller } from './map/culling';
+import { depthBatchStats, prepassBatchFlags, setPrepassBatch } from './map/depthBatch';
 import {
   FOLIAGE_PREPASS_DEFAULT,
   foliagePrepassFlags,
@@ -98,15 +131,22 @@ import {
 } from './map/foliagePrepass';
 import { MAP_LOAD_TUNING, mapLoadTuning } from './mapTuning';
 import { cameraPoseFlags, changeOnlyMatricesInstalled, installChangeOnlyMatrices } from './matrixUpdates';
+import { memoryDefaults, pinMemorySwitch, unpinMemorySwitches } from './memoryDefaults';
 import { memoryFlags, setMemoryFlags } from './memoryFlags';
 import { installMemoryHooks } from './memoryStats';
 import { PostPipeline, type PostStats, postFlags } from './post/PostPipeline';
 import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
+import { applyScrubExperiment, scrubExperimentState } from './scrubSystems';
 import { registerAllSystems } from './systems';
-import { warmFlags } from './warmFlags';
+import { equipmentCaps, setEquipmentCaps, warmFlags } from './warmFlags';
+import { onWarmupLoading, registerWarmup, warmupState, warmupStats } from './warmups';
 
 type Listener = (payload: never) => void;
+
+/** View axes in the replay frame (forward +Y, up +Z), for `listenerPoseInto`. */
+const AXIS_Y: Vec3 = [0, 1, 0];
+const AXIS_Z: Vec3 = [0, 0, 1];
 
 /** Free-camera override used by e2e / benchmarks (replay frame). */
 export interface CameraOverride {
@@ -141,12 +181,16 @@ export interface EngineStatsExt extends EngineStats {
   post?: PostStats;
   /** Instancing variants of shared materials (EngineVariants.ts). */
   variants?: VariantStats;
+  /** Per-side variants of transparent double-sided materials (EngineSideVariants.ts). */
+  sideVariants?: SideVariantStats;
   /** Culling of other views of the scene (the tactical minimap; EngineAuxCull.ts). */
   aux?: AuxCullStats;
   /** Clip-plane programs compiled ahead for objects outside the map (EngineClipWarm.ts). */
   clipWarm?: ClipWarmStats;
   programGate?: ProgramGateStats;
   programKeep?: ProgramKeep['stats'] & { enabled: boolean };
+  /** Unit 99: listeners per engine event (stable across opens of a kept engine). */
+  listeners?: Record<string, number>;
 }
 
 export interface BenchResult {
@@ -196,10 +240,20 @@ export class Engine {
   readonly ctx: EngineContext;
   readonly lighting: LightingRig;
   readonly post: PostPipeline;
-  /** Settings › Graphics › Target 60 fps: the render scale from measured GPU time (./DynamicResolution.ts). */
-  private readonly dynres: DynamicResolution;
+  /**
+   * Settings › Graphics › Target 60 fps: quality steps from the measured CPU and GPU time (./AdaptiveQuality.ts),
+   * and the frame measurements of the performance overlay.
+   */
+  private readonly adaptive: AdaptiveQuality;
+  /** The overrides applied last, and what the CPU steps replaced (restored on release). */
+  private appliedOv: QualityOverrides = baseOverrides();
+  private prepassSaved: number | null = null;
+  private minimapSaved: number | null = null;
+  private benching = false;
   /** Per-material program stability for materials drawn instanced and not (EngineVariants.ts). */
   readonly variants: InstancingVariants;
+  /** Per-side variants of transparent double-sided materials (EngineSideVariants.ts). */
+  readonly sides: SideVariants;
   private variantsOn = true;
   /** Hides map instances outside other views' frustums during their renders (EngineAuxCull.ts). */
   readonly aux: AuxCull;
@@ -219,6 +273,8 @@ export class Engine {
   /** Programs outlive their materials (weapon / gadget swaps rebuilt them): EngineProgramKeep.ts. */
   private readonly programKeep: ProgramKeep;
   private readonly gate: ProgramGate;
+  /** Unit 94: compiles everything the scene can draw before the loading screen reveals it (EngineSceneWarm.ts). */
+  private readonly sceneWarm: SceneWarm;
   private loadingHold = false;
   private lastTickAt = Number.NEGATIVE_INFINITY;
   /** Which materials the minimap has drawn clipped; when to draw it clipped again (EngineClipWarm.ts). */
@@ -226,11 +282,19 @@ export class Engine {
   private clipUseOn = true;
   private raf = 0;
   private disposed = false;
+  /** Unit 99: kept for the next open while no viewport shows it (./EngineHost.ts): no frames, no resize. */
+  private suspended = false;
   private lastWall = 0;
   private activeSystems: { sys: EngineSystem; cleanup?: () => void }[] = [];
   private controllers = new Map<CameraMode, CameraModeController>();
   private activeController: CameraModeController | null = null;
-  private listeners = new Map<keyof EngineEvents, Set<Listener>>();
+  /**
+   * Listener lists are copy-on-write: `on` / its unsubscribe replace the array, so `emit` iterates the list as
+   * it was when the event started (a listener may subscribe or unsubscribe meanwhile) without copying it.
+   */
+  private listeners = new Map<keyof EngineEvents, Listener[]>();
+  /** `ctx.snapshot`, sampled into reused objects (unit 104, ./allocFlags.ts `snapshotPool`). */
+  private readonly scenePool = new ScenePool();
   private raycaster = new THREE.Raycaster();
   private targets = new Set<THREE.Object3D>();
   /**
@@ -251,6 +315,15 @@ export class Engine {
   private readonly rayO = new THREE.Vector3();
   private readonly rayD = new THREE.Vector3();
   private readonly rayTargets: THREE.Object3D[] = [];
+  /** Unit 104 (`frameScratch`): the raycast's intersections, hit point and result, reused by every ray. */
+  private readonly rayHits: THREE.Intersection[] = [];
+  private readonly rayLocal = new THREE.Vector3();
+  private readonly rayHit: RaycastHit = { distance: 0, point: [0, 0, 0], object: undefined };
+  /** Unit 104 (`frameScratch`): the listener pose and its scratch, reused by every `listenerPose()`. */
+  private readonly pose: ListenerPose = { position: [0, 0, 0], forward: [0, 1, 0], up: [0, 0, 1] };
+  private readonly poseV = new THREE.Vector3();
+  private readonly poseQ = new THREE.Quaternion();
+  private readonly poseInv = new THREE.Quaternion();
   private resizeObs: ResizeObserver;
   private unsubs: (() => void)[] = [];
   private fpsAcc = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
@@ -261,6 +334,8 @@ export class Engine {
   private contextRestores = 0;
   private dprQuery: { mq: MediaQueryList; onChange: () => void } | null = null;
   private appliedQuality = '';
+  /** `engine.experiment({ minimap })` set the minimap interval: a quality change keeps it (unit 107). */
+  private minimapOverride = false;
   private appliedShadows: boolean | null = null;
   /** 1×1 linear target: compiles programs for linear targets when the post chain is off. */
   private linearKey: THREE.WebGLRenderTarget | null = null;
@@ -300,11 +375,16 @@ export class Engine {
     this.lighting = new LightingRig(scene, renderer);
     setLightingRig(scene, this.lighting);
     this.post = new PostPipeline(renderer);
-    this.dynres = new DynamicResolution(renderer.getContext() as WebGL2RenderingContext, (s) =>
-      this.post.setRenderScale(s),
+    this.adaptive = new AdaptiveQuality(
+      renderer.getContext() as WebGL2RenderingContext,
+      () => this.qualityEnv(),
+      (o) => this.applyOverrides(o),
     );
     // scene renders (main view, minimap, pick) draw instanced users of shared materials through variants
     this.variants = new InstancingVariants(scene);
+    // transparent double-sided materials: one stable program per drawn side (unit 105)
+    this.sides = new SideVariants();
+    this.unsubs.push(installSideVariants(renderer, this.sides));
     // other views of the scene (the minimap) skip the map instances outside their frustum; not while a
     // static shadow map refresh is pending (the shadow pass would run with them hidden)
     this.aux = new AuxCull(scene);
@@ -316,6 +396,8 @@ export class Engine {
     });
     this.compileLog = new CompileLog(renderer);
     this.programKeep = new ProgramKeep(renderer);
+    // array uniforms (effect-light slots, shadow matrices) sent only when they change (unit 106, `lightUniformCache`)
+    installUniformCache(renderer);
     this.clipUse = new ClipUse();
     const render = renderer.render.bind(renderer);
     renderer.render = (obj, cam) => {
@@ -342,6 +424,11 @@ export class Engine {
       // N·L only and is tuned as it is)
       const v2r = lightingUniforms.r6ViewToReplay.value;
       const ownView = other && this.auxViewOn && lightingUniforms.r6RsmMode.value === 0;
+      // Target 60 fps' GI step: the main view skips the probes (a uniform: no program changes); the minimap
+      // tiles keep them (they are cached)
+      const giCount = lightingUniforms.r6GiCount.value;
+      const giOff = !other && qualityOverrides.current.giOff;
+      if (giOff) lightingUniforms.r6GiCount.value = 0;
       if (ownView) {
         this.v2rSaved.copy(v2r);
         cam.updateMatrixWorld();
@@ -361,6 +448,7 @@ export class Engine {
           if (minimapTuning.clipNext) this.clipWarm.stats.lastNew = this.clipUse.reason;
         }
       } finally {
+        if (giOff) lightingUniforms.r6GiCount.value = giCount;
         if (ownView) v2r.copy(this.v2rSaved);
         if (this.variantsOn) this.variants.restore();
         if (aux) this.aux.restore();
@@ -467,6 +555,23 @@ export class Engine {
         return false;
       },
     );
+    this.sceneWarm = new SceneWarm(
+      renderer,
+      scene,
+      world,
+      () => this.ctx.map?.root,
+      (root, which) => Promise.all(compileKeys(root, this.ctx.activeCamera, scene, which)),
+      (objs) => this.gate.enqueue(objs, GATE_CLIP, mapLoadTuning.clipDelayMs),
+    );
+    // unit 94: what the scene sweep has left and the clipped programs compiled under the loading screen are
+    // warm-ups it waits for; when the
+    // loading screen comes or goes, a running sweep stops and the clipped programs still queued for it go to
+    // the program gate's low-priority queue (as `clipped: 'later'`)
+    this.unsubs.push(
+      registerWarmup('scene', () => (warmFlags.scene ? this.sceneWarm.pending : 0)),
+      registerWarmup('clip', () => (warmFlags.scene ? this.sceneWarm.clipPending : 0)),
+      onWarmupLoading(() => this.sceneWarm.close()),
+    );
     {
       const lists = renderer.renderLists;
       const get = lists.get.bind(lists);
@@ -539,7 +644,16 @@ export class Engine {
         hookTree(root);
         if (opts?.clipped === 'never')
           return Promise.all(compileKeys(reps, cam, scene, 'plain')).then(() => root);
-        if (opts?.clipped !== 'later' || !this.gate.enabled)
+        // unit 94: under the loading screen, the clipped programs wait for the scene gate's sweep (after the
+        // map's first frames, which need the GPU process) and compile before the reveal; otherwise as `later`
+        const clipped =
+          opts?.clipped === 'load' && !(warmupState.loading && warmFlags.scene) ? 'later' : opts?.clipped;
+        if (clipped === 'load' && this.gate.enabled)
+          return Promise.all(compileKeys(reps, cam, scene, 'plain')).then(() => {
+            this.sceneWarm.queueClip(representatives(root));
+            return root;
+          });
+        if (clipped !== 'later' || !this.gate.enabled)
           return Promise.all(compileKeys(reps, cam, scene, 'both')).then(() => root);
         return Promise.all(compileKeys(reps, cam, scene, 'plain')).then(() => {
           // after the first seconds of play: building programs also holds the GPU process (frame hitches)
@@ -552,7 +666,11 @@ export class Engine {
         this.targets.add(obj);
         this.raycastFresh = false;
       },
-      removeRaycastTarget: (obj) => void this.targets.delete(obj),
+      removeRaycastTarget: (obj) => {
+        this.targets.delete(obj);
+        // the reused hit (unit 104) must not keep an unloaded scene reachable
+        this.rayHit.object = undefined;
+      },
       listenerPose: () => this.listenerPose(),
       on: (ev, cb) => this.on(ev, cb),
       emit: (ev, payload) => this.emit(ev, payload),
@@ -573,8 +691,9 @@ export class Engine {
     const onRestored = () => {
       this.contextLost = false;
       this.contextRestores++;
-      this.dynres.contextRestored();
+      this.adaptive.contextRestored();
       this.lighting.setShadows(shadowsOn(this.ctx.settings) ? qualityOf(this.ctx.settings).shadowMapSize : 0);
+      installUniformCache(this.ctx.renderer); // three made a new program list (unit 106)
       console.warn('[engine] WebGL context restored');
     };
     canvas.addEventListener('webglcontextlost', onLost);
@@ -591,8 +710,14 @@ export class Engine {
         this.ctx.followed = s.followed;
       }),
       useSettingsStore.subscribe((s) => this.applySettings(s.settings)),
-      onSeek((t, from) => this.emit('seek', { t, from })),
+      onSeek((t, from) => {
+        this.emit('seek', { t, from });
+        this.adaptive.disturb();
+      }),
       onSystemsChanged(() => this.syncSystems()),
+      // a new map: back to the preset's quality, re-adapted from fresh measurements
+      this.on('map', () => this.adaptive.reset()),
+      this.on('round', () => this.adaptive.disturb()),
       this.on('map', () => {
         this.variants.invalidate();
         this.aux.invalidate();
@@ -613,6 +738,14 @@ export class Engine {
         this.traceHook(o)) as unknown as () => unknown),
       registerTestHook('engine.experiment', ((o: Record<string, unknown>) =>
         this.experiment(o)) as unknown as () => unknown),
+      // unit 94: the scene gate's warm-ups (./warmups.ts), the lighting it waits for and the last scene sweep
+      registerTestHook('engine.warmups', () => ({
+        ...warmupStats(),
+        lighting: this.lighting.loadState(),
+        clipQueue: this.sceneWarm.clipPending,
+        programGate: { ...this.gate.stats },
+        sweep: { ...this.sceneWarm.stats },
+      })),
       registerTestHook('engine.compileLog', ((o?: { since?: number }) => ({
         created: this.compileLog.created,
         rebuilt: this.compileLog.rebuilt,
@@ -632,6 +765,9 @@ export class Engine {
         this.tune(p)) as unknown as () => unknown),
       // scene graph size per subtree: what every scene render's updateMatrixWorld walks (unit 46 follow-up)
       registerTestHook('engine.sceneStats', () => sceneStats(this.ctx.scene)),
+      // unit 106: the incremental culler against the full pass, on copies of the map's culler (map/cullCompare.ts)
+      registerTestHook('engine.cullCheck', ((o?: { steps?: number; seed?: number }) =>
+        cullCheckHook(this.ctx.map?.root, o)) as unknown as () => unknown),
       // instanced map groups by visible triangles at their current LODs (map/culling.ts)
       registerTestHook(
         'engine.lodTop',
@@ -640,17 +776,39 @@ export class Engine {
           null) as unknown as () => unknown,
       ),
       // draws / triangles / GPU ms per render target and scene subtree (EngineDrawStats.ts)
-      // dynamic resolution: state; `simulateMs` replaces the measured GPU ms (null = measure again)
-      // (`setting`: Settings › Graphics › Target 60 fps, through the settings store)
+      // Target 60 fps (./AdaptiveQuality.ts): state; `simulateMs` replaces the measured GPU ms at full quality
+      // (null = measure again); `setting`: Settings › Graphics › Target 60 fps, through the settings store
       registerTestHook('engine.dynres', (async (o?: { simulateMs?: number | null; setting?: boolean }) => {
         if (typeof o?.setting === 'boolean')
           await updateSettings({ render: { dynamicResolution: o.setting } });
         if (o && 'simulateMs' in o) {
-          this.dynres.simulateMs = o.simulateMs ?? null;
-          this.dynres.forget();
+          const ms = o.simulateMs;
+          this.adaptive.simulate = typeof ms === 'number' ? { ...this.adaptive.simulate, gpuMs: ms } : null;
+          this.adaptive.disturb();
         }
-        const p = this.post.stats();
-        return { ...this.dynres.stats(), renderSize: p.renderSize, size: p.size };
+        return this.adaptiveStats();
+      }) as unknown as () => unknown),
+      // the same with CPU and GPU: `simulate: { gpuMs?, cpuMs? } | null` (ms at full quality, scaled by the
+      // engaged steps' factors), `setting`, `reset` (every step released, measurements forgotten)
+      registerTestHook('engine.adaptive', (async (o?: {
+        simulate?: { gpuMs?: number; cpuMs?: number } | null;
+        setting?: boolean;
+        reset?: boolean;
+      }) => {
+        if (typeof o?.setting === 'boolean')
+          await updateSettings({ render: { dynamicResolution: o.setting } });
+        if (o && 'simulate' in o) {
+          this.adaptive.simulate = o.simulate ? { ...o.simulate } : null;
+          this.adaptive.disturb();
+        }
+        if (o?.reset) this.adaptive.reset();
+        return this.adaptiveStats();
+      }) as unknown as () => unknown),
+      // the performance overlay's numbers; `simulate` replaces fps / frame / CPU / GPU ms (the Target 60 fps
+      // prompt's e2e), null = measure again
+      registerTestHook('engine.perf', ((o?: { simulate?: Partial<PerfWindowSummary> | null }) => {
+        if (o && 'simulate' in o) this.perfSim = o.simulate ? { ...o.simulate } : null;
+        return this.perf();
       }) as unknown as () => unknown),
       registerTestHook('engine.drawStats', ((o?: { frames?: number; gpu?: boolean; detail?: boolean }) =>
         drawStats(this.ctx.renderer, () => this.post.sceneTarget(), o)) as unknown as () => unknown),
@@ -706,21 +864,27 @@ export class Engine {
 
   // ── events ──
   on<K extends keyof EngineEvents>(ev: K, cb: (payload: EngineEvents[K]) => void): () => void {
-    let set = this.listeners.get(ev);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(ev, set);
-    }
-    set.add(cb as Listener);
-    return () => set.delete(cb as Listener);
+    const fn = cb as Listener;
+    const list = this.listeners.get(ev) ?? [];
+    // a set: the same callback twice is one listener, removed by either unsubscribe
+    if (!list.includes(fn)) this.listeners.set(ev, [...list, fn]);
+    return () => {
+      const cur = this.listeners.get(ev);
+      if (cur?.includes(fn))
+        this.listeners.set(
+          ev,
+          cur.filter((x) => x !== fn),
+        );
+    };
   }
 
   emit<K extends keyof EngineEvents>(ev: K, payload: EngineEvents[K]): void {
-    const set = this.listeners.get(ev);
-    if (!set) return;
-    for (const cb of [...set]) {
+    // copy-on-write lists (see `listeners`): this array never changes while it is iterated
+    const list = this.listeners.get(ev);
+    if (!list) return;
+    for (let i = 0; i < list.length; i++) {
       try {
-        (cb as (p: EngineEvents[K]) => void)(payload);
+        (list[i] as (p: EngineEvents[K]) => void)(payload);
       } catch (e) {
         console.error(`[engine] ${ev} listener`, e);
       }
@@ -731,6 +895,7 @@ export class Engine {
   private setRound(round: RoundData | null) {
     this.ctx.round = round;
     this.ctx.snapshot = null;
+    this.scenePool.clear();
     // asset requests of the systems reacting to the round go to the round's game build
     setAssetBuild(round);
     this.emit('round', round);
@@ -743,21 +908,106 @@ export class Engine {
     const sh = shadowsOn(s);
     if (s.render?.quality !== this.appliedQuality) {
       this.appliedQuality = s.render?.quality ?? 'high';
+      // the steps start again from the new preset
+      this.adaptive.reset();
       this.lighting.setQuality(q);
       this.post.configure(q.post);
+      // unit 107: the preset's character LOD scale and minimap refresh (Low: lower levels sooner, 10 Hz)
+      charLodQuality.scale = q.charLod ?? 1;
+      if (!this.minimapOverride) minimapTuning.interval = q.minimapInterval ?? MINIMAP_TUNING.interval;
       this.ctx.renderer.toneMappingExposure = 1;
       if (this.resizeObs) this.resize();
       this.syncPostSize();
     }
-    if (sh !== this.appliedShadows || (sh && this.lighting.sun.shadow.mapSize.x !== q.shadowMapSize)) {
+    if (sh !== this.appliedShadows) {
       this.appliedShadows = sh;
+      this.adaptive.reset();
       this.lighting.setShadows(sh ? q.shadowMapSize : 0);
+    } else if (sh && this.lighting.sun.shadow.mapSize.x !== this.shadowSize(q)) {
+      this.lighting.setShadows(this.shadowSize(q));
     }
-    // the render scale needs the post chain (low draws straight to the canvas)
-    this.dynres.setEnabled(!!s.render?.dynamicResolution && q.post.enabled);
+    // steps check what they need (the render scale, MSAA and SSAO the post chain, which low draws without)
+    this.adaptive.setEnabled(!!s.render?.dynamicResolution);
+  }
+
+  /** The sun shadow map side: the preset's, capped by a Target 60 fps step. */
+  private shadowSize(q = qualityOf(this.ctx.settings)): number {
+    const cap = this.appliedOv.shadowMax;
+    return cap > 0 ? Math.min(cap, q.shadowMapSize) : q.shadowMapSize;
+  }
+
+  /** The post preset with the Target 60 fps steps applied. */
+  private postPreset(q = qualityOf(this.ctx.settings)) {
+    const o = this.appliedOv;
+    return { ...q.post, msaa: o.msaaOff ? 0 : q.post.msaa, ssao: o.ssaoOff ? 0 : q.post.ssao };
+  }
+
+  /** What the Target 60 fps steps can change right now (./AdaptiveQuality.ts). */
+  private qualityEnv(): QualityEnv {
+    const s = this.ctx.settings;
+    const q = qualityOf(s);
+    return {
+      post: q.post.enabled && this.post.enabled,
+      msaa: q.post.msaa,
+      ssao: q.post.ssao,
+      shadowMapSize: shadowsOn(s) ? q.shadowMapSize : 0,
+      gi: lightingUniforms.r6GiCount.value > 0 && lightingShaderConfig().gi > 0,
+      prepass: (this.prepassSaved ?? foliagePrepassFlags.mode) !== 0 && prepassCount() > 0,
+      maxDrawDistance: s.render?.maxDrawDistance ?? 600,
+      // unit 107: Low already refreshes the minimap at 10 Hz, slower than the step
+      minimap:
+        s.hud?.elements?.minimap !== false &&
+        this.ctx.cameraMode !== 'overhead' &&
+        (this.minimapSaved ?? minimapTuning.interval) < MINIMAP_STEP_MS,
+    };
+  }
+
+  /**
+   * Apply the Target 60 fps overrides on top of the preset: only what changed since the last call, so a reset
+   * with nothing engaged leaves `engine.experiment` switches alone. A step that changes applies the preset's value
+   * (post: `q.post`; pre-pass, minimap: the value before the step), over an experiment switch set meanwhile.
+   */
+  private applyOverrides(o: QualityOverrides): void {
+    const prev = this.appliedOv;
+    this.appliedOv = o;
+    if (o.renderScale !== prev.renderScale) this.post.setRenderScale(o.renderScale);
+    if ((o.msaaOff !== prev.msaaOff || o.ssaoOff !== prev.ssaoOff) && this.post.enabled)
+      this.post.configure(this.postPreset(), { keepMeter: true });
+    if (o.shadowMax !== prev.shadowMax && shadowsOn(this.ctx.settings))
+      this.lighting.setShadows(this.shadowSize());
+    if (o.prepassOff !== prev.prepassOff) {
+      if (o.prepassOff) {
+        this.prepassSaved = foliagePrepassFlags.mode;
+        setFoliagePrepass(0);
+      } else {
+        setFoliagePrepass(this.prepassSaved ?? FOLIAGE_PREPASS_DEFAULT);
+        this.prepassSaved = null;
+      }
+    }
+    if (o.minimapMs !== prev.minimapMs) {
+      if (o.minimapMs > 0) {
+        this.minimapSaved ??= minimapTuning.interval;
+        // never faster than the base rate (unit 107: Low's minimap refreshes at 10 Hz)
+        minimapTuning.interval = Math.max(this.minimapSaved, o.minimapMs);
+      } else if (this.minimapSaved !== null) {
+        minimapTuning.interval = this.minimapSaved;
+        this.minimapSaved = null;
+      }
+    }
+    // giOff and drawMax are read where they apply (the render wrapper, the map system's culling)
+  }
+
+  private adaptiveStats(): AdaptiveStats & { renderSize: [number, number]; size: [number, number] } {
+    const p = this.post.stats();
+    return { ...this.adaptive.stats(), renderSize: p.renderSize, size: p.size };
   }
 
   private setCameraMode(mode: CameraMode, force = false) {
+    // suspended: the controller activates in the next viewport (resume)
+    if (this.suspended) {
+      this.ctx.cameraMode = mode;
+      return;
+    }
     if (!force && mode === this.ctx.cameraMode && this.activeController?.mode === mode) return;
     const prevView = this.ctx.view;
     this.activeController?.deactivate?.(this.ctx);
@@ -807,6 +1057,8 @@ export class Engine {
   }
 
   private resize() {
+    // suspended: the canvas is out of the page (its size is 0)
+    if (this.suspended) return;
     const el = this.ctx.canvas.parentElement ?? this.ctx.canvas;
     const w = Math.max(1, el.clientWidth);
     const h = Math.max(1, el.clientHeight);
@@ -880,11 +1132,31 @@ export class Engine {
     this.raycaster.firstHitOnly = true;
     this.rayTargets.length = 0;
     for (const t of this.targets) this.rayTargets.push(t);
-    const hits = this.raycaster.intersectObjects(this.rayTargets, true);
+    if (!allocFlags.frameScratch) {
+      const hits = this.raycaster.intersectObjects(this.rayTargets, true);
+      const h = hits[0];
+      if (!h) return null;
+      const local = w.worldToLocal(h.point.clone());
+      return { distance: h.distance, point: [local.x, local.y, local.z], object: h.object };
+    }
+    // unit 104: one intersections array, point and result for every ray (RaycastHit: valid until the next ray)
+    const hits = this.rayHits;
+    hits.length = 0;
+    this.raycaster.intersectObjects(this.rayTargets, true, hits);
     const h = hits[0];
-    if (!h) return null;
-    const local = w.worldToLocal(h.point.clone());
-    return { distance: h.distance, point: [local.x, local.y, local.z], object: h.object };
+    hits.length = 0;
+    const out = this.rayHit;
+    if (!h) {
+      out.object = undefined;
+      return null;
+    }
+    const local = w.worldToLocal(this.rayLocal.copy(h.point));
+    out.distance = h.distance;
+    out.point[0] = local.x;
+    out.point[1] = local.y;
+    out.point[2] = local.z;
+    out.object = h.object;
+    return out;
   }
 
   /**
@@ -963,6 +1235,7 @@ export class Engine {
   }
 
   private listenerPose(): ListenerPose {
+    if (allocFlags.frameScratch) return this.listenerPoseInto(this.pose);
     const v = this.ctx.view;
     if (v) {
       return { position: [...v.eye], forward: quatRotate(v.q, [0, 1, 0]), up: quatRotate(v.q, [0, 0, 1]) };
@@ -979,6 +1252,42 @@ export class Engine {
       .applyQuaternion(cam.getWorldQuaternion(new THREE.Quaternion()))
       .applyQuaternion(inv);
     return { position: [p.x, p.y, p.z], forward: [f.x, f.y, f.z], up: [u.x, u.y, u.z] };
+  }
+
+  /**
+   * Unit 104: `listenerPose` written into `out` with no allocation (the same values: the view's eye and axes, or
+   * the active camera's in the replay frame). The result is valid until the next call.
+   */
+  private listenerPoseInto(out: ListenerPose): ListenerPose {
+    const v = this.ctx.view;
+    const p = out.position;
+    const f = out.forward;
+    const u = out.up;
+    if (v) {
+      p[0] = v.eye[0];
+      p[1] = v.eye[1];
+      p[2] = v.eye[2];
+      quatRotate(v.q, AXIS_Y, f);
+      quatRotate(v.q, AXIS_Z, u);
+      return out;
+    }
+    const cam = this.ctx.activeCamera;
+    const w = this.ctx.world;
+    const q = cam.getWorldQuaternion(this.poseQ);
+    const inv = w.getWorldQuaternion(this.poseInv).invert();
+    const pp = w.worldToLocal(cam.getWorldPosition(this.poseV));
+    p[0] = pp.x;
+    p[1] = pp.y;
+    p[2] = pp.z;
+    const ff = this.poseV.set(0, 0, -1).applyQuaternion(q).applyQuaternion(inv);
+    f[0] = ff.x;
+    f[1] = ff.y;
+    f[2] = ff.z;
+    const uu = this.poseV.set(0, 1, 0).applyQuaternion(q).applyQuaternion(inv);
+    u[0] = uu.x;
+    u[1] = uu.y;
+    u[2] = uu.z;
+    return out;
   }
 
   // ── camera override (tests / benchmarks) ──
@@ -1017,7 +1326,7 @@ export class Engine {
 
   // ── loop ──
   private frame = (now: number) => {
-    if (this.disposed) return;
+    if (this.disposed || this.suspended) return;
     this.raf = requestAnimationFrame(this.frame);
     if (this.loadingHold && now - this.lastTickAt < mapLoadTuning.holdMs) return;
     this.lastTickAt = now;
@@ -1026,6 +1335,7 @@ export class Engine {
 
   /** The loading screen covers the scene while the map loads: tick at a low rate (mapLoadTuning.holdMs). */
   setLoadingHold(on: boolean): void {
+    if (this.loadingHold && !on) this.adaptive.disturb();
     this.loadingHold = on;
   }
 
@@ -1042,14 +1352,19 @@ export class Engine {
     // read-backs whose GPU work is done, before this frame queues anything (./frameReadback.ts)
     prof?.mark('readback');
     if (!this.contextLost) this.post.pollReadbacks();
-    // the GPU work of this tick (minimap, shadows, scene, post) for the render scale; stands aside while a
-    // profile or draw attribution runs its own timer queries
-    if (!this.contextLost) this.dynres.begin(!this.prof && !drawStatsActive.on);
+    // the GPU work of this tick (minimap, shadows, scene, post) for Target 60 fps and the overlay; stands aside
+    // while a profile or draw attribution runs its own timer queries
+    if (!this.contextLost) this.adaptive.begin(!this.prof && !drawStatsActive.on);
     prof?.mark('snapshot');
     ctx.dt = Math.min(0.1, Math.max(0, (now - this.lastWall) / 1000));
     this.lastWall = now;
     ctx.time = playbackClock.getTime();
-    ctx.snapshot = ctx.round ? getSceneAt(ctx.round, ctx.time) : null;
+    // valid until the next tick (unit 104): systems copy what they keep
+    const round = ctx.round;
+    if (round && allocFlags.snapshotPool) {
+      this.scenePool.poison = allocFlags.snapshotPoison;
+      ctx.snapshot = this.scenePool.sample(round, ctx.time);
+    } else ctx.snapshot = round ? getSceneAt(round, ctx.time) : null;
     for (const a of this.activeSystems) {
       try {
         prof?.mark(`sys:${a.sys.id}`);
@@ -1076,13 +1391,15 @@ export class Engine {
     else ctx.renderer.toneMappingExposure = this.lighting.exposure;
     if (!this.contextLost) this.post.render(ctx.scene, ctx.activeCamera, this.lighting.adapt, prof);
     prof?.close();
-    if (!this.contextLost) this.dynres.end(now, performance.now() - t0);
+    if (!this.contextLost) this.adaptive.end();
     if (!this.contextLost) this.clipWarm.tick(now, ctx.world, ctx.map?.root, ctx.activeCamera);
     if (sync && !this.contextLost) {
       const gl = ctx.renderer.getContext();
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
     }
     this.frameMs = performance.now() - t0;
+    // the loading screen's slow ticks and the bench's back-to-back frames are no measure of playback
+    if (!this.loadingHold && !this.benching && !this.contextLost) this.adaptive.frame(now, this.frameMs);
     trace?.endFrame(this.frameMs);
     this.compileLog.frame(performance.now(), this.frameMs);
     this.programKeep.tick();
@@ -1103,6 +1420,7 @@ export class Engine {
   /** Render `frames` frames back to back (no vsync), with and without a GPU sync per frame. */
   async bench(frames = 120): Promise<BenchResult> {
     cancelAnimationFrame(this.raf);
+    this.benching = true;
     const n = Math.max(1, Math.min(2000, frames));
     // warm-up (program/texture uploads)
     for (let i = 0; i < 5; i++) this.tick(performance.now(), true);
@@ -1116,6 +1434,8 @@ export class Engine {
       cpu += this.frameMs;
     }
     this.tick(performance.now(), true);
+    this.benching = false;
+    this.adaptive.disturb();
     const info = this.ctx.renderer.info.render;
     const res: BenchResult = {
       frames: n,
@@ -1125,7 +1445,7 @@ export class Engine {
       drawCalls: info.calls,
       triangles: info.triangles,
     };
-    if (!this.disposed) {
+    if (!this.disposed && !this.suspended) {
       this.lastWall = performance.now();
       this.resetFps(); // the uncapped bench frames must not count towards fps / fpsAvg
       this.raf = requestAnimationFrame(this.frame);
@@ -1145,6 +1465,7 @@ export class Engine {
       aux: AuxCullStats;
       clipWarm: ClipWarmStats;
       programGate: ProgramGateStats;
+      uniformCache: UniformCacheStats;
     }
   > {
     if (this.prof || this.trace) throw new Error('profile already running');
@@ -1154,6 +1475,7 @@ export class Engine {
     const n = Math.max(1, Math.min(5000, frames));
     const keys0 = programKeyCalls.n;
     programKeyCalls.names = new Map();
+    resetUniformCacheCounts();
     // program switches (every one refreshes all of the program's uniforms in `setProgram`)
     const state = this.ctx.renderer.state;
     const useProgram = state.useProgram;
@@ -1164,7 +1486,8 @@ export class Engine {
       return changed;
     };
     try {
-      while (p.frames < n && !this.disposed) await new Promise((r) => requestAnimationFrame(r));
+      while (p.frames < n && !this.disposed && !this.suspended)
+        await new Promise((r) => requestAnimationFrame(r));
     } finally {
       this.prof = null;
       state.useProgram = useProgram;
@@ -1175,6 +1498,8 @@ export class Engine {
       .slice(0, 15)
       .map(([k, v]) => `${k} ×${v}`);
     programKeyCalls.names = null;
+    // unit 106: array-uniform uploads skipped / sent per frame (lightUniformCache), over the profiled frames only
+    const uniformCache = uniformCacheStats(Math.max(1, p.frames));
     const res = await p.finish();
     const info = this.ctx.renderer.info.render;
     return {
@@ -1188,6 +1513,7 @@ export class Engine {
       aux: { ...this.aux.stats },
       clipWarm: { ...this.clipWarm.stats },
       programGate: { ...this.gate.stats, enabled: this.gate.enabled, pending: this.gate.pending },
+      uniformCache,
     };
   }
 
@@ -1226,7 +1552,8 @@ export class Engine {
    * the viewmodel's own near plane (`vmNear`), first-person items (`fpItems`, unit 58) and change-only
    * matrix updates (`changeOnlyMatrices`, ./matrixUpdates.ts), character culling as one sphere (`charCull`,
    * characters/cull.ts), character LODs by projected size (`charLod`: boolean or `{ on, px }`,
-   * characters/lod.ts), one outline mesh per character (`outlineMerge`, characters/character.ts), the
+   * characters/lod.ts), the character pose skip (`charPoseCull`, `charAnimRate`, `boneUploadDirty`,
+   * characters/poseSkip.ts), one outline mesh per character (`outlineMerge`, characters/character.ts), the
    * minimap without its live 3D pass (`minimapIcons`, tactical/index.ts) and without its pixel read-back
    * (`minimapDraw`, tactical/minimapRender.ts), minimap tiles re-rendered as the adaptation moves
    * (`tileAdapt`, tactical/index.ts), opaque draws grouped by program (`programSort`,
@@ -1235,27 +1562,41 @@ export class Engine {
    * world root (`cameraRootOnly`, ./matrixUpdates.ts), the look-parity switches (`look: { meter,
    * diffuseEnergy }`, ./lightingLook.ts), the game's LOD switch distances (`gameLod`: scale, 0 = the builder's
    * heuristic; `gameLodOrtho`: extra scale in the ortho overhead / minimap; map/culling.ts), the GI volumes' world-box test (`giBounds`, lightingShader.ts), the overhead's
-   * near-plane floor cut (`overheadNearCut`, tactical/index.ts); `reset`
+   * near-plane floor cut (`overheadNearCut`, tactical/index.ts), the per-frame allocation switches (`snapshotPool`,
+   * `frameScratch`, `snapshotPoison`: ./allocFlags.ts, unit 104), the chunk pre-pass through a few batch meshes
+   * (`prepassBatch`, map/depthBatch.ts), per-side variants of transparent double-sided materials (`sideVariants`,
+   * ./EngineSideVariants.ts), device models merged per material (`deviceMerge`, characters/deviceMerge.ts); `reset`
 
    * restores all. Returns the resulting state.
    */
   experiment(o: Record<string, unknown>): Record<string, unknown> {
     const q = qualityOf(this.ctx.settings);
     experimentEpoch.value++;
+    const cpu = cpuSwitches(o); // unit 106: lightUniformCache, cullGrid, scanEvents (./EngineCpuSwitches.ts)
     if (o.reset) {
+      // the steps first: they restore what they replaced (pre-pass, minimap interval) before the defaults below
+      this.adaptive.simulate = null;
+      this.adaptive.reset();
+      Object.assign(adaptiveTuning, ADAPTIVE_TUNING);
+      setQualityLadder(null);
+      this.adaptive.setEnabled(!!this.ctx.settings.render?.dynamicResolution);
       this.post.configure(q.post);
-      this.dynres.setEnabled(!!this.ctx.settings.render?.dynamicResolution && q.post.enabled);
-      this.dynres.simulateMs = null;
-      this.dynres.reset();
-      if (!this.dynres.enabled) this.post.setRenderScale(1);
+      this.post.setRenderScale(1);
       Object.assign(minimapTuning, MINIMAP_TUNING);
+      minimapTuning.interval = q.minimapInterval ?? MINIMAP_TUNING.interval; // the preset's (unit 107)
+      this.minimapOverride = false;
       this.variantsOn = true;
       this.gate.enabled = true;
-      Object.assign(mapLoadTuning, MAP_LOAD_TUNING);
+      // the map worker and the pre-pass batch: this machine's defaults (off on memory-tight PCs, ./memoryDefaults.ts)
+      unpinMemorySwitches();
+      Object.assign(mapLoadTuning, MAP_LOAD_TUNING, { worker: memoryDefaults.current.mapWorker });
       Object.assign(lodTuning, LOD_TUNING);
       lightingUniforms.r6GiBounds.value = 0;
       setGiLoop(GI_LOOP_DEFAULT);
       setFoliagePrepass(FOLIAGE_PREPASS_DEFAULT);
+      setPrepassBatch(memoryDefaults.current.prepassBatch);
+      sideVariantFlags.on = true;
+      setDeviceMerge(true);
       this.clipUseOn = true;
       this.auxOn = true;
       this.auxViewOn = true;
@@ -1265,6 +1606,10 @@ export class Engine {
       postFlags.noClip = true;
       warmFlags.decals = true;
       warmFlags.gadgets = true;
+      warmFlags.equipment = true;
+      warmFlags.equipmentClip = true;
+      setEquipmentCaps(null);
+      warmFlags.scene = true;
       if (this.savedShader) setLightingShaderConfig(this.savedShader);
       this.savedShader = null;
       vmPass.ownNear = true;
@@ -1273,6 +1618,7 @@ export class Engine {
       charCullFlags.on = true;
       charLodFlags.on = true;
       charLodFlags.px = [...CHAR_LOD_PX];
+      resetCharCpuFlags();
       outlineFlags.merge = true;
       programSortFlags.on = true;
       programSortFlags.occluderFirst = false;
@@ -1282,15 +1628,29 @@ export class Engine {
       setLookFlags(null);
 
       setMemoryFlags({ reset: true });
+      setAllocFlags({ reset: true });
+      applyScrubExperiment({ reset: true });
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
       o = { env: true };
     }
     const post = o.post as Partial<typeof q.post> | undefined;
     if (post) this.post.configure({ ...q.post, ...post });
-    if (typeof o.dynres === 'boolean') this.dynres.setEnabled(o.dynres && q.post.enabled);
+    if (typeof o.dynres === 'boolean') this.adaptive.setEnabled(o.dynres);
+    // Target 60 fps: `{ ladder: [step ids] | null, tuning: {…} }` (./AdaptiveQuality.ts)
+    const ad = o.adaptive as
+      | { ladder?: string[] | null; tuning?: Partial<typeof ADAPTIVE_TUNING> }
+      | undefined;
+    if (ad && typeof ad === 'object') {
+      if ('ladder' in ad) setQualityLadder(Array.isArray(ad.ladder) ? ad.ladder : null);
+      if (ad.tuning) Object.assign(adaptiveTuning, ad.tuning);
+      this.adaptive.reset();
+    }
     if (typeof o.renderScale === 'number') this.post.setRenderScale(o.renderScale);
-    if (typeof o.minimap === 'number') minimapTuning.interval = o.minimap;
+    if (typeof o.minimap === 'number') {
+      minimapTuning.interval = o.minimap;
+      this.minimapOverride = true;
+    }
     if (typeof o.nearCut === 'boolean') minimapTuning.nearCut = o.nearCut;
     if (typeof o.overheadNearCut === 'boolean') minimapTuning.overheadNearCut = o.overheadNearCut;
     if (typeof o.minimapTiles === 'boolean') minimapTuning.tiles = o.minimapTiles;
@@ -1305,6 +1665,7 @@ export class Engine {
       if (Array.isArray(c.px) && c.px.every((x) => typeof x === 'number')) charLodFlags.px = [...c.px];
     }
     if (typeof o.outlineMerge === 'boolean') outlineFlags.merge = o.outlineMerge;
+    setCharCpuFlags(o); // unit 103: charPoseCull, charAnimRate, boneUploadDirty (characters/poseSkip.ts)
     if (typeof o.programSort === 'boolean') programSortFlags.on = o.programSort;
     if (typeof o.occluderFirst === 'boolean') programSortFlags.occluderFirst = o.occluderFirst;
     if (typeof o.frameReadback === 'boolean') frameReadbackFlags.on = o.frameReadback;
@@ -1315,13 +1676,22 @@ export class Engine {
     }
     if (typeof o.variants === 'boolean') this.variantsOn = o.variants;
     if (typeof o.programGate === 'boolean') this.gate.enabled = o.programGate;
-    if (o.mapLoad && typeof o.mapLoad === 'object') Object.assign(mapLoadTuning, o.mapLoad);
+    if (o.mapLoad && typeof o.mapLoad === 'object') {
+      Object.assign(mapLoadTuning, o.mapLoad);
+      if ('worker' in o.mapLoad) pinMemorySwitch('mapWorker');
+    }
     if (typeof o.gameLod === 'number') lodTuning.game = o.gameLod;
     if (typeof o.gameLodOrtho === 'number') lodTuning.ortho = o.gameLodOrtho;
     if (typeof o.giBounds === 'boolean') lightingUniforms.r6GiBounds.value = o.giBounds ? 1 : 0;
     if (typeof o.giLoop === 'number' || typeof o.giLoop === 'boolean') setGiLoop(Number(o.giLoop));
     if (typeof o.foliagePrepass === 'boolean') setFoliagePrepass(o.foliagePrepass ? 1 : 0);
     else if (typeof o.foliagePrepass === 'number') setFoliagePrepass(o.foliagePrepass);
+    if (typeof o.prepassBatch === 'boolean') {
+      setPrepassBatch(o.prepassBatch);
+      pinMemorySwitch('prepassBatch');
+    }
+    if (typeof o.sideVariants === 'boolean') sideVariantFlags.on = o.sideVariants;
+    if (typeof o.deviceMerge === 'boolean') setDeviceMerge(o.deviceMerge);
     if (typeof o.aux === 'boolean') this.auxOn = o.aux;
     if (typeof o.auxView === 'boolean') this.auxViewOn = o.auxView;
     if (typeof o.raycastMemo === 'boolean') this.raycastMemoOn = o.raycastMemo;
@@ -1330,6 +1700,10 @@ export class Engine {
     if (typeof o.postNoClip === 'boolean') postFlags.noClip = o.postNoClip;
     if (typeof o.decalWarm === 'boolean') warmFlags.decals = o.decalWarm;
     if (typeof o.gadgetWarm === 'boolean') warmFlags.gadgets = o.gadgetWarm;
+    if (typeof o.equipmentWarm === 'boolean') warmFlags.equipment = o.equipmentWarm;
+    if (typeof o.equipmentClip === 'boolean') warmFlags.equipmentClip = o.equipmentClip;
+    if (o.equipmentCaps !== undefined) setEquipmentCaps(o.equipmentCaps);
+    if (typeof o.sceneWarm === 'boolean') warmFlags.scene = o.sceneWarm;
     if (typeof o.env === 'boolean') {
       const sc = this.ctx.scene;
       if (!o.env && this.savedEnv === undefined) {
@@ -1352,22 +1726,28 @@ export class Engine {
     const look = setLookFlags((o.look as Record<string, unknown> | undefined) ?? {});
 
     if (o.memory) setMemoryFlags(o.memory as Parameters<typeof setMemoryFlags>[0]);
+    const alloc = setAllocFlags(o);
+    applyScrubExperiment(o);
     if (typeof o.changeOnlyMatrices === 'boolean') {
       installChangeOnlyMatrices(o.changeOnlyMatrices);
       this.ctx.scene.updateMatrixWorld(true);
     }
     return {
       post: this.post.stats(),
-      dynres: this.dynres.stats(),
+      dynres: this.adaptive.stats(),
       minimap: { ...minimapTuning, clipUse: this.clipUseOn },
       variants: this.variantsOn,
       programGate: this.gate.enabled,
       mapLoad: { ...mapLoadTuning },
+      memoryDefaults: { ...memoryDefaults.current, facts: { ...memoryDefaults.facts } },
       gameLod: lodTuning.game,
       gameLodOrtho: lodTuning.ortho,
       giBounds: lightingUniforms.r6GiBounds.value > 0.5,
       giLoop: giShaderFlags.loop,
       foliagePrepass: { mode: foliagePrepassFlags.mode, meshes: prepassCount() },
+      prepassBatch: { on: prepassBatchFlags.on, ...depthBatchStats() },
+      sideVariants: sideVariantFlags.on,
+      deviceMerge: { on: deviceDrawFlags.merge, ...deviceMergeStats() },
       aux: this.auxOn,
       auxView: this.auxViewOn,
       raycastMemo: this.raycastMemoOn,
@@ -1376,6 +1756,10 @@ export class Engine {
       postNoClip: postFlags.noClip,
       decalWarm: warmFlags.decals,
       gadgetWarm: warmFlags.gadgets,
+      equipmentWarm: warmFlags.equipment,
+      equipmentClip: warmFlags.equipmentClip,
+      equipmentCaps: { ...equipmentCaps },
+      sceneWarm: warmFlags.scene,
       env: !!this.ctx.scene.environment,
       lighting: lightingShaderConfig(),
       shadows: this.ctx.renderer.shadowMap.enabled,
@@ -1384,6 +1768,7 @@ export class Engine {
       fpItems: fpItemFlags.items,
       charCull: charCullFlags.on,
       charLod: { on: charLodFlags.on, px: [...charLodFlags.px] },
+      ...charCpuState(),
       outlineMerge: outlineFlags.merge,
       programSort: programSortFlags.on,
       occluderFirst: programSortFlags.occluderFirst,
@@ -1391,8 +1776,13 @@ export class Engine {
       cameraRootOnly: cameraPoseFlags.rootOnly,
       changeOnlyMatrices: changeOnlyMatricesInstalled(),
       look,
+      snapshotPool: alloc.snapshotPool,
+      frameScratch: alloc.frameScratch,
+      snapshotPoison: alloc.snapshotPoison,
 
       memory: { ...memoryFlags },
+      ...cpu,
+      ...scrubExperimentState(),
     };
   }
 
@@ -1433,10 +1823,36 @@ export class Engine {
       lighting: this.lighting.stats(),
       post: this.post.stats(),
       variants: { ...this.variants.stats },
+      sideVariants: { ...this.sides.stats },
       aux: { ...this.aux.stats },
       clipWarm: { ...this.clipWarm.stats },
       programGate: { ...this.gate.stats, enabled: this.gate.enabled, pending: this.gate.pending },
       programKeep: { ...this.programKeep.stats, enabled: this.programKeep.enabled },
+      listeners: this.listenerCounts(),
+    };
+  }
+
+  /** e2e: replaces the overlay's measured numbers (`engine.perf({ simulate })`). */
+  private perfSim: Partial<PerfWindowSummary> | null = null;
+
+  /**
+   * The performance overlay's numbers (unit 102): fps and frame / CPU / GPU ms over the last 2 s, the last
+   * frame's draws and triangles, the 3D render scale and the Target 60 fps steps. Cheap; meant for a few calls
+   * a second. Frames are measured only while something watches (`watchPerf`) or Target 60 fps is on.
+   */
+  perf(): PerfSummary {
+    const w = { ...this.adaptive.window.summary(performance.now()), ...this.perfSim };
+    const info = this.ctx.renderer.info.render;
+    const a = this.adaptive;
+    return {
+      ...w,
+      draws: info.calls,
+      triangles: info.triangles,
+      renderScale: this.post.enabled ? this.post.renderScale : 1,
+      timer: a.timerAvailable,
+      target: a.enabled,
+      bound: a.currentBound,
+      steps: [...a.engaged],
     };
   }
 
@@ -1445,18 +1861,101 @@ export class Engine {
     return this.gate.pending;
   }
 
+  /**
+   * Unit 94: compile every program the scene can draw and upload its textures (EngineSceneWarm.ts), counted
+   * as the `scene` warm-up (./warmups.ts) the loading screen waits for. Asked by the scene gate once the map,
+   * its lighting and the operators are in; a call while a sweep runs sweeps once more after it.
+   */
+  warmScene(): Promise<void> {
+    if (!warmFlags.scene || !this.gate.enabled || this.contextLost) {
+      // no sweep this load: the clipped programs queued for it go as `later`
+      this.sceneWarm.release();
+      return Promise.resolve();
+    }
+    return this.sceneWarm.sweep();
+  }
+
   /** Reset the fps window (e2e measures a clean interval). */
   resetFps(): void {
     const now = performance.now();
     Object.assign(this.fpsAcc, { frames: 0, since: now, total: 0, start: now });
   }
 
+  /** The GL context is lost and not restored (a kept engine in this state is rebuilt: ./EngineHost.ts). */
+  isContextLost(): boolean {
+    return this.contextLost;
+  }
+
+  /** Listeners per engine event (e2e: nothing leaks across opens). */
+  listenerCounts(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [k, list] of this.listeners) out[k] = list.length; // copy-on-write arrays (unit 104)
+    return out;
+  }
+
+  /**
+   * Unit 99: no viewport shows the engine (the player closed; ./EngineHost.ts keeps it for the next open). The
+   * loop stops (no rAF), the resize observer lets go of the old container, the camera controller deactivates
+   * (it re-activates in the next container: the overhead's floor list mounts there), the test camera and the
+   * loading hold are cleared, and systems with a `suspend` hook stop their own timers (audio). The scene, the
+   * map, the programs and the loaded operators stay.
+   */
+  suspend(): void {
+    if (this.disposed || this.suspended) return;
+    cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    this.resizeObs.disconnect();
+    this.override = null;
+    this.loadingHold = false;
+    try {
+      this.activeController?.deactivate?.(this.ctx);
+    } catch (e) {
+      console.error('[engine] camera deactivate', e);
+    }
+    this.activeController = null;
+    for (const a of this.activeSystems) {
+      try {
+        a.sys.suspend?.(this.ctx);
+      } catch (e) {
+        console.error(`[engine] suspend ${a.sys.id}`, e);
+      }
+    }
+    this.suspended = true;
+    readyMarked = false;
+    markReady('engine', false);
+  }
+
+  /** Unit 99: show the kept engine again, in the container its canvas was moved to. */
+  resume(): void {
+    if (this.disposed || !this.suspended) return;
+    this.suspended = false;
+    const c = this.ctx.canvas;
+    this.resizeObs.observe(c.parentElement ?? c);
+    this.resize();
+    this.watchDpr();
+    for (const a of this.activeSystems) {
+      try {
+        a.sys.resume?.(this.ctx);
+      } catch (e) {
+        console.error(`[engine] resume ${a.sys.id}`, e);
+      }
+    }
+    this.setCameraMode(this.ctx.cameraMode, true);
+    this.lastWall = performance.now();
+    this.resetFps();
+    this.raf = requestAnimationFrame(this.frame);
+  }
+
   dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
+    // module state the steps changed (pre-pass, minimap interval, draw distance) goes back for the next engine
+    this.adaptive.setEnabled(false);
+    this.adaptive.reset();
     this.resizeObs.disconnect();
     this.unwatchDpr();
     for (const u of this.unsubs) u();
+    this.sceneWarm.dispose();
     this.activeController?.deactivate?.(this.ctx);
     for (const a of this.activeSystems) this.teardown(a);
     this.activeSystems = [];
@@ -1465,7 +1964,7 @@ export class Engine {
     this.aux.dispose();
     this.lighting.dispose();
     this.post.dispose();
-    this.dynres.dispose();
+    this.adaptive.dispose();
     this.programKeep.dispose();
     this.linearKey?.dispose();
     setLightingRig(this.ctx.scene, null);

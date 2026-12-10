@@ -42,6 +42,7 @@ import { worldToThree } from '@r6/shared';
 import * as THREE from 'three';
 import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext, LoadedMap } from './context';
+import { profileMark, profileResume } from './EngineProfile';
 import { type BounceFill, roomFills, SunBounce, type SunBounceStats } from './lightingBounce';
 import { loadMapLighting, type MapLightingState, type ProbeSummary } from './lightingData';
 import {
@@ -67,6 +68,8 @@ import { mapEmissiveUniforms } from './map/shaderChunks';
 import { HABLE_TONE_TYPE, hableScale, lutTexture, type PostLook, setPostLook, validHable } from './post/look';
 import type { MeterReading } from './post/PostPipeline';
 import type { QualityPreset } from './quality';
+import { AddedRoots } from './sceneScans';
+import { DragDeferred, dragging } from './scrubSystems';
 
 /** Fallback palette (maps without lighting data, the ghost map): the pre-unit-38 look. */
 export const SKY = {
@@ -497,6 +500,8 @@ export class LightingRig {
    * snaps land on the GI estimate (or the last view's reading), the later ones on the new view's own.
    */
   private snapFrames = 0;
+  /** Cuts a timeline drag deferred to its end (unit 101). */
+  private readonly dragCut = new DragDeferred();
   private ctx: EngineContext | null = null;
   private lastFollowed = -1;
   private lastCam: THREE.Camera | null = null;
@@ -510,10 +515,16 @@ export class LightingRig {
   /** Radiance multiplier of the panorama on the dome (0 = analytic sky). */
   private panoIntensity = 0;
   private loadError?: string;
+  /** The map's lighting (GI bake, environment) is applied, or failed (unit 94: the scene gate waits for it). */
+  private lightingReady = true;
+  /** performance.now() when it last became ready. */
+  private lightingReadyAt = 0;
   private cam: { inside: boolean; up?: number } | undefined;
   private unsubs: (() => void)[] = [];
   private world: THREE.Object3D | null = null;
   private scanT = 0;
+  /** Unit 106 (`scanEvents`): subtrees added since the last hook scan (./sceneScans.ts). */
+  private readonly added = new AddedRoots();
   private pmrem: THREE.PMREMGenerator | null = null;
   private envRT: THREE.WebGLRenderTarget | null = null;
   private envDirty = true;
@@ -607,12 +618,29 @@ export class LightingRig {
     this.ctx = ctx;
     this.unsubs.push(
       ctx.on('map', (m) => void this.onMap(m)),
-      ctx.on('seek', () => this.cut()),
+      // a timeline drag snaps once, when it ends (unit 101, ./scrubSystems.ts)
+      ctx.on('seek', () => {
+        if (this.dragCut.seek(dragging())) this.cut();
+      }),
       ctx.on('round', () => this.cut()),
       ctx.on('cameraMode', () => this.cut()),
     );
     if (ctx.map) void this.onMap(ctx.map);
-    else markReady('lighting');
+    else this.setReady(true);
+  }
+
+  private setReady(on: boolean): void {
+    this.lightingReady = on;
+    if (on) this.lightingReadyAt = performance.now();
+    markReady('lighting', on);
+  }
+
+  /**
+   * Unit 94: is the map's lighting in (GI bake and environment applied; until then a default sun and sky)?
+   * `error`: it failed and the default sun and sky stay.
+   */
+  loadState(): { ready: boolean; error?: string; readyAt?: number } {
+    return { ready: this.lightingReady, error: this.loadError, readyAt: this.lightingReadyAt };
   }
 
   /** Apply a quality preset (shader configuration, light pool, GI resolution). */
@@ -636,10 +664,10 @@ export class LightingRig {
     if (map?.root) hookTree(map.root);
     if (!map?.manifest.lighting) {
       this.applySunSky(DEFAULT_SUNSKY);
-      markReady('lighting');
+      this.setReady(true);
       return;
     }
-    markReady('lighting', false);
+    this.setReady(false);
     const ac = new AbortController();
     this.abort = ac;
     const q = this.quality;
@@ -662,7 +690,7 @@ export class LightingRig {
       console.warn('[lighting] map lighting unavailable', e);
       this.applySunSky(DEFAULT_SUNSKY);
     }
-    if (!ac.signal.aborted) markReady('lighting');
+    if (!ac.signal.aborted) this.setReady(true);
   }
 
   private applyState(st: MapLightingState) {
@@ -924,7 +952,12 @@ export class LightingRig {
     this.scanT -= dt;
     if (this.scanT <= 0) {
       this.scanT = 0.1;
-      this.scanObjects();
+      const prev = profileMark('scan:lit');
+      try {
+        this.scanObjects();
+      } finally {
+        profileResume(prev);
+      }
     }
     this.sky.visible = !ortho;
     if (this.nearOverride > 0 || this.nearSaved) this.applyNear(camera);
@@ -958,7 +991,7 @@ export class LightingRig {
     const fresh = meter && meter.tag > 0 ? meter : null; // the post chain drops stale readings
     const lampE =
       probe && !ortho && world ? this.pool.lampIlluminance(camReplay) * this.lampScale * this.tune.lamps : 0;
-    // game exposure model: the map's curve on the post chain (the low preset has none: ACES + key model)
+    // game exposure model: the map's curve on the post chain (every preset since unit 107; else ACES + key model)
     // (unit 57: the game's display chain needs no Hable curve; `dataTone: 2` = unit 53's curve)
     const hableMode = this.tune.dataTone === 2;
     this.gameExpo =
@@ -1122,7 +1155,10 @@ export class LightingRig {
       }
       for (const c of o.children) visit(c);
     };
-    visit(this.scene); // the world and camera-attached objects (first-person viewmodel)
+    // unit 106: only what was added since the last scan (everything else is marked already), or everything
+    const roots = this.added.take(this.scene, [skip, this.group]);
+    if (roots) for (const r of roots) visit(r);
+    else visit(this.scene); // the world and camera-attached objects (first-person viewmodel)
   }
 
   /** Camera cut: the next frames take the new view's exposure at once instead of adapting to it. */
@@ -1132,12 +1168,16 @@ export class LightingRig {
 
   /** Cuts no event reports: another camera object, another followed player, a teleport. */
   private detectCut(camera: THREE.Camera) {
+    const drag = dragging();
+    if (this.dragCut.frame(drag)) this.cut();
     camera.getWorldPosition(this.camPos);
     const followed = this.ctx?.followed ?? -1;
     const jumped =
       Number.isFinite(this.lastCamPos.x) && this.camPos.distanceToSquared(this.lastCamPos) > CUT_JUMP_M ** 2;
     if (camera !== this.lastCam || followed !== this.lastFollowed || jumped) {
-      if (this.lastCam) this.cut();
+      // during a drag the camera jumps with the playhead: those jumps snap once, when the drag ends
+      const dragJump = camera === this.lastCam && followed === this.lastFollowed;
+      if (this.lastCam && (!dragJump || this.dragCut.seek(drag))) this.cut();
       this.lastCam = camera;
       this.lastFollowed = followed;
     }
@@ -1267,6 +1307,7 @@ export class LightingRig {
 
   dispose(): void {
     this.abort?.abort();
+    this.added.dispose();
     for (const u of this.unsubs) u();
     this.unsubs = [];
     this.dropState();

@@ -9,16 +9,22 @@
  *   sound job (which rewrites it on every run).
  *   `sound:catalog` pages banks/events/media (mock catalog under R6_MOCK); `sound:saveTags` persists to
  *   `<userData>/sound-tags.json`.
+ *   Converted media persist in `<cache>/sound/decoded/<fingerprint>-d<decoder>/` (./diskCache, unit 95),
+ *   filed under the install fingerprint (forge names / sizes / mtimes, re-read at most every 30 s; a patch
+ *   while the app runs turns the disk cache off until the next start, see BuildPin).
  */
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { PlugInfo, SoundCatalogPage, SoundCatalogQuery } from '@r6/shared';
 import { app } from 'electron';
+import { type ForgeStat, fingerprintOf } from '../assets/cache';
 import type { MainContext } from '../context';
 import { WorkerClient } from '../workers/client';
 import type { SoundBackend, SoundBackendOptions, SoundMediaResult, SoundStatus } from './backend';
 import { mockCatalogItems, pageItems, type TagMap } from './catalog';
-import { createSoundHandler } from './handler';
+import { BuildPin, type DiskScope, SoundDiskCache } from './diskCache';
+import { createSoundHandler, type SoundHandlerOptions } from './handler';
 import createSoundWorker from './media.worker?nodeWorker';
 import { resolveSoundOptions } from './paths';
 import { createTagStore } from './tags';
@@ -74,14 +80,81 @@ function workerBackend(
   };
 }
 
+/** `.forge` files of the install, read without blocking the main process (assets/cache `listForgeStats`). */
+async function forgeStats(gameDir: string): Promise<ForgeStat[]> {
+  let names: string[];
+  try {
+    names = (await fsp.readdir(gameDir)).filter((f) => f.toLowerCase().endsWith('.forge')).sort();
+  } catch {
+    return [];
+  }
+  const out = await Promise.all(
+    names.map(async (name) => {
+      try {
+        const st = await fsp.stat(path.join(gameDir, name));
+        return { name, size: st.size, mtimeMs: st.mtimeMs };
+      } catch {
+        return undefined;
+      }
+    }),
+  );
+  return out.filter((f): f is ForgeStat => !!f);
+}
+
+const SCOPE_TTL_MS = 30_000;
+
+/**
+ * Disk cache scope (unit 95): `<cache>/sound/decoded` + the install fingerprint, memoised for 30 s.
+ * Undefined (no disk cache) without an install or forge files, or once the install changed under the
+ * running sound worker (BuildPin).
+ */
+function diskScopeResolver(
+  ctx: MainContext,
+  gameDirOf: () => Promise<string | undefined>,
+): () => Promise<DiskScope | undefined> {
+  let memo: { at: number; scope: DiskScope | undefined } | undefined;
+  let pending: Promise<DiskScope | undefined> | undefined;
+  const pin = new BuildPin();
+  let patched = false;
+  return () => {
+    if (memo && Date.now() - memo.at < SCOPE_TTL_MS) return Promise.resolve(memo.scope);
+    pending ??= (async () => {
+      try {
+        const gameDir = await gameDirOf();
+        if (!gameDir) return undefined;
+        const forges = await forgeStats(gameDir);
+        if (!forges.length) return undefined;
+        const { cacheDir } = await soundBackendOptions(ctx, gameDir);
+        const build = fingerprintOf(forges);
+        if (!pin.accepts(`${gameDir}|${cacheDir}`, build)) {
+          if (!patched)
+            ctx.log('sound', 'game files changed while running: sound disk cache off until restart');
+          patched = true;
+          return undefined;
+        }
+        return { root: path.join(cacheDir, 'sound', 'decoded'), build };
+      } catch {
+        return undefined;
+      }
+    })().then((scope) => {
+      memo = { at: Date.now(), scope };
+      pending = undefined;
+      return scope;
+    });
+    return pending;
+  };
+}
+
 export function registerSound(ctx: MainContext): void {
   const log = (msg: string) => ctx.log('sound', msg);
   const tags = createTagStore(path.join(ctx.paths.userData, 'sound-tags.json'), log);
   let backend: SoundBackend | undefined;
+  let disk: SoundHandlerOptions['disk'];
   if (!ctx.mock) {
     const client = new WorkerClient('sound', createSoundWorker);
     const gameDirOf = gameDirResolver(ctx);
     backend = workerBackend(ctx, client, gameDirOf);
+    disk = { cache: new SoundDiskCache(undefined, log), scope: diskScopeResolver(ctx, gameDirOf) };
     app.on('before-quit', () => backend?.close());
     // warm the media index in the background when a forge index already exists (no 95 s rebuild at boot)
     const warm = setTimeout(async () => {
@@ -96,7 +169,7 @@ export function registerSound(ctx: MainContext): void {
     }, 3000);
     warm.unref?.();
   }
-  const handle = createSoundHandler({ backend, log });
+  const handle = createSoundHandler({ backend, log, disk });
   ctx.provide('sound', { handle });
 
   const catalog = async (q: SoundCatalogQuery): Promise<SoundCatalogPage> => {

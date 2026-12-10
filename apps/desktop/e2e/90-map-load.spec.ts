@@ -5,7 +5,11 @@
  *   - the map's `phases` (engine.map: ensure, manifest, fetchBuffers, meshes, textures, merge, raycast, compile…);
  *   - programs at ready and 10 s later, the programs compiled in between (names);
  *   - rAF intervals over the first 10 s after ready: max, count over 50 / 100 ms, the worst ones (time after ready);
- *   - R6_ML_RELOAD=1: the same map loaded again (`engine.reloadMap`) and a seek, timed the same way.
+ *   - `loadFrames`: the same over the load itself (start → ready), and each process's peak memory (`memory`);
+ *   - `digest` with R6_ML_EARLY_EXP='{"mapLoad":{"digest":true}}': a hash of the built map (unit 98);
+ *   - R6_ML_RELOAD=1: the same map loaded again (`engine.reloadMap`) and a seek, timed the same way;
+ *   - R6_ML_MEMTRACE=1: `memTrace`, a sample every 500 ms until ready (unit 98): the renderer's working set, the
+ *     main thread's JS heap and ArrayBuffer bytes, and the map stage's detail text.
  * Settings as spec 46 (R6_SHOTS_CACHE: the asset cache dir). R6_ML_EXP='{"name": {experiment}, …}' reloads the map
  * once per experiment after `engine.experiment(x)` and times it the same way. R6_ML_EARLY_EXP='{…}' applies one
  * experiment as soon as the engine exists (before the map load starts).
@@ -202,6 +206,45 @@ test('real round: map load and first 10 s', async () => {
     }
     // R6_ML_CPUPROF=1: from launch to ready; =after: the WINDOW_MS after ready
     const stopProfile = process.env.R6_ML_CPUPROF === '1' ? await startProfile(page) : null;
+    // R6_ML_MEMTRACE=1 (unit 98): working set, main-thread heap and ArrayBuffer bytes, map detail; every 500 ms
+    const memTrace: { t: number; tabMB: number; heapMB: number; backingMB?: number; map?: string }[] = [];
+    let tracing = process.env.R6_ML_MEMTRACE === '1';
+    const traceLoop = (async () => {
+      if (!tracing) return;
+      const cdp = await page.context().newCDPSession(page);
+      while (tracing) {
+        const t = Date.now() - t0;
+        const tab = await app.app
+          .evaluate(
+            ({ app: a }) => a.getAppMetrics().find((m) => m.type === 'Tab')?.memory.workingSetSize ?? 0,
+          )
+          .catch(() => 0);
+        const heap = (await cdp.send('Runtime.getHeapUsage').catch(() => null)) as {
+          usedSize: number;
+          backingStorageSize?: number;
+        } | null;
+        const map = await page
+          .evaluate(() => {
+            const l = window.__r6test?.call('loading') as {
+              stages?: { id: string; detail?: string }[];
+            } | null;
+            return l?.stages?.find((x) => x.id === 'map')?.detail;
+          })
+          .catch(() => undefined);
+        memTrace.push({
+          t,
+          tabMB: Math.round(tab / 1024),
+          heapMB: Math.round((heap?.usedSize ?? 0) / 2 ** 20),
+          backingMB:
+            heap?.backingStorageSize !== undefined
+              ? Math.round(heap.backingStorageSize / 2 ** 20)
+              : undefined,
+          map,
+        });
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      await cdp.detach().catch(() => {});
+    })();
     await page.setViewportSize({ width: 1600, height: 900 }).catch(() => {});
     await page.waitForFunction(
       () => {
@@ -218,6 +261,14 @@ test('real round: map load and first 10 s', async () => {
       stages: { id: string; elapsedMs?: number; state: string }[];
     };
     results.wallSinceLaunchMs = Date.now() - t0;
+    tracing = false;
+    await traceLoop;
+    if (memTrace.length) {
+      results.memTrace = memTrace;
+      const peak = memTrace.reduce((a, b) => (b.tabMB > a.tabMB ? b : a));
+      const heapPeak = memTrace.reduce((a, b) => (b.heapMB > a.heapMB ? b : a));
+      console.log('[ml] memtrace peak', JSON.stringify({ peak, heapPeak, samples: memTrace.length }));
+    }
     if (stopProfile) {
       results.cpuprofile = await stopProfile();
       console.log('[ml] cpu', JSON.stringify(results.cpuprofile, null, 1));
@@ -226,14 +277,31 @@ test('real round: map load and first 10 s', async () => {
     results.stages = Object.fromEntries(
       loading.stages.map((s) => [s.id, `${s.state} ${s.elapsedMs ?? '-'}`]),
     );
+    // unit 98: frame gaps while the loading screen is up (the overlay animates only between them), and the
+    // processes' peak working sets (Windows peak since launch: the load's peak)
+    results.loadFrames = await window10(page, loading.startedAt, loading.readyAt - loading.startedAt);
+    results.memory = await app.app.evaluate(({ app: a }) =>
+      a.getAppMetrics().map((m) => ({
+        type: m.type,
+        peakMB: Math.round(m.memory.peakWorkingSetSize / 1024),
+        workingSetMB: Math.round(m.memory.workingSetSize / 1024),
+      })),
+    );
+    console.log('[ml] load frames', JSON.stringify(results.loadFrames), JSON.stringify(results.memory));
     const map = (await page.evaluate(() => window.__r6test?.call('engine.map'))) as {
       phases: Record<string, number>;
       loadMs: number;
       textures: unknown;
       textureBytes: number;
       materialsDeduped: number;
+      digest?: unknown;
     } | null;
     results.phases = map?.phases;
+    // R6_ML_EARLY_EXP='{"mapLoad":{"digest":true}}': a hash of the built map (unit 98, worker on / off)
+    if (map?.digest) {
+      results.digest = map.digest;
+      console.log('[ml] digest', JSON.stringify(map.digest));
+    }
     results.loadMs = map?.loadMs;
     results.textures = map?.textures;
     results.materials = map?.materialsDeduped;

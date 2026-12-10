@@ -14,7 +14,6 @@ import {
 } from './helpers';
 
 const SLUG = '25-cameras';
-const DURATION = 210; // MOCK_ROUND_DURATION
 
 interface CameraHook {
   mode: string;
@@ -38,10 +37,17 @@ interface CameraHook {
 
 const camera = (page: Page) => page.evaluate(() => window.__r6test?.call('camera') as CameraHook);
 
+/**
+ * Seek through the playback store. A click on the timeline is no exact seek since unit 100: within a few pixels
+ * of an event marker it jumps 2 s before the event (96 s is next to the 95 s DBNO marker).
+ */
 async function seek(page: Page, t: number) {
-  const box = await page.getByTestId('scrubber').boundingBox();
-  if (!box) throw new Error('scrubber not visible');
-  await page.mouse.click(box.x + (box.width * t) / DURATION, box.y + box.height / 2);
+  await expect(page.getByTestId('scrubber')).toBeVisible();
+  await page.evaluate((tt) => {
+    const c = window.__r6test?.call('playbackControl') as { seek(t: number): void } | undefined;
+    if (!c) throw new Error('playbackControl test hook missing');
+    c.seek(tt);
+  }, t);
 }
 
 const forward = (q: [number, number, number, number]): [number, number, number] => {
@@ -62,6 +68,10 @@ test('cameras: fpv, follow3p, free, device, DBNO and dead', async () => {
   const { page } = app;
   try {
     for (const f of ['engine', 'map', 'camera', 'characters', 'hud']) await waitForFeature(page, f);
+    // the loading screen covers the player until the scene gate lets the round through (units 93 and 94)
+    await expect(page.getByTestId('player-screen')).toHaveAttribute('data-ready', 'true', {
+      timeout: 120_000,
+    });
     await page.waitForTimeout(800);
 
     // ── fpv: player 0 at t=60, standing eye height, base FOV ──

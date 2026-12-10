@@ -11,14 +11,15 @@ fades out when the map is on screen.
 
 ### Progress sources (all real, none simulated outside mock mode)
 
-| Stage                    | Source                                                                                                                                                        | Where                                                                   |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| **Replay data**          | new `library:roundProgress` event: queued → cache lookup (memory / disk) → read → container → each decoder → assemble → transfer                              | `main/workers/parseProgress.ts`, `main/library/{roundCache,service}.ts` |
-| **Map scene** (build)    | `assets:progress` of the `mapScene` job for the round's world (index job, queue position, build phases with counts), `data.loadMapScene` ensure state         | `data/loading.ts`, `data/index.ts`                                      |
-| **Map** (renderer load)  | `loadMapSceneGroup` `onProgress` (textures, merge), plus `compile` and the end / ghost / failure, through `mapLoadProgress`                                   | `features/engine/mapSystem.ts` (5 hook lines)                           |
-| **Operators**            | `characters` readiness flag once the engine has the round; `assets:progress` of `characters` jobs while models are extracted                                  | `features/loading/stages.ts`                                            |
-| **Renderer** (last gate) | frame pacing (`requestAnimationFrame`) once every other gate is done: waits until there has been no frame over 250 ms for 500 ms (`SETTLE_MS`), capped at 8 s | `features/loading/session.ts`                                           |
-| **Sound**                | `audio` readiness flag and `sound` jobs. Runs in the **background**: weight 0, never blocks the round                                                         | same                                                                    |
+| Stage                    | Source                                                                                                                                                                                                                                                                                | Where                                                                   |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| **Replay data**          | new `library:roundProgress` event: queued → cache lookup (memory / disk) → read → container → each decoder → assemble → transfer                                                                                                                                                      | `main/workers/parseProgress.ts`, `main/library/{roundCache,service}.ts` |
+| **Map scene** (build)    | `assets:progress` of the `mapScene` job for the round's world (index job, queue position, build phases with counts), `data.loadMapScene` ensure state                                                                                                                                 | `data/loading.ts`, `data/index.ts`                                      |
+| **Map** (renderer load)  | `loadMapSceneGroup` `onProgress` (textures, merge), plus `compile` and the end / ghost / failure, through `mapLoadProgress`                                                                                                                                                           | `features/engine/mapSystem.ts` (5 hook lines)                           |
+| **Operators**            | `assets:progress` of `characters` jobs while models are extracted, then every GLB file and the animation library ([unit 92](92-operator-readiness.md))                                                                                                                                | `features/loading/stages.ts`, `features/characters/readiness.ts`        |
+| **Equipment** (unit 93)  | the equipment prefetch (`equipment/progress.ts`): models settled / total, then shaders compiled; `gadgets` and `attachments` jobs                                                                                                                                                     | `characters/equipment.ts`                                               |
+| **Renderer** (last gate) | frame pacing (`requestAnimationFrame`) once every other gate is done: waits until there has been no frame over 250 ms for 500 ms (`SETTLE_MS`), capped at 8 s                                                                                                                         | `features/loading/session.ts`                                           |
+| **Sound**                | `audio` readiness flag and `sound` jobs, in the **background** (weight 0). Since unit 95 the **warm window** gates: the cues of the first 3 s at the start time decode before the reveal (weight 1, capped at 6 s); the sound map JSON gates for at most 4 s; a bank build never does | `features/loading/stages.ts`, `features/audio/warm.ts`                  |
 
 - **Why the Renderer gate exists.** Without it the screen faded into a frozen frame. On the warm first open, the renderer stalled for **3.2 s** (frames of 539 ms and 2683 ms) right after every other stage reported done. On a same-map switch it stalled for 1.0 s.
   - A CPU profile of the switch (`switch.cpuprofile`) shows the cause: 6.2 s of self time in `getProgramInfoLog`, which is synchronous WebGL program linking. In the 5.4 s stall, 4.1 s of it was under the tactical minimap's render-target pass, compiling program variants of materials on first use.
@@ -57,17 +58,18 @@ fades out when the map is on screen.
 `overall`, `ready`, `fatal` and `degraded`, and a phase line.
 
 - **Weights.**
-  - Replay data 6. Map scene 45 when it builds, collapsing to 3 when it comes from the cache. Map 40. Operators 6, or 20 when models are being extracted. Renderer 2.
+  - Replay data 6. Map scene 45 when it builds, collapsing to 3 when it comes from the cache. Map 40. Operators 6, or 20 when models are being extracted. Equipment 4, or 15 while gadget or attachment models are extracted ([unit 93](93-equipment-prefetch.md)). Renderer 2.
   - Cached stages collapse their weight **only once done**, so the bar jumps forward, never back.
   - `overall` stays below 99.5 % until ready. The session keeps it monotonic with a running max.
-- **Phase shares inside a stage** (calibrated on Outback, see the findings):
-  - build: placements .03 · meshes .15 · materials .02 · textures .62 · pack .14 · validate .04. A forge index pass first takes 30 % of the stage.
+- **Phase shares inside a stage** (calibrated on Outback, see the findings; the build shares were re-derived by unit 96):
+  - build: placements .15 · meshes .08 · materials .02 · textures .44 · pack .12 (+ .01 silent writes) · lighting .09 · emissive-bake .08 · validate .01 (unit 96, from 7 cold builds; `docs/units/96-loading-eta.md`). A forge index pass first takes 30 % of the stage.
   - map: textures .83 · merge .13 · compile .04.
-- **Readable details and notes.** Details: "Decoding player movement", "Building map scene: textures 844 / 1533", "Queued behind menu art (72%)", "Textures 759 / 1385", "Building geometry 218 / 700", "Compiling shaders". Notes: "From asset cache", "Built in 13 s", "Already in memory", "From disk cache", "Already loaded" (same map).
+- **Readable details and notes.** Details: "Decoding player movement", "Building map scene: textures 844 / 1533", "Queued behind menu art (72%)", "Textures 759 / 1385", "Building geometry 218 / 700", "Compiling shaders". Notes: "From asset cache", "Built in 13 s", "Already in memory", "From round cache", "Parsed (9.1 MB)", "From memory cache" (the renderer already had the round, unit 96), "Already loaded" (same map).
 - **Failure handling.**
   - **Fatal:** the replay cannot be read. The loading screen stays with the message, **Retry** and **Back to library**.
   - **Degraded:** the map build or map load failed, or no scene exists. The loading screen ends on the ghost map with the reason ("Ghost map — …"). If the build or load _failed_, a panel offers "Watch without map" plus Back, and continues by itself after 10 s.
-  - **Sound** never blocks. Before ready it shows in the list. After ready a small chip ("Sound: extracting sound bank 491 / 654") stays until it finishes.
+  - **Degraded equipment** (unit 93): the extraction of the round's own gadget or attachment models failed. The panel says "Equipment unavailable" with the reason and offers "Watch with stand-ins" (proxy shapes for the missing models), and continues by itself after 10 s.
+  - **Sound** never blocks on a bank build. Before ready it shows in the list. After ready a small chip ("Sound: extracting sound bank 491 / 654") stays until it finishes. The warm window ("Decoding sounds 12 / 40", unit 95) is the one part that gates, capped by the audio system.
 
 ### Session (`features/loading/session.ts`)
 
@@ -76,6 +78,7 @@ fades out when the map is on screen.
   - "Attached" means the engine's `ctx.round` is the round fed for this key. Only then do the map, operator and sound readiness flags count for it.
   - **Once complete, always complete.** After the screen has gone (ready, not held), the session never becomes active again for that round. A later map reload cannot bring the loading screen back over a round being watched, whether it comes from a texture-quality change, a restored GL context or a test hook such as `engine.loadStress`. Gate stages are frozen; background stages keep updating the chip. The full e2e suite caught this: the 24-engine stress test measured its fps under a re-raised overlay.
 - **Frame monitor.** A `requestAnimationFrame` loop runs while a session is pending and feeds the Renderer gate (`LONG_FRAME_MS` 250, `SETTLE_MS` 500, `SETTLE_CAP_MS` 8000). The stage note records what happened: "Smooth after 4.2 s", or "Still busy after 8.0 s, continuing".
+- **Lighting and warm-ups (unit 94).** Before the frame pacing, the Renderer gate waits for the map lighting ("Loading map lighting"), asks the engine for a scene sweep, and waits for every registered warm-up and gated program ("Compiling shaders (12 left)", with a determinate bar). A lighting failure continues with the default sun and sky and says so in the stage note. See [unit 94](94-scene-gate.md).
 - **`__r6test.call('loading')`** returns `{key, active, ready, overall, phaseText, fatal, degraded, elapsedMs, startedAt, readyAt, stages[{id, state, progress, detail, note, error, elapsedMs}], log}`. `startedAt` and `readyAt` are on the performance.now() clock.
   - `log` is the overall-progress history. Bursts of counter updates fold to one sample per 250 ms.
   - The existing readiness features (`map`, `playback`, `characters`, `audio`) keep their meaning.
@@ -126,7 +129,7 @@ fades out when the map is on screen.
 
 - Build, 15.2 s: placements 2.1 s (14 %) · meshes 1.0 s (6 %) · materials 0.1 s · textures 10.1 s (66 %) · pack 1.6 s (10.5 %) · validate 0.25 s (1.6 %).
 - Map: textures (including the buffer fetch) 82–83 % · merge 13 % · compile 4 %. This held on both the cold (9.65 s) and warm (10.7 s) loads.
-- The constants (`BUILD_PHASES`, `MAP_PHASES`) are set to these shares. Stage weights follow the same timings: build 45 against map 40, and replay data and operators 6 each, since they are short or run in parallel.
+- The constants (`BUILD_PHASES`, `MAP_PHASES`) were set to these shares. Unit 96 re-derived `BUILD_PHASES` from 7 cold builds of the current builder, which added `lighting` and `emissive-bake`. Stage weights follow the same timings: build 45 against map 40, and replay data and operators 6 each, since they are short or run in parallel.
 
 **Same-map switch** (real, U menu → round 3, `switch.json`, `switch-NN.png`): ready in **7.7 s**. Map scene and map show "Already loaded" (no map reload; before this unit a switch reloaded the map). The round arrived in 0.13 s.
 
@@ -196,7 +199,7 @@ Unit tests:
   - Measured: 4.1 s of a 5.4 s stall on a same-map round switch (`%TEMP%\r6-e2e\32\real-profile\switch.cpuprofile`), and 3.2 s right after the map appears on first open.
   - Precompiling with `renderer.compileAsync` (KHR_parallel_shader_compile) for the minimap's clip-plane variants and for new operator models would let the loading screen animate through it. The map system already does this for the main camera.
   - Until then, the loading screen's Renderer gate holds the overlay through the stall instead of fading into a frozen frame.
-- **Characters and audio systems:** they could report into `data/loading` (like `mapLoadProgress`) instead of the loading screen reading their readiness flags through `window.__r6test.isReady` (always installed). The GLB load inside the characters system is indeterminate today ("Loading 9 operator models").
+- **Characters and audio systems:** they could report into `data/loading` (like `mapLoadProgress`) instead of the loading screen reading their readiness flags through `window.__r6test.isReady` (always installed). Done for the characters by [unit 92](92-operator-readiness.md): a report the session reads (`characters/readiness.ts`), with files loaded / total and the animation library.
 - **Asset job runner (main/assets, not mine):** on a cold first run, the open round's map scene waits behind the menu-art (`ui`) and operator jobs. In the cold run the bar sat at 19 % for ~15 s ("Queued behind menu art (72%)"). Starting the open round's `mapScene` (and `characters`) first would cut the cold first open by that much.
 - **Conventions for other units' e2e:** `R6_MOCK_PARSE_MS` (mock round load time, mock mode only) and `mock://error/<anything>.rec` (a replay that fails to parse in mock mode).
 - **`main/library` + `main/workers` are shared with unit 36.** My changes: `parse.worker.ts` (one line), `index.ts` (deps), and `roundCache.ts` / `service.ts` (progress plumbing, no behaviour change without listeners).
@@ -207,10 +210,11 @@ None.
 
 ## Known gaps
 
-- **Operator models:** GLB load progress is indeterminate (no per-model progress from the characters system).
+- **Operator models:** ~~GLB load progress is indeterminate~~. [Unit 92](92-operator-readiness.md) made it determinate (files loaded / total, then the animation library), removed the 12 s forced ready, and fixed a race in which the stage latched done from the previous round's readiness flag on a first open. Failed models end the stage failed-soft with their names.
 - **Mock mode** always serves a cached map scene, so the build stage shows only in real runs. It is covered by the stage-model unit tests and the real cold run.
 - **Readiness for map, operators and sound** comes through the test API's readiness flags. They are always installed, and their meaning is unchanged.
-- **Map load (warm):** the first ~2.4 s after the map load starts has no counter (buffers download before the first texture completes). The stage says "Fetching map scene" at 0 % for that time.
-- **No ETA.** Elapsed time is shown per stage and overall, but no estimate of the time left.
-- **Renderer stalls freeze the overlay too.** The loading screen cannot animate while the main thread is blocked: on a same-map switch it sits at 6 % on "Preparing the scene" for 3.7 s. The Renderer gate only makes sure the screen does not fade out into such a stall. The fix is asynchronous program compilation (Integration needs).
-- **Round note without a source.** When the round reply arrives without any cache or parse event for it (e.g. a request answered from the renderer's request cache), the replay-data note is a plain "Ready".
+- **Map load (warm):** the first ~2.4 s after the map load starts has no counter (buffers download before the first texture completes). The stage says "Fetching map scene" at 0 % for that time. _Fixed by [unit 98](98-map-load.md): the map stage counts the bytes of the geometry buffers and textures from the first chunk ("Map data 40 / 940 MB")._
+- **No ETA.** Fixed by unit 96: "about N s left" overall and per stage, from this load's rates and earlier loads' timings.
+- **Warm-ups outside the gate (fixed by unit 94).** The viewmodel, decal and gadget warm-ups, the map lighting and the map's clipped programs used to finish after the overlay had gone. The Renderer gate now waits for them ([unit 94](94-scene-gate.md)), so a same-map round switch also waits for the new round's viewmodel and decal warm-ups (the 3 s budget of this spec's switch check failed on the loaded unit-94 machine with and without it). Equipment model loads (unit 93) and the Renderer stage's weight (2) are not part of that change.
+- **Renderer stalls freeze the overlay too.** Unit 96 made every moving part of the screen a compositor animation (bar fills are scaled, a light sweep crosses the bars, spinners rotate), so the screen keeps moving while the main thread is blocked. The numbers still cannot change during a stall; the fix for the stall itself is asynchronous program compilation (Integration needs).
+- **Round note without a source.** Fixed by unit 96: a round the renderer already had reads "From memory cache"; a reply whose events carry no source reads "Received from the library"; main's own prefetch of the launch round, requested again after the player's request finished, no longer hides where the round came from.

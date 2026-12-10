@@ -5,6 +5,8 @@ import { clsx } from 'clsx';
 import { useEffect, useRef, useState } from 'react';
 import { sameColor, TEAM_SWATCHES } from '../../theme';
 import { Button, ColorSwatch, Icon, playUiSound, Segmented, Select, TeamChip, Toggle } from '../../ui';
+import { autoQualityNote } from './autoQuality';
+import { QUALITY_LABEL } from './hardwareTier';
 import {
   BUS_LABELS,
   BUS_ORDER,
@@ -373,19 +375,49 @@ export function AudioSection({ settings, update }: SectionProps) {
 
 // ─────────────── Graphics ───────────────
 
+const KEEP_LOADED_OPTIONS: { value: 'auto' | 'on' | 'off'; label: string }[] = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'on', label: 'On' },
+  { value: 'off', label: 'Off' },
+];
+
 export function GraphicsSection({ settings, update }: SectionProps) {
   const r = settings.render;
+  // unit 107: what the hardware detection chose (or recommends, after an own choice)
+  const note = autoQualityNote(settings);
+  const why = note?.reasons.length ? ` (${note.reasons.join(', ')})` : '';
   return (
     <>
       <SettingGroup title="Quality">
         <SettingRow
           label="Render quality"
-          description="Overall 3D quality preset (resolution scale, effects)."
+          description="Overall 3D quality preset (resolution scale, effects). Low suits integrated graphics and older laptops: no MSAA, ambient occlusion or bloom, a smaller shadow map, simpler characters at a distance."
+          extra={
+            note
+              ? `${note.kind === 'chosen' ? 'Chosen for this PC' : 'Recommended for this PC'}: ${QUALITY_LABEL[note.quality]}${why}.`
+              : undefined
+          }
         >
+          {note && (
+            <span
+              className="truncate font-mono text-[11px] uppercase tracking-[0.08em] text-slate"
+              data-testid="setting-auto-quality"
+              data-kind={note.kind}
+              title={note.reasons.join(', ') || undefined}
+            >
+              {note.kind === 'chosen'
+                ? `Chosen for this PC: ${QUALITY_LABEL[note.quality]} · change any time`
+                : `Recommended for this PC: ${QUALITY_LABEL[note.quality]}`}
+            </span>
+          )}
           <Segmented
             value={r.quality}
             options={QUALITY_OPTIONS}
-            onChange={(v) => void update({ render: { quality: v } })}
+            // an own pick: the hardware detection never changes the graphics settings again (unit 107); the
+            // already selected option is no pick (Segmented reports clicks on it too)
+            onChange={(v) => {
+              if (v !== r.quality) void update({ render: { quality: v, qualityChosen: true } });
+            }}
             testId="setting-render-quality"
             aria-label="Render quality"
           />
@@ -402,6 +434,16 @@ export function GraphicsSection({ settings, update }: SectionProps) {
             aria-label="Texture quality"
           />
         </SettingRow>
+        <SettingRow
+          label="Reduced texture memory"
+          description="Uploads map textures without their largest size: about a quarter of the video memory and faster map loads, slightly softer surfaces up close. For integrated graphics and cards with 2 GB or less. Reloads the map."
+        >
+          <Toggle
+            checked={r.reducedTextures === true}
+            onChange={(v) => void update({ render: { reducedTextures: v } })}
+            testId="setting-render-reduced-textures"
+          />
+        </SettingRow>
         <SettingRow label="Shadows" description="Real-time sun shadows.">
           <Toggle
             checked={r.shadows}
@@ -411,12 +453,34 @@ export function GraphicsSection({ settings, update }: SectionProps) {
         </SettingRow>
         <SettingRow
           label="Target 60 fps"
-          description="Lowers the 3D resolution (to 67 % at most) while the GPU can't keep up, and sharpens it back to full size. The HUD stays sharp. Off: always full resolution."
+          description="While playback runs below 60 fps, lowers the 3D resolution (to 67 % at most), then MSAA, ambient occlusion and bounce light when the graphics card is the limit, or the minimap refresh, the depth pre-pass and the draw distance when the processor is. Each step goes back as soon as there is room again. The HUD stays sharp. Off: always the preset's quality."
         >
           <Toggle
             checked={r.dynamicResolution}
             onChange={(v) => void update({ render: { dynamicResolution: v } })}
             testId="setting-render-dynres"
+          />
+        </SettingRow>
+        <SettingRow
+          label="Performance overlay"
+          description="Shows fps, frame time, CPU and GPU time, draw calls and what Target 60 fps changed, in the player's corner. Hotkey: F3."
+        >
+          <Toggle
+            checked={!!r.perfOverlay}
+            onChange={(v) => void update({ render: { perfOverlay: v } })}
+            testId="setting-render-perf-overlay"
+          />
+        </SettingRow>
+        <SettingRow
+          label="Keep 3D view loaded"
+          description="Keeps the last map, its operators and compiled shaders loaded while the library is shown, so the next round of the same map opens in seconds. Auto: not on PCs with 8 GB of RAM or less, or when memory runs low."
+        >
+          <Segmented
+            value={r.keepLoaded ?? 'auto'}
+            options={KEEP_LOADED_OPTIONS}
+            onChange={(v) => void update({ render: { keepLoaded: v } })}
+            testId="setting-render-keep-loaded"
+            aria-label="Keep 3D view loaded"
           />
         </SettingRow>
         <SettingRow label="Draw distance" description="Maximum distance at which map geometry is drawn.">

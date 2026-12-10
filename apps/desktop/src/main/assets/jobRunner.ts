@@ -255,6 +255,24 @@ export class JobRunner {
     return true;
   }
 
+  /**
+   * Lower an active job's priority (unit 97: a job nobody waits for any more keeps running as cache warm-up, so
+   * newer demand is no longer held behind it). A later submit of the same job raises it again. Returns false
+   * unless the job is queued or running.
+   */
+  demote(jobId: string, priority: number): boolean {
+    const job = this.jobs.get(jobId);
+    if (!job || !ACTIVE.has(job.state)) return false;
+    if (priority < job.priority) job.priority = priority;
+    return true;
+  }
+
+  /** True while a cancel of the running job is settling (unit 97: not cancelled, nor logged, twice). */
+  isCancelling(jobId: string): boolean {
+    const job = this.jobs.get(jobId);
+    return !!job && ACTIVE.has(job.state) && job.cancelRequested;
+  }
+
   /** Cancel every active job matching the predicate; resolves when they have all settled. */
   async cancelWhere(pred: (job: JobRecord) => boolean): Promise<void> {
     const hit = this.active().filter(pred) as Internal[];

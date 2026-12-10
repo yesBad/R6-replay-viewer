@@ -4,18 +4,74 @@
  * overall bar, the per-stage list (state, %, elapsed) and the current phase. Covers the viewport, HUD,
  * controls and minimap while the engine loads underneath; fades out when ready (instant under
  * settings.ui.reducedMotion). Failures stay on screen with the message and a way back.
+ *
+ * Unit 96: the time left ("about 12 s left", eta.ts) next to the overall %, and per running stage. Every
+ * moving part is a transform / opacity animation (bar fills are scaled, not resized; a light sweep crosses
+ * the bars; spinners rotate), which the compositor runs on its own thread: the screen keeps moving while
+ * the main thread is blocked (synchronous shader program linking, a long frame of the map load).
  */
 import type { MatchDetail, RoundData, RoundRef } from '@r6/shared';
 import { clsx } from 'clsx';
 import { type ReactNode, useEffect, useState } from 'react';
+import { invoke } from '../../bridge';
 import { useSettings } from '../../data';
 import { Button, DateChip, Kbd, Spinner } from '../../ui';
 import { teamVar } from '../hud/team';
 import { MapArt } from '../library/MapArt';
+import { formatEta, formatEtaShort } from './eta';
 import { type LoadInfo, loadInfo } from './info';
-import { dismissLoading, type StageView, useLoading } from './session';
+import { diagnosticsQuery, replayBuildHint } from './mapFailure';
+import { dismissLoading, holdLoading, type StageView, useLoading } from './session';
 
 export const FADE_MS = 350;
+/** One pass of the light sweep across a running bar (compositor animation). */
+export const SWEEP_MS = 1600;
+
+const KEYFRAMES = [
+  '@keyframes sx-loading-drift { from { transform: scale(1.02); } to { transform: scale(1.1) translate3d(-1%, -1%, 0); } }',
+  '@keyframes sx-loading-sweep { from { transform: translate3d(-100%, 0, 0); } to { transform: translate3d(400%, 0, 0); } }',
+].join('\n');
+
+/**
+ * A bar fill as a scaled full-width strip (a transform: its transition runs on the compositor), with a light
+ * sweep crossing the track while `alive` (also a transform animation).
+ */
+function BarFill({
+  value,
+  className,
+  alive,
+  reduced,
+  sweepClassName = 'bg-[linear-gradient(90deg,transparent,rgb(255_255_255/0.35),transparent)]',
+}: {
+  value: number;
+  className: string;
+  alive: boolean;
+  reduced: boolean;
+  sweepClassName?: string;
+}) {
+  const v = Math.max(0, Math.min(1, value));
+  return (
+    <>
+      <div
+        className={clsx(
+          'absolute inset-0 origin-left',
+          className,
+          !reduced && 'transition-transform duration-300 ease-out',
+        )}
+        style={{ transform: `scaleX(${v})` }}
+        data-testid="bar-fill"
+      />
+      {alive && !reduced && (
+        <div
+          aria-hidden
+          className={clsx('pointer-events-none absolute inset-y-0 left-0 w-1/4', sweepClassName)}
+          style={{ animation: `sx-loading-sweep ${SWEEP_MS}ms linear infinite`, willChange: 'transform' }}
+          data-testid="bar-sweep"
+        />
+      )}
+    </>
+  );
+}
 
 export interface LoadingOverlayProps {
   /** Round key of the player's current request (`roundKey(ref)`). */
@@ -74,7 +130,7 @@ function StageIcon({ state }: { state: StageView['state'] }) {
   );
 }
 
-function StageRow({ s, now }: { s: StageView; now: number }) {
+function StageRow({ s, now, reduced }: { s: StageView; now: number; reduced: boolean }) {
   const running = s.state === 'running';
   const pct = s.progress !== undefined ? Math.floor(Math.min(1, Math.max(0, s.progress)) * 100) : undefined;
   const elapsed = s.startedAt !== undefined ? (s.endedAt ?? now) - s.startedAt : undefined;
@@ -96,8 +152,15 @@ function StageRow({ s, now }: { s: StageView; now: number }) {
           </span>
         )}
         <span className="ml-auto flex items-baseline gap-3 font-mono text-xs tabular-nums">
+          {running && s.etaSeconds !== undefined && (
+            <span className="text-slate" data-testid={`loading-stage-eta-${s.id}`}>
+              {formatEtaShort(s.etaSeconds)}
+            </span>
+          )}
           {running && pct !== undefined && <span className="text-white">{pct}%</span>}
-          <span className="w-12 text-right text-slate">{formatElapsed(elapsed)}</span>
+          <span className="w-12 text-right text-slate" data-testid={`loading-stage-elapsed-${s.id}`}>
+            {formatElapsed(elapsed)}
+          </span>
         </span>
       </div>
       {text && (
@@ -112,11 +175,14 @@ function StageRow({ s, now }: { s: StageView; now: number }) {
         </div>
       )}
       {running && (
-        <div className="mt-1.5 ml-6 h-0.5 overflow-hidden bg-white/10">
-          {pct !== undefined ? (
-            <div
-              className="h-full bg-white transition-[width] duration-200 ease-out"
-              style={{ width: `${pct}%` }}
+        <div className="relative mt-1.5 ml-6 h-0.5 overflow-hidden bg-white/10">
+          {s.progress !== undefined ? (
+            <BarFill
+              value={s.progress}
+              className="bg-white"
+              alive
+              reduced={reduced}
+              sweepClassName="bg-[linear-gradient(90deg,transparent,rgb(255_255_255/0.6),transparent)]"
             />
           ) : (
             <div className="h-full w-full origin-left animate-sx-indeterminate bg-white/70" />
@@ -163,14 +229,57 @@ function Teams({ info }: { info: LoadInfo }) {
   );
 }
 
-function Failure({ title, message, children }: { title: string; message: string; children: ReactNode }) {
+function Failure({
+  title,
+  message,
+  hint,
+  children,
+}: {
+  title: string;
+  message: string;
+  /** A second line: what the replay needs and how to get it (unit 108). */
+  hint?: string;
+  children: ReactNode;
+}) {
   return (
     <div className="relative border border-accent/60 bg-bg/85 p-4" role="alert" data-testid="loading-failure">
       <span className="absolute inset-x-0 bottom-0 h-1 bg-accent" aria-hidden />
       <div className="font-display text-xl font-bold uppercase tracking-[0.06em] text-accent">{title}</div>
       <p className="mt-1 break-words font-mono text-xs text-muted">{message}</p>
+      {hint && (
+        <p className="mt-2 break-words font-mono text-xs text-white/80" data-testid="loading-failure-hint">
+          {hint}
+        </p>
+      )}
       <div className="mt-3 flex flex-wrap gap-2">{children}</div>
     </div>
+  );
+}
+
+/**
+ * "Copy diagnostics" (unit 108): a redacted report on the game files behind the map, for a support request. Copying
+ * holds the screen (no auto-continue) so the user can paste it before watching on.
+ */
+function CopyDiagnostics({ round, worldId }: { round?: RoundData; worldId?: string }) {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const copy = async () => {
+    holdLoading();
+    try {
+      const r = await invoke('assets:diagnostics', { ...diagnosticsQuery(round, worldId), copy: true });
+      // main copies it; otherwise (browser preview, a failed copy) the page's clipboard, or say it failed
+      if (r.copied !== true) {
+        if (!navigator.clipboard) throw new Error('no clipboard');
+        await navigator.clipboard.writeText(r.text);
+      }
+      setState('copied');
+    } catch {
+      setState('failed');
+    }
+  };
+  return (
+    <Button size="sm" onClick={() => void copy()} data-testid="loading-copy-diagnostics">
+      {state === 'copied' ? 'Diagnostics copied' : state === 'failed' ? 'Copy failed' : 'Copy diagnostics'}
+    </Button>
   );
 }
 
@@ -211,11 +320,13 @@ export function LoadingOverlay({ roundKey, roundRef, round, match, onBack, onRet
   const degraded = current && st.ready ? st.degraded : undefined;
   const state = fatal ? 'fatal' : degraded ? 'degraded' : active ? 'loading' : 'ready';
   const continueIn =
-    degraded && st.continueAt !== undefined
+    degraded && st.continueAt !== undefined && Number.isFinite(st.continueAt)
       ? Math.max(0, Math.ceil((st.continueAt - now) / 1000))
       : undefined;
   const phase = current ? st.phaseText : 'Opening replay';
   const date = formatDate(info.date);
+  const eta = current && active && !fatal && !degraded ? st.etaSeconds : undefined;
+  const alive = active && !fatal && !degraded;
 
   return (
     <div
@@ -256,11 +367,7 @@ export function LoadingOverlay({ roundKey, roundRef, round, match, onBack, onRet
         }}
       />
       <div className="sx-vignette pointer-events-none absolute inset-0 opacity-70" />
-      <style>
-        {
-          '@keyframes sx-loading-drift { from { transform: scale(1.02); } to { transform: scale(1.1) translate3d(-1%, -1%, 0); } }'
-        }
-      </style>
+      <style>{KEYFRAMES}</style>
 
       {/* top bar */}
       <div className="absolute inset-x-0 top-0 flex items-start justify-between gap-4 px-10 pt-8">
@@ -313,10 +420,26 @@ export function LoadingOverlay({ roundKey, roundRef, round, match, onBack, onRet
             )}
           </Failure>
         ) : degraded ? (
-          <Failure title="Map unavailable" message={degraded.message}>
+          <Failure
+            title={
+              degraded.stage === 'characters'
+                ? 'Operators incomplete'
+                : degraded.stage === 'equipment'
+                  ? 'Equipment unavailable'
+                  : 'Map unavailable'
+            }
+            message={degraded.message}
+            hint={degraded.stage === 'build' ? replayBuildHint(round?.build) : undefined}
+          >
             <Button variant="primary" size="sm" onClick={dismissLoading} data-testid="loading-continue">
-              Watch without map{continueIn !== undefined ? ` (${continueIn})` : ''}
+              {degraded.stage === 'characters'
+                ? 'Watch anyway'
+                : degraded.stage === 'equipment'
+                  ? 'Watch with stand-ins'
+                  : 'Watch without map'}
+              {continueIn !== undefined ? ` (${continueIn})` : ''}
             </Button>
+            <CopyDiagnostics round={round} worldId={info.worldId} />
             <Button size="sm" sound="back" onClick={onBack} data-testid="loading-fail-back">
               Back to library
             </Button>
@@ -330,7 +453,7 @@ export function LoadingOverlay({ roundKey, roundRef, round, match, onBack, onRet
           data-testid="loading-stages"
         >
           {stages.map((s) => (
-            <StageRow key={s.id} s={s} now={now} />
+            <StageRow key={s.id} s={s} now={now} reduced={reduced} />
           ))}
         </ul>
       </div>
@@ -348,12 +471,23 @@ export function LoadingOverlay({ roundKey, roundRef, round, match, onBack, onRet
             {phase}
             {active && !fatal && !degraded ? '…' : ''}
           </div>
-          <div
-            className="font-num text-4xl font-bold leading-none tabular-nums"
-            data-testid="loading-percent"
-          >
-            {pct}
-            <span className="ml-0.5 text-xl text-slate">%</span>
+          <div className="flex shrink-0 items-end gap-5">
+            {eta !== undefined && (
+              <div
+                className="font-mono text-sm uppercase tracking-[0.18em] text-slate"
+                data-testid="loading-eta"
+                data-seconds={eta}
+              >
+                {formatEta(eta)}
+              </div>
+            )}
+            <div
+              className="font-num text-4xl font-bold leading-none tabular-nums"
+              data-testid="loading-percent"
+            >
+              {pct}
+              <span className="ml-0.5 text-xl text-slate">%</span>
+            </div>
           </div>
         </div>
         <div
@@ -364,13 +498,11 @@ export function LoadingOverlay({ roundKey, roundRef, round, match, onBack, onRet
           aria-valuenow={pct}
           data-testid="loading-progress"
         >
-          <div
-            className={clsx(
-              'h-full',
-              fatal ? 'bg-accent/50' : 'bg-accent',
-              !reduced && 'transition-[width] duration-300 ease-out',
-            )}
-            style={{ width: `${Math.max(0, Math.min(100, overall * 100))}%` }}
+          <BarFill
+            value={overall}
+            className={fatal ? 'bg-accent/50' : 'bg-accent'}
+            alive={alive}
+            reduced={reduced}
           />
         </div>
       </div>

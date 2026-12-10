@@ -27,11 +27,13 @@ import {
 import * as THREE from 'three';
 import { invoke } from '../../bridge';
 import { markReady, registerTestHook } from '../../test/r6test';
+import { allocFlags } from '../engine/allocFlags';
 import type { EngineContext } from '../engine/context';
 import { profileMark } from '../engine/EngineProfile';
 import { LAMP_GI_PER_LUX } from '../engine/lighting';
 import { lightingUniforms } from '../engine/lightingShader';
 import { registerSystem } from '../engine/registry';
+import { reportLibrary, reportMuzzles } from '../equipment/progress';
 import { roundWeaponLoadouts } from '../optics/loadout';
 import type { FxKind, Surface } from './catalog';
 import { buildDecodedRecipes, decodedLight, withoutUnit52, withoutUnit59 } from './decoded';
@@ -363,6 +365,16 @@ class FxSystem {
   private ready = false;
   private readonly sunReplay: Vec3 = [0, 0, 1];
   private readonly camPos: Vec3 = [0, 0, 0];
+  /** Unit 104 (`frameScratch`): the frame's camera vectors, world rotation and smoke veil colour. */
+  private readonly frameCam = new THREE.Vector3();
+  private readonly frameDir = new THREE.Vector3();
+  private readonly frameFwd = new THREE.Vector3();
+  private readonly frameQ = new THREE.Quaternion();
+  private readonly veil = new THREE.Color();
+  private readonly veilSky = new THREE.Color();
+  /** frameScratch: the last frame's effects by kind, in one kept object (`stats().active` copies it). */
+  private readonly activeCounts: Partial<Record<FxKind, number>> = {};
+  private activeKept = false;
   private readonly flashSpots: Vec3[] = [];
   private offs: (() => void)[] = [];
   /** Unit 44: game sprite library (null: none yet → procedural sprites). */
@@ -477,10 +489,13 @@ class FxSystem {
     invoke('app:getLaunchOptions').then(
       (o) => {
         this.mock = !!o.mock;
+        // unit 93: the procedural sprites are the mock's library: nothing for the loading screen to wait for
+        if (this.mock) reportLibrary('fx', 'off');
         void this.loadLibrary();
       },
       () => {
         this.mock = true; // no launch options: stay procedural
+        reportLibrary('fx', 'off');
       },
     );
     live = this;
@@ -617,9 +632,12 @@ class FxSystem {
     const weapons = [...new Set(parts.map((w) => w.weapon).filter((u): u is string => !!u))];
     if (!round || !weapons.length) {
       this.muzzleState = 'idle';
+      reportMuzzles(round, 'idle');
       return;
     }
     this.muzzleState = 'loading';
+    // unit 93: the loading screen's Equipment stage waits for the lookup
+    reportMuzzles(round, 'loading');
     const barrels = [...new Set(parts.map((w) => w.barrel).filter((u): u is string => !!u))];
     let ans: FxMuzzleAnswer | null = null;
     try {
@@ -630,6 +648,7 @@ class FxSystem {
     if (gen !== this.muzzleGen) return;
     if (!ans) {
       this.muzzleState = 'failed';
+      reportMuzzles(round, 'failed');
       return;
     }
     for (const [key, w] of loadouts) {
@@ -650,6 +669,7 @@ class FxSystem {
       });
     }
     this.muzzleState = 'loaded';
+    reportMuzzles(round, 'loaded');
   }
 
   /** Test (unit 59): the muzzle key each player holds now. */
@@ -827,10 +847,11 @@ class FxSystem {
     }
 
     // camera in the replay frame (sorting, light weights, inside-smoke test)
+    const scratch = allocFlags.frameScratch;
     const cam = ctx.activeCamera;
-    const cp = cam.getWorldPosition(new THREE.Vector3());
-    const cf = cam.getWorldDirection(new THREE.Vector3());
-    const fwd = this.threeDirToReplay(cf);
+    const cp = cam.getWorldPosition(scratch ? this.frameCam : new THREE.Vector3());
+    const cf = cam.getWorldDirection(scratch ? this.frameDir : new THREE.Vector3());
+    const fwd = this.threeDirToReplay(cf, scratch ? this.frameFwd : undefined);
     ctx.world.worldToLocal(cp);
     this.camPos[0] = cp.x;
     this.camPos[1] = cp.y;
@@ -846,7 +867,9 @@ class FxSystem {
     // muzzles first (a handful of particles each): the cap only ever drops the least important events
     const muzzle = this.emitMuzzles(t, lights);
     emitActive(this.active, t, this.env, this.batch);
-    const activeCount: Partial<Record<FxKind, number>> = {};
+    // frameScratch: counted into the kept object (zeroed kinds are left out by `stats`)
+    const activeCount: Partial<Record<FxKind, number>> = scratch ? this.activeCounts : {};
+    if (scratch) for (const k in activeCount) activeCount[k as FxKind] = 0;
     for (const ev of this.active) {
       activeCount[ev.kind] = (activeCount[ev.kind] ?? 0) + 1;
       const age = t - ev.t;
@@ -874,22 +897,52 @@ class FxSystem {
     this.batch.setPointLights(this.pool.slots, (v) => v.applyMatrix4(ctx.world.matrixWorld));
     const smoke = this.insideSmoke(t);
     const blind = this.blindNow(t);
-    const veil = new THREE.Color(0.8, 0.8, 0.78)
-      .multiply(this.light.sky.clone().add(this.light.ground).multiplyScalar(0.5))
+    const veil = (scratch ? this.veil.setRGB(0.8, 0.8, 0.78) : new THREE.Color(0.8, 0.8, 0.78))
+      .multiply(
+        (scratch ? this.veilSky.copy(this.light.sky) : this.light.sky.clone())
+          .add(this.light.ground)
+          .multiplyScalar(0.5),
+      )
       .multiplyScalar(1 / Math.PI);
     this.overlay.set(smoke, veil, blind);
 
-    this.st = {
-      active: activeCount,
-      particles: this.batch.count,
-      dropped: this.batch.dropped,
-      lights: this.pool.active,
-      muzzleFlashes: muzzle.flashes,
-      wisps: muzzle.wisps,
-      overlay: { smoke, blind },
-      frameMs: performance.now() - t0,
-      time: t,
-    };
+    if (!scratch) {
+      this.activeKept = false;
+      this.st = {
+        active: activeCount,
+        particles: this.batch.count,
+        dropped: this.batch.dropped,
+        lights: this.pool.active,
+        muzzleFlashes: muzzle.flashes,
+        wisps: muzzle.wisps,
+        overlay: { smoke, blind },
+        frameMs: performance.now() - t0,
+        time: t,
+      };
+      return;
+    }
+    // frameScratch: the same stats, written into the kept object (`stats` fills `active` from `activeCounts`)
+    this.activeKept = true;
+    const st = this.st;
+    st.particles = this.batch.count;
+    st.dropped = this.batch.dropped;
+    st.lights = this.pool.active;
+    st.muzzleFlashes = muzzle.flashes;
+    st.wisps = muzzle.wisps;
+    st.overlay.smoke = smoke;
+    st.overlay.blind = blind;
+    st.frameMs = performance.now() - t0;
+    st.time = t;
+  }
+
+  /** Effects active in the last frame, by kind (`stats().active`), from the kept counts. */
+  private keptActive(): Partial<Record<FxKind, number>> {
+    const out: Partial<Record<FxKind, number>> = {};
+    for (const k in this.activeCounts) {
+      const n = this.activeCounts[k as FxKind];
+      if (n) out[k as FxKind] = n;
+    }
+    return out;
   }
 
   /** Test (unit 52): the staged particles with the screen position (NDC) of their two ends. */
@@ -925,10 +978,11 @@ class FxSystem {
     }));
   }
 
-  private threeDirToReplay(d: THREE.Vector3): THREE.Vector3 {
+  /** `out`: write the result there (with a kept quaternion: no allocation); else a new vector. */
+  private threeDirToReplay(d: THREE.Vector3, out?: THREE.Vector3): THREE.Vector3 {
     // getWorldQuaternion updates only the world node and its parents (never the whole map below it)
-    const q = this.ctx.world.getWorldQuaternion(new THREE.Quaternion()).invert();
-    return d.clone().applyQuaternion(q).normalize();
+    const q = this.ctx.world.getWorldQuaternion(out ? this.frameQ : new THREE.Quaternion()).invert();
+    return (out ? out.copy(d) : d.clone()).applyQuaternion(q).normalize();
   }
 
   private weight(intensity: number, p: Readonly<Vec3>): number {
@@ -1331,6 +1385,8 @@ class FxSystem {
       sprites: this.spriteStats(),
       decoded: { on: decodedRecipes().size > 0, roles: [...decodedRecipes().keys()] },
       ...this.st,
+      ...(this.activeKept ? { active: this.keptActive() } : {}),
+      overlay: { ...this.st.overlay },
     };
   }
 

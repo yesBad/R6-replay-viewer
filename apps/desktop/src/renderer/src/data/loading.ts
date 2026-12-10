@@ -16,6 +16,19 @@ import { subscribe } from './events';
 export interface RoundSignal extends RoundLoadProgress {
   /** Wall time of the last event (ms, performance.now()). */
   at: number;
+  /**
+   * Earlier finished requests for this round, oldest first (at most {@link MAX_EARLIER}): where each got the
+   * round from and when it finished. Main also requests the launch round itself (its prefetch), and that
+   * request can start after the player's finished; the player's round still came from the earlier one.
+   */
+  earlier?: readonly RoundDelivery[];
+}
+
+/** Where a finished request got the round from, and when it finished. */
+export interface RoundDelivery {
+  source?: RoundLoadProgress['source'];
+  bytes?: number;
+  at: number;
 }
 
 export interface JobSignal extends ExtractionProgress {
@@ -44,6 +57,8 @@ export interface MapLoadSignal {
   total: number;
   /** Per-phase progress seen so far (phase → done/total). */
   phases: Record<string, { done: number; total: number }>;
+  /** Readable line from the loader for the current phase (unit 98: bytes, the build step). */
+  detail?: string;
   error?: string;
   startedAt: number;
   at: number;
@@ -74,6 +89,7 @@ export function jobKey(kind: JobKind, key?: string): string {
 }
 
 const MAX_ROUNDS = 16;
+const MAX_EARLIER = 4;
 const MAX_JOBS = 48;
 
 function trim<T extends { at: number }>(rec: Record<string, T>, max: number): Record<string, T> {
@@ -91,11 +107,25 @@ export function applyRoundProgress(p: RoundLoadProgress): void {
     // late events of a finished request (e.g. a joined prefetch) never reopen it; a new request does
     if (finished && p.phase !== 'queued') return s;
     const t = now();
-    if (!prev || finished) return { rounds: trim({ ...s.rounds, [key]: { ...p, at: t } }, MAX_ROUNDS) };
+    if (!prev || finished) {
+      const earlier =
+        prev?.phase === 'done'
+          ? [...(prev.earlier ?? []), { source: prev.source, bytes: prev.bytes, at: prev.at }].slice(
+              -MAX_EARLIER,
+            )
+          : prev?.earlier;
+      return { rounds: trim({ ...s.rounds, [key]: { ...p, at: t, earlier } }, MAX_ROUNDS) };
+    }
     // several requests for one round (prefetch + player) share one load: never step backwards
     const next: RoundSignal =
       p.progress >= prev.progress || p.phase === 'error'
-        ? { ...p, source: p.source ?? prev.source, bytes: p.bytes ?? prev.bytes, at: t }
+        ? {
+            ...p,
+            source: p.source ?? prev.source,
+            bytes: p.bytes ?? prev.bytes,
+            at: t,
+            earlier: prev.earlier,
+          }
         : { ...prev, at: t };
     return { rounds: trim({ ...s.rounds, [key]: next }, MAX_ROUNDS) };
   });
@@ -181,7 +211,7 @@ export const mapLoadProgress = {
       },
     });
   },
-  progress(p: { phase: string; done: number; total: number }): void {
+  progress(p: { phase: string; done: number; total: number; detail?: string }): void {
     useLoadSignals.setState((s) => {
       const m = s.map;
       if (m?.state !== 'loading') return s;
@@ -191,6 +221,7 @@ export const mapLoadProgress = {
           phase: p.phase,
           done: p.done,
           total: p.total,
+          detail: p.detail,
           phases: { ...m.phases, [p.phase]: { done: p.done, total: p.total } },
           at: now(),
         },

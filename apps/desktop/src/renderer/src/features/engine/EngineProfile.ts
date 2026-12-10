@@ -104,14 +104,27 @@ export const experimentEpoch = { value: 0 };
 
 let active: FrameProfiler | null = null;
 
-/** Section mark for code outside the engine loop (no-op unless a profile is running). */
-export function profileMark(label: string): void {
-  active?.mark(label);
+/** What a nested `profileMark` interrupted: the open section and the enclosing region's resume target. */
+export interface ProfileToken {
+  label: string | null;
+  outer: string | null;
 }
 
-/** Re-open the section that was open before the last `profileMark` (end of a nested region). */
-export function profileResume(): void {
-  active?.resume();
+/**
+ * Section mark for code outside the engine loop (no-op unless a profile is running). Returns what it
+ * interrupted, for `profileResume(token)`.
+ */
+export function profileMark(label: string): ProfileToken | null {
+  return active?.mark(label) ?? null;
+}
+
+/**
+ * End a nested region: re-open the section that was open before the last `profileMark`. With the `token` that
+ * mark returned, re-open exactly that section and restore the enclosing region's own resume target, so regions
+ * nest (the variant rescan runs inside the minimap's `minimap` region, which then resumes `sys:tactical`).
+ */
+export function profileResume(token?: ProfileToken | null): void {
+  active?.resume(token);
 }
 
 export class FrameProfiler {
@@ -157,9 +170,10 @@ export class FrameProfiler {
     this.poll();
   }
 
-  mark(label: string): void {
-    if (this.frame < 0) return;
-    this.prevLabel = this.open?.label ?? null;
+  mark(label: string): ProfileToken | null {
+    if (this.frame < 0) return null;
+    const token = { label: this.open?.label ?? null, outer: this.prevLabel };
+    this.prevLabel = token.label;
     this.close();
     let q: WebGLQuery | null = null;
     if (this.ext) {
@@ -167,10 +181,18 @@ export class FrameProfiler {
       if (q) this.gl.beginQuery(this.ext.TIME_ELAPSED_EXT, q);
     }
     this.open = { label, t0: performance.now(), q };
+    return token;
   }
 
-  resume(): void {
-    if (this.prevLabel) this.mark(this.prevLabel);
+  resume(token?: ProfileToken | null): void {
+    if (token === undefined) {
+      if (this.prevLabel) this.mark(this.prevLabel);
+      return;
+    }
+    if (!token) return; // marked while no frame was being profiled
+    if (token.label) this.mark(token.label);
+    else this.close();
+    this.prevLabel = token.outer;
   }
 
   /** End the open section (call at the end of a frame). */

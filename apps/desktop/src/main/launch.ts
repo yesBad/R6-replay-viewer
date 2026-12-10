@@ -10,15 +10,23 @@
  *   R6_PAUSED=1
  *   R6_USER_DATA_DIR   isolate userData
  *   R6_SWGL=1          software GL (SwiftShader)
+ *   R6_HW_TIER         low | medium | high: hardware tier for the Settings › Graphics defaults (unit 107)
  *   --r6-selftest=<png>  open the player, capture a screenshot to <png>, exit (0 = rendered)
  *   <file.rec | match folder>  positional argument (double-click / "Open with" / drag onto the exe):
  *                      same as R6_OPEN_REPLAY, which wins when both are given
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { CAMERA_MODES, type CameraMode, type LaunchOptions, type ScreenId } from '@r6/shared';
+import {
+  CAMERA_MODES,
+  type CameraMode,
+  type HardwareTier,
+  type LaunchOptions,
+  type ScreenId,
+} from '@r6/shared';
 
 const SCREENS: ScreenId[] = ['library', 'player', 'settings', 'firstRun', 'soundlab'];
+const HW_TIERS: HardwareTier[] = ['low', 'medium', 'high'];
 
 export function selftestPath(argv = process.argv): string | undefined {
   const a = argv.find((x) => x.startsWith('--r6-selftest='));
@@ -101,5 +109,7 @@ export function readLaunchOptions(
       // ignored: not JSON
     }
   }
+  const tier = env.R6_HW_TIER?.trim().toLowerCase() as HardwareTier | undefined;
+  if (tier && HW_TIERS.includes(tier)) o.hwTier = tier;
   return o;
 }

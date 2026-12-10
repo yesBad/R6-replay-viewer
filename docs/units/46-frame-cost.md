@@ -130,7 +130,9 @@ Two pieces put the cost back where it was:
 
 - **Light-pool arrays in a uniform buffer** (`setValueV4fArray` / `flatten` are about 15 % of CPU). In
   interleaved A/B it was within noise (aerial 11.82 vs 12.34 ms, street 13.00 vs 12.28 ms), so it is not
-  committed.
+  committed. Since then unit 65 moved the light records into a data texture (`r6LightTex`), and unit 106
+  caches the remaining array uniforms per program (`lightUniformCache`,
+  [unit 106](106-uniforms-culling.md)).
 - **Clipped minimap every 4th render** instead of ClipUse: 7–10 % fps on the stress scene.
 
 ## Findings (numbers)
@@ -483,7 +485,8 @@ overhead), which is the LOD and simplification work's area.
     50–80 program keys per frame that remain (all glass and decal materials in `keyNames`). A variant
     per side would remove it, but it changes how three orders those two passes, so it needs its own
     visual check.
-  - **Light-pool uniform uploads** per draw (see "Tried and reverted").
+  - **Light-pool uniform uploads** per draw (see "Tried and reverted"). Done: the light records are in a
+    data texture (unit 65) and the remaining array uniforms are cached per program (unit 106).
 - **The first switch into a view still stalls on first-use compiles**, as in base:
   - follow3p, the first view after load: longest frame 2.0 s (base 2.7 s);
   - entering fpv on the mock map: three stalls of 0.4–0.6 s each.
@@ -1082,7 +1085,7 @@ How to read it:
   and 2 in seek.
 
 - **Round change still builds the next round's destruction variants** in one 0.9–1.0 s frame. See
-  "Not done".
+  "Not done" (addressed in [unit 101](101-scrub-systems.md)).
 
 ### CPU per frame
 
@@ -1182,7 +1185,9 @@ stay in `%TEMP%/r6-e2e/46` (`abchalet-*`, `abclub-*`): they show player names.
 - **Round change.** The next round's destruction variants (11–14 lit programs) are built when it
   starts, in one 0.9–1.0 s frame. Compiling every round's variants at map load would cost hundreds of
   programs; building them through the gate in batches would show unbroken walls for a few frames.
-  Neither was tried.
+  Neither was tried. [Unit 101](101-scrub-systems.md) compiles the next round's variants during the
+  current round instead (`nextRoundWarm`, a couple at a time with `compileAsync`); the round change
+  builds only what that warm-up has not reached.
 - **Gadget programs not covered by the warm-up.** A few gadget programs are still built mid-round,
   0.06–0.25 s each. Some have no `[lit]` tag (for example `g382651791603_1_m0_…`, also built lit).
   Their source was not traced; likely candidates are held items (first-person `fpItems`, third-person
@@ -1330,6 +1335,8 @@ chunks):
 **Dynamic resolution**, Settings › Graphics › **Target 60 fps** (`render.dynamicResolution`, off by
 default; `engine/DynamicResolution.ts`, `post/PostPipeline.ts`):
 
+- Unit 102 replaced the controller below with a CPU + GPU ladder (`engine/AdaptiveQuality.ts`; the render scale is
+  its first GPU steps). See [unit 102](102-adaptive-quality.md). This section describes the unit 46 version.
 - The 3D frame renders at a scale of 1, 11/12, 10/12, 9/12 or 8/12 (0.67) of the canvas. The HUD, the
   minimap and the canvas size do not change.
 - The scene, SSAO, bloom and meter targets are reallocated at the render size; the composite (tone, LUT)
@@ -1491,12 +1498,15 @@ How to read these:
 - **The CPU is now the limit in most views.** CPU p50 is 13–25 ms on Chalet and 22–49 ms on Clubhouse;
   `engine.profile`'s `scene` section alone (three's traversal and draw submission through ANGLE) is 17–19 ms
   on Chalet at 60 s. Even with the GPU at 14–16 ms, Chalet at 30 and 90 s runs at 54–55 fps. Fewer draws
-  would help most: Clubhouse at 90 s has over 2,200 main-view draws.
+  would help most: Clubhouse at 90 s has over 2,200 main-view draws. [Unit 105](105-draw-submission.md)
+  cuts 150–430 draws a view on Chalet (chunk pre-pass, device gadget parts) and the per-pass program
+  re-derivation of transparent double-sided materials.
 - **The pre-pass costs draws.** It could skip chunks where it does not pay (dense chunks that hide little,
   as in the stress scene), or switch itself off while the frame is CPU-bound. The distance limit did not
   work (above). A CPU-bound test was not tried; it cannot rest on the timer query alone, which counts CPU
-  starvation as GPU time. A position-only merged depth mesh per cell would cut the pre-pass to a few draws, at the
-  cost of a second copy of the chunk positions.
+  starvation as GPU time. Done in [unit 105](105-draw-submission.md) (`prepassBatch`): the chunk pre-pass
+  in a few batch draws from a second copy of the chunk positions (Chalet: about 200 → 4 draws in first
+  person, 83–175 MB of GPU memory).
 - **Clubhouse's overhead** (GPU p10 30–36 ms, 9.5–9.8 M triangles, CPU 31–36 ms): GI is about 8 ms of it
   and MSAA 5 ms (a visible change). The pre-pass measured a loss in the overhead on Chalet (+1.5 ms), so it
   is not drawn there. "Target 60 fps" recovers 6–8 ms of GPU there.

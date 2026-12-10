@@ -50,6 +50,53 @@ export function u32At(buf: ArrayBuffer, off: number, len: number): Uint32Array {
   return aligned(off, 4) ? new Uint32Array(buf, off, len) : new Uint32Array(buf.slice(off, off + len * 4));
 }
 
+/**
+ * An attribute in its native format as plain data (no GL object: it can cross a worker boundary). `half` =
+ * f16 components (THREE.Float16BufferAttribute).
+ */
+export interface AttributeData {
+  array: Float32Array | Uint16Array | Int8Array | Uint8Array;
+  itemSize: number;
+  normalized: boolean;
+  half?: boolean;
+}
+
+/** Views (no conversion where WebGL2 can read the format) of one attribute; see `gpuAttribute`. */
+export function attributeData(
+  buffers: readonly ArrayBuffer[],
+  a: VertexAttribute,
+  count: number,
+  what: string,
+): AttributeData {
+  const info = FORMAT_INFO[a.format];
+  if (!info) throw new MapFormatError(`${what}: unknown format ${String(a.format)}`);
+  const buf = viewBuffer(buffers, a.view, count * info.bytes, what);
+  const off = a.view.byteOffset;
+  switch (a.format) {
+    case 'f32x3':
+      return { array: f32At(buf, off, count * 3), itemSize: 3, normalized: false };
+    case 'f32x2':
+      return { array: f32At(buf, off, count * 2), itemSize: 2, normalized: false };
+    case 'f16x2':
+      return { array: u16At(buf, off, count * 2), itemSize: 2, normalized: false, half: true };
+    case 'snorm8x4':
+      return { array: new Int8Array(buf, off, count * 4), itemSize: 4, normalized: true };
+    case 'unorm8x4':
+      return { array: new Uint8Array(buf, off, count * 4), itemSize: 4, normalized: true };
+    case 'u8x4':
+      return { array: new Uint8Array(buf, off, count * 4), itemSize: 4, normalized: false };
+    case 'u16x4':
+      return { array: u16At(buf, off, count * 4), itemSize: 4, normalized: false };
+  }
+}
+
+/** THREE attribute over `AttributeData` (shares the array). */
+export function toBufferAttribute(d: AttributeData): THREE.BufferAttribute {
+  return d.half
+    ? new THREE.Float16BufferAttribute(d.array as Uint16Array, d.itemSize)
+    : new THREE.BufferAttribute(d.array, d.itemSize, d.normalized);
+}
+
 /** BufferAttribute in the attribute's native format (no conversion where WebGL2 can read it). */
 export function gpuAttribute(
   buffers: readonly ArrayBuffer[],
@@ -57,26 +104,7 @@ export function gpuAttribute(
   count: number,
   what: string,
 ): THREE.BufferAttribute {
-  const info = FORMAT_INFO[a.format];
-  if (!info) throw new MapFormatError(`${what}: unknown format ${String(a.format)}`);
-  const buf = viewBuffer(buffers, a.view, count * info.bytes, what);
-  const off = a.view.byteOffset;
-  switch (a.format) {
-    case 'f32x3':
-      return new THREE.BufferAttribute(f32At(buf, off, count * 3), 3);
-    case 'f32x2':
-      return new THREE.BufferAttribute(f32At(buf, off, count * 2), 2);
-    case 'f16x2':
-      return new THREE.Float16BufferAttribute(u16At(buf, off, count * 2), 2);
-    case 'snorm8x4':
-      return new THREE.BufferAttribute(new Int8Array(buf, off, count * 4), 4, true);
-    case 'unorm8x4':
-      return new THREE.BufferAttribute(new Uint8Array(buf, off, count * 4), 4, true);
-    case 'u8x4':
-      return new THREE.BufferAttribute(new Uint8Array(buf, off, count * 4), 4);
-    case 'u16x4':
-      return new THREE.BufferAttribute(u16At(buf, off, count * 4), 4);
-  }
+  return toBufferAttribute(attributeData(buffers, a, count, what));
 }
 
 /** Expand an attribute to `comps` floats per vertex (missing components read as 0). */

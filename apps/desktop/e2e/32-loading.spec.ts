@@ -10,6 +10,9 @@
  * `load-NN.png` plus the `loading` hook state every second until the overlay is gone, into
  * R6_LOAD_OUT (default %TEMP%\r6-e2e\32\real); asserts the overall progress never decreases.
  * R6_LOAD_SWITCH=1 then switches to the next round through the U menu (`switch-NN.png`, switch.json).
+ * Unit 96: R6_LOAD_USER_DATA=<dir> reuses a user-data dir (its load-time history feeds the time left on the
+ * next run); states.json then also holds `maxStillMs` (longest time without a visible change, outside
+ * indeterminate stages) and `eta` (time left shown vs the actual time left, per sample).
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -34,6 +37,7 @@ interface LoadingHook {
   ready: boolean;
   overall: number;
   phaseText: string;
+  etaSeconds?: number;
   fatal?: { stage: string; message: string };
   elapsedMs: number;
   /** performance.now() of the session start / ready. */
@@ -79,6 +83,47 @@ const pb = (page: Page) =>
 function expectMonotonic(log: { overall: number }[]): void {
   for (let i = 1; i < log.length; i++) expect(log[i].overall).toBeGreaterThanOrEqual(log[i - 1].overall);
 }
+
+/**
+ * Unit 96: the longest time (ms, by `elapsedMs`) the screen showed no change in %, phase line, stage % or
+ * time left, not counting time while a stage without measurable progress runs (its spinner and clock move).
+ */
+function maxStill(states: LoadingHook[]): number {
+  const seen = (s: LoadingHook) =>
+    JSON.stringify([
+      Math.floor(s.overall * 100),
+      s.phaseText,
+      s.etaSeconds,
+      s.stages.map((x) => [x.state, x.progress === undefined ? '-' : Math.floor(x.progress * 100), x.detail]),
+    ]);
+  const indeterminate = (s: LoadingHook) =>
+    s.stages.some((x) => x.state === 'running' && x.progress === undefined && x.id !== 'sound');
+  let max = 0;
+  let since = states[0]?.elapsedMs ?? 0;
+  for (let i = 1; i < states.length; i++) {
+    if (seen(states[i]) !== seen(states[i - 1]) || indeterminate(states[i])) since = states[i].elapsedMs;
+    else max = Math.max(max, states[i].elapsedMs - since);
+  }
+  return max;
+}
+
+/** Unit 96: time left shown vs the actual time left (s), per sample that showed one. */
+/**
+ * A screenshot, or none when the renderer is blocked past the timeout (a long synchronous shader link under
+ * machine load; the long frames record it): the run goes on instead of failing on the evidence step.
+ */
+async function tryShot(page: Page, file: string, skipped: string[]): Promise<void> {
+  await page.screenshot({ path: file, timeout: 10_000 }).catch(() => skipped.push(path.basename(file)));
+}
+
+const etaTrace = (states: LoadingHook[], readyMs: number) =>
+  states
+    .filter((s) => s.etaSeconds !== undefined && !s.ready)
+    .map((s) => ({
+      t: Math.round(s.elapsedMs / 100) / 10,
+      shown: s.etaSeconds,
+      actual: Math.round((readyMs - s.elapsedMs) / 100) / 10,
+    }));
 
 test('loading overlay: progress, ready, playback hold and round switch', async () => {
   const app = await launchApp({
@@ -168,6 +213,7 @@ test('loading overlay: progress, ready, playback hold and round switch', async (
       { timeout: 60_000 },
     );
     const sw = await loading(page);
+    fs.writeFileSync(path.join(os.tmpdir(), 'r6-e2e', '32', 'mock-switch.json'), JSON.stringify(sw, null, 2));
     expect(sw?.stages.find((s) => s.id === 'build')?.note).toBe('Already loaded');
     expect(sw?.stages.find((s) => s.id === 'map')?.note).toBe('Already loaded');
     // ready soon after the round arrived (no reload of a same-map scene; the scene gate waits >= 500 ms
@@ -180,7 +226,6 @@ test('loading overlay: progress, ready, playback hold and round switch', async (
     await expect(page.getByTestId('loading-overlay')).toHaveCount(0, { timeout: 5_000 });
     await page.waitForTimeout(400);
     await shot(page, SLUG, '04-switch-ready');
-    fs.writeFileSync(path.join(os.tmpdir(), 'r6-e2e', '32', 'mock-switch.json'), JSON.stringify(sw, null, 2));
 
     expect(warnings).toEqual([]);
     expectNoConsoleErrors(app);
@@ -223,7 +268,9 @@ test('real round: load shots with monotonic progress', async () => {
   const out = process.env.R6_LOAD_OUT ?? path.join(os.tmpdir(), 'r6-e2e', '32', 'real');
   fs.rmSync(out, { recursive: true, force: true });
   fs.mkdirSync(out, { recursive: true });
-  const ud = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-load-'));
+  const reuse = process.env.R6_LOAD_USER_DATA;
+  if (reuse) fs.mkdirSync(reuse, { recursive: true });
+  const ud = reuse ?? fs.mkdtempSync(path.join(os.tmpdir(), 'r6-load-'));
   const settings = {
     ui: { firstRunCompleted: true, showIntroVideo: false },
     assets: {
@@ -244,6 +291,7 @@ test('real round: load shots with monotonic progress', async () => {
   page.on('console', (m) => consoleLog.push(`[${m.type()}] ${m.text()}`));
   await page.setViewportSize({ width: 1600, height: 900 }).catch(() => {});
   const states: (LoadingHook & { shot: string; wall: number })[] = [];
+  const skippedShots: string[] = [];
   await recordLongFrames(page).catch(() => undefined);
   const t0 = Date.now();
   try {
@@ -251,20 +299,35 @@ test('real round: load shots with monotonic progress', async () => {
     for (let i = 0; i < 900 && !gone; i++) {
       const s = await loading(page).catch(() => undefined);
       const name = `load-${String(i).padStart(2, '0')}.png`;
-      await page.screenshot({ path: path.join(out, name) });
+      await tryShot(page, path.join(out, name), skippedShots);
       if (s) states.push({ ...s, log: [], shot: name, wall: Date.now() - t0 });
       gone = !!s?.ready && !s.active && (await page.getByTestId('loading-overlay').count()) === 0;
       if (!gone) await page.waitForTimeout(1000);
     }
     expect(gone).toBe(true);
     await page.waitForTimeout(2500);
-    await page.screenshot({ path: path.join(out, 'ready.png') });
+    await tryShot(page, path.join(out, 'ready.png'), skippedShots);
     const final = await loading(page);
     const engineMap = await page.evaluate(() => window.__r6test?.call('engine.map'));
     const frames = await longFrames(page, final?.startedAt);
+    const own = states.filter((s) => s.key === final?.key);
+    const readyMs = (final?.readyAt ?? 0) - (final?.startedAt ?? 0);
+    const stillMs = maxStill(own);
     fs.writeFileSync(
       path.join(out, 'states.json'),
-      JSON.stringify({ states, final, engineMap, longFrames: frames }, null, 2),
+      JSON.stringify(
+        {
+          states,
+          final,
+          engineMap,
+          longFrames: frames,
+          maxStillMs: stillMs,
+          eta: etaTrace(own, readyMs),
+          skippedShots,
+        },
+        null,
+        2,
+      ),
     );
     fs.writeFileSync(path.join(out, 'console.txt'), consoleLog.join('\n'));
     expectMonotonic(final?.log ?? []);
@@ -291,23 +354,30 @@ test('real round: load shots with monotonic progress', async () => {
       for (let i = 0; i < 600 && !ready; i++) {
         const s = await loading(page).catch(() => undefined);
         const name = `switch-${String(i).padStart(2, '0')}.png`;
-        if (i < 40) await page.screenshot({ path: path.join(out, name) });
+        if (i < 40) await tryShot(page, path.join(out, name), skippedShots);
         if (s) sw.push({ ...s, log: [], shot: name, wall: Date.now() - t1 });
         ready = !!s && s.key !== final?.key && s.ready && !s.active;
         if (!ready) await page.waitForTimeout(250);
       }
       expect(ready).toBe(true);
       await page.waitForTimeout(1500);
-      await page.screenshot({ path: path.join(out, 'switch-ready.png') });
+      await tryShot(page, path.join(out, 'switch-ready.png'), skippedShots);
       const swFinal = await loading(page);
       if (cdp) {
         const { profile } = await cdp.send('Profiler.stop');
         fs.writeFileSync(path.join(out, 'switch.cpuprofile'), JSON.stringify(profile));
       }
+      const swOwn = sw.filter((s) => s.key === swFinal?.key);
       fs.writeFileSync(
         path.join(out, 'switch.json'),
         JSON.stringify(
-          { states: sw, final: swFinal, longFrames: await longFrames(page, swFinal?.startedAt) },
+          {
+            states: sw,
+            final: swFinal,
+            longFrames: await longFrames(page, swFinal?.startedAt),
+            maxStillMs: maxStill(swOwn),
+            eta: etaTrace(swOwn, (swFinal?.readyAt ?? 0) - (swFinal?.startedAt ?? 0)),
+          },
           null,
           2,
         ),

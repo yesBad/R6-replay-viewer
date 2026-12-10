@@ -25,12 +25,15 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import { create } from 'zustand';
 import { invoke } from '../bridge';
-import { assetBuildKey, assetBuildOptions, buildTag, roundBuildKey } from './assetBuild';
+import { withAutoQuality } from '../features/settings/autoQuality';
+import { assetBuildKey, assetBuildOptions, buildTag, liveAssetOptions, roundBuildKey } from './assetBuild';
 import { subscribe } from './events';
-import { finishRound, initLoadSignals, trackMapScene } from './loading';
+import { finishRound, initLoadSignals, trackMapScene, useLoadSignals } from './loading';
 import { setPlayerNamesHidden, trackPlayerNames, useNamesVersion } from './playerNames';
+import { RoundHolds } from './roundHolds';
 
 export { assetBuildKey, assetBuildOptions, buildTag, roundBuildKey, setAssetBuild } from './assetBuild';
+export { assetDemandToken, beginAssetDemand, endAssetDemand } from './demand';
 export { subscribe, subscriptionStats } from './events';
 export {
   initLoadSignals,
@@ -41,6 +44,7 @@ export {
   type MapLoadSignal,
   type MapSceneSignal,
   mapLoadProgress,
+  type RoundDelivery,
   type RoundSignal,
   refKey,
   useLoadSignals,
@@ -82,10 +86,14 @@ export function useAsync<T>(
     setState((s) => ({ ...s, loading: true, error: undefined }));
     let p = opts.cache === false ? undefined : (promiseCache.get(key) as Promise<T> | undefined);
     if (!p) {
-      p = fn();
+      const mine = fn();
+      p = mine;
       if (opts.cache !== false) {
-        promiseCache.set(key, p);
-        p.catch(() => promiseCache.delete(key));
+        promiseCache.set(key, mine);
+        // only its own entry: a released round request (unit 97) may fail after a new one took the key
+        mine.catch(() => {
+          if (promiseCache.get(key) === mine) promiseCache.delete(key);
+        });
       }
     }
     p.then(
@@ -139,14 +147,70 @@ export function useLibrary(): AsyncState<MatchSummary[]> & { rescan(): Promise<v
 }
 
 export function useMatch(matchId: string | undefined): AsyncState<MatchDetail | null> {
-  const st = useAsync(matchId ? `library:match:${matchId}` : null, async () => {
-    const m = await invoke('library:getMatch', matchId as string);
-    return m ? (await withNames([m]))[0] : m;
-  });
+  const st = useAsync(matchId ? `library:match:${matchId}` : null, () => loadMatch(matchId as string));
   const names = useNamesVersion();
   // biome-ignore lint/correctness/useExhaustiveDependencies: `names` is the trigger
   const data = useMemo(() => (st.data ? { ...st.data } : st.data), [st.data, names]);
   return { ...st, data };
+}
+
+async function loadMatch(matchId: string): Promise<MatchDetail | null> {
+  const m = await invoke('library:getMatch', matchId);
+  return m ? (await withNames([m]))[0] : m;
+}
+
+/** `key`'s cached promise (the one `useAsync` shares), started with `fn` when there is none. */
+function cached<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  let p = promiseCache.get(key) as Promise<T> | undefined;
+  if (!p) {
+    const mine = fn();
+    p = mine;
+    promiseCache.set(key, mine);
+    // only its own entry: a released round request (unit 97) may fail after a new one took the key
+    mine.catch(() => {
+      if (promiseCache.get(key) === mine) promiseCache.delete(key);
+    });
+  }
+  return p;
+}
+
+/**
+ * (additive, unit 101) Background loads outside React: the match and a round through the same cache as
+ * `useMatch` / `useRound`, so a later hook for the same key gets the result at once (the next round's
+ * destruction warm-up, features/destruction/nextRoundWarm.ts).
+ */
+export function prefetchMatch(matchId: string): Promise<MatchDetail | null> {
+  return cached(`library:match:${matchId}`, () => loadMatch(matchId));
+}
+/**
+ * Unit 97 releases a round request no view holds. A prefetch wants its round until it arrives or `signal`
+ * aborts (the warm-up moved on), so it holds the key meanwhile, also when it shares a view's pending request.
+ * Once nothing holds a pending request, it is released as usual.
+ */
+export function prefetchRound(ref: RoundRef, signal?: AbortSignal): Promise<RoundData> {
+  initLoadSignals();
+  const key = roundKey(ref);
+  if (signal?.aborted) return Promise.reject(new Error('Round prefetch aborted'));
+  const unhold = roundHolds.hold(key);
+  signal?.addEventListener('abort', unhold, { once: true });
+  const p = cached(`round:${key}`, () => {
+    const load = loadRound(ref);
+    // a failed background load leaves no error signal behind: opening the round later loads it afresh
+    load.catch(() =>
+      useLoadSignals.setState((s) => {
+        const { [key]: _, ...rounds } = s.rounds;
+        return { rounds };
+      }),
+    );
+    // the cache holds the request itself, so a released request is forgotten (`dropped` matches it)
+    return load;
+  });
+  const done = () => {
+    signal?.removeEventListener('abort', unhold);
+    unhold();
+  };
+  p.then(done, done);
+  return p;
 }
 
 /** Replay data as the renderer shows it: player names hidden when the setting says so (./playerNames). */
@@ -164,23 +228,68 @@ export function roundKey(ref: RoundRef | { mock: number }): string {
       : `${ref.matchId}#${ref.roundIndex}`;
 }
 
-export function useRound(ref: RoundRef | { mock: number } | undefined): AsyncState<RoundData> {
-  initLoadSignals();
-  return useAsync(ref ? `round:${roundKey(ref)}` : null, () => loadRound(ref as RoundRef));
+/** Drop a round's load signal (unit 97: its request was released or cancelled). */
+function dropRoundSignal(key: string): void {
+  useLoadSignals.setState((s) => {
+    if (!(key in s.rounds)) return s;
+    const rounds = { ...s.rounds };
+    delete rounds[key];
+    return { rounds };
+  });
 }
 
-/** `library:getRound` with its load signal closed when the reply arrives (progress: `library:roundProgress`). */
-async function loadRound(ref: RoundRef | { mock: number }): Promise<RoundData> {
+/**
+ * Unit 97: a round request nobody shows any more is released (main stops its parse) and forgotten, so the next
+ * open starts afresh with its own progress (./roundHolds.ts).
+ */
+const roundHolds = new RoundHolds({
+  release: (handle) => {
+    invoke('library:releaseRound', handle).catch(() => undefined); // older main / mock bridge: nothing to stop
+  },
+  dropped: (key, promise) => {
+    if (promiseCache.get(`round:${key}`) === promise) promiseCache.delete(`round:${key}`);
+    dropRoundSignal(key);
+  },
+});
+
+let roundCancelInit = false;
+/** Main confirms a cancelled request after its last progress event: drop whatever arrived in between. */
+function initRoundCancel(): void {
+  if (roundCancelInit) return;
+  roundCancelInit = true;
+  subscribe('library:roundCancelled', (c) => dropRoundSignal(roundKey(c.ref)));
+}
+
+export function useRound(ref: RoundRef | { mock: number } | undefined): AsyncState<RoundData> {
   initLoadSignals();
+  initRoundCancel();
+  const key = ref ? roundKey(ref) : null;
+  // unit 97: while this view shows the round, its request stays wanted (released on unmount / round switch)
+  useEffect(() => (key === null ? undefined : roundHolds.hold(key)), [key]);
+  return useAsync(key === null ? null : `round:${key}`, () => loadRound(ref as RoundRef));
+}
+
+/**
+ * `library:getRound` with its load signal closed when the reply arrives (progress: `library:roundProgress`).
+ * A request released meanwhile (unit 97) ends without a done / error signal: nobody shows it any more.
+ */
+function loadRound(ref: RoundRef | { mock: number }): Promise<RoundData> {
+  initLoadSignals();
+  initRoundCancel();
   const key = roundKey(ref);
-  try {
-    const [round] = await withNames([await invoke('library:getRound', ref as RoundRef)]);
-    finishRound(key);
-    return round;
-  } catch (e) {
-    finishRound(key, e instanceof Error ? e.message : String(e));
-    throw e;
-  }
+  return roundHolds.load(key, async (handle, released) => {
+    try {
+      const [round] = await withNames([await invoke('library:getRound', ref as RoundRef, { handle })]);
+      if (!released()) finishRound(key);
+      return round;
+    } catch (e) {
+      if (!released()) finishRound(key, e instanceof Error ? e.message : String(e));
+      throw e;
+    } finally {
+      // a released request that settled before main could cancel it may have left a late progress event
+      if (released() && !roundHolds.isPending(key)) dropRoundSignal(key);
+    }
+  });
 }
 
 // ── settings (live store) ──
@@ -195,7 +304,12 @@ function initSettings(): Promise<void> {
   useSettingsStore.subscribe((st) => setPlayerNamesHidden(st.settings.ui.hidePlayerNames === true));
   subscribe('settings:changed', (s) => useSettingsStore.setState({ settings: s, loaded: true }));
   settingsInit = invoke('settings:get').then(
-    (s) => useSettingsStore.setState({ settings: s, loaded: true }),
+    // unit 107: the graphics defaults for this PC go in before anything loads with these settings. A
+    // `settings:changed` that arrived meanwhile (also the one for the detection's own update) is newer than `s`.
+    async (s) => {
+      const next = await withAutoQuality(s);
+      if (!useSettingsStore.getState().loaded) useSettingsStore.setState({ settings: next, loaded: true });
+    },
     (e) => console.warn('[settings] load failed, using defaults', e),
   );
   return settingsInit;
@@ -295,8 +409,65 @@ async function mapSceneFailure(worldId: string, buildKey?: string): Promise<stri
 }
 
 /**
+ * Unit 98: the last parsed map scene manifest of this session, by URL. A reload of the same map (quality
+ * change, context restore, `engine.reloadMap`) skips the fetch and the parse of the ~10 MB JSON. It is
+ * checked with a ranged read of the file's first bytes, which hold `builtAt` and the source stamp: a rebuild
+ * (here or by another instance sharing the cache) changes them, or the size. A finished `mapScene` job drops
+ * it too. Held weakly: the open round's map keeps it alive, a closed one lets it go.
+ */
+const MEMO_PREFIX = 512;
+let manifestMemo: { url: string; bytes: number; prefix: string; ref: WeakRef<MapSceneManifest> } | null =
+  null;
+let manifestMemoInit = false;
+
+async function fetchManifest(url: string): Promise<MapSceneManifest> {
+  if (!manifestMemoInit) {
+    manifestMemoInit = true;
+    subscribe('assets:progress', (p) => {
+      if (p.kind === 'mapScene' && p.state === 'done') manifestMemo = null;
+    });
+  }
+  const memo = manifestMemo?.url === url ? manifestMemo : null;
+  const kept = memo?.ref.deref();
+  manifestMemo = null;
+  if (memo && kept) {
+    const res = await fetch(url, { headers: { Range: `bytes=0-${MEMO_PREFIX - 1}` } }).catch(() => null);
+    if (res?.status === 206) {
+      const total = Number(res.headers.get('content-range')?.split('/')[1]);
+      const prefix = await res.text().catch(() => null);
+      if (total === memo.bytes && prefix === memo.prefix) {
+        manifestMemo = memo;
+        return kept;
+      }
+    } else if (res?.ok) return remember(url, res); // no range support: that was the whole file
+  }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`mapscene manifest ${res.status}`);
+  return remember(url, res);
+}
+
+async function remember(url: string, res: Response): Promise<MapSceneManifest> {
+  const text = await res.text();
+  const manifest = JSON.parse(text) as MapSceneManifest;
+  // the file's byte length (the manifest is ASCII JSON; a multi-byte character would only cost a re-fetch)
+  manifestMemo = {
+    url,
+    bytes: Number(res.headers.get('content-length')) || text.length,
+    prefix: text.slice(0, MEMO_PREFIX),
+    ref: new WeakRef(manifest),
+  };
+  return manifest;
+}
+
+/** Drop the memoized manifest (tests). */
+export function clearManifestMemo(): void {
+  manifestMemo = null;
+}
+
+/**
  * Ensure (build if needed) and fetch a map scene manifest; null when no scene is available. `buildKey` = the game
- * build to take it from (default: the current round's, see assetBuild.ts).
+ * build to take it from (default: the current round's, see assetBuild.ts). The manifest is memoized (see
+ * `fetchManifest`).
  */
 export async function loadMapScene(
   worldId: string,
@@ -312,7 +483,7 @@ export async function loadMapScene(
       console.warn(
         `[map] ${worldId} unavailable from build ${buildKey}${why ? ` (${why})` : ''}; using the live install's map`,
       );
-      ref = await invoke('assets:ensureMapScene', worldId);
+      ref = await invoke('assets:ensureMapScene', worldId, liveAssetOptions());
     }
     if (!ref) {
       const why = await mapSceneFailure(worldId);
@@ -321,9 +492,7 @@ export async function loadMapScene(
       return null;
     }
     trackMapScene(worldId, 'manifest');
-    const res = await fetch(ref.manifestUrl);
-    if (!res.ok) throw new Error(`mapscene manifest ${res.status}`);
-    const manifest = (await res.json()) as MapSceneManifest;
+    const manifest = await fetchManifest(ref.manifestUrl);
     trackMapScene(worldId, 'ready');
     return { manifestUrl: ref.manifestUrl, baseUrl: ref.manifestUrl.replace(/[^/]+$/, ''), manifest };
   } catch (e) {

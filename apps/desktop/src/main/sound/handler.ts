@@ -7,10 +7,16 @@
  * Range requests are answered from it (`bytesResponse`). Concurrent requests share one conversion.
  * Media the codecs could only partly recover carry `X-R6-Truncated: 1` (exposed to renderer fetches)
  * and are logged once per id.
+ * Unit 95: a memory miss reads the persistent disk cache (./diskCache, keyed by install fingerprint +
+ * decoder version) before converting, and every conversion is written there; the memory cap scales with
+ * the machine's RAM (./budget).
  */
+import os from 'node:os';
 import { mockMediaWav, mockPlugInfo, type PlugInfo } from '@r6/shared';
 import { bytesResponse, CORS_HEADERS, notFound } from '../protocol/serveFile';
 import type { SoundBackend } from './backend';
+import { soundMemoryBytes } from './budget';
+import type { DiskScope, SoundDiskCache } from './diskCache';
 import { ByteLru, type CachedMedia } from './lru';
 
 export const SND_PATH_RE = /^(media|plug)\/(\d{1,10})\.(wav|ogg|json)$/;
@@ -21,8 +27,14 @@ export const TRUNCATED_HEADER = 'X-R6-Truncated';
 export interface SoundHandlerOptions {
   /** Real-data backend; undefined = mock-only (R6_MOCK). */
   backend?: Pick<SoundBackend, 'media' | 'plug'>;
+  /** Memory LRU cap (default: soundMemoryBytes(os.totalmem())). */
   cacheBytes?: number;
   log?: (msg: string) => void;
+  /** Persistent converted-media cache and the scope (root + build) to file under; no scope = skip. */
+  disk?: {
+    cache: Pick<SoundDiskCache, 'get' | 'set'>;
+    scope(): Promise<DiskScope | undefined>;
+  };
 }
 
 /** A cached conversion (the truncation flag survives cache hits). */
@@ -47,7 +59,7 @@ function unavailable(msg: string): Response {
 }
 
 export function createSoundHandler(opts: SoundHandlerOptions = {}): SoundHandler {
-  const cache = new ByteLru<CachedSound>(opts.cacheBytes ?? 256 << 20);
+  const cache = new ByteLru<CachedSound>(opts.cacheBytes ?? soundMemoryBytes(os.totalmem()));
   const inflight = new Map<string, Promise<CachedSound | null>>();
   /** Media ids already logged as truncated (once each, also across LRU evictions). */
   const truncatedLogged = new Set<number>();
@@ -56,20 +68,45 @@ export function createSoundHandler(opts: SoundHandlerOptions = {}): SoundHandler
     let p = inflight.get(key);
     if (p) return p;
     const backend = opts.backend as NonNullable<SoundHandlerOptions['backend']>;
+    const disk = opts.disk;
+    const logTruncated = (mime: string, n: number) => {
+      if (truncatedLogged.has(id)) return;
+      truncatedLogged.add(id);
+      opts.log?.(`r6snd media ${id}: truncated source (${mime}, ${n} bytes served)`);
+    };
     p = (async (): Promise<CachedSound | null> => {
+      const scope = disk ? await disk.scope().catch(() => undefined) : undefined;
+      if (disk && scope) {
+        const hit = await disk.cache.get(scope, kind, id).catch(() => null);
+        if (hit) {
+          if (hit.truncated) logTruncated(hit.mime, hit.bytes.length);
+          return hit;
+        }
+      }
+      // fire-and-forget: a failed write only costs a conversion next time
+      const store = (k: 'media' | 'plug', v: CachedSound) => {
+        if (disk && scope) void disk.cache.set(scope, k, id, v).catch(() => undefined);
+      };
       if (kind === 'plug') {
         const info = await backend.plug(id);
-        return info ? { mime: JSON_MIME, bytes: jsonBytes(info) } : null;
+        if (!info) return null;
+        const v = { mime: JSON_MIME, bytes: jsonBytes(info) };
+        store('plug', v);
+        return v;
       }
       const r = await backend.media(id);
       if (!r) return null;
-      if (r.plug) cache.set(`plug/${id}`, { mime: JSON_MIME, bytes: jsonBytes(r.plug) });
-      if (!r.truncated) return { mime: r.mime, bytes: r.bytes };
-      if (!truncatedLogged.has(id)) {
-        truncatedLogged.add(id);
-        opts.log?.(`r6snd media ${id}: truncated source (${r.mime}, ${r.bytes.length} bytes served)`);
+      if (r.plug) {
+        const pv = { mime: JSON_MIME, bytes: jsonBytes(r.plug) };
+        cache.set(`plug/${id}`, pv);
+        store('plug', pv);
       }
-      return { mime: r.mime, bytes: r.bytes, truncated: true };
+      const v: CachedSound = r.truncated
+        ? { mime: r.mime, bytes: r.bytes, truncated: true }
+        : { mime: r.mime, bytes: r.bytes };
+      if (r.truncated) logTruncated(r.mime, r.bytes.length);
+      store('media', v);
+      return v;
     })();
     inflight.set(key, p);
     const done = () => inflight.delete(key);

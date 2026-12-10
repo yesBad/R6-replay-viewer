@@ -63,7 +63,9 @@ function createMockBridge(): R6Bridge {
     'assets:findOodle': () => [],
     'assets:ensureMapScene': () => ({ worldId: MOCK_WORLD_ID, manifestUrl: mapSceneUrl(MOCK_WORLD_ID) }),
     'assets:ensureCharacters': () => ({}),
+    'assets:ensureAnimLibrary': () => ({ ready: false, reason: 'no asset service' }),
     'assets:getSoundMap': () => createMockSoundMap(),
+    'assets:diagnostics': () => ({ text: 'R6 Replay Viewer diagnostics (browser preview: no game files)' }),
     'sound:catalog': () => ({ items: [], total: 0 }),
   };
   return {

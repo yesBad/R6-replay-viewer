@@ -26,7 +26,13 @@ export function castStatic(
   for (let k = 0; k < 5 && travelled < maxDist; k++) {
     const hit = ctx.raycast(o, [dir[0], dir[1], dir[2]], maxDist - travelled);
     if (!hit) return null;
-    if (!isCharacter(hit.object)) return { ...hit, distance: hit.distance + travelled };
+    // own point: `ctx.raycast` reuses its hit (valid until the next ray)
+    if (!isCharacter(hit.object))
+      return {
+        distance: hit.distance + travelled,
+        point: [hit.point[0], hit.point[1], hit.point[2]],
+        object: hit.object,
+      };
     const step = hit.distance + 0.02;
     travelled += step;
     o = [o[0] + dir[0] * step, o[1] + dir[1] * step, o[2] + dir[2] * step];
