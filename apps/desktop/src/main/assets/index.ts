@@ -232,7 +232,8 @@ export function registerAssets(ctx: MainContext): void {
         : undefined;
     const input: DiagnosticsInput = {
       appVersion: app.getVersion(),
-      platform: `${process.platform} ${process.arch}`,
+      // unit 124 + 125: where the app keeps its data (portable, env or the default profile folder)
+      platform: `${process.platform} ${process.arch}${dataModeText(ctx.dataRoot)}`,
       query,
       install,
       installIdentity: live
@@ -343,6 +344,7 @@ export function registerAssets(ctx: MainContext): void {
     },
     'assets:ensureGadgets': (assetUids, opts) => service.ensureGadgets(assetUids, opts),
     'assets:ensureAttachments': (uids, opts) => service.ensureAttachments(uids, opts),
+    'assets:attachmentFailures': (uids, opts) => service.attachmentFailures(uids, opts), // unit 124
     'assets:fxMuzzles': (req) => live.fx.muzzles(req), // unit 59 (live install)
     'assets:getSoundMap': () => service.getSoundMap(),
     'assets:diagnostics': (q) => diagnostics(q),
@@ -388,4 +390,10 @@ export function registerAssets(ctx: MainContext): void {
   if (!ctx.e2e) setTimeout(() => void decals.ensure(), 5000).unref();
   if (!ctx.e2e) setTimeout(() => void fxLib.ensure(), 5000).unref();
   if (!ctx.e2e) setTimeout(() => void anims.ensure(), 6000).unref();
+}
+
+/** ` · portable data` (and why a portable build fell back), for the report's App line. */
+function dataModeText(root: MainContext['dataRoot']): string {
+  if (!root) return '';
+  return ` · ${root.mode} data${root.fallback ? ` (${root.fallback})` : ''}`;
 }

@@ -77,6 +77,7 @@ function createMockBridge(): R6Bridge {
         { id: 'index', label: 'Forge index', state: 'skip', detail: 'browser preview: no game files' },
       ],
     }),
+    'assets:attachmentFailures': () => ({}),
     'assets:cancelSelfTest': () => undefined,
     'assets:lastSelfTest': () => null,
     'sound:catalog': () => ({ items: [], total: 0 }),

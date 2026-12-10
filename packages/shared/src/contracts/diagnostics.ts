@@ -6,7 +6,7 @@
  * Privacy: nothing here may carry a player, account or Steam name. Fallback items are operator, map, weapon or
  * resource names and uids, never `PlayerInfo.name`; main still scrubs every known name before text leaves it.
  */
-import type { AssetDiagnosticsQuery } from './assets';
+import type { AssetBuildOptions, AssetDiagnosticsQuery } from './assets';
 
 /** Where a silent degradation happened (open union: new areas need no contract change). */
 export type FallbackArea =
@@ -126,6 +126,11 @@ declare module './ipc' {
     'assets:cancelSelfTest': { args: []; result: void };
     /** Unit 124: the last "Check game files" result this session. */
     'assets:lastSelfTest': { args: []; result: SelfTestReport | null };
+    /**
+     * Unit 124: why attachment keys (`assets:ensureAttachments` answered null) have no model in a build's cache:
+     * the extraction step and its error, per key. Keys with a model are left out. Starts no job.
+     */
+    'assets:attachmentFailures': { args: [string[], AssetBuildOptions?]; result: Record<string, string> };
   }
   interface IpcEventMap {
     'assets:selfTestProgress': SelfTestProgress;

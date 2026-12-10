@@ -29,7 +29,7 @@ The **F3** performance overlay (`perf-fallbacks`) and the loading screen (`loadi
 
 ## Logs (`apps/desktop/src/main/log/`)
 
-- **Files.** The app writes `%APPDATA%\R6 Replay Viewer\logs\r6-replay-viewer.log`. When the file passes 2 MB it is renamed to `r6-replay-viewer.1.log`, so at most 2 × 2 MB is kept (`RotatingLog`). The folder is `ctx.paths.logs`, the one value every log user reads; nothing hard-codes `%APPDATA%`, so a portable build can move it.
+- **Files.** The app writes `%APPDATA%\R6 Replay Viewer\logs\r6-replay-viewer.log`. When the file passes 2 MB it is renamed to `r6-replay-viewer.1.log`, so at most 2 × 2 MB is kept (`RotatingLog`). The folder is `ctx.paths.logs`, the one value every log user reads; nothing hard-codes `%APPDATA%`. A portable build (unit 125) puts it at `R6ReplayViewer-data\logs`, Electron's logs path, and the report's `App:` line names the data mode (`portable data`, `env data` or `default data`).
 - **Buffering.** Writes are buffered and flushed after 250 ms, at 64 KB, before a report is saved, and on quit. A write error is kept in `RotatingLog.error` and never thrown.
 - **What is captured** (`AppLogger`):
   - `ctx.log` of every main service;
@@ -59,21 +59,42 @@ The renderer has a single registry (`features/diagnostics/fallbacks.ts`). Its `o
 
 Call sites (all on load, fetch-failure or state-change paths; none per frame):
 
-| Area       | Item → fallback                                                                                                                                                      | Where                                                                                                   |
-| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| weapons    | `<kind> (first/third person)` → proxy gun, with the reason from the operator export (`proxyWeaponReason`)                                                            | `characters/character.ts` (only on holders that opt in with `proxyWhy`, so warm-up holders don't count) |
-| optics     | `weapon <uid> (…)` → procedural rail optic; `attachment <uid>` → left off the weapon; reticle → none; replay weapons → operator export guns                          | `characters/character.ts`, `optics/index.ts`, `optics/reticle.ts`                                       |
-| characters | operator models → stand-in mannequins; `operator <hero>` → stand-in mannequin; a part → procedural proxy part                                                        | `characters/assets.ts`                                                                                  |
-| animation  | library → procedural motion; melee, locomotion, DBNO and revive, deaths, first-person clips or melee → procedural; library reads → clips skipped                     | `characters/animGaps.ts` (from `anim.ts`, `roundLoad.ts`)                                               |
-| equipment  | `<kind> <uid>` → procedural proxy, with the extraction error (`gadgetError`)                                                                                         | `characters/devices.ts`, `data/gadgets.ts`                                                              |
-| map        | map scene → ghost map (load failed, or no placements)                                                                                                                | `engine/mapSystem.ts`                                                                                   |
-| lighting   | map lighting (GI, sun, sky) → default sun and sky; sun bounce → the GI bake as stored; sky environment map → no sky reflections; sky panorama → estimated sky colour | `engine/lighting.ts`, `engine/lightingData.ts`                                                          |
-| textures   | `map textures (<format>)` → untextured surfaces (counted per texture); decal textures → decal left out                                                               | `engine/mapLoader.ts`, `decals/library.ts`                                                              |
-| sound      | sound map → no game sound; sound media → silent cue; plug tables → first variation; round sound cues → no positional sound                                           | `audio/index.ts`, `audio/engine.ts`                                                                     |
-| fx         | muzzle positions → estimated muzzle                                                                                                                                  | `fx/index.ts`                                                                                           |
-| engine     | WebGL context → lost                                                                                                                                                 | `engine/Engine.ts`                                                                                      |
+| Area       | Item → fallback                                                                                                                                                                                                                                            | Where                                                                                                                                            |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| weapons    | `<weapon> model (<uid>)` → operator export gun, and `<weapon> <part> <name> (<uid>)` → left off the weapon, with the failed step (see below); `<kind> (first/third person)` → proxy gun when the operator export has no model either (`proxyWeaponReason`) | `optics/index.ts`, `optics/diagnose.ts`, `characters/character.ts` (only on holders that opt in with `proxyWhy`, so warm-up holders don't count) |
+| optics     | `<weapon> sight <name> (<uid>)` → no sight model, with the failed step; `weapon <uid> (…)` → procedural rail optic; reticle → none                                                                                                                         | `optics/index.ts`, `characters/character.ts`, `optics/reticle.ts`                                                                                |
+| characters | operator models → stand-in mannequins; `operator <hero>` → stand-in mannequin; a part → procedural proxy part                                                                                                                                              | `characters/assets.ts`                                                                                                                           |
+| animation  | library → procedural motion; melee, locomotion, DBNO and revive, deaths, first-person clips or melee → procedural; library reads → clips skipped                                                                                                           | `characters/animGaps.ts` (from `anim.ts`, `roundLoad.ts`)                                                                                        |
+| equipment  | `<kind> <uid>` → procedural proxy, with the extraction error (`gadgetError`)                                                                                                                                                                               | `characters/devices.ts`, `data/gadgets.ts`                                                                                                       |
+| map        | map scene → ghost map (load failed, or no placements)                                                                                                                                                                                                      | `engine/mapSystem.ts`                                                                                                                            |
+| lighting   | map lighting (GI, sun, sky) → default sun and sky; sun bounce → the GI bake as stored; sky environment map → no sky reflections; sky panorama → estimated sky colour                                                                                       | `engine/lighting.ts`, `engine/lightingData.ts`                                                                                                   |
+| textures   | `map textures (<format>)` → untextured surfaces (counted per texture); decal textures → decal left out                                                                                                                                                     | `engine/mapLoader.ts`, `decals/library.ts`                                                                                                       |
+| sound      | sound map → no game sound; sound media → silent cue; plug tables → first variation; round sound cues → no positional sound                                                                                                                                 | `audio/index.ts`, `audio/engine.ts`                                                                                                              |
+| fx         | muzzle positions → estimated muzzle                                                                                                                                                                                                                        | `fx/index.ts`                                                                                                                                    |
+| engine     | WebGL context → lost                                                                                                                                                                                                                                       | `engine/Engine.ts`                                                                                                                               |
 
 The mock build records nothing: the mock library, the mock map's missing lighting and the mock sound are expected.
+
+### Weapon and optic fallbacks
+
+The most common report is "only the simplified gun, same with the scope". Once per round, after the replay weapons are composed, the optics library (`optics/index.ts`, `reportFallbacks`) records every weapon or part that is not drawn from its own model. The reason names the step that failed (`optics/diagnose.ts`):
+
+| Step      | Meaning                                      | Source of the detail                                                                                                                                                                                                                                                     |
+| --------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `resolve` | the id did not resolve in the game data      | the attachment build's resolver error in the manifest, or a manifest without a model                                                                                                                                                                                     |
+| `extract` | the extraction job failed                    | `assets:attachmentFailures` (new, read-only): the job's log line for that key (forge read or decode error), the job error, "cannot extract: …", automatic extraction off, or the retry cooldown; or the manifest's `model not installed` / `meshes could not be decoded` |
+| `glb`     | the model file was missing or failed to load | the manifest fetch or the GLB load or parse error in the renderer                                                                                                                                                                                                        |
+| `pending` | still loading when the round started         | the loading screen went (skipped or timed out) while the weapons were loading                                                                                                                                                                                            |
+| `part`    | the part was not found on the weapon model   | the attachment's mount socket is missing on the weapon model (`composeWeapon` `unplacedParts`)                                                                                                                                                                           |
+
+Items use game names: the weapon name from the loadout and the item name from the attachment record, plus the uid. The reason ends with where the assets came from: `assets of the installed game (replay Y11S3_Alpha04)`, `assets of the downloaded build y11s2-10011111`, or `assets of the installed game; the replay's own build (…) is not on this PC (build missing)`. The main process remembers each attachment's build error from the job log (`attachment <key>: <error>` lines, reticle and mesh lines excluded) to answer `assets:attachmentFailures`.
+
+Example entries (mock data):
+
+```
+  - weapons: R4-C model (445716566863) → operator export gun (no attachments) ×2 (extract: the extraction job failed: Oodle: chunk 0 failed · assets of the installed game (replay Y11S3_Alpha04))
+  - optics: R4-C sight EosHolo (238373620560) → no sight model (resolve: the id did not resolve in the game data: record 0x… not in the index · assets of the downloaded build y11s2-10011111)
+```
 
 ## The report (`formatDiagnostics`)
 
@@ -163,7 +184,7 @@ Behaviour:
 
 It also adds the optional field `AssetDiagnosticsQuery.client` and these channels in existing domains, so the preload's allow-list is unchanged:
 
-- invoke: `app:openLogs`, `app:getLogInfo`, `app:saveDebugReport`, `assets:selfTest`, `assets:cancelSelfTest`, `assets:lastSelfTest`;
+- invoke: `app:openLogs`, `app:getLogInfo`, `app:saveDebugReport`, `assets:selfTest`, `assets:cancelSelfTest`, `assets:lastSelfTest`, `assets:attachmentFailures`;
 - event: `assets:selfTestProgress`.
 
 `@r6/shared` util gains `FallbackRegistry`, `formatFallback` and `reasonText`. `@r6/forge` gains the `selfCheck` helpers. No new dependencies, and no renderer switch: nothing here changes the image, and no logging or registry work runs per frame.
@@ -182,6 +203,7 @@ It also adds the optional field `AssetDiagnosticsQuery.client` and these channel
 - `main/install/identityCheck.test.ts`: ok, an older Steam build, newer than the catalog, code and manifest mismatches, the support depot, the replay code, and no appmanifest.
 - `main/assets/selftest.test.ts`: timing and throws, cancel and join, the missing index, a worker with a broken Oodle (unit 123's fake), mock mode, sections with warnings, and the candidates.
 - `forge/core/selfCheck.test.ts`: a synthetic forge with a broken and a working fake Oodle.
+- `optics/diagnose.test.ts`: step classification, the asset source text, entry names, and an `OpticsLibrary` round with a failed extraction, undecodable meshes and weapons still loading at the reveal.
 - `main/app/debugReport.test.ts`, `diagnostics/client.test.ts`, `characters/animGaps.test.ts`, `diagnostics/DiagnosticsSection.test.tsx`.
 - e2e `124-diagnostics.spec.ts` (mock):
   - the page renders;

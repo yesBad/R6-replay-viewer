@@ -361,7 +361,8 @@ export async function loadPart(
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     console.warn(`[characters] ${what} failed to load`, msg);
-    recordFallback('characters', what, 'procedural proxy part', msg); // unit 124
+    // unit 124 (weapon attachments are reported by the optics library with the failed step)
+    if (!what.startsWith('attachment ')) recordFallback('characters', what, 'procedural proxy part', msg);
     done?.(msg);
     return undefined;
   }
