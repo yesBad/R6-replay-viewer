@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:02:06 +0200
+Subject: [PATCH 10/17] round end: one winner from the header scores, set the
+ win condition (#130, #114)
+
+Since Y9S4 the header has each team's score before and after the round.
+roundEnd marked team 0 as the winner if its score went up and team 1
+otherwise, so a round without a score change had a winner anyway, and then
+still marked the planting or disabling team as a winner too, which gave
+rounds where both teams won (#130). It also returned before setting a win
+condition (#114).
+
+Now only the team whose score went up wins (none if no score or both
+scores went up), and its win condition comes from the round:
+
+- DisabledDefuser: it disabled the defuser. After a plant the defenders can
+  only win this way, so a defense win after a plant counts too.
+- DefusedBomb: it planted and the post-plant countdown ran out.
+- Time: it defended and the action clock ran out without a plant.
+- KilledOpponents: otherwise.
+
+"Ran out" means the clock ticked from 1 to 0: at the round end the clock is
+set to 0 from wherever it was. Rounds before Y9S4 keep the old logic.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dissect/reader.go    |   1 +
+ dissect/time.go      | 111 ++++++++++++++++++++++++++++++++++++++-----
+ dissect/time_test.go |  80 +++++++++++++++++++++++++++++++
+ 3 files changed, 180 insertions(+), 12 deletions(-)
+ create mode 100644 dissect/time_test.go
+
+diff --git a/dissect/reader.go b/dissect/reader.go
+index 55805b6..69f95ba 100644
+--- a/dissect/reader.go
++++ b/dissect/reader.go
+@@ -24,6 +24,7 @@ type Reader struct {
+ 	listeners                [][]func(r *Reader) error
+ 	time                     float64 // in seconds
+ 	timeRaw                  string  // raw dissect format
++	clockRanOut              bool    // the clock ticked down to 0 (time.go)
+ 	lastDefuserPlayerIndex   int
+ 	planted                  bool
+ 	defuserStates            map[uint64]uint32         // defuser entity -> state (defuse.go)
+diff --git a/dissect/time.go b/dissect/time.go
+index 8224ac5..2ed1934 100644
+--- a/dissect/time.go
++++ b/dissect/time.go
+@@ -13,11 +13,27 @@ func readTime(r *Reader) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	r.trackClock(float64(time))
+ 	r.time = float64(time)
+ 	r.timeRaw = fmt.Sprintf("%d:%02d", time/60, time%60)
+ 	return nil
+ }
+ 
++// trackClock notes whether the clock ran out: it ticked down from 1 to 0.
++// The round end sets it to 0 from wherever it was, and it jumps up when
++// the action phase starts and when a plant resets it to the post-plant
++// countdown.
++func (r *Reader) trackClock(t float64) {
++	prev := r.time
++	switch {
++	case t == prev:
++	case t == 0 && prev <= 1:
++		r.clockRanOut = true
++	case t > prev:
++		r.clockRanOut = false
++	}
++}
++
+ func readY7Time(r *Reader) error {
+ 	time, err := r.String()
+ 	parts := strings.Split(time, ":")
+@@ -46,6 +62,11 @@ func readY7Time(r *Reader) error {
+ func (r *Reader) roundEnd() {
+ 	log.Debug().Msg("round_end")
+ 
++	if r.Header.CodeVersion >= Y9S4 {
++		r.roundEndFromScores()
++		return
++	}
++
+ 	planter := -1
+ 	deaths := make(map[int]int)
+ 	sizes := make(map[int]int)
+@@ -56,12 +77,6 @@ func (r *Reader) roundEnd() {
+ 		roles[p.TeamIndex] = r.Header.Teams[p.TeamIndex].Role
+ 	}
+ 
+-	if r.Header.CodeVersion >= Y9S4 {
+-		team0Won := r.Header.Teams[0].StartingScore < r.Header.Teams[0].Score
+-		r.Header.Teams[0].Won = team0Won
+-		r.Header.Teams[1].Won = !team0Won
+-	}
+-
+ 	for _, u := range r.MatchFeedback {
+ 		switch u.Type {
+ 		case Kill:
+@@ -105,12 +120,6 @@ func (r *Reader) roundEnd() {
+ 		return
+ 	}
+ 
+-	// skip for now until we have a more reliable way of determining the win condition
+-	// Y9S4 at least tells us who won now in the header with StartingScore
+-	if r.Header.CodeVersion >= Y9S4 {
+-		return
+-	}
+-
+ 	if deaths[0] == sizes[0] {
+ 		if planter > -1 && roles[0] == Attack { // ignore attackers killed post-plant
+ 			return
+@@ -136,3 +145,81 @@ func (r *Reader) roundEnd() {
+ 	r.Header.Teams[i].Won = true
+ 	r.Header.Teams[i].WinCondition = Time
+ }
++
++// roundEndFromScores sets the round winner from the header, which has the
++// team scores before and after the round since Y9S4, and its win condition
++// from the round's events (#114). Only the team whose score went up won: a
++// plant or disable by the other team no longer marks it as a winner too, and
++// a round without a score change (a cut-off recording) has no winner (#130).
++func (r *Reader) roundEndFromScores() {
++	won := -1
++	for i := range r.Header.Teams {
++		t := &r.Header.Teams[i]
++		t.Won = false
++		t.WinCondition = ""
++		if t.Score > t.StartingScore {
++			if won != -1 {
++				log.Warn().Msg("both team scores went up, round winner unknown")
++				return
++			}
++			won = i
++		}
++	}
++	if won < 0 {
++		log.Warn().Msg("no team score went up, round winner unknown")
++		return
++	}
++	w := &r.Header.Teams[won]
++	w.Won = true
++	w.WinCondition = r.winCondition(won)
++}
++
++// winCondition tells how team won the round:
++//
++//   - DisabledDefuser: it disabled the defuser. After a plant the defenders
++//     can only win this way (eliminating the attackers is not enough), so a
++//     defense win after a plant counts even when the disable was not seen.
++//   - DefusedBomb: it planted and the post-plant countdown ran out.
++//   - Time: it defended and the action clock ran out without a plant.
++//   - KilledOpponents: otherwise.
++func (r *Reader) winCondition(team int) WinCondition {
++	teamOf := func(username string) int {
++		if i := r.PlayerIndexByUsername(username); i >= 0 {
++			return r.Header.Players[i].TeamIndex
++		}
++		return -1
++	}
++	plantTeam := -1
++	for _, u := range r.MatchFeedback {
++		switch u.Type {
++		case DefuserDisableComplete:
++			if teamOf(u.Username) == team {
++				return DisabledDefuser
++			}
++		case DefuserPlantComplete:
++			if plantTeam < 0 {
++				plantTeam = teamOf(u.Username)
++			}
++		}
++	}
++	if r.planted && plantTeam < 0 { // planter not in the player list
++		for i, t := range r.Header.Teams {
++			if t.Role == Attack {
++				plantTeam = i
++			}
++		}
++	}
++	if r.planted && plantTeam >= 0 {
++		if plantTeam != team {
++			return DisabledDefuser
++		}
++		if r.clockRanOut {
++			return DefusedBomb
++		}
++		return KilledOpponents
++	}
++	if r.clockRanOut && r.Header.Teams[team].Role == Defense {
++		return Time
++	}
++	return KilledOpponents
++}
+diff --git a/dissect/time_test.go b/dissect/time_test.go
+new file mode 100644
+index 0000000..7321634
+--- /dev/null
++++ b/dissect/time_test.go
+@@ -0,0 +1,80 @@
++package dissect
++
++import "testing"
++
++func TestTrackClock(t *testing.T) {
++	tests := []struct {
++		name  string
++		ticks []float64
++		want  bool
++	}{
++		{"prep runs out, action starts", []float64{45, 2, 1, 0, 180, 179}, false},
++		{"action clock runs out", []float64{180, 3, 2, 1, 1, 0}, true},
++		{"round end sets 0", []float64{180, 35, 34, 0}, false},
++		{"post-plant countdown runs out", []float64{180, 52, 44, 2, 1, 0}, true},
++		{"plant resets the clock up", []float64{180, 1, 0, 45, 44}, false},
++		{"repeated zero", []float64{2, 1, 0, 0, 0}, true},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			r := &Reader{}
++			for _, v := range tt.ticks {
++				r.trackClock(v)
++				r.time = v
++			}
++			if r.clockRanOut != tt.want {
++				t.Errorf("clockRanOut = %v, want %v", r.clockRanOut, tt.want)
++			}
++		})
++	}
++}
++
++func TestRoundEndFromScores(t *testing.T) {
++	players := []Player{
++		{Username: "atk", TeamIndex: 0},
++		{Username: "def", TeamIndex: 1},
++	}
++	plant := MatchUpdate{Type: DefuserPlantComplete, Username: "atk"}
++	disable := MatchUpdate{Type: DefuserDisableComplete, Username: "def"}
++	kill := MatchUpdate{Type: Kill, Username: "atk", Target: "def"}
++	tests := []struct {
++		name     string
++		scores   [2][2]int // [team][starting, final]
++		feedback []MatchUpdate
++		planted  bool
++		ranOut   bool
++		winner   int // -1: none
++		cond     WinCondition
++	}{
++		{"defenders disable", [2][2]int{{1, 1}, {2, 3}}, []MatchUpdate{plant, disable}, true, false, 1, DisabledDefuser},
++		{"defenders win after a plant without a seen disable", [2][2]int{{1, 1}, {2, 3}}, []MatchUpdate{plant}, true, false, 1, DisabledDefuser},
++		{"bomb goes off", [2][2]int{{1, 2}, {2, 2}}, []MatchUpdate{plant}, true, true, 0, DefusedBomb},
++		{"attackers eliminate after a plant", [2][2]int{{1, 2}, {2, 2}}, []MatchUpdate{plant, kill}, true, false, 0, KilledOpponents},
++		{"time runs out", [2][2]int{{1, 1}, {2, 3}}, nil, false, true, 1, Time},
++		{"attackers eliminate", [2][2]int{{0, 1}, {0, 0}}, []MatchUpdate{kill}, false, false, 0, KilledOpponents},
++		{"no score change", [2][2]int{{3, 3}, {4, 4}}, []MatchUpdate{plant}, true, true, -1, ""},
++		{"both scores changed", [2][2]int{{3, 4}, {4, 5}}, nil, false, false, -1, ""},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			r := &Reader{MatchFeedback: tt.feedback, planted: tt.planted, clockRanOut: tt.ranOut}
++			r.Header.CodeVersion = Y9S4
++			r.Header.Players = players
++			r.Header.Teams[0] = Team{Role: Attack, StartingScore: tt.scores[0][0], Score: tt.scores[0][1]}
++			r.Header.Teams[1] = Team{Role: Defense, StartingScore: tt.scores[1][0], Score: tt.scores[1][1], Won: true}
++			r.roundEnd()
++			for i, team := range r.Header.Teams {
++				if team.Won != (i == tt.winner) {
++					t.Errorf("team %d won = %v, want winner %d", i, team.Won, tt.winner)
++				}
++				wantCond := WinCondition("")
++				if i == tt.winner {
++					wantCond = tt.cond
++				}
++				if team.WinCondition != wantCond {
++					t.Errorf("team %d win condition = %q, want %q", i, team.WinCondition, wantCond)
++				}
++			}
++		})
++	}
++}

@@ -1,0 +1,366 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:08:38 +0200
+Subject: [PATCH 12/17] health: add DBNO and Revive events
+
+r6-dissect had no down-but-not-out events. PR #126 guessed them from
+kill feed rows that appear twice, but the feed re-sends rows, so that
+marks ordinary kills as downs.
+
+In Siege X replays (codes after Y10S3_1), each player's health component
+entity (linked from the player by 0xC4DC5441) has a state, 0xA5F688E7:
+0 healthy, 1 boosted, 2 wounded, 3 down (DBNO), 4 dead. Two new feed
+types, appended after Other so existing type ids keep their values:
+
+- DBNO: Target went down. Username is who downed them when the victim
+  then died: the kill's credited player (the game credits the knock).
+- Revive: Target got back up from DBNO. A player whose state leaves DBNO
+  and who dies within a second was not revived (the death animation).
+
+Trades() now looks at kills and deaths only, so a down (or a plant)
+between two kills neither breaks a trade nor makes one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dissect/feedback.go               |   2 +
+ dissect/health.go                 | 127 ++++++++++++++++++++++++++++++
+ dissect/health_test.go            |  62 +++++++++++++++
+ dissect/matchupdatetype_string.go |  11 ++-
+ dissect/reader.go                 |  11 ++-
+ dissect/stats.go                  |   3 +
+ dissect/stats_test.go             |  26 +++++-
+ 7 files changed, 235 insertions(+), 7 deletions(-)
+ create mode 100644 dissect/health.go
+ create mode 100644 dissect/health_test.go
+
+diff --git a/dissect/feedback.go b/dissect/feedback.go
+index 31af9d7..9184987 100644
+--- a/dissect/feedback.go
++++ b/dissect/feedback.go
+@@ -24,6 +24,8 @@ const (
+ 	Battleye
+ 	PlayerLeave
+ 	Other
++	DBNO   // Target was downed by Username (when known)
++	Revive // Target got back up
+ )
+ 
+ type MatchUpdate struct {
+diff --git a/dissect/health.go b/dissect/health.go
+new file mode 100644
+index 0000000..2da0109
+--- /dev/null
++++ b/dissect/health.go
+@@ -0,0 +1,127 @@
++package dissect
++
++import (
++	"encoding/binary"
++
++	"github.com/rs/zerolog/log"
++)
++
++// Each player has a health component entity (linked from the player by
++// 0xC4DC5441) with a state, 0xA5F688E7.
++const (
++	healthHealthy uint32 = 0
++	healthBoosted uint32 = 1
++	healthWounded uint32 = 2
++	healthDBNO    uint32 = 3
++	healthDead    uint32 = 4
++
++	// a revive the player does not survive this long (clock seconds) was
++	// the death animation, not a revive
++	reviveConfirm = 1
++)
++
++var healthStateMarker = []byte{0xE7, 0x88, 0xF6, 0xA5, 0x04}
++
++// usesHealthState reports whether DBNO and Revive events are read from the
++// players' health state (Siege X replays, see usesPropertyTree).
++func (r *Reader) usesHealthState() bool {
++	return r.usesPropertyTree()
++}
++
++func (r *Reader) listenHealth() {
++	if !r.usesHealthState() {
++		return
++	}
++	r.healthStates = make(map[uint64]uint32)
++	r.lastRevive = make(map[string]int)
++	r.falseRevives = make(map[int]bool)
++	r.Listen(healthStateMarker, readHealthState)
++}
++
++// readHealthState adds a DBNO event when a player goes down and a Revive
++// event when a downed player gets back up. The first state seen for an
++// entity is the one before the round.
++func readHealthState(r *Reader) error {
++	h := r.offset - len(healthStateMarker)
++	ent, ok := propertyEntity(r.b, h)
++	if !ok {
++		return nil
++	}
++	b, err := r.Bytes(4)
++	if err != nil {
++		return err
++	}
++	state := binary.LittleEndian.Uint32(b)
++	prev, seen := r.healthStates[ent]
++	r.healthStates[ent] = state
++	if !seen || state == prev {
++		return nil
++	}
++	i := r.playerIndexOfEntity(ent)
++	if i < 0 {
++		log.Debug().Uint64("entity", ent).Msg("health state of an unknown player")
++		return nil
++	}
++	name := r.Header.Players[i].Username
++	t := Other
++	switch {
++	case state == healthDBNO:
++		t = DBNO
++	case prev == healthDBNO && state < healthDBNO:
++		t = Revive
++	case state == healthDead:
++		// the clock counts down; a plant in between resets it upwards
++		if j, ok := r.lastRevive[name]; ok {
++			if d := r.MatchFeedback[j].TimeInSeconds - r.time; d >= 0 && d <= reviveConfirm {
++				r.falseRevives[j] = true
++			}
++		}
++		delete(r.lastRevive, name)
++		return nil
++	default:
++		return nil
++	}
++	u := MatchUpdate{
++		Type:          t,
++		Target:        name,
++		Time:          r.timeRaw,
++		TimeInSeconds: r.time,
++		offset:        h,
++	}
++	if t == Revive {
++		r.lastRevive[name] = len(r.MatchFeedback)
++	}
++	r.MatchFeedback = append(r.MatchFeedback, u)
++	log.Debug().Interface("match_update", u).Send()
++	return nil
++}
++
++// finishHealth drops the revives that were not, and names the player who
++// downed each victim that then died: the game credits the kill to them
++// (see creditKills), so it is the kill's credited player.
++func (r *Reader) finishHealth() {
++	out := r.MatchFeedback[:0]
++	for j, u := range r.MatchFeedback {
++		if !r.falseRevives[j] {
++			out = append(out, u)
++		}
++	}
++	r.MatchFeedback = out
++	for j := range r.MatchFeedback {
++		u := &r.MatchFeedback[j]
++		if u.Type != DBNO {
++			continue
++		}
++	next:
++		for _, v := range r.MatchFeedback[j+1:] {
++			switch {
++			case v.Target != u.Target:
++			case v.Type == Revive, v.Type == DBNO:
++				break next
++			case v.Type == Kill:
++				u.Username = v.Username
++				break next
++			}
++		}
++	}
++}
+diff --git a/dissect/health_test.go b/dissect/health_test.go
+new file mode 100644
+index 0000000..00d266a
+--- /dev/null
++++ b/dissect/health_test.go
+@@ -0,0 +1,62 @@
++package dissect
++
++import (
++	"reflect"
++	"testing"
++)
++
++const (
++	testHealth2 uint64 = 0xF0051902
++)
++
++func (t *tokens) health(ent uint64, s uint32) *tokens {
++	return t.entProp(ent, testHealthStat, byte(s), 0, 0, 0)
++}
++
++func TestHealthEvents(t *testing.T) {
++	s := &tokens{}
++	s.block(testPlayerEnt, testHashA).
++		raw(tokProp).raw(playerIDMarker...).raw(entBytes(1001)...).
++		link(testPlayerEnt, linkHealth, testHealthEnt).
++		block(testPlayer2, testHashA).
++		raw(tokProp).raw(playerIDMarker...).raw(entBytes(1002)...).
++		link(testPlayer2, linkHealth, testHealth2).
++		health(testHealthEnt, healthDBNO). // first value: the state before the round, no event
++		health(testHealth2, healthHealthy).
++		clock(150).health(testHealthEnt, healthWounded). // revived (state before the round was DBNO)
++		clock(120).health(testHealth2, healthWounded).   // hit, not downed
++		clock(110).health(testHealth2, healthDBNO).
++		clock(100).health(testHealth2, healthWounded). // revived
++		clock(90).health(testHealth2, healthDBNO).
++		clock(80).health(testHealth2, healthWounded). // gets up as they die: not a revive
++		clock(80).health(testHealth2, healthDead).
++		clock(70).health(testHealthEnt, healthDBNO).
++		clock(20).health(testHealthEnt, healthWounded). // revived
++		clock(45).health(testHealthEnt, healthDead)     // a plant reset the clock: they lived on
++	r := defuserReader(s)
++	r.listenHealth()
++	runListeners(r)
++	r.MatchFeedback = append(r.MatchFeedback, MatchUpdate{Type: Kill, Username: "knocker", Target: "defuser", TimeInSeconds: 80})
++	r.finishHealth()
++	type row struct {
++		Type         MatchUpdateType
++		User, Target string
++		Time         float64
++	}
++	var got []row
++	for _, u := range r.MatchFeedback {
++		got = append(got, row{u.Type, u.Username, u.Target, u.TimeInSeconds})
++	}
++	want := []row{
++		{Revive, "", "planter", 150},
++		{DBNO, "", "defuser", 110},
++		{Revive, "", "defuser", 100},
++		{DBNO, "knocker", "defuser", 90}, // the player credited with the kill downed them
++		{DBNO, "", "planter", 70},
++		{Revive, "", "planter", 20},
++		{Kill, "knocker", "defuser", 80},
++	}
++	if !reflect.DeepEqual(got, want) {
++		t.Errorf("events:\n got %v\nwant %v", got, want)
++	}
++}
+diff --git a/dissect/matchupdatetype_string.go b/dissect/matchupdatetype_string.go
+index b507802..765a61e 100644
+--- a/dissect/matchupdatetype_string.go
++++ b/dissect/matchupdatetype_string.go
+@@ -19,15 +19,18 @@ func _() {
+ 	_ = x[Battleye-8]
+ 	_ = x[PlayerLeave-9]
+ 	_ = x[Other-10]
++	_ = x[DBNO-11]
++	_ = x[Revive-12]
+ }
+ 
+-const _MatchUpdateType_name = "KillDeathDefuserPlantStartDefuserPlantCompleteDefuserDisableStartDefuserDisableCompleteLocateObjectiveOperatorSwapBattleyePlayerLeaveOther"
++const _MatchUpdateType_name = "KillDeathDefuserPlantStartDefuserPlantCompleteDefuserDisableStartDefuserDisableCompleteLocateObjectiveOperatorSwapBattleyePlayerLeaveOtherDBNORevive"
+ 
+-var _MatchUpdateType_index = [...]uint8{0, 4, 9, 26, 46, 65, 87, 102, 114, 122, 133, 138}
++var _MatchUpdateType_index = [...]uint8{0, 4, 9, 26, 46, 65, 87, 102, 114, 122, 133, 138, 142, 148}
+ 
+ func (i MatchUpdateType) String() string {
+-	if i < 0 || i >= MatchUpdateType(len(_MatchUpdateType_index)-1) {
++	idx := int(i) - 0
++	if i < 0 || idx >= len(_MatchUpdateType_index)-1 {
+ 		return "MatchUpdateType(" + strconv.FormatInt(int64(i), 10) + ")"
+ 	}
+-	return _MatchUpdateType_name[_MatchUpdateType_index[i]:_MatchUpdateType_index[i+1]]
++	return _MatchUpdateType_name[_MatchUpdateType_index[idx]:_MatchUpdateType_index[idx+1]]
+ }
+diff --git a/dissect/reader.go b/dissect/reader.go
+index 40d3f2c..3bea682 100644
+--- a/dissect/reader.go
++++ b/dissect/reader.go
+@@ -37,8 +37,11 @@ type Reader struct {
+ 	lastKillerFromScoreboard string
+ 	killCounters             map[uint64]uint32 // stats entity -> kills (scoreboard.go)
+ 	killRises                []killRise
+-	Header                   Header        `json:"header"`
+-	MatchFeedback            []MatchUpdate `json:"matchFeedback"`
++	healthStates             map[uint64]uint32 // health entity -> state (health.go)
++	lastRevive               map[string]int    // username -> index of their last Revive in MatchFeedback
++	falseRevives             map[int]bool      // indexes of Revives the player did not survive
++	Header                   Header            `json:"header"`
++	MatchFeedback            []MatchUpdate     `json:"matchFeedback"`
+ 	Scoreboard               Scoreboard
+ }
+ 
+@@ -80,6 +83,7 @@ func NewReader(in io.Reader) (r *Reader, err error) {
+ 	r.Listen([]byte{0x1C, 0xD2, 0xB1, 0x9D}, readScoreboardKills)
+ 	r.listenEntities()
+ 	r.killCounters = make(map[uint64]uint32)
++	r.listenHealth()
+ 	return r, err
+ }
+ 
+@@ -256,6 +260,9 @@ func (r *Reader) Read() (err error) {
+ 		if r.usesKillCounters() {
+ 			r.creditKills()
+ 		}
++		if r.usesHealthState() {
++			r.finishHealth()
++		}
+ 		r.roundEnd()
+ 	}
+ 	r.b = nil
+diff --git a/dissect/stats.go b/dissect/stats.go
+index 6e9e1f5..5d1176a 100644
+--- a/dissect/stats.go
++++ b/dissect/stats.go
+@@ -49,6 +49,9 @@ func (r *Reader) Trades() [][]MatchUpdate {
+ 	trades := make([][]MatchUpdate, 0)
+ 	var previous = MatchUpdate{}
+ 	for _, a := range r.MatchFeedback {
++		if a.Type != Kill && a.Type != Death {
++			continue // plants, downs, revives, ... between two kills
++		}
+ 		var samePlayers = (previous.Target == a.Username || previous.Username == a.Target)
+ 		var withinThreshold = (previous.TimeInSeconds - a.TimeInSeconds) <= 3
+ 		if a.Type == Kill && samePlayers && withinThreshold {
+diff --git a/dissect/stats_test.go b/dissect/stats_test.go
+index c30d768..6c851e3 100644
+--- a/dissect/stats_test.go
++++ b/dissect/stats_test.go
+@@ -1,6 +1,9 @@
+ package dissect
+ 
+-import "testing"
++import (
++	"reflect"
++	"testing"
++)
+ 
+ func TestRoundEndAndStatsWithUnknownPlayers(t *testing.T) {
+ 	hs := true
+@@ -40,3 +43,24 @@ func TestPlayerStatsWithoutScoreboard(t *testing.T) {
+ 		t.Fatalf("got %d rows", got)
+ 	}
+ }
++
++// A trade pairs two kills: downs, revives and plants between them do not
++// break or make one.
++func TestTradesSkipOtherRows(t *testing.T) {
++	r := &Reader{}
++	r.MatchFeedback = []MatchUpdate{
++		{Type: DBNO, Username: "a", Target: "b", TimeInSeconds: 100},
++		{Type: Kill, Username: "a", Target: "b", TimeInSeconds: 99},
++		{Type: DBNO, Username: "c", Target: "a", TimeInSeconds: 98},
++		{Type: Kill, Username: "c", Target: "a", TimeInSeconds: 97}, // trades b
++		{Type: DefuserPlantStart, Username: "d", TimeInSeconds: 60},
++		{Type: Kill, Username: "e", Target: "d", TimeInSeconds: 59}, // not a trade of a plant
++	}
++	var got [][2]string
++	for _, p := range r.Trades() {
++		got = append(got, [2]string{p[0].Target, p[1].Target})
++	}
++	if want := [][2]string{{"b", "a"}}; !reflect.DeepEqual(got, want) {
++		t.Errorf("trades (first victim, second victim) = %v, want %v", got, want)
++	}
++}

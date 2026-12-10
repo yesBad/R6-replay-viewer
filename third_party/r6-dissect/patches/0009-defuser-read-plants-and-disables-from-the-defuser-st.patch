@@ -1,0 +1,382 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:00:38 +0200
+Subject: [PATCH 09/17] defuser: read plants and disables from the defuser
+ state (#48, #102)
+
+r6-dissect guessed plant and disable events from the timer records alone:
+every timer was a plant until one reached "0.00", then every timer was a
+disable, and the player was read from a fixed offset after the timer, which
+no longer points at a player id (the planter came out as player 0, or the
+event was dropped). A timer at "0.00" also completed an action that was
+never running (#48). The completion was stamped when the timer record
+arrived, after a plant had already reset the clock to the post-plant
+countdown, so every plant happened at 0:44 (#102).
+
+In Siege X replays (codes after Y10S3_1), each player's defuser
+interaction entity (linked from the player by 0xCA8DC027) has a state,
+0xE9068CE5: 0 planting, 1 disabling, 2 idle. Now:
+
+- a change to 0 or 1 starts a plant or disable for the entity's player
+- the action completes if its own countdown reached ~0 (<= 0.12 s, the
+  record that completes it says "0.010" or "0.001"; a cancel stops with
+  seconds left), stamped with the clock at that record, before the reset
+- an action still running when the replay ends completes the same way
+  (a winning disable is not followed by an idle state)
+- a countdown that reaches ~0 after the clock went to 0 does not count:
+  the round was over, and the game lets an action it cut off run on
+
+Older replays keep the old guess. PR #124 (disable detection from a rising
+timer) and the defuser parts of PR #126 (planter = the only attacker alive)
+are not adopted: the state says what happens directly. #124's idea of not
+completing an action that is not running is kept.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dissect/defuse.go      | 158 +++++++++++++++++++++++++++++++++++++++++
+ dissect/defuse_test.go | 128 +++++++++++++++++++++++++++++++++
+ dissect/reader.go      |   7 +-
+ 3 files changed, 291 insertions(+), 2 deletions(-)
+ create mode 100644 dissect/defuse_test.go
+
+diff --git a/dissect/defuse.go b/dissect/defuse.go
+index 344dd7e..b16daf8 100644
+--- a/dissect/defuse.go
++++ b/dissect/defuse.go
+@@ -1,12 +1,170 @@
+ package dissect
+ 
+ import (
++	"encoding/binary"
++	"sort"
++	"strconv"
+ 	"strings"
+ 
+ 	"github.com/rs/zerolog/log"
+ )
+ 
++// Each player has a defuser interaction entity (linked from the player by
++// 0xCA8DC027) with a state (0xE9068CE5) and a countdown string (0xD958C8A9,
++// "7.000" down to "0.000"). The state says what the player is doing.
++const (
++	defuserPlanting  uint32 = 0
++	defuserDisabling uint32 = 1
++	defuserIdle      uint32 = 2
++
++	// countdown left on the record that completes an action ("0.010",
++	// "0.001"); a cancelled action stops with seconds left
++	defuserDoneTimer = 0.12
++)
++
++var defuserStateMarker = []byte{0xE5, 0x8C, 0x06, 0xE9, 0x04}
++
++// defuserAction is a plant or disable in progress on one defuser entity.
++type defuserAction struct {
++	player  string // username ("" if unknown): indexes shift when deriveTeamRoles drops players
++	disable bool
++	done    bool    // the countdown ran out
++	time    float64 // round clock when it ran out
++	timeRaw string
++}
++
++// usesDefuserState reports whether plants and disables are read from the
++// defuser state (Siege X replays, see usesPropertyTree). Older replays keep
++// the guess from the order of the timer records: a timer is a plant until the
++// first one reaches 0.00, and its player is the one whose id follows it.
++func (r *Reader) usesDefuserState() bool {
++	return r.usesPropertyTree()
++}
++
++func (r *Reader) listenDefuser() {
++	r.Listen([]byte{0x22, 0xA9, 0xC8, 0x58, 0xD9}, readDefuserTimer)
++	if r.usesDefuserState() {
++		r.defuserStates = make(map[uint64]uint32)
++		r.defuserActions = make(map[uint64]*defuserAction)
++		r.Listen(defuserStateMarker, readDefuserState)
++	}
++}
++
++// readDefuserState starts an action when a defuser entity goes from idle to
++// planting or disabling, and ends the running one on any other change.
++func readDefuserState(r *Reader) error {
++	ent, ok := propertyEntity(r.b, r.offset-len(defuserStateMarker))
++	if !ok {
++		return nil
++	}
++	b, err := r.Bytes(4)
++	if err != nil {
++		return err
++	}
++	state := binary.LittleEndian.Uint32(b)
++	prev, seen := r.defuserStates[ent]
++	if !seen {
++		prev = defuserIdle
++	}
++	r.defuserStates[ent] = state
++	if state == prev {
++		return nil
++	}
++	if a := r.defuserActions[ent]; a != nil {
++		delete(r.defuserActions, ent)
++		r.finishDefuserAction(a)
++	}
++	if state != defuserPlanting && state != defuserDisabling {
++		return nil
++	}
++	a := &defuserAction{disable: state == defuserDisabling}
++	if i := r.playerIndexOfEntity(ent); i >= 0 {
++		a.player = r.Header.Players[i].Username
++	}
++	r.defuserActions[ent] = a
++	if a.player == "" {
++		log.Debug().Uint64("entity", ent).Msg("defuser action of an unknown player")
++		return nil
++	}
++	t := DefuserPlantStart
++	if a.disable {
++		t = DefuserDisableStart
++	}
++	r.addDefuserUpdate(t, a.player, r.timeRaw, r.time)
++	return nil
++}
++
++// finishDefuserAction reports a completed action. The completion carries the
++// clock from when the countdown ran out: by the time the state changes, a
++// plant has already reset the clock to the post-plant countdown.
++func (r *Reader) finishDefuserAction(a *defuserAction) {
++	if !a.done {
++		return
++	}
++	t := DefuserPlantComplete
++	if a.disable {
++		t = DefuserDisableComplete
++	} else {
++		r.planted = true
++	}
++	if a.player == "" {
++		return
++	}
++	if i := r.PlayerIndexByUsername(a.player); i >= 0 {
++		r.lastDefuserPlayerIndex = i
++	}
++	r.addDefuserUpdate(t, a.player, a.timeRaw, a.time)
++}
++
++// finishDefuserActions ends the actions still running when the replay ends
++// (a disable that wins the round is not followed by an idle state).
++func (r *Reader) finishDefuserActions() {
++	ents := make([]uint64, 0, len(r.defuserActions))
++	for ent := range r.defuserActions {
++		ents = append(ents, ent)
++	}
++	sort.Slice(ents, func(i, j int) bool { return ents[i] < ents[j] })
++	for _, ent := range ents {
++		r.finishDefuserAction(r.defuserActions[ent])
++		delete(r.defuserActions, ent)
++	}
++}
++
++func (r *Reader) addDefuserUpdate(t MatchUpdateType, username string, timeRaw string, time float64) {
++	u := MatchUpdate{
++		Type:          t,
++		Username:      username,
++		Time:          timeRaw,
++		TimeInSeconds: time,
++	}
++	r.MatchFeedback = append(r.MatchFeedback, u)
++	log.Debug().Interface("match_update", u).Send()
++}
++
++// readDefuserTimerState marks the running action of the timer's defuser
++// entity done when its countdown runs out. Not once the clock reads 0: the
++// round is over then (the round end sets it to 0), and an action it cut off
++// may count down to 0 afterwards without having completed.
++func readDefuserTimerState(r *Reader) error {
++	ent, ok := propertyEntity(r.b, r.offset-4)
++	timer, err := r.String()
++	if err != nil || !ok {
++		return err
++	}
++	v, err := strconv.ParseFloat(strings.TrimSpace(timer), 64)
++	if err != nil { // "" before the first action
++		return nil
++	}
++	if a := r.defuserActions[ent]; a != nil && !a.done && v <= defuserDoneTimer && r.time > 0 {
++		a.done, a.time, a.timeRaw = true, r.time, r.timeRaw
++	}
++	return nil
++}
++
+ func readDefuserTimer(r *Reader) error {
++	if r.usesDefuserState() {
++		return readDefuserTimerState(r)
++	}
+ 	timer, err := r.String()
+ 	if err != nil {
+ 		return err
+diff --git a/dissect/defuse_test.go b/dissect/defuse_test.go
+new file mode 100644
+index 0000000..47d50a9
+--- /dev/null
++++ b/dissect/defuse_test.go
+@@ -0,0 +1,128 @@
++package dissect
++
++import (
++	"reflect"
++	"testing"
++)
++
++const (
++	testClockEnt uint64 = 0xF0052001
++	testDefuser2 uint64 = 0xF0051A02
++	testPlayer2  uint64 = 0xF0051703
++	hashClock    uint32 = 0xC9EF071F
++	hashDefState uint32 = 0xE9068CE5
++	hashDefTimer uint32 = 0xD958C8A9
++	hashDefProgr uint32 = 0xEB7FA3E9
++)
++
++func (t *tokens) clock(s byte) *tokens {
++	return t.entProp(testClockEnt, hashClock, s, 0, 0, 0)
++}
++
++func (t *tokens) defState(ent uint64, s byte) *tokens {
++	return t.entProp(ent, hashDefState, s, 0, 0, 0)
++}
++
++// defTimer writes the countdown like Siege X does: a progress property on the
++// defuser entity, then the timer string as a property of the current entity.
++func (t *tokens) defTimer(ent uint64, v string) *tokens {
++	return t.entProp(ent, hashDefProgr, 0, 0, 0, 0).prop(hashDefTimer, []byte(v)...)
++}
++
++func defuserReader(s *tokens) *Reader {
++	r := &Reader{b: append(s.b, make([]byte, 16)...)}
++	r.Header.CodeVersion = testSiegeXVer
++	r.Header.Players = []Player{{ID: 1001, Username: "planter"}, {ID: 1002, Username: "defuser"}}
++	r.listenEntities()
++	r.listenDefuser()
++	r.Listen([]byte{0x1F, 0x07, 0xEF, 0xC9}, readTime)
++	return r
++}
++
++type feedRow struct {
++	Type MatchUpdateType
++	User string
++	Time float64
++}
++
++func feedRows(r *Reader) []feedRow {
++	var out []feedRow
++	for _, u := range r.MatchFeedback {
++		out = append(out, feedRow{u.Type, u.Username, u.TimeInSeconds})
++	}
++	return out
++}
++
++func defuserPlayers() *tokens {
++	s := &tokens{}
++	s.block(testPlayerEnt, testHashA).
++		raw(tokProp).raw(playerIDMarker...).raw(entBytes(1001)...).
++		link(testPlayerEnt, linkDefuser, testDefuserEnt).
++		block(testPlayer2, testHashA).
++		raw(tokProp).raw(playerIDMarker...).raw(entBytes(1002)...).
++		link(testPlayer2, linkDefuser, testDefuser2).
++		defState(testDefuserEnt, 2).defTimer(testDefuserEnt, "").
++		defState(testDefuser2, 2).defTimer(testDefuser2, "")
++	return s
++}
++
++func TestDefuserPlantAndDisable(t *testing.T) {
++	s := defuserPlayers()
++	s.clock(52).defState(testDefuserEnt, 0).defTimer(testDefuserEnt, "7.000").
++		clock(46).defTimer(testDefuserEnt, "0.010").
++		clock(44). // post-plant countdown: the clock resets before the state goes idle
++		defState(testDefuserEnt, 2).defTimer(testDefuserEnt, "0.001").
++		clock(30).defState(testDefuser2, 1).defTimer(testDefuser2, "7.000").
++		clock(24).defTimer(testDefuser2, "4.300").defState(testDefuser2, 2). // let go
++		clock(20).defState(testDefuser2, 1).defTimer(testDefuser2, "7.000").
++		clock(13).defTimer(testDefuser2, "0.005") // round won: no idle state follows
++	r := defuserReader(s)
++	runListeners(r)
++	r.finishDefuserActions()
++	want := []feedRow{
++		{DefuserPlantStart, "planter", 52},
++		{DefuserPlantComplete, "planter", 46},
++		{DefuserDisableStart, "defuser", 30},
++		{DefuserDisableStart, "defuser", 20},
++		{DefuserDisableComplete, "defuser", 13},
++	}
++	if got := feedRows(r); !reflect.DeepEqual(got, want) {
++		t.Errorf("feedback:\n got %v\nwant %v", got, want)
++	}
++	if !r.planted {
++		t.Error("planted = false after a completed plant")
++	}
++}
++
++func TestDefuserCancelledPlantIsNotAPlant(t *testing.T) {
++	s := defuserPlayers()
++	// a "0.00"-looking timer on another entity must not complete this one
++	s.clock(90).defState(testDefuserEnt, 0).defTimer(testDefuserEnt, "7.000").
++		clock(88).defTimer(testDefuser2, "0.000").
++		clock(86).defTimer(testDefuserEnt, "2.100").defState(testDefuserEnt, 2)
++	r := defuserReader(s)
++	runListeners(r)
++	r.finishDefuserActions()
++	want := []feedRow{{DefuserPlantStart, "planter", 90}}
++	if got := feedRows(r); !reflect.DeepEqual(got, want) {
++		t.Errorf("feedback:\n got %v\nwant %v", got, want)
++	}
++	if r.planted {
++		t.Error("planted = true after a cancelled plant")
++	}
++}
++
++func TestDefuserPlantCutOffByTheRoundEnd(t *testing.T) {
++	s := defuserPlayers()
++	s.clock(43).defState(testDefuserEnt, 0).defTimer(testDefuserEnt, "7.000").
++		clock(38).defTimer(testDefuserEnt, "2.000").
++		clock(0). // the last defender dies: round over
++		defTimer(testDefuserEnt, "0.010")
++	r := defuserReader(s)
++	runListeners(r)
++	r.finishDefuserActions()
++	want := []feedRow{{DefuserPlantStart, "planter", 43}}
++	if got := feedRows(r); !reflect.DeepEqual(got, want) {
++		t.Errorf("feedback:\n got %v\nwant %v", got, want)
++	}
++}
+diff --git a/dissect/reader.go b/dissect/reader.go
+index 6c09655..55805b6 100644
+--- a/dissect/reader.go
++++ b/dissect/reader.go
+@@ -26,7 +26,9 @@ type Reader struct {
+ 	timeRaw                  string  // raw dissect format
+ 	lastDefuserPlayerIndex   int
+ 	planted                  bool
+-	readPartial              bool // reads up to the player info packets
++	defuserStates            map[uint64]uint32         // defuser entity -> state (defuse.go)
++	defuserActions           map[uint64]*defuserAction // defuser entity -> running action
++	readPartial              bool                      // reads up to the player info packets
+ 	playersRead              int
+ 	rolesDerived             bool              // deriveTeamRoles ran (also builds Scoreboard.Players)
+ 	entityPlayerID           map[uint64]uint64 // player entity -> header playerid (entity.go)
+@@ -69,7 +71,7 @@ func NewReader(in io.Reader) (r *Reader, err error) {
+ 		r.Listen([]byte{0x1E, 0xF1, 0x11, 0xAB}, readY7Time)
+ 	}
+ 	r.Listen([]byte{0x59, 0x34, 0xE5, 0x8B, 0x04}, readMatchFeedback)
+-	r.Listen([]byte{0x22, 0xA9, 0xC8, 0x58, 0xD9}, readDefuserTimer)
++	r.listenDefuser()
+ 	r.Listen([]byte{0xEC, 0xDA, 0x4F, 0x80}, readScoreboardScore)
+ 	r.Listen([]byte{0x4D, 0x73, 0x7F, 0x9E}, readScoreboardAssists)
+ 	r.Listen([]byte{0x1C, 0xD2, 0xB1, 0x9D}, readScoreboardKills)
+@@ -246,6 +248,7 @@ func (r *Reader) Read() (err error) {
+ 		r.deriveTeamRoles()
+ 	}
+ 	if !r.readPartial {
++		r.finishDefuserActions()
+ 		r.roundEnd()
+ 	}
+ 	r.b = nil

@@ -1,0 +1,507 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:56:05 +0200
+Subject: [PATCH 08/17] dissect: map property-tree entities to players
+
+The game state in a replay is a stream of property-tree tokens (block,
+property, entity property, array element, child declaration, link). Most
+per-player state that r6-dissect needs (scoreboard counters, the defuser
+interaction, the health component) lives on child entities of the player
+entity, and the player entity carries the header playerid (0xC845D4EE).
+
+Add a small resolver: listeners record playerid -> entity and the
+parent -> child links for the stats (0x389B21EB), defuser (0xCA8DC027) and
+health (0xC4DC5441) children, and playerIndexOfProperty(offset) maps a
+property hash found by a listener to its player by walking back to the
+token that set the current entity. Nothing uses it yet; the next patches
+do. It is used for Siege X replays only (codes after Y10S3_1): on Y9S3
+replays the same lookup puts some operator swaps on the wrong player, so
+older replays keep the byte-offset heuristics. On the Y10S4 to Y11S4 test
+replays it resolves 3070 of 3085 players, and the stats, defuser and
+health children of all of them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dissect/entity.go      | 236 +++++++++++++++++++++++++++++++++++++++++
+ dissect/entity_test.go | 205 +++++++++++++++++++++++++++++++++++
+ dissect/reader.go      |   5 +-
+ 3 files changed, 445 insertions(+), 1 deletion(-)
+ create mode 100644 dissect/entity.go
+ create mode 100644 dissect/entity_test.go
+
+diff --git a/dissect/entity.go b/dissect/entity.go
+new file mode 100644
+index 0000000..489548a
+--- /dev/null
++++ b/dissect/entity.go
+@@ -0,0 +1,236 @@
++package dissect
++
++import (
++	"encoding/binary"
++
++	"github.com/rs/zerolog/log"
++)
++
++// Property-tree entities.
++//
++// The game state (the `0BDD8FA9` channel of the replay) is a stream of tokens:
++//
++//	0x18 [u64 ent][u32 hash][u32 count]                block start; ent becomes current
++//	0x22 [u32 hash][u8 len][len bytes]                 property of the current entity
++//	0x23 [u64 ent][u32 hash][u8 len][len bytes]        property of ent; ent becomes current
++//	0x26 [u32 hash][u32 index][u8 len][len bytes]      array element of the current entity
++//	0x1a [u32 hash][u64 child][u32 class]              child declared under the current entity
++//	0x1b [u64 parent][u32 hash][u64 child][u32 class]  link parent -> child; parent becomes current
++//	0x1e [u32 hash][u32 index][u64 child][u32 class]   array element referencing child
++//
++// Listeners match the little-endian property hash, i.e. the middle of a token.
++// The helpers below recover the entity such a token belongs to, and map
++// per-player child entities (scoreboard stats, defuser, health) to the player
++// through the links above and the player entity's `playerid` property
++// (0xC845D4EE), which holds the header `playerid`. Entity ids look like
++// 0x00000000F0xxxxxx. Older replays that do not follow this layout simply
++// resolve nothing, and callers keep their previous behaviour.
++
++const (
++	tokBlock   = 0x18
++	tokProp    = 0x22
++	tokEntProp = 0x23
++	tokArr     = 0x26
++	tokDecl    = 0x1a
++	tokLink    = 0x1b
++	tokArrRef  = 0x1e
++
++	// how far back entityAt looks for the token that set the current entity
++	entityWindow = 4096
++	// at most this many candidate tokens are tried per lookup
++	entityCandidates = 64
++	// parent hops from a child entity up to its player entity
++	maxEntityDepth = 4
++)
++
++// Link hashes (0x1b links or 0x1a declarations) from a player entity to its children.
++const (
++	linkStats   uint32 = 0x389B21EB // scoreboard stats: kills 0x9DB1D21C, assists, score
++	linkDefuser uint32 = 0xCA8DC027 // defuser interaction: state 0xE9068CE5, timer 0xD958C8A9
++	linkHealth  uint32 = 0xC4DC5441 // health component: state 0xA5F688E7
++)
++
++var childLinks = []uint32{linkStats, linkDefuser, linkHealth}
++
++func hashBytes(h uint32) []byte {
++	b := make([]byte, 4)
++	binary.LittleEndian.PutUint32(b, h)
++	return b
++}
++
++// tokenLen returns the byte length of the property-tree token at p, or -1.
++func tokenLen(b []byte, p int) int {
++	if p < 0 || p >= len(b) {
++		return -1
++	}
++	n := -1
++	switch b[p] {
++	case tokBlock, tokDecl:
++		n = 17
++	case tokLink:
++		n = 25
++	case tokArrRef:
++		n = 21
++	case tokProp:
++		if p+6 <= len(b) {
++			n = 6 + int(b[p+5])
++		}
++	case tokEntProp:
++		if p+14 <= len(b) {
++			n = 14 + int(b[p+13])
++		}
++	case tokArr:
++		if p+10 <= len(b) {
++			n = 10 + int(b[p+9])
++		}
++	}
++	if n < 0 || p+n > len(b) {
++		return -1
++	}
++	return n
++}
++
++// isEntityID reports whether the 8 bytes at p look like an entity id (0x00000000F0xxxxxx).
++func isEntityID(b []byte, p int) bool {
++	return p >= 0 && p+8 <= len(b) && b[p+3] == 0xF0 &&
++		b[p+4] == 0 && b[p+5] == 0 && b[p+6] == 0 && b[p+7] == 0
++}
++
++func u64At(b []byte, p int) uint64 {
++	return binary.LittleEndian.Uint64(b[p : p+8])
++}
++
++// setsEntity reports whether the token at p makes an entity current.
++func setsEntity(b []byte, p int) bool {
++	switch b[p] {
++	case tokBlock, tokEntProp, tokLink:
++		return isEntityID(b, p+1)
++	}
++	return false
++}
++
++// entityAt returns the current entity at the token starting at m: the entity of
++// the nearest preceding 0x18 / 0x23 / 0x1b token from which the token chain
++// walks exactly to m.
++func entityAt(b []byte, m int) (uint64, bool) {
++	tries := 0
++	for c := m - 1; c >= 0 && c >= m-entityWindow && tries < entityCandidates; c-- {
++		if !setsEntity(b, c) {
++			continue
++		}
++		tries++
++		var cur uint64
++		p := c
++		for p < m {
++			n := tokenLen(b, p)
++			if n < 0 {
++				break
++			}
++			if setsEntity(b, p) {
++				cur = u64At(b, p+1)
++			}
++			p += n
++		}
++		if p == m {
++			return cur, true
++		}
++	}
++	return 0, false
++}
++
++// propertyEntity returns the entity of the property whose hash starts at h: the
++// explicit entity of a 0x23 token, or the current entity of a 0x22 token.
++func propertyEntity(b []byte, h int) (uint64, bool) {
++	if h >= 9 && b[h-9] == tokEntProp && isEntityID(b, h-8) {
++		return u64At(b, h-8), true
++	}
++	if h >= 1 && b[h-1] == tokProp {
++		return entityAt(b, h-1)
++	}
++	return 0, false
++}
++
++// usesPropertyTree reports whether player state is read through the entities
++// above: Siege X replays (codes after Y10S3_1, checked on Y10S4 to Y11S4).
++// Y9S3 replays lay some of it out differently: there the same lookup puts
++// operator swaps on the wrong player. Older replays keep the byte-offset
++// heuristics.
++func (r *Reader) usesPropertyTree() bool {
++	return r.Header.CodeVersion > Y10S3_1
++}
++
++// listenEntities registers the listeners that build the entity -> player maps.
++func (r *Reader) listenEntities() {
++	if !r.usesPropertyTree() {
++		return
++	}
++	r.entityPlayerID = make(map[uint64]uint64)
++	r.entityParent = make(map[uint64]uint64)
++	r.Listen(playerIDMarker, readEntityPlayerID)
++	for _, h := range childLinks {
++		r.Listen(hashBytes(h), readEntityLink)
++	}
++}
++
++// readEntityPlayerID maps a player entity to the header playerid it carries.
++func readEntityPlayerID(r *Reader) error {
++	h := r.offset - len(playerIDMarker)
++	ent, ok := propertyEntity(r.b, h)
++	if !ok || r.offset+8 > len(r.b) {
++		return nil
++	}
++	id := u64At(r.b, r.offset)
++	if id != 0 {
++		r.entityPlayerID[ent] = id
++	}
++	return nil
++}
++
++// readEntityLink records a parent -> child link (0x1b) or declaration (0x1a).
++func readEntityLink(r *Reader) error {
++	h := r.offset - 4
++	var parent, child uint64
++	switch {
++	case h >= 9 && r.b[h-9] == tokLink && isEntityID(r.b, h-8) && isEntityID(r.b, h+4):
++		parent, child = u64At(r.b, h-8), u64At(r.b, h+4)
++	case h >= 1 && r.b[h-1] == tokDecl && isEntityID(r.b, h+4):
++		p, ok := entityAt(r.b, h-1)
++		if !ok {
++			return nil
++		}
++		parent, child = p, u64At(r.b, h+4)
++	default:
++		return nil
++	}
++	if parent != 0 && child != 0 && parent != child {
++		r.entityParent[child] = parent
++	}
++	return nil
++}
++
++// playerIndexOfEntity returns the index in Header.Players of the player that owns
++// ent (the player entity itself or one of its linked children), or -1.
++func (r *Reader) playerIndexOfEntity(ent uint64) int {
++	for depth := 0; depth <= maxEntityDepth && ent != 0; depth++ {
++		if id, ok := r.entityPlayerID[ent]; ok {
++			for i, p := range r.Header.Players {
++				if p.ID == id {
++					return i
++				}
++			}
++			log.Debug().Uint64("playerid", id).Msg("entity player not in the player list")
++			return -1
++		}
++		ent = r.entityParent[ent]
++	}
++	return -1
++}
++
++// playerIndexOfProperty returns the player owning the property whose hash starts at h, or -1.
++func (r *Reader) playerIndexOfProperty(h int) int {
++	ent, ok := propertyEntity(r.b, h)
++	if !ok {
++		return -1
++	}
++	return r.playerIndexOfEntity(ent)
++}
+diff --git a/dissect/entity_test.go b/dissect/entity_test.go
+new file mode 100644
+index 0000000..9a184e1
+--- /dev/null
++++ b/dissect/entity_test.go
+@@ -0,0 +1,205 @@
++package dissect
++
++import (
++	"bytes"
++	"encoding/binary"
++	"testing"
++)
++
++// tokens builds synthetic property-tree token streams for tests.
++type tokens struct{ b []byte }
++
++func entBytes(e uint64) []byte {
++	b := make([]byte, 8)
++	binary.LittleEndian.PutUint64(b, e)
++	return b
++}
++
++func (t *tokens) raw(b ...byte) *tokens { t.b = append(t.b, b...); return t }
++func (t *tokens) hash(h uint32) *tokens { return t.raw(hashBytes(h)...) }
++func (t *tokens) ent(e uint64) *tokens  { return t.raw(entBytes(e)...) }
++
++// block: 0x18 [ent][hash][u32 count]
++func (t *tokens) block(e uint64, h uint32) *tokens {
++	return t.raw(tokBlock).ent(e).hash(h).raw(0, 0, 0, 0)
++}
++
++// prop: 0x22 [hash][len][value]
++func (t *tokens) prop(h uint32, v ...byte) *tokens {
++	return t.raw(tokProp).hash(h).raw(byte(len(v))).raw(v...)
++}
++
++// entProp: 0x23 [ent][hash][len][value]
++func (t *tokens) entProp(e uint64, h uint32, v ...byte) *tokens {
++	return t.raw(tokEntProp).ent(e).hash(h).raw(byte(len(v))).raw(v...)
++}
++
++// link: 0x1b [parent][hash][child][class]
++func (t *tokens) link(parent uint64, h uint32, child uint64) *tokens {
++	return t.raw(tokLink).ent(parent).hash(h).ent(child).hash(0x12345678)
++}
++
++// decl: 0x1a [hash][child][class]
++func (t *tokens) decl(h uint32, child uint64) *tokens {
++	return t.raw(tokDecl).hash(h).ent(child).hash(0x12345678)
++}
++
++// arr: 0x26 [hash][index][len][value]
++func (t *tokens) arr(h uint32, i uint32, v ...byte) *tokens {
++	return t.raw(tokArr).hash(h).hash(i).raw(byte(len(v))).raw(v...)
++}
++
++// at returns the offset of the n-th (0-based) occurrence of hash h.
++func (t *tokens) at(h uint32, n int) int {
++	p := 0
++	for {
++		i := bytes.Index(t.b[p:], hashBytes(h))
++		if i < 0 {
++			return -1
++		}
++		if n == 0 {
++			return p + i
++		}
++		n--
++		p += i + 1
++	}
++}
++
++// runListeners calls the reader's listeners like Read does, without the round end.
++func runListeners(r *Reader) {
++	type m struct{ last, j int }
++	var ms []m
++	for j, q := range r.queries {
++		findMatches(r.b, q, 0, len(r.b)-1, func(last int) { ms = append(ms, m{last, j}) })
++	}
++	for i := 1; i < len(ms); i++ { // insertion sort by offset, stable on listener index
++		for k := i; k > 0 && (ms[k].last < ms[k-1].last || ms[k].last == ms[k-1].last && ms[k].j < ms[k-1].j); k-- {
++			ms[k], ms[k-1] = ms[k-1], ms[k]
++		}
++	}
++	for _, x := range ms {
++		for _, l := range r.listeners[x.j] {
++			r.offset = x.last + 1
++			_ = l(r)
++		}
++	}
++}
++
++const (
++	testPlayerEnt  uint64 = 0xF0051701
++	testOtherEnt   uint64 = 0xF0051702
++	testStatsEnt   uint64 = 0xF0051801
++	testHealthEnt  uint64 = 0xF0051901
++	testDefuserEnt uint64 = 0xF0051A01
++	testUnknownEnt uint64 = 0xF0051B01
++
++	testSiegeXVer = 10030685 // a Y11S3 code
++
++	testHashA      uint32 = 0x11111111
++	testKills      uint32 = 0x9DB1D21C
++	testHealthStat uint32 = 0xA5F688E7
++)
++
++// testStream: two player entities with playerids, a stats child linked by 0x1b,
++// a health child declared by 0x1a, and a defuser child linked from the
++// stats entity's parent chain.
++func testStream() *tokens {
++	t := &tokens{}
++	t.block(testPlayerEnt, testHashA).
++		prop(testHashA, 1).
++		arr(testHashA, 2, 0xAA, 0xBB).
++		raw(tokProp).raw(playerIDMarker...).raw(entBytes(1001)...). // playerid 1001
++		entProp(testOtherEnt, testHashA, 0x05).
++		raw(tokProp).raw(playerIDMarker...).raw(entBytes(1002)...). // playerid 1002 on the other player
++		link(testPlayerEnt, linkStats, testStatsEnt).
++		entProp(testPlayerEnt, testHashA, 0x01).
++		decl(linkHealth, testHealthEnt).
++		link(testStatsEnt, linkDefuser, testDefuserEnt).
++		block(testStatsEnt, testHashA).
++		prop(testKills, 4, 2, 0, 0, 0).
++		entProp(testHealthEnt, testHealthStat, 4, 3, 0, 0, 0).
++		entProp(testUnknownEnt, testKills, 4, 1, 0, 0, 0).
++		raw(0, 0, 0, 0, 0, 0, 0, 0)
++	return t
++}
++
++func TestTokenLen(t *testing.T) {
++	s := testStream()
++	want := []int{17, 6 + 1, 10 + 2, 14, 14 + 1, 14}
++	p := 0
++	for i, n := range want {
++		if got := tokenLen(s.b, p); got != n {
++			t.Fatalf("token %d at %d: len %d, want %d", i, p, got, n)
++		}
++		p += n
++	}
++	if got := tokenLen(s.b, len(s.b)); got != -1 {
++		t.Errorf("past the end: %d, want -1", got)
++	}
++	if got := tokenLen([]byte{tokProp, 1, 2, 3, 4, 9, 0}, 0); got != -1 {
++		t.Errorf("truncated value: %d, want -1", got)
++	}
++}
++
++func TestPropertyEntity(t *testing.T) {
++	s := testStream()
++	tests := []struct {
++		name string
++		h    int
++		want uint64
++		ok   bool
++	}{
++		{"0x22 under a block", s.at(testHashA, 1), testPlayerEnt, true},
++		{"0x22 after another entity's 0x23", bytes.Index(s.b, append(playerIDMarker, entBytes(1002)...)), testOtherEnt, true},
++		{"0x22 under a later block", s.at(testKills, 0), testStatsEnt, true},
++		{"0x23 explicit entity", s.at(testHealthStat, 0), testHealthEnt, true},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got, ok := propertyEntity(s.b, tt.h)
++			if ok != tt.ok || got != tt.want {
++				t.Errorf("propertyEntity(%d) = %#x, %v; want %#x, %v", tt.h, got, ok, tt.want, tt.ok)
++			}
++		})
++	}
++}
++
++func TestEntityAtNeedsAnUnbrokenTokenChain(t *testing.T) {
++	s := &tokens{}
++	s.block(testPlayerEnt, testHashA).raw(0x99, 0x99, 0x99).prop(testKills, 4, 1, 0, 0, 0)
++	if e, ok := entityAt(s.b, s.at(testKills, 0)-1); ok {
++		t.Errorf("entityAt across garbage = %#x, want no entity", e)
++	}
++}
++
++func TestPlayerIndexOfProperty(t *testing.T) {
++	s := testStream()
++	r := &Reader{b: s.b}
++	r.Header.CodeVersion = testSiegeXVer
++	r.Header.Players = []Player{{ID: 1002}, {ID: 1001}}
++	r.listenEntities()
++	runListeners(r)
++	tests := []struct {
++		name string
++		h    int
++		want int
++	}{
++		{"stats child via 0x1b", s.at(testKills, 0), 1},
++		{"health child via 0x1a", s.at(testHealthStat, 0), 1},
++		{"player entity itself", s.at(testHashA, 1), 1},
++		{"unknown entity", s.at(testKills, 1), -1},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			if got := r.playerIndexOfProperty(tt.h); got != tt.want {
++				t.Errorf("playerIndexOfProperty = %d, want %d", got, tt.want)
++			}
++		})
++	}
++	if got := r.playerIndexOfEntity(testDefuserEnt); got != 1 {
++		t.Errorf("defuser two links down: player %d, want 1", got)
++	}
++	if got := r.playerIndexOfEntity(testOtherEnt); got != 0 {
++		t.Errorf("other player entity: player %d, want 0", got)
++	}
++}
+diff --git a/dissect/reader.go b/dissect/reader.go
+index a7811b3..6c09655 100644
+--- a/dissect/reader.go
++++ b/dissect/reader.go
+@@ -28,7 +28,9 @@ type Reader struct {
+ 	planted                  bool
+ 	readPartial              bool // reads up to the player info packets
+ 	playersRead              int
+-	rolesDerived             bool // deriveTeamRoles ran (also builds Scoreboard.Players)
++	rolesDerived             bool              // deriveTeamRoles ran (also builds Scoreboard.Players)
++	entityPlayerID           map[uint64]uint64 // player entity -> header playerid (entity.go)
++	entityParent             map[uint64]uint64 // child entity -> parent entity (entity.go)
+ 	lastKillerFromScoreboard string
+ 	Header                   Header        `json:"header"`
+ 	MatchFeedback            []MatchUpdate `json:"matchFeedback"`
+@@ -71,6 +73,7 @@ func NewReader(in io.Reader) (r *Reader, err error) {
+ 	r.Listen([]byte{0xEC, 0xDA, 0x4F, 0x80}, readScoreboardScore)
+ 	r.Listen([]byte{0x4D, 0x73, 0x7F, 0x9E}, readScoreboardAssists)
+ 	r.Listen([]byte{0x1C, 0xD2, 0xB1, 0x9D}, readScoreboardKills)
++	r.listenEntities()
+ 	return r, err
+ }
+ 

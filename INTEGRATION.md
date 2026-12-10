@@ -671,7 +671,8 @@ From phase 5 on, work landed as pull requests into `master` (merge commits, type
 | #62 | Map build: why a map's World is missing; lossy forge indexes healed                                                    | [unit 108](docs/units/108-world-not-found.md)                                                                                  |
 | #63 | Draw submission: chunk pre-pass batches, side variants, device merge                                                   | [unit 105](docs/units/105-draw-submission.md)                                                                                  |
 | #64 | Round equipment prefetched and compiled during the load                                                                | [unit 93](docs/units/93-equipment-prefetch.md)                                                                                 |
-| —   | Integration of #47–#64 (one PR): reconciliations and the quiet-machine A/B                                             | [60 fps batch](#the-60-fps-batch-47-to-64)                                                                                     |
+| #65 | r6-dissect: 17 patches on upstream `e6c2ca8` (Siege X operators and maps, one winner, kill credit, plants, no panics)  | [unit 109](docs/units/109-r6-dissect-patches.md)                                                                               |
+| #66 | Integration of #47–#64 (one PR): reconciliations and the quiet-machine A/B                                             | [60 fps batch](#the-60-fps-batch-47-to-64)                                                                                     |
 
 ### Per-frame CPU and GPU attribution (#30, #31)
 

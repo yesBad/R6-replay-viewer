@@ -121,6 +121,8 @@ Game files for a season other than the installed one come from Steam through the
 
 Tooling: `ELECTRON_OVERRIDE_DIST_PATH` points the e2e harness at another Electron build. electron-vite sets `ELECTRON_RENDERER_URL` in dev.
 
+r6-dissect, for cross-checks: `bash third_party/r6-dissect/apply.sh` builds our patched copy (CLI and DLL) in `.cache/r6-dissect/` with a local Go toolchain; Go is not an app dependency. See [third_party/r6-dissect/README.md](../third_party/r6-dissect/README.md) and [unit 109](units/109-r6-dissect-patches.md).
+
 ## Tests
 
 - **Unit tests** are colocated `*.test.ts` files run with Vitest (`bun run test`). Gate them as `R6_WORKER=1 bun run test` together with `bun run typecheck && bun run lint`.

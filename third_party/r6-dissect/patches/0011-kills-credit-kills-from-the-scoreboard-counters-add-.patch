@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:06:09 +0200
+Subject: [PATCH 11/17] kills: credit kills from the scoreboard counters, add
+ finishedBy (#115)
+
+The kill feed names the player who finished the victim. The game credits
+the kill to whoever knocked the victim down (DBNO), so when a teammate
+finished a downed enemy, r6-dissect credited the wrong player (#115). The
+fix-up meant for this (usernameFromScoreboard) never ran: roundEnd changed
+a copy of the feed entry, and the scoreboard id it relied on is no longer
+at a fixed offset.
+
+In Siege X replays (codes after Y10S3_1), each player's stats entity
+(linked from the player by 0x389B21EB) has a kills counter (0x9DB1D21C)
+that goes up when the game credits a kill. Record every rise with its
+player, then credit each feed kill:
+
+1. to its feed killer, if that player's counter rose near the feed record
+   (it rises a few hundred bytes before it; 16 KiB window)
+2. else to a rise of a teammate of the feed killer (other than the
+   victim); the feed killer is kept in the new `finishedBy` field (name
+   from PR #126)
+3. else as before
+
+Each step pairs kills with rises closest first, not in feed order, so a
+finisher's own kill keeps the finisher's rise. Team kills are left as they
+are. Kill feed entries now remember their offset (unexported). Older
+replays keep the old behaviour.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dissect/feedback.go        |   3 +
+ dissect/reader.go          |   6 ++
+ dissect/scoreboard.go      | 122 ++++++++++++++++++++++++++++++++-
+ dissect/scoreboard_test.go | 134 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 264 insertions(+), 1 deletion(-)
+ create mode 100644 dissect/scoreboard_test.go
+
+diff --git a/dissect/feedback.go b/dissect/feedback.go
+index e82098c..31af9d7 100644
+--- a/dissect/feedback.go
++++ b/dissect/feedback.go
+@@ -29,6 +29,7 @@ const (
+ type MatchUpdate struct {
+ 	Type                   MatchUpdateType `json:"type"`
+ 	Username               string          `json:"username,omitempty"`
++	FinishedBy             string          `json:"finishedBy,omitempty"` // Kill: who finished the victim, when not the credited player
+ 	Target                 string          `json:"target,omitempty"`
+ 	Headshot               *bool           `json:"headshot,omitempty"`
+ 	Time                   string          `json:"time"`
+@@ -36,6 +37,7 @@ type MatchUpdate struct {
+ 	Message                string          `json:"message,omitempty"`
+ 	Operator               Operator        `json:"operator,omitempty"`
+ 	usernameFromScoreboard string
++	offset                 int // replay offset of the feed record
+ }
+ 
+ func (i MatchUpdateType) MarshalJSON() (text []byte, err error) {
+@@ -133,6 +135,7 @@ func readMatchFeedback(r *Reader) error {
+ 			Target:        target,
+ 			Time:          r.timeRaw,
+ 			TimeInSeconds: r.time,
++			offset:        r.offset,
+ 		}
+ 		if err = r.Skip(56); err != nil {
+ 			return err
+diff --git a/dissect/reader.go b/dissect/reader.go
+index 69f95ba..40d3f2c 100644
+--- a/dissect/reader.go
++++ b/dissect/reader.go
+@@ -35,6 +35,8 @@ type Reader struct {
+ 	entityPlayerID           map[uint64]uint64 // player entity -> header playerid (entity.go)
+ 	entityParent             map[uint64]uint64 // child entity -> parent entity (entity.go)
+ 	lastKillerFromScoreboard string
++	killCounters             map[uint64]uint32 // stats entity -> kills (scoreboard.go)
++	killRises                []killRise
+ 	Header                   Header        `json:"header"`
+ 	MatchFeedback            []MatchUpdate `json:"matchFeedback"`
+ 	Scoreboard               Scoreboard
+@@ -77,6 +79,7 @@ func NewReader(in io.Reader) (r *Reader, err error) {
+ 	r.Listen([]byte{0x4D, 0x73, 0x7F, 0x9E}, readScoreboardAssists)
+ 	r.Listen([]byte{0x1C, 0xD2, 0xB1, 0x9D}, readScoreboardKills)
+ 	r.listenEntities()
++	r.killCounters = make(map[uint64]uint32)
+ 	return r, err
+ }
+ 
+@@ -250,6 +253,9 @@ func (r *Reader) Read() (err error) {
+ 	}
+ 	if !r.readPartial {
+ 		r.finishDefuserActions()
++		if r.usesKillCounters() {
++			r.creditKills()
++		}
+ 		r.roundEnd()
+ 	}
+ 	r.b = nil
+diff --git a/dissect/scoreboard.go b/dissect/scoreboard.go
+index 8e2c73f..a2212ec 100644
+--- a/dissect/scoreboard.go
++++ b/dissect/scoreboard.go
+@@ -1,6 +1,10 @@
+ package dissect
+ 
+-import "github.com/rs/zerolog/log"
++import (
++	"sort"
++
++	"github.com/rs/zerolog/log"
++)
+ 
+ type Scoreboard struct {
+ 	Players []ScoreboardPlayer
+@@ -13,12 +17,128 @@ type ScoreboardPlayer struct {
+ 	AssistsFromRound uint32
+ }
+ 
++// killRise is a rise of one player's scoreboard kills counter: the game
++// credits the kill to that player.
++type killRise struct {
++	player string // username: indexes shift when deriveTeamRoles drops players
++	offset int
++	n      int // kills added
++}
++
++// usesKillCounters reports whether kills are credited from the scoreboard
++// kills counters on the players' stats entities (Siege X replays, see
++// usesPropertyTree).
++func (r *Reader) usesKillCounters() bool {
++	return r.usesPropertyTree()
++}
++
++// recordKillCounter notes a rise of the kills counter whose hash starts at h.
++// The first value seen for a stats entity is the count before the round.
++func (r *Reader) recordKillCounter(h int, kills uint32) {
++	ent, ok := propertyEntity(r.b, h)
++	if !ok {
++		return
++	}
++	prev, seen := r.killCounters[ent]
++	r.killCounters[ent] = kills
++	if !seen || kills <= prev {
++		return
++	}
++	i := r.playerIndexOfEntity(ent)
++	if i < 0 {
++		log.Debug().Uint64("entity", ent).Msg("kills counter of an unknown player")
++		return
++	}
++	r.killRises = append(r.killRises, killRise{player: r.Header.Players[i].Username, offset: h, n: int(kills - prev)})
++}
++
++// killRiseWindow is how far (in bytes) a kills counter rise may be from its
++// kill feed record. The rise usually comes a few hundred bytes before it.
++const killRiseWindow = 16384
++
++// creditKills credits each kill in the feed to the player whose scoreboard
++// kills counter went up for it (#115). The feed names the player who
++// finished the victim; the game credits whoever knocked the victim down, so
++// a teammate finishing a downed player showed up as the finisher's kill.
++// Kills first take a rise of their feed killer; the kills left take a rise
++// of a teammate of the feed killer (never the victim's) and keep the feed
++// killer as FinishedBy. Each step pairs kills and rises closest first, so a
++// finisher's own kill keeps the finisher's rise. Team kills are left as they
++// are.
++func (r *Reader) creditKills() {
++	type unit struct {
++		player string
++		team   int
++		offset int
++	}
++	var units []unit // one per kill added
++	for _, x := range r.killRises {
++		i := r.PlayerIndexByUsername(x.player)
++		if i < 0 {
++			continue
++		}
++		for n := 0; n < x.n; n++ {
++			units = append(units, unit{x.player, r.Header.Players[i].TeamIndex, x.offset})
++		}
++	}
++	usedUnit := make([]bool, len(units))
++	credited := make([]bool, len(r.MatchFeedback))
++	assign := func(ok func(u MatchUpdate, killerTeam int, x unit) bool, credit func(u *MatchUpdate, x unit)) {
++		type pair struct{ kill, unit, d int }
++		var pairs []pair
++		for j, u := range r.MatchFeedback {
++			if u.Type != Kill || credited[j] {
++				continue
++			}
++			killer, victim := r.PlayerIndexByUsername(u.Username), r.PlayerIndexByUsername(u.Target)
++			if killer < 0 {
++				continue
++			}
++			team := r.Header.Players[killer].TeamIndex
++			if victim >= 0 && r.Header.Players[victim].TeamIndex == team {
++				continue // team kill
++			}
++			for k, x := range units {
++				d := x.offset - u.offset
++				if d < 0 {
++					d = -d
++				}
++				if !usedUnit[k] && d <= killRiseWindow && ok(u, team, x) {
++					pairs = append(pairs, pair{j, k, d})
++				}
++			}
++		}
++		sort.SliceStable(pairs, func(a, b int) bool { return pairs[a].d < pairs[b].d })
++		for _, p := range pairs {
++			if credited[p.kill] || usedUnit[p.unit] {
++				continue
++			}
++			credited[p.kill], usedUnit[p.unit] = true, true
++			credit(&r.MatchFeedback[p.kill], units[p.unit])
++		}
++	}
++	assign(func(u MatchUpdate, _ int, x unit) bool {
++		return x.player == u.Username
++	}, func(*MatchUpdate, unit) {})
++	assign(func(u MatchUpdate, team int, x unit) bool {
++		return x.team == team && x.player != u.Target
++	}, func(u *MatchUpdate, x unit) {
++		u.FinishedBy = u.Username
++		u.Username = x.player
++	})
++}
++
+ // this function fixes kills that were previously recorded as elims
+ func readScoreboardKills(r *Reader) error {
++	h := r.offset - 4
+ 	kills, err := r.Uint32()
+ 	if err != nil {
+ 		return err
+ 	}
++	if r.usesKillCounters() {
++		r.recordKillCounter(h, kills)
++		return nil
++	}
+ 	if err := r.Skip(30); err != nil {
+ 		return err
+ 	}
+diff --git a/dissect/scoreboard_test.go b/dissect/scoreboard_test.go
+new file mode 100644
+index 0000000..147429c
+--- /dev/null
++++ b/dissect/scoreboard_test.go
+@@ -0,0 +1,134 @@
++package dissect
++
++import (
++	"reflect"
++	"testing"
++)
++
++const testStats2 uint64 = 0xF0051802
++
++func TestKillCounterRises(t *testing.T) {
++	s := &tokens{}
++	s.block(testPlayerEnt, testHashA).
++		raw(tokProp).raw(playerIDMarker...).raw(entBytes(1001)...).
++		link(testPlayerEnt, linkStats, testStatsEnt).
++		block(testPlayer2, testHashA).
++		raw(tokProp).raw(playerIDMarker...).raw(entBytes(1002)...).
++		link(testPlayer2, linkStats, testStats2).
++		entProp(testStatsEnt, testKills, 3, 0, 0, 0). // counts before the round
++		entProp(testStats2, testKills, 0, 0, 0, 0).
++		entProp(testStatsEnt, testKills, 3, 0, 0, 0). // re-sent, no rise
++		entProp(testStats2, testKills, 2, 0, 0, 0).   // double kill
++		entProp(testStatsEnt, testKills, 4, 0, 0, 0)
++	r := &Reader{b: append(s.b, make([]byte, 16)...)}
++	r.Header.CodeVersion = testSiegeXVer
++	r.Header.Players = []Player{{ID: 1001, Username: "a"}, {ID: 1002, Username: "b"}}
++	r.killCounters = make(map[uint64]uint32)
++	r.listenEntities()
++	r.Listen([]byte{0x1C, 0xD2, 0xB1, 0x9D}, readScoreboardKills)
++	runListeners(r)
++	type rise struct {
++		player string
++		n      int
++	}
++	var got []rise
++	for _, x := range r.killRises {
++		got = append(got, rise{x.player, x.n})
++	}
++	if want := []rise{{"b", 2}, {"a", 1}}; !reflect.DeepEqual(got, want) {
++		t.Errorf("rises (player, kills) = %v, want %v", got, want)
++	}
++}
++
++func TestCreditKills(t *testing.T) {
++	r := &Reader{}
++	r.Header.Players = []Player{
++		{Username: "knocker", TeamIndex: 0},
++		{Username: "finisher", TeamIndex: 0},
++		{Username: "solo", TeamIndex: 0},
++		{Username: "v1", TeamIndex: 1},
++		{Username: "v2", TeamIndex: 1},
++		{Username: "v3", TeamIndex: 1},
++		{Username: "far", TeamIndex: 0},
++	}
++	kill := func(killer, victim string, offset int) MatchUpdate {
++		return MatchUpdate{Type: Kill, Username: killer, Target: victim, offset: offset}
++	}
++	r.MatchFeedback = []MatchUpdate{
++		kill("finisher", "v1", 10000), // v1 was knocked by "knocker": their counter rose
++		kill("solo", "v2", 20000),
++		kill("finisher", "v3", 30000), // the finisher's own kill, near the knocker's rise above
++		kill("far", "v1", 200000),     // no rise anywhere near: keep the feed
++		{Type: Death, Username: "v2", offset: 20500},
++	}
++	r.killRises = []killRise{
++		{player: "knocker", offset: 9650, n: 1},
++		{player: "solo", offset: 19700, n: 1},
++		{player: "finisher", offset: 29600, n: 1},
++	}
++	r.creditKills()
++	type row struct{ User, FinishedBy string }
++	var got []row
++	for _, u := range r.MatchFeedback {
++		got = append(got, row{u.Username, u.FinishedBy})
++	}
++	want := []row{{"knocker", "finisher"}, {"solo", ""}, {"finisher", ""}, {"far", ""}, {"v2", ""}}
++	if !reflect.DeepEqual(got, want) {
++		t.Errorf("credit:\n got %v\nwant %v", got, want)
++	}
++}
++
++func creditRows(r *Reader) [][2]string {
++	var got [][2]string
++	for _, u := range r.MatchFeedback {
++		got = append(got, [2]string{u.Username, u.FinishedBy})
++	}
++	return got
++}
++
++// A finisher's own kill keeps the finisher's rise even when an earlier
++// finish in the feed is a little closer to the knocker's rise than to it.
++func TestCreditKillsClosestFirst(t *testing.T) {
++	r := &Reader{}
++	r.Header.Players = []Player{
++		{Username: "knocker", TeamIndex: 0},
++		{Username: "finisher", TeamIndex: 0},
++		{Username: "v1", TeamIndex: 1},
++		{Username: "v2", TeamIndex: 1},
++	}
++	r.MatchFeedback = []MatchUpdate{
++		{Type: Kill, Username: "finisher", Target: "v1", offset: 10000}, // knocked by "knocker"
++		{Type: Kill, Username: "finisher", Target: "v2", offset: 12000}, // own kill
++	}
++	r.killRises = []killRise{
++		{player: "knocker", offset: 9650, n: 1},
++		{player: "finisher", offset: 11700, n: 1},
++	}
++	r.creditKills()
++	want := [][2]string{{"knocker", "finisher"}, {"finisher", ""}}
++	if got := creditRows(r); !reflect.DeepEqual(got, want) {
++		t.Errorf("credit:\n got %v\nwant %v", got, want)
++	}
++}
++
++// A team kill raises no counter of the killer's: it keeps the feed killer
++// and takes no teammate's rise.
++func TestCreditKillsSkipsTeamKills(t *testing.T) {
++	r := &Reader{}
++	r.Header.Players = []Player{
++		{Username: "a", TeamIndex: 0},
++		{Username: "b", TeamIndex: 0},
++		{Username: "c", TeamIndex: 0},
++		{Username: "v", TeamIndex: 1},
++	}
++	r.MatchFeedback = []MatchUpdate{
++		{Type: Kill, Username: "a", Target: "b", offset: 10000}, // team kill
++		{Type: Kill, Username: "c", Target: "v", offset: 10400},
++	}
++	r.killRises = []killRise{{player: "c", offset: 10050, n: 1}}
++	r.creditKills()
++	want := [][2]string{{"a", ""}, {"c", ""}}
++	if got := creditRows(r); !reflect.DeepEqual(got, want) {
++		t.Errorf("credit:\n got %v\nwant %v", got, want)
++	}
++}

@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:34:12 +0200
+Subject: [PATCH 04/17] maps: add the Siege X world ids missing from the table
+
+Y10S4+ replays of reworked maps print `"name": "Map(398899676157)"` because
+only part of the Siege X world ids are in the Map table. Add the rest, from
+the World resource uids of the installed game's map packages, cross-checked
+against the `worldid` of Y10S4, Y11S1, Y11S3 and Y11S4 replays:
+
+FortressY10 398899676157 (from #126), VillaY11 409325881472,
+CalypsoCasino 419965653950, SkyscraperY10 423767322185,
+ThemeParkY11 430788891316, OregonY11 434715462383,
+CoastlineY11 436375283234, PresidentialPlaneY11 439976373310,
+KanalY11 441408792952, OutbackY11 441825219764,
+EmeraldPlainsY11 441842102525, HouseY11 446546313105,
+StadiumBravoY11 447442858240, StadiumAlpha 447445273533,
+FavelaY11 453996545976, TowerY11 454245490351, YachtY11 454336658645.
+
+The suffix is the first season the id appeared in a replay (or the season of
+its id range when no replay had it). Names follow #126 where it defined them.
+map_string.go is regenerated with stringer.
+
+Refs: redraskal/r6-dissect#126
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dissect/header.go     | 21 +++++++++++++++++
+ dissect/map_string.go | 54 +++++++++++++++++++++++++++++++++++--------
+ dissect/map_test.go   | 20 ++++++++++++++++
+ 3 files changed, 85 insertions(+), 10 deletions(-)
+ create mode 100644 dissect/map_test.go
+
+diff --git a/dissect/header.go b/dissect/header.go
+index 790560c..53ebe8b 100644
+--- a/dissect/header.go
++++ b/dissect/header.go
+@@ -123,6 +123,27 @@ const (
+ 	NighthavenLabsY10   Map = 418119057546
+ 	ConsulateY10           Map = 418126004176
+ 
++	// Siege X world ids missing above (World resource uids of the map packages).
++	// The suffix is the first season the id was seen in a replay, or the season
++	// its id range belongs to; match on the id, not the name.
++	FortressY10          Map = 398899676157
++	VillaY11             Map = 409325881472
++	CalypsoCasino        Map = 419965653950
++	SkyscraperY10        Map = 423767322185
++	ThemeParkY11         Map = 430788891316
++	OregonY11            Map = 434715462383
++	CoastlineY11         Map = 436375283234
++	PresidentialPlaneY11 Map = 439976373310
++	KanalY11             Map = 441408792952
++	OutbackY11           Map = 441825219764
++	EmeraldPlainsY11     Map = 441842102525
++	HouseY11             Map = 446546313105
++	StadiumBravoY11      Map = 447442858240
++	StadiumAlpha         Map = 447445273533
++	FavelaY11            Map = 453996545976
++	TowerY11             Map = 454245490351
++	YachtY11             Map = 454336658645
++
+ 	KilledOpponents  WinCondition = "KilledOpponents"
+ 	SecuredArea      WinCondition = "SecuredArea" // TODO
+ 	DisabledDefuser  WinCondition = "DisabledDefuser"
+diff --git a/dissect/map_string.go b/dissect/map_string.go
+index 99f6e01..4b7975b 100644
+--- a/dissect/map_string.go
++++ b/dissect/map_string.go
+@@ -43,9 +43,26 @@ func _() {
+ 	_ = x[LairY10-417890697769]
+ 	_ = x[NighthavenLabsY10-418119057546]
+ 	_ = x[ConsulateY10-418126004176]
++	_ = x[FortressY10-398899676157]
++	_ = x[VillaY11-409325881472]
++	_ = x[CalypsoCasino-419965653950]
++	_ = x[SkyscraperY10-423767322185]
++	_ = x[ThemeParkY11-430788891316]
++	_ = x[OregonY11-434715462383]
++	_ = x[CoastlineY11-436375283234]
++	_ = x[PresidentialPlaneY11-439976373310]
++	_ = x[KanalY11-441408792952]
++	_ = x[OutbackY11-441825219764]
++	_ = x[EmeraldPlainsY11-441842102525]
++	_ = x[HouseY11-446546313105]
++	_ = x[StadiumBravoY11-447442858240]
++	_ = x[StadiumAlpha-447445273533]
++	_ = x[FavelaY11-453996545976]
++	_ = x[TowerY11-454245490351]
++	_ = x[YachtY11-454336658645]
+ }
+ 
+-const _Map_name = "ClubHouseKafeDostoyevskyKanalYachtPresidentialPlaneConsulateY7BartlettUCoastlineTowerVillaFortressHerefordBaseThemeParkOregonHouseChaletStadiumBravoSkyscraperBorderFavelaBankOutbackEmeraldPlainsNighthavenLabsConsulateLairStadium2020ClubHouseY10ChaletY10BorderY10BankY10KafeDostoyevskyY10LairY10NighthavenLabsY10ConsulateY10"
++const _Map_name = "ClubHouseKafeDostoyevskyKanalYachtPresidentialPlaneConsulateY7BartlettUCoastlineTowerVillaFortressHerefordBaseThemeParkOregonHouseChaletStadiumBravoSkyscraperBorderFavelaBankOutbackEmeraldPlainsNighthavenLabsConsulateLairFortressY10Stadium2020ClubHouseY10ChaletY10BorderY10VillaY11BankY10KafeDostoyevskyY10LairY10NighthavenLabsY10ConsulateY10CalypsoCasinoSkyscraperY10ThemeParkY11OregonY11CoastlineY11PresidentialPlaneY11KanalY11OutbackY11EmeraldPlainsY11HouseY11StadiumBravoY11StadiumAlphaFavelaY11TowerY11YachtY11"
+ 
+ var _Map_map = map[Map]string{
+ 	837214085:    _Map_name[0:9],
+@@ -74,15 +91,32 @@ var _Map_map = map[Map]string{
+ 	378595635123: _Map_name[194:208],
+ 	379218689149: _Map_name[208:217],
+ 	388073319671: _Map_name[217:221],
+-	405306299908: _Map_name[221:232],
+-	407193663917: _Map_name[232:244],
+-	407558616688: _Map_name[244:253],
+-	407987100456: _Map_name[253:262],
+-	413779563590: _Map_name[262:269],
+-	413845419788: _Map_name[269:287],
+-	417890697769: _Map_name[287:294],
+-	418119057546: _Map_name[294:311],
+-	418126004176: _Map_name[311:323],
++	398899676157: _Map_name[221:232],
++	405306299908: _Map_name[232:243],
++	407193663917: _Map_name[243:255],
++	407558616688: _Map_name[255:264],
++	407987100456: _Map_name[264:273],
++	409325881472: _Map_name[273:281],
++	413779563590: _Map_name[281:288],
++	413845419788: _Map_name[288:306],
++	417890697769: _Map_name[306:313],
++	418119057546: _Map_name[313:330],
++	418126004176: _Map_name[330:342],
++	419965653950: _Map_name[342:355],
++	423767322185: _Map_name[355:368],
++	430788891316: _Map_name[368:380],
++	434715462383: _Map_name[380:389],
++	436375283234: _Map_name[389:401],
++	439976373310: _Map_name[401:421],
++	441408792952: _Map_name[421:429],
++	441825219764: _Map_name[429:439],
++	441842102525: _Map_name[439:455],
++	446546313105: _Map_name[455:463],
++	447442858240: _Map_name[463:478],
++	447445273533: _Map_name[478:490],
++	453996545976: _Map_name[490:499],
++	454245490351: _Map_name[499:507],
++	454336658645: _Map_name[507:515],
+ }
+ 
+ func (i Map) String() string {
+diff --git a/dissect/map_test.go b/dissect/map_test.go
+new file mode 100644
+index 0000000..24cdd41
+--- /dev/null
++++ b/dissect/map_test.go
+@@ -0,0 +1,20 @@
++package dissect
++
++import "testing"
++
++func TestSiegeXMapNames(t *testing.T) {
++	cases := map[Map]string{
++		398899676157: "FortressY10",
++		409325881472: "VillaY11",
++		419965653950: "CalypsoCasino",
++		434715462383: "OregonY11",
++		441825219764: "OutbackY11",
++		407193663917: "ClubHouseY10", // existing id keeps its name
++		88107330328:  "Villa",
++	}
++	for id, want := range cases {
++		if got := id.String(); got != want {
++			t.Errorf("Map(%d).String() = %q, want %q", uint64(id), got, want)
++		}
++	}
++}

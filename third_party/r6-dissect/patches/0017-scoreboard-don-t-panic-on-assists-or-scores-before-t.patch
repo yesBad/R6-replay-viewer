@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yesBad <87938689+yesBad@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:45:30 +0200
+Subject: [PATCH 17/17] scoreboard: don't panic on assists or scores before the
+ rows exist
+
+The scoreboard rows are made when the team roles are derived (after the
+10th player, or at the end of the read). An assists or score record of a
+known player that came before that indexed an empty Scoreboard.Players and
+panicked. Such records are now only logged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dissect/scoreboard.go      |  6 ++++++
+ dissect/scoreboard_test.go | 27 +++++++++++++++++++++++++++
+ 2 files changed, 33 insertions(+)
+
+diff --git a/dissect/scoreboard.go b/dissect/scoreboard.go
+index a2212ec..eba4dc9 100644
+--- a/dissect/scoreboard.go
++++ b/dissect/scoreboard.go
+@@ -177,6 +177,10 @@ func readScoreboardAssists(r *Reader) error {
+ 	username := "N/A"
+ 	if idx != -1 {
+ 		username = r.Header.Players[idx].Username
++	}
++	// the scoreboard has one row per player read by readPlayer, which can
++	// be fewer than the header players
++	if idx != -1 && idx < len(r.Scoreboard.Players) {
+ 		r.Scoreboard.Players[idx].Assists = assists
+ 		r.Scoreboard.Players[idx].AssistsFromRound++
+ 	}
+@@ -206,6 +210,8 @@ func readScoreboardScore(r *Reader) error {
+ 	username := "N/A"
+ 	if idx != -1 {
+ 		username = r.Header.Players[idx].Username
++	}
++	if idx != -1 && idx < len(r.Scoreboard.Players) {
+ 		r.Scoreboard.Players[idx].Score = score
+ 	}
+ 	log.Debug().
+diff --git a/dissect/scoreboard_test.go b/dissect/scoreboard_test.go
+index 147429c..566325e 100644
+--- a/dissect/scoreboard_test.go
++++ b/dissect/scoreboard_test.go
+@@ -132,3 +132,30 @@ func TestCreditKillsSkipsTeamKills(t *testing.T) {
+ 		t.Errorf("credit:\n got %v\nwant %v", got, want)
+ 	}
+ }
++
++// Scoreboard rows are made when the team roles are derived; assists and
++// scores read before that (or for a player without a row) must not panic.
++func TestScoreboardRecordsWithoutRows(t *testing.T) {
++	id := []byte{0x11, 0x22, 0x33, 0x44}
++	assists := append(append([]byte{4, 2, 0, 0, 0}, make([]byte, 30)...), id...)
++	score := append(append([]byte{4, 100, 0, 0, 0}, make([]byte, 13)...), id...)
++	for _, tt := range []struct {
++		name string
++		b    []byte
++		read func(*Reader) error
++	}{
++		{"assists", assists, readScoreboardAssists},
++		{"score", score, readScoreboardScore},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			r := &Reader{b: append(tt.b, make([]byte, 8)...)}
++			r.Header.Players = []Player{{Username: "a", DissectID: id}}
++			if err := tt.read(r); err != nil {
++				t.Fatal(err)
++			}
++			if r.offset != len(tt.b) {
++				t.Errorf("read %d bytes, want %d", r.offset, len(tt.b))
++			}
++		})
++	}
++}
