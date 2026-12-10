@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { fitDoorway, type RayFn } from './barricades';
+import { BarricadeLayer, fitDoorway, type RayFn } from './barricades';
+import type { BarricadeSubject } from './runtime';
 
 /**
  * A 1.2 m wide, 2.2 m high doorway in a wall along y = 5 (the wall spans y ∈ [4.9, 5.1]): jambs at
@@ -52,5 +53,55 @@ describe('fitDoorway', () => {
     expect(f.fitted.yaw).toBe(true);
     expect(f.right).toEqual([1, 0, 0]);
     expect(f.width).toBeCloseTo(1.2, 2);
+  });
+});
+
+describe('BarricadeLayer doorway fits (unit 110)', () => {
+  const subject = (entityId: string, x: number): BarricadeSubject => ({
+    subject: 10,
+    entityId,
+    pos: [x, 5, 0.05],
+    spawn: 0,
+  });
+  const frames = (l: BarricadeLayer) =>
+    (l as unknown as { slots: { frame: unknown }[] }).slots.map((s) => s.frame);
+
+  it('a rebind and a prefit reuse the fit of the same position: no rays, the same frame', () => {
+    let rays = 0;
+    const counted: RayFn = (o, d, far) => {
+      rays++;
+      return doorway(o, d, far);
+    };
+    const layer = new BarricadeLayer(counted);
+    const a = subject('a', 0.2);
+    layer.bind([a]);
+    expect(rays).toBeGreaterThan(0);
+    expect(frames(layer)).toEqual([fitDoorway(a.pos, doorway)]);
+    rays = 0;
+    layer.bind([{ ...a, entityId: 'a2' }]); // another round, the same barricade spot
+    expect(rays).toBe(0);
+    // the next round's barricade fitted ahead with another ray (the intact map): the bind uses it
+    let ahead = 0;
+    const b = subject('b', -0.1);
+    expect(
+      layer.prefit(b, (o, d, far) => {
+        ahead++;
+        return doorway(o, d, far);
+      }),
+    ).toBe(true);
+    expect(ahead).toBeGreaterThan(0);
+    expect(layer.prefit(b, doorway)).toBe(false);
+    layer.bind([a, b]);
+    expect(rays).toBe(0);
+    expect(frames(layer)).toEqual([fitDoorway(a.pos, doorway), fitDoorway(b.pos, doorway)]);
+    // another map: fitted again; off: always fitted
+    layer.forgetFits();
+    layer.bind([a]);
+    expect(rays).toBeGreaterThan(0);
+    layer.useFits = false;
+    rays = 0;
+    layer.bind([a]);
+    expect(rays).toBeGreaterThan(0);
+    layer.dispose();
   });
 });

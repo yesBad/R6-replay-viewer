@@ -221,7 +221,7 @@ export class NextRoundWarm {
 }
 
 /** What three's program choice depends on besides the material (see shader.ts `compileProxies`). */
-function shapeKey(m: THREE.Mesh): string {
+export function shapeKey(m: THREE.Mesh): string {
   const inst = (m as THREE.InstancedMesh).isInstancedMesh === true;
   const colors = inst ? !!(m as THREE.InstancedMesh).instanceColor : false;
   return `${inst}|${colors}|${m.receiveShadow}|${Object.keys(m.geometry.attributes).sort().join(',')}`;

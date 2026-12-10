@@ -35,6 +35,13 @@ export interface MapLoadTuning {
    */
   chunkItemLods: boolean;
   /**
+   * Unit 116: the merged chunks of one material share one vertex array (map/chunkShare.ts), so the ones three
+   * draws back to back can go out in one multi-draw (`engine.experiment({ chunkMultiDraw })`). Same vertices and
+   * triangles; 16-bit chunk indices of groups past 65,535 vertices become 32-bit (false: every chunk its own
+   * vertex buffers, as before).
+   */
+  chunkShare: boolean;
+  /**
    * Unit 98: fetch the geometry buffers, merge the static chunks and build every raycast BVH in the map
    * worker (map/mapPrep.worker.ts) while the main thread loads the textures; the BVHs are complete when the map
    * is shown (false: all of it on the main thread, BVHs built lazily after the reveal, as before).
@@ -54,6 +61,7 @@ export const MAP_LOAD_TUNING: Readonly<MapLoadTuning> = {
   clipDuringLoad: true,
   holdMs: 250,
   chunkItemLods: true,
+  chunkShare: true,
   worker: true,
   textureConcurrency: 12,
   digest: false,

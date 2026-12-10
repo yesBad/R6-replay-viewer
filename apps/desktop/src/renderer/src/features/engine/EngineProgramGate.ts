@@ -28,6 +28,8 @@ const INSTANCE_COLOR = 2;
 const SKINNED = 4;
 const BATCHED = 8;
 const MORPH = 16;
+/** The morph kind bit (unit 121: shadow-kind variants leave morphed casters alone). */
+export const MORPH_BIT = MORPH;
 /** Render-state bits: one clipping plane or more; drawn to the canvas (tone mapping, sRGB) not a target. */
 export const GATE_CLIP = 32;
 export const GATE_CANVAS = 64;
@@ -201,6 +203,95 @@ export function whenLinked(progs: Iterable<LinkingProgram>): Promise<void> {
 /** Bumped whenever held-back content becomes drawable (caches of rendered views refresh: minimap tiles). */
 export const programGateEpoch = { value: 0 };
 
+/**
+ * Unit 121: what passed the gate at each position of a render-list array (see `ProgramGate.filter`). Only
+ * passes are kept: READY never goes back, so a pass with the same inputs stays a pass. The kind bits read the
+ * object's type (fixed), its geometry's morph attributes and its instance colours: the geometry, its morph
+ * attribute list and the instance-colour attribute are compared by identity.
+ */
+const morphOf = (g: THREE.BufferGeometry | null): unknown =>
+  g?.morphAttributes ? (g.morphAttributes.position ?? g.morphAttributes.normal ?? null) : null;
+
+export class PassMemo {
+  private o: (THREE.Object3D | null)[] = [];
+  private m: (THREE.Material | null)[] = [];
+  private b: number[] = [];
+  private g: (THREE.BufferGeometry | null)[] = [];
+  private c: (THREE.InstancedBufferAttribute | null)[] = [];
+  /** The geometry's morph attributes (position or normal) when it passed: added in place, they change the kind. */
+  private p: unknown[] = [];
+
+  hit(i: number, o: THREE.Object3D, m: THREE.Material, bits: number): boolean {
+    const g = (o as THREE.Mesh).geometry ?? null;
+    return (
+      this.o[i] === o &&
+      this.m[i] === m &&
+      this.b[i] === bits &&
+      this.g[i] === g &&
+      this.c[i] === ((o as THREE.InstancedMesh).instanceColor ?? null) &&
+      this.p[i] === morphOf(g)
+    );
+  }
+
+  set(i: number, ok: boolean, o: THREE.Object3D, m: THREE.Material, bits: number): void {
+    // filled in order: a gap (an earlier position past the end) cannot happen, but keep the arrays dense
+    while (this.o.length < i) this.push(null, null, -1, null, null, null);
+    if (!ok) {
+      this.store(i, null, null, -1, null, null, null);
+      return;
+    }
+    const g = (o as THREE.Mesh).geometry ?? null;
+    this.store(i, o, m, bits, g, (o as THREE.InstancedMesh).instanceColor ?? null, morphOf(g));
+  }
+
+  truncate(n: number): void {
+    if (this.o.length <= n) return;
+    this.o.length = n;
+    this.m.length = n;
+    this.b.length = n;
+    this.g.length = n;
+    this.c.length = n;
+    this.p.length = n;
+  }
+
+  private push(
+    o: THREE.Object3D | null,
+    m: THREE.Material | null,
+    b: number,
+    g: THREE.BufferGeometry | null,
+    c: THREE.InstancedBufferAttribute | null,
+    p: unknown,
+  ): void {
+    this.o.push(o);
+    this.m.push(m);
+    this.b.push(b);
+    this.g.push(g);
+    this.c.push(c);
+    this.p.push(p);
+  }
+
+  private store(
+    i: number,
+    o: THREE.Object3D | null,
+    m: THREE.Material | null,
+    b: number,
+    g: THREE.BufferGeometry | null,
+    c: THREE.InstancedBufferAttribute | null,
+    p: unknown,
+  ): void {
+    if (i === this.o.length) {
+      this.push(o, m, b, g, c, p);
+      return;
+    }
+    this.o[i] = o;
+    this.m[i] = m;
+    this.b[i] = b;
+    this.g[i] = g;
+    this.c[i] = c;
+    this.p[i] = p;
+  }
+}
+
 interface FreshItem {
   o: THREE.Object3D;
   m: THREE.Material;
@@ -215,6 +306,8 @@ export class ProgramGate {
   private pendingMain = 0;
   private pendingClip = 0;
   private queue: { objs: THREE.Object3D[]; bits: number }[] = [];
+  /** Unit 121: per render list, what passed at each position of its three arrays in its last render. */
+  private memos = new WeakMap<ListLike, [PassMemo, PassMemo, PassMemo]>();
   private queued = 0;
   private inFlight = 0;
   /** performance.now() before which the low-priority queue waits. */
@@ -289,20 +382,43 @@ export class ProgramGate {
 
   /**
    * After three built a render list of the main scene (before it draws): leave out items whose program is
-   * not linked yet. `bits`: the render's state (GATE_CLIP / GATE_CANVAS).
+   * not linked yet. `bits`: the render's state (GATE_CLIP / GATE_CANVAS). `memo` (unit 121, `renderWrap`):
+   * an item that passed in the previous render of this list at the same position, with the same object,
+   * material, render state, geometry and instance colours, passes again without the lookups (a linked
+   * program stays linked).
    */
-  filter(list: ListLike, bits: number): void {
+  filter(list: ListLike, bits: number, memo = false): void {
     if (!this.enabled) return;
-    for (const arr of [list.opaque, list.transmissive, list.transparent]) {
-      let w = 0;
-      for (let i = 0; i < arr.length; i++) {
-        const it = arr[i];
-        if (this.pass(it.object, it.material, bits)) arr[w++] = it;
+    let m = memo ? this.memos.get(list) : undefined;
+    if (memo && !m) {
+      m = [new PassMemo(), new PassMemo(), new PassMemo()];
+      this.memos.set(list, m);
+    }
+    this.filterArr(list.opaque, bits, m?.[0]);
+    this.filterArr(list.transmissive, bits, m?.[1]);
+    this.filterArr(list.transparent, bits, m?.[2]);
+  }
+
+  private filterArr(arr: ListLike['opaque'], bits: number, memo: PassMemo | undefined): void {
+    let w = 0;
+    const n = arr.length;
+    for (let i = 0; i < n; i++) {
+      const it = arr[i];
+      const o = it.object;
+      const m = it.material;
+      let ok: boolean;
+      if (memo?.hit(i, o, m, bits)) ok = true;
+      else {
+        ok = this.pass(o, m, bits);
+        if (memo) memo.set(i, ok, o, m, bits);
       }
-      if (w !== arr.length) {
-        this.stats.held += arr.length - w;
-        arr.length = w;
-      }
+      if (ok) arr[w++] = it;
+    }
+    // positions past the list's end: not kept (no references to objects drawn no more)
+    memo?.truncate(n);
+    if (w !== n) {
+      this.stats.held += n - w;
+      arr.length = w;
     }
   }
 

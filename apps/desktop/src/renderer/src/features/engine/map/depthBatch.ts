@@ -108,6 +108,11 @@ interface Member {
   lod?: ChunkLodRt;
   /** First vertex in the batch's vertex buffer. */
   base: number;
+  /**
+   * Unit 116: first vertex of the chunk in its shared vertex array (./chunkShare.ts; 0 = own buffers). Its
+   * indices count from there, so segments are rebased by `base - shift`.
+   */
+  shift: number;
   /** Segment in the batch index: first index and capacity. */
   seg: number;
   cap: number;
@@ -267,14 +272,18 @@ export class DepthBatches {
       this.stats.skipped++;
       return;
     }
+    // unit 116: a chunk in a shared vertex array (./chunkShare.ts) captures its own range of it
+    const share = g.userData.r6Share as { vbase: number; nv: number } | undefined;
+    const shift = share ? share.vbase : 0;
     const m: Member = {
       chunk,
       kid,
       material,
-      pos: pos.array,
+      pos: share ? pos.array.subarray(shift * 3, (shift + share.nv) * 3) : pos.array,
       idx: index.array as IndexArray,
       lod0: index,
       base: 0,
+      shift,
       seg: 0,
       cap: 0,
       src: null,
@@ -373,7 +382,7 @@ export class DepthBatches {
       const arr = new Uint32Array(n);
       for (const m of members) {
         const src = m.idx as IndexArray;
-        writeSegment(arr, m.seg, src, 0, src.length, m.base);
+        writeSegment(arr, m.seg, src, 0, src.length, m.base - m.shift);
         m.src = m.lod0;
         m.ver = -1;
         m.from = 0;
@@ -452,9 +461,18 @@ export class DepthBatches {
     this.lastFrame = frame;
     this.lastCamera = camera;
     const token = ++this.token;
-    const list = renderer.renderLists.get(scene, 0) as unknown as { opaque: { object: THREE.Object3D }[] };
+    const list = renderer.renderLists.get(scene, 0) as unknown as {
+      opaque: { object: THREE.Object3D; group: { r6Members?: THREE.Object3D[] } | null }[];
+    };
     for (const it of list.opaque) {
       const m = this.byChunk.get(it.object);
+      // unit 116 (./chunkSubmit.ts): an item that draws a run of chunks lists them in its group
+      const more = it.group?.r6Members;
+      if (more)
+        for (let i = 1; i < more.length; i++) {
+          const x = this.byChunk.get(more[i]);
+          if (x) x.stamp = token;
+        }
       if (m) m.stamp = token;
       else {
         const b = this.byMesh.get(it.object);
@@ -503,11 +521,11 @@ export class DepthBatches {
     const arr = b.index.array as Uint32Array | null;
     if (!arr) return 0;
     if (cur === m.lod.dyn) {
-      writeSegment(arr, m.seg, cur.array, start, n, m.base);
+      writeSegment(arr, m.seg, cur.array, start, n, m.base - m.shift);
     } else if (cur === m.lod0 && start === 0) {
       const c = lod0Content(m.lod.data);
       if (c.length !== n) return 0;
-      writeSegment(arr, m.seg, c, 0, n, m.base);
+      writeSegment(arr, m.seg, c, 0, n, m.base - m.shift);
     } else return 0;
     b.index.addUpdateRange(m.seg, n);
     b.index.needsUpdate = true;

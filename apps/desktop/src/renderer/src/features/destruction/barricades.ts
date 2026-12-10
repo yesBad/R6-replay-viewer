@@ -205,6 +205,11 @@ interface Slot {
   pending?: Promise<unknown>;
 }
 
+/** Key of a barricade's doorway fit: its position and decoded yaw (unit 110). */
+export function fitKey(b: BarricadeSubject): string {
+  return `${b.pos[0]},${b.pos[1]},${b.pos[2]}|${b.data?.yaw ?? ''}`;
+}
+
 const _q = new THREE.Quaternion();
 const _axis = new THREE.Vector3();
 const _p = new THREE.Vector3();
@@ -215,6 +220,13 @@ export class BarricadeLayer {
   private slots: Slot[] = [];
   private offProvider: () => void;
   private gen = 0;
+  /**
+   * Unit 110: doorway fits against the intact map (what a bind sees: the runtime has just reset every object),
+   * by `fitKey`. Filled by binds and by the next round's warm-up (`prefit`); `forgetFits` when the map changes.
+   * Off (`useFits` false): every bind fits every barricade again, as before.
+   */
+  private fits = new Map<string, BarricadeFrame>();
+  useFits = true;
 
   constructor(private readonly ray: RayFn) {
     this.group.name = 'barricades';
@@ -237,8 +249,7 @@ export class BarricadeLayer {
     this.clear();
     const gen = ++this.gen;
     for (const b of list) {
-      const yaw = Number(b.data?.yaw);
-      const frame = fitDoorway(b.pos, this.ray, Number.isFinite(yaw) ? yaw : undefined);
+      const frame = this.fitOf(b, this.ray);
       const slot: Slot = {
         b,
         frame,
@@ -251,6 +262,29 @@ export class BarricadeLayer {
       this.slots.push(slot);
       this.makeModel(slot, gen);
     }
+  }
+
+  /** A barricade's doorway fit, from the cache when known (the ray must see the intact map). */
+  private fitOf(b: BarricadeSubject, ray: RayFn): BarricadeFrame {
+    const key = fitKey(b);
+    const have = this.useFits ? this.fits.get(key) : undefined;
+    if (have) return have;
+    const yaw = Number(b.data?.yaw);
+    const frame = fitDoorway(b.pos, ray, Number.isFinite(yaw) ? yaw : undefined);
+    if (this.useFits) this.fits.set(key, frame);
+    return frame;
+  }
+
+  /** Fit a barricade of a coming round ahead with `ray` (the intact map). Returns whether it was new. */
+  prefit(b: BarricadeSubject, ray: RayFn): boolean {
+    if (!this.useFits || this.fits.has(fitKey(b))) return false;
+    this.fitOf(b, ray);
+    return true;
+  }
+
+  /** The map changed: the cached fits no longer apply. */
+  forgetFits(): void {
+    this.fits.clear();
   }
 
   private makeModel(slot: Slot, gen: number): void {

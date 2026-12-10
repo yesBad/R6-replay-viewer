@@ -35,6 +35,9 @@ import {
   UPSCALE_FRAG,
 } from './shaders';
 
+/** Unit 121: the chain with nothing in it, for a canvas without depth when a preset turns the chain off. */
+const BARE_CHAIN: PostPreset = { enabled: true, msaa: 0, bloom: false, ssao: 0, fxaa: false };
+
 export interface Grade {
   saturation: number;
   contrast: number;
@@ -180,6 +183,13 @@ export class PostPipeline {
     vignette: 0.18,
   };
   private preset: PostPreset = { enabled: false, msaa: 0, bloom: false, ssao: 0 };
+  /**
+   * Unit 121: the canvas has a depth buffer (false with `leanCanvas`, ../renderWrapFlags.ts). Without one the
+   * chain stays on when a preset turns it off, with no MSAA, bloom, SSAO or edge smoothing.
+   */
+  canvasDepth = true;
+  /** Unit 121 (`renderWrap`): the HDR target is cleared once per frame, by the scene render's autoClear. */
+  singleClear = true;
   /** Output (drawing-buffer) size. */
   private w = 1;
   private h = 1;
@@ -387,7 +397,9 @@ export class PostPipeline {
    * `keepMeter` (additive): keep the exposure meter's targets and last reading when the chain stays on (Target 60
    * fps' MSAA / SSAO steps): no exposure blip at a step, as with `setRenderScale`.
    */
-  configure(p: PostPreset, opts?: { keepMeter?: boolean }): void {
+  configure(preset: PostPreset, opts?: { keepMeter?: boolean }): void {
+    // unit 121: a canvas without depth (`leanCanvas`) cannot take the scene directly: "off" keeps a bare chain
+    const p = preset.enabled || this.canvasDepth ? preset : { ...BARE_CHAIN, enabled: true };
     const changed =
       p.enabled !== this.preset.enabled ||
       p.msaa !== this.preset.msaa ||
@@ -617,6 +629,8 @@ export class PostPipeline {
   ): void {
     const r = this.renderer;
     prof?.mark('scene');
+    // unit 121: a canvas without depth never takes the scene directly (not even before the first preset)
+    if (!this.canvasDepth && (!this.enabled || !this.hdr)) this.configure({ ...BARE_CHAIN, enabled: false });
     if (!this.enabled || !this.hdr) {
       r.setRenderTarget(null);
       r.render(scene, camera);
@@ -626,7 +640,8 @@ export class PostPipeline {
     this.lastTag = tag;
     this.chainFrames++;
     r.setRenderTarget(this.hdr);
-    r.clear();
+    // the scene render clears it too when autoClear is on (unit 121: once is enough)
+    if (!this.singleClear || !r.autoClear) r.clear();
     this.vmLayer = false;
     r.render(scene, camera);
     r.autoClear = false;

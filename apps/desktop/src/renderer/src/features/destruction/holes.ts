@@ -192,8 +192,11 @@ export class HoleAtlas {
    * surfaces), so tile sizes never depend on the order holes appear in, i.e. on the seek path. One texel
    * multiplier for all, the smallest of PLAN_SCALES at which everything fits (tallest tiles packed first);
    * what does not fit even at the coarsest is counted in `overflow` and gets no holes.
+   *
+   * `zeroed` (unit 110): the caller has cleared every tile it stamped, so the data is all zero already: it is
+   * neither cleared nor marked dirty again (a 2048² clear and full upload per round change otherwise).
    */
-  plan(entries: readonly { obj: number; frame: SurfaceFrame }[]): void {
+  plan(entries: readonly { obj: number; frame: SurfaceFrame }[], zeroed = false): void {
     this.tiles.clear();
     this.shelfY = 0;
     this.shelfH = 0;
@@ -201,7 +204,7 @@ export class HoleAtlas {
     this.overflow = 0;
     this.planScale = 1;
     this.planned = true;
-    if (this.data) {
+    if (this.data && !zeroed) {
       this.data.fill(0);
       this.dirty = [[0, 0, this.size, this.size]];
     }

@@ -40,6 +40,7 @@ import { CHAR_LOD_PX, charLodFlags, charLodQuality } from '../characters/lod';
 import { charCpuState, resetCharCpuFlags, setCharCpuFlags } from '../characters/poseSkip';
 import { vmPass } from '../characters/viewmodel';
 import { vmWarmFlags } from '../characters/vmWarm';
+import { applyRebindExperiment, rebindExperimentState } from '../destruction/rebindFlags';
 import { getSceneAt, ScenePool } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
 import { overheadSwitches } from '../tactical/overheadFlags';
@@ -68,6 +69,7 @@ import {
   type RaycastHit,
 } from './context';
 import { AuxCull, type AuxCullStats } from './EngineAuxCull';
+import { ClipVariants, clipVariantFlags, installClipVariants } from './EngineClipVariants';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
 import { cpuSwitches } from './EngineCpuSwitches';
@@ -101,13 +103,14 @@ import {
 } from './EngineRoundCost';
 import { roundSwitches } from './EngineRoundSwitches';
 import { SceneWarm } from './EngineSceneWarm';
+import { installShadowVariants, ShadowVariants, shadowVariantFlags } from './EngineShadowVariants';
 import {
   installSideVariants,
   type SideVariantStats,
   SideVariants,
   sideVariantFlags,
 } from './EngineSideVariants';
-import { programSort, programSortFlags } from './EngineSort';
+import { clearProgramIds, primeProgramIds, programSort, programSortFlags } from './EngineSort';
 import {
   installUniformCache,
   resetUniformCacheCounts,
@@ -131,6 +134,7 @@ import {
   setGiLoop,
   setLightingShaderConfig,
 } from './lightingShader';
+import { chunkSubmitSwitch, installChunkSubmit } from './map/chunkSubmit';
 import { cullCheckHook } from './map/cullCompare';
 import { LOD_TUNING, lodTuning, type MapCuller } from './map/culling';
 import { depthBatchStats, prepassBatchFlags, setPrepassBatch } from './map/depthBatch';
@@ -147,8 +151,10 @@ import { memoryDefaults, pinMemorySwitch, unpinMemorySwitches } from './memoryDe
 import { memoryFlags, setMemoryFlags } from './memoryFlags';
 import { installMemoryHooks } from './memoryStats';
 import { PostPipeline, type PostStats, postFlags } from './post/PostPipeline';
+import { startKeyDiag, stopKeyDiag } from './programKeyDiag';
 import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
+import { canvasAttributes, RENDER_WRAP_DEFAULT, renderWrapFlags } from './renderWrapFlags';
 import { applyScrubExperiment, scrubExperimentState } from './scrubSystems';
 import { shadowCacheFlags } from './shadowCache';
 import { ShadowWarm } from './shadowWarm';
@@ -267,6 +273,10 @@ export class Engine {
   private benching = false;
   /** Per-material program stability for materials drawn instanced and not (EngineVariants.ts). */
   readonly variants: InstancingVariants;
+  /** Unit 121: the shadow pass's depth materials per caster kind (./EngineShadowVariants.ts). */
+  private readonly shadowKinds = new ShadowVariants();
+  /** Unit 121: clipped draws of the main scene through clip variants (./EngineClipVariants.ts). */
+  private readonly clipKinds = new ClipVariants();
   /** Per-side variants of transparent double-sided materials (EngineSideVariants.ts). */
   readonly sides: SideVariants;
   private variantsOn = true;
@@ -366,9 +376,12 @@ export class Engine {
     installChangeOnlyMatrices(true);
     registerAllSystems();
     const settings = getSettings();
+    // unit 121 (`leanCanvas`): only full-screen quads reach the canvas when the post chain is on: no MSAA,
+    // depth or alpha there (./renderWrapFlags.ts)
+    const lean = renderWrapFlags.leanCanvas;
     const renderer = new THREE.WebGLRenderer({
       canvas,
-      antialias: true,
+      ...canvasAttributes(lean),
       powerPreference: 'high-performance',
       preserveDrawingBuffer: false,
       stencil: false,
@@ -392,6 +405,7 @@ export class Engine {
     this.lighting = new LightingRig(scene, renderer);
     setLightingRig(scene, this.lighting);
     this.post = new PostPipeline(renderer);
+    this.post.canvasDepth = !lean;
     this.adaptive = new AdaptiveQuality(
       renderer.getContext() as WebGL2RenderingContext,
       () => this.qualityEnv(),
@@ -401,7 +415,12 @@ export class Engine {
     this.variants = new InstancingVariants(scene);
     // transparent double-sided materials: one stable program per drawn side (unit 105)
     this.sides = new SideVariants();
+    // main-scene draws with a clipping plane through clip variants (unit 121, `keyFix`): installed below the
+    // side variants, so a double-sided pass gets its side variant first
+    this.unsubs.push(installClipVariants(renderer, scene, this.clipKinds));
     this.unsubs.push(installSideVariants(renderer, this.sides));
+    // shadow depth materials: one stable program per caster kind (unit 121, `keyFix`)
+    this.unsubs.push(installShadowVariants(renderer, this.shadowKinds));
     // other views of the scene (the minimap) skip the map instances outside their frustum; not while a
     // static shadow map refresh is pending (the shadow pass would run with them hidden)
     this.aux = new AuxCull(scene);
@@ -545,7 +564,8 @@ export class Engine {
           this.linearKey ??= new THREE.WebGLRenderTarget(1, 1);
           renderer.setRenderTarget(main ?? this.linearKey);
           renderer.clippingPlanes = clipKey;
-          const linking = compileNow(obj, cam, target);
+          // unit 121 (`keyFix`): the clip variants' programs, which the clipped draws use
+          const linking = compileNow(clipVariantFlags.on ? this.clipKinds.view(obj) : obj, cam, target);
           if (linking) out.push(linking.then(() => this.gate.markReady(obj, GATE_CLIP)));
           else this.gate.markReady(obj, GATE_CLIP);
         }
@@ -618,12 +638,19 @@ export class Engine {
               l,
               (renderer.getRenderTarget() === null ? GATE_CANVAS : 0) |
                 (renderer.clippingPlanes.length > 0 ? GATE_CLIP : 0),
+              renderWrapFlags.wrap,
             );
+            // unit 121: the opaque sort's program ids, read once (./EngineSort.ts)
+            const items = l.opaque as unknown as Parameters<typeof primeProgramIds>[1];
+            if (renderWrapFlags.wrap && programSortFlags.on) primeProgramIds(renderer, items);
+            else clearProgramIds(items);
           };
         }
         return l;
       };
     }
+    // unit 116: runs of a material's map chunks in one multi-draw (./map/chunkSubmit.ts, `chunkMultiDraw`)
+    this.unsubs.push(installChunkSubmit(renderer));
 
     const camera = new THREE.PerspectiveCamera(settings.camera.fovDeg, 16 / 9, 0.05, 2500);
     camera.layers.enable(PREPASS_LAYER); // the map's depth pre-pass (./map/foliagePrepass.ts) draws for it alone
@@ -1514,6 +1541,8 @@ export class Engine {
     const n = Math.max(1, Math.min(5000, frames));
     const keys0 = programKeyCalls.n;
     programKeyCalls.names = new Map();
+    // unit 121: why each derivation happened (./programKeyDiag.ts)
+    startKeyDiag(this.ctx.renderer, this.ctx.scene);
     resetUniformCacheCounts();
     // program switches (every one refreshes all of the program's uniforms in `setProgram`)
     const state = this.ctx.renderer.state;
@@ -1530,11 +1559,12 @@ export class Engine {
     } finally {
       this.prof = null;
       state.useProgram = useProgram;
+      stopKeyDiag();
     }
     const keyCalls = (programKeyCalls.n - keys0) / Math.max(1, p.frames);
     const keyNames = [...(programKeyCalls.names ?? new Map()).entries()]
       .sort((a, b) => b[1] - a[1])
-      .slice(0, 15)
+      .slice(0, 25)
       .map(([k, v]) => `${k} ×${v}`);
     programKeyCalls.names = null;
     // unit 106: array-uniform uploads skipped / sent per frame (lightUniformCache), over the profiled frames only
@@ -1612,6 +1642,7 @@ export class Engine {
     const q = qualityOf(this.ctx.settings);
     experimentEpoch.value++;
     const cpu = cpuSwitches(o); // unit 106: lightUniformCache, cullGrid, scanEvents (./EngineCpuSwitches.ts)
+    const chunkMultiDraw = chunkSubmitSwitch(o); // unit 116 (./map/chunkSubmit.ts)
     const ovh = overheadSwitches(o); // unit 118: capMerge, overheadPrepass (tactical/overheadFlags.ts)
     const lightCost = lightCostSwitches(o); // unit 119: lightCost, giGammaSkip, skyLate (./lightingCostSwitches.ts)
     const round111 = roundSwitches(o); // unit 111: outlineShare, roundViewKeep (./EngineRoundSwitches.ts)
@@ -1676,10 +1707,14 @@ export class Engine {
       cameraPoseFlags.rootOnly = true;
       installChangeOnlyMatrices(true);
       setLookFlags(null);
+      this.setRenderWrap(RENDER_WRAP_DEFAULT);
+      shadowVariantFlags.on = true;
+      clipVariantFlags.on = true;
 
       setMemoryFlags({ reset: true });
       setAllocFlags({ reset: true });
       applyScrubExperiment({ reset: true });
+      applyRebindExperiment({ reset: true });
       applyFollowExperiment({ reset: true });
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
@@ -1687,6 +1722,12 @@ export class Engine {
     }
     const post = o.post as Partial<typeof q.post> | undefined;
     if (post) this.post.configure({ ...q.post, ...post });
+    if (typeof o.renderWrap === 'boolean') this.setRenderWrap(o.renderWrap); // unit 121
+    if (typeof o.keyFix === 'boolean') {
+      // unit 121
+      shadowVariantFlags.on = o.keyFix;
+      clipVariantFlags.on = o.keyFix;
+    }
     if (typeof o.dynres === 'boolean') this.adaptive.setEnabled(o.dynres);
     // Target 60 fps: `{ ladder: [step ids] | null, tuning: {…} }` (./AdaptiveQuality.ts)
     const ad = o.adaptive as
@@ -1789,6 +1830,7 @@ export class Engine {
     if (o.memory) setMemoryFlags(o.memory as Parameters<typeof setMemoryFlags>[0]);
     const alloc = setAllocFlags(o);
     applyScrubExperiment(o);
+    applyRebindExperiment(o);
     applyFollowExperiment(o); // unit 115: tilePace, tileRescale, tileRegions, vmCache (./followSwitches.ts)
     if (typeof o.changeOnlyMatrices === 'boolean') {
       installChangeOnlyMatrices(o.changeOnlyMatrices);
@@ -1808,6 +1850,7 @@ export class Engine {
       giLoop: giShaderFlags.loop,
       foliagePrepass: { mode: foliagePrepassFlags.mode, meshes: prepassCount() },
       prepassBatch: { on: prepassBatchFlags.on, ...depthBatchStats() },
+      chunkMultiDraw,
       sideVariants: sideVariantFlags.on,
       shadowCache: {
         on: shadowCacheFlags.on,
@@ -1850,6 +1893,13 @@ export class Engine {
       snapshotPool: alloc.snapshotPool,
       frameScratch: alloc.frameScratch,
       snapshotPoison: alloc.snapshotPoison,
+      renderWrap: renderWrapFlags.wrap,
+      keyFix: {
+        on: shadowVariantFlags.on && clipVariantFlags.on,
+        shadowKinds: { ...this.shadowKinds.stats },
+        clip: { ...this.clipKinds.stats },
+      },
+      leanCanvas: !this.post.canvasDepth,
 
       memory: { ...memoryFlags },
       ...cpu,
@@ -1857,8 +1907,16 @@ export class Engine {
       ...lightCost,
       ...round111,
       ...scrubExperimentState(),
+      ...rebindExperimentState(),
       ...followExperimentState(),
     };
+  }
+
+  /** Unit 121 (`renderWrap`, ./renderWrapFlags.ts): the cheaper render-wrapper paths on or off. */
+  private setRenderWrap(on: boolean): void {
+    renderWrapFlags.wrap = on;
+    this.post.singleClear = on;
+    this.clipWarm.memo = on;
   }
 
   stats(): EngineStatsExt {
