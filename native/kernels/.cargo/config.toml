@@ -1,0 +1,11 @@
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+# SIMD128 (every Chromium since 91); export the heap base so the TS side can lay out its arrays after the
+# static data; a 64 KiB stack is plenty (the kernels keep a few dozen scalars on it).
+rustflags = [
+  "-C", "target-feature=+simd128",
+  "-C", "link-arg=--export=__heap_base",
+  "-C", "link-arg=-zstack-size=65536",
+]
