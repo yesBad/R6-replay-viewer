@@ -469,6 +469,75 @@ describe('mapscene builder (synthetic input)', () => {
     }));
     expect(derivePlayableBounds(many, 0).max[0]).toBeLessThan(200);
   });
+
+  it('keeps optional-layer instances in their own groups and chunks (unit 135)', async () => {
+    const tagged = (layered: boolean) => {
+      const s = createSyntheticSource();
+      const base = s.placements.bind(s);
+      s.placements = async (worldId) => {
+        const p = await base(worldId);
+        // two of the merged singletons and every crate: an optional layer each; the rest stays main
+        let statics = 0;
+        const instances = p.instances.flatMap((i) => {
+          const layer =
+            i.meshUid === MESH.crate
+              ? 1
+              : i.kind === 'static' && i.meshUid === MESH.box && statics++ < 2
+                ? 0
+                : -1;
+          if (layer < 0) return [i];
+          return layered ? [{ ...i, layers: [layer] }] : [];
+        });
+        return {
+          ...p,
+          instances,
+          ...(layered
+            ? {
+                worldLayers: [
+                  { uid: 0x5eed78c135n, tag: 2448843976n },
+                  { uid: 0x5eed78c136n, tag: 387870817572n },
+                ],
+                layerSources: { '327933806': [0] },
+              }
+            : {}),
+        };
+      };
+      return s;
+    };
+    const a = await buildInMemory({}, SYNTHETIC_WORLD_ID, tagged(true));
+    const b = await buildInMemory({}, SYNTHETIC_WORLD_ID, tagged(false));
+    expect(validateMapScene(a.manifest, filesFromRecord(a.files)).errors).toEqual([]);
+    expect(a.manifest.layers).toEqual([
+      { uid: String(0x5eed78c135n), tag: '2448843976' },
+      { uid: String(0x5eed78c136n), tag: '387870817572' },
+    ]);
+    expect(a.manifest.layerSources).toEqual({ '327933806': [0] });
+    expect(b.manifest.layers).toBeUndefined();
+    expect(a.report.optionalLayers?.layers).toBe(2);
+    const layered = a.manifest.placements.filter((p) => p.layers);
+    expect(new Set(layered.map((p) => p.layers?.join()))).toEqual(new Set(['0', '1']));
+    // a merged chunk of layer 0 and an instanced crate group of layer 1
+    expect(layered.some((p) => p.layers?.[0] === 0 && meshUid(a.manifest, p) === undefined)).toBe(true);
+    expect(layered.some((p) => p.layers?.[0] === 1 && p.count > 1)).toBe(true);
+    // the main-layer content is the scene without those instances
+    const tris = (m: MapSceneManifest, ps: MapPlacementGroup[]) =>
+      ps.reduce(
+        (s, p) =>
+          s +
+          p.count *
+            (m.meshes.find((x) => x.id === p.mesh)?.lods[0].submeshes ?? []).reduce(
+              (t, sm) => t + sm.count / 3,
+              0,
+            ),
+        0,
+      );
+    expect(
+      tris(
+        a.manifest,
+        a.manifest.placements.filter((p) => !p.layers),
+      ),
+    ).toBe(b.manifest.stats.triangles);
+  });
 });
 
 describe('mesh packing / merging units', () => {

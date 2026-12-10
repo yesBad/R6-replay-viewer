@@ -236,6 +236,20 @@ export interface MapPlacementGroup {
    * instances) carry distances that keep every part at or finer than its own LOD. Absent: no selector.
    */
   lodDistances?: number[];
+  /**
+   * Unit 135: the optional World layers (indices into `MapSceneManifest.layers`) that hold these instances. The
+   * game draws them only in rounds that switch one of those layers on (`layerSources`). Absent: a main layer
+   * holds them, always drawn.
+   */
+  layers?: number[];
+}
+
+/** Unit 135: an optional World layer that holds placements (forge `world/layers.ts`). */
+export interface MapLayer {
+  /** Layer resource uid. */
+  uid: U64;
+  /** The tag that switches the layer on (a mode, setting or playlist lists it; or header `additionaltags`). */
+  tag: U64;
 }
 
 export interface MapCell {
@@ -261,6 +275,14 @@ export interface MapSceneManifest {
   placements: MapPlacementGroup[];
   cells?: MapCell[];
   floors?: FloorInfo[];
+  /** Unit 135: the optional World layers placements refer to (`MapPlacementGroup.layers`). */
+  layers?: MapLayer[];
+  /**
+   * Unit 135: game mode, game-mode setting and playlist uids (header `gamemodeid`, `gmsetting`,
+   * `playlistcategory`) the builder knows → the `layers` each switches on. A round whose game mode is not listed
+   * draws every layer.
+   */
+  layerSources?: Record<U64, number[]>;
   stats: { meshes: number; instances: number; triangles: number; textures: number; textureBytes: number };
 }
 

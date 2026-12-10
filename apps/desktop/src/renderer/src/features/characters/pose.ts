@@ -31,16 +31,44 @@ export function leanSide(lean: number | undefined): -1 | 0 | 1 {
 
 /**
  * Render tiers:
- *   T0 capsule in team colour (quality "low", or no skeleton/GLB at "medium", or a failed rig)
- *   T1 static GLB mesh with fixed stance poses (quality "medium" with a body GLB)
- *   T2 procedural rig — GLB skinned mesh when available, else the proxy mannequin (quality high/ultra)
+ *   T0 capsule in team colour (a failed rig; with `charTiers` off: quality "low", or no GLB at "medium")
+ *   T1 static GLB mesh with fixed stance poses (only with `charTiers` off: quality "medium" with a body GLB)
+ *   T2 animated rig: the GLB skinned mesh when available, else the proxy mannequin
  */
 export type Tier = 0 | 1 | 2;
 
+/**
+ * Unit 136: `engine.experiment({ charTiers })`. On (default): every quality preset draws the animated,
+ * textured operators (tier 2); the presets differ only in how soon a character switches to its lower LODs
+ * (`charLodQuality`). Off: unit 26's tiers (Low capsules, Medium static meshes in fixed stance poses), from
+ * before the game's LODs and clips were in the cache.
+ */
+export const CHAR_TIER_DEFAULTS = Object.freeze({ charTiers: true });
+export const charTierFlags: { charTiers: boolean } = { ...CHAR_TIER_DEFAULTS };
+
+export function setCharTierFlags(o: Record<string, unknown>): void {
+  if (typeof o.charTiers === 'boolean') charTierFlags.charTiers = o.charTiers;
+}
+
+export function resetCharTierFlags(): void {
+  charTierFlags.charTiers = CHAR_TIER_DEFAULTS.charTiers;
+}
+
+/** The switch as `engine.experiment` reports it. */
+export function charTierFlagState(): Record<string, unknown> {
+  return { charTiers: charTierFlags.charTiers };
+}
+
 export function selectTier(quality: Settings['render']['quality'], avail: { bodyGlb: boolean }): Tier {
+  if (charTierFlags.charTiers) return 2;
   if (quality === 'low') return 0;
   if (quality === 'medium') return avail.bodyGlb ? 1 : 0;
   return 2;
+}
+
+/** What the views were built for: the preset and the tier switch (a change of either rebuilds them). */
+export function tierKey(quality: Settings['render']['quality']): string {
+  return `${quality}|${charTierFlags.charTiers ? 'all' : 'preset'}`;
 }
 
 /** Hide the followed player's own body when the camera sits in their eyes. */
