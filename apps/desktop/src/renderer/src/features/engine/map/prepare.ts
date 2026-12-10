@@ -41,6 +41,7 @@ import {
   validLodDistances,
 } from './batching';
 import { type BreakableIndex, buildBreakableIndex, placementIsProcedural } from './batchingBreakables';
+import { type SharedVertices, shareChunkVertices } from './chunkShare';
 import { type BlasGeometry, type PackedRayItems, packRayItems, type RayItem } from './raycast';
 
 /** Grid cell for piece chunks (m). */
@@ -61,6 +62,8 @@ export interface PrepInput {
   mergedDrawBudget?: number;
   /** Per-item LODs in merged chunks (mapLoadTuning.chunkItemLods). */
   chunkItemLods: boolean;
+  /** Unit 116: a material's merged chunks share one vertex array (mapLoadTuning.chunkShare, ./chunkShare.ts). */
+  chunkShare?: boolean;
 }
 
 /** A mesh drawn through instanced groups: its GPU attributes (native format) and LOD / submesh ranges. */
@@ -121,6 +124,8 @@ export interface PreparedGeometry {
   groups: PreparedGroup[];
   /** Merged chunks then piece chunks, in draw-creation order. */
   chunks: PreparedChunk[];
+  /** Unit 116: shared vertex arrays of the chunks with `data.share` (./chunkShare.ts). */
+  shared?: SharedVertices[];
   mergedTris: number;
   pieceChunks: number;
   breakables: {
@@ -528,6 +533,13 @@ export async function prepareGeometry(
     }
     hooks.onProgress?.('merge', ++done, chunking.groups.size);
   }
+  // unit 116: one vertex array per material's chunks (destruction chunks keep their own: their material changes)
+  const shared = input.chunkShare
+    ? shareChunkVertices(
+        chunks.map((c) => c.data),
+        (i) => !chunks[i].procedural && chunks[i].data.category !== 'breakable',
+      )
+    : [];
 
   // ── piece chunks: pre-fractured pieces per (material, grid cell), hidden until broken ──
   const pieceGroups = new Map<string, { material: number; items: MergeItem[] }>();
@@ -638,6 +650,7 @@ export async function prepareGeometry(
       gpuMeshes,
       groups,
       chunks,
+      ...(shared.length ? { shared } : {}),
       mergedTris,
       pieceChunks,
       breakables: { index, elemBox, elemVisible, elemInstanced, placements: breakablePlacements },

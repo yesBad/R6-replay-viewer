@@ -123,6 +123,7 @@ import {
   setGiLoop,
   setLightingShaderConfig,
 } from './lightingShader';
+import { chunkSubmitSwitch, installChunkSubmit } from './map/chunkSubmit';
 import { cullCheckHook } from './map/cullCompare';
 import { LOD_TUNING, lodTuning, type MapCuller } from './map/culling';
 import { depthBatchStats, prepassBatchFlags, setPrepassBatch } from './map/depthBatch';
@@ -616,6 +617,8 @@ export class Engine {
         return l;
       };
     }
+    // unit 116: runs of a material's map chunks in one multi-draw (./map/chunkSubmit.ts, `chunkMultiDraw`)
+    this.unsubs.push(installChunkSubmit(renderer));
 
     const camera = new THREE.PerspectiveCamera(settings.camera.fovDeg, 16 / 9, 0.05, 2500);
     camera.layers.enable(PREPASS_LAYER); // the map's depth pre-pass (./map/foliagePrepass.ts) draws for it alone
@@ -1598,6 +1601,7 @@ export class Engine {
     const q = qualityOf(this.ctx.settings);
     experimentEpoch.value++;
     const cpu = cpuSwitches(o); // unit 106: lightUniformCache, cullGrid, scanEvents (./EngineCpuSwitches.ts)
+    const chunkMultiDraw = chunkSubmitSwitch(o); // unit 116 (./map/chunkSubmit.ts)
     const ovh = overheadSwitches(o); // unit 118: capMerge, overheadPrepass (tactical/overheadFlags.ts)
     const lightCost = lightCostSwitches(o); // unit 119: lightCost, giGammaSkip, skyLate (./lightingCostSwitches.ts)
     if (o.reset) {
@@ -1793,6 +1797,7 @@ export class Engine {
       giLoop: giShaderFlags.loop,
       foliagePrepass: { mode: foliagePrepassFlags.mode, meshes: prepassCount() },
       prepassBatch: { on: prepassBatchFlags.on, ...depthBatchStats() },
+      chunkMultiDraw,
       sideVariants: sideVariantFlags.on,
       shadowCache: {
         on: shadowCacheFlags.on,
