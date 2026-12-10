@@ -167,22 +167,24 @@ statistics do not measure this unit:
 | c: new   | 336    | 131.1   | 970.6   | 49   | 4    |
 | c: new   | 355    | 131.6   | 925.8   | 50   | 4    |
 
-### After the rebase on units 112–122, with `proxyWarm`
+### On master with units 110–122, with `proxyWarm`
 
-Three more runs of the same flow with `R6_46_KEYS=1`: k1 before `proxyWarm`, k2 and k3 with it. The listeners took
-13.9–15.7 ms. None of the three runs built a new shadow-depth program in the flow (no unnamed program among the new
-keys), and the round change's frame drew the full shadow refresh in 6 ms. That frame's tick was 281–293 ms, of
-which destruction took 136–142 ms and the minimap 61–66 ms.
+Two more runs of the same flow with `R6_46_KEYS=1` (k4, k5), on master with every other unit of the batch merged.
+Three earlier runs (before the last merge) ran while a stray Electron process from an interrupted spec 99 run was
+still drawing on the GPU, so their numbers are left out. In both runs the listeners took 16 ms. No new shadow-depth
+program of a character was built in the flow (no unnamed program among the new keys), and the round change's
+frame drew the full shadow refresh in 7 ms. The longest tick was the round change's frame: 252.7 and 223.5 ms
+(minimap 73–84 ms, destruction 59–62 ms, scene 47–54 ms).
 
-| Run | gap max | >250 | longest ticks (section)                  | longest gaps outside the tick      |
-| --- | ------- | ---- | ---------------------------------------- | ---------------------------------- |
-| k1  | 544.9   | 2    | 515.6 (minimap 479), 293.2 (destruction) | 544.9, 352.1                       |
-| k2  | 541.4   | 3    | 485.1 (minimap 450), 283 (destruction)   | 541.4 (GL shader 94), 364.1, 261.0 |
-| k3  | 526.0   | 3    | 496.1 (minimap 461), 281 (destruction)   | 526.0 (GL shader 65), 346.8, 290.1 |
+| Run | frames | gap p90 | gap max | >250 | tick max | round listeners | longest frame (cause)                           |
+| --- | ------ | ------- | ------- | ---- | -------- | --------------- | ----------------------------------------------- |
+| k4  | 331    | 127.1   | 926.1   | 5    | 252.7    | 16.0            | first draw of `destruction-depth-holes`: 778 ms |
+| k5  | 338    | 129.3   | 802.3   | 4    | 223.5    | 16.1            | first draw of `destruction-depth-holes`: 656 ms |
 
-The 1.7–2.4 s round frame did not come back in these runs. What is left over 250 ms is outside this unit: a minimap
-refresh tick of 450–480 ms after the round change, and gaps outside the tick while the GPU process links the new
-round's destruction variants (their compiles: 293 ms and 107 ms).
+The 1.7–2.4 s character shadow-depth frame did not come back. The frames still over 250 ms are not this unit's.
+Unit 110's `destruction-depth-holes` program is compiled with the round's destruction variants (224–253 ms for 9
+programs) and is first drawn 30–180 ms later, before it has linked, so that draw waits 656–778 ms in GL shader
+calls. The other frames are gaps outside the tick, at 250–360 ms, while the GPU process links those variants.
 
 ## Same look
 
@@ -200,7 +202,10 @@ Every switch builds the same objects:
 - `proxyWarm` only compiles programs ahead, from views that are never drawn.
 
 So no spec 86 look run was needed to turn them on. Mock e2e specs 22, 25, 27, 92 and 99 and the spec 46 stress test
-pass.
+pass, and so do the real specs 92 (Chalet R05) and 99 (Chalet R04, same round, same map R05).
+
+`proxyWarm` runs under the first loading screen, before a spec can call `engine.experiment`, so spec 46's
+`R6_46_HEXP` cannot switch it off for an A/B run. Switching it off only stops later warm-ups (a new map or quality).
 
 ## Known gaps
 
