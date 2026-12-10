@@ -100,17 +100,52 @@ variant; 3 holed walls, 3 intact walls and 3 intact windows from both sides; loc
 
 ## Frame cost
 
-TBD
+Spec 46 `-g "real round"` (Chalet R04, 9 views, `R6_46_DRAWS=1`) under the GPU lock, drift-balanced order on, off,
+off, on, plus an earlier on run as a repeat. Means over the 9 views, ms:
+
+| Run      | GPU p10 | GPU p50 | CPU p50 |
+| -------- | ------- | ------- | ------- |
+| on (rep) | 15.06   | 16.41   | 12.83   |
+| on       | 14.94   | 16.33   | 12.48   |
+| off      | 15.51   | 17.06   | 15.80   |
+| off      | 15.13   | 16.45   | 12.58   |
+| on       | 15.09   | 16.50   | 12.83   |
+
+The first off run was slower in every view, including views with the same work, so the machine was busier then. The
+back-to-back pair in the middle (off, on) differs by 0.04 ms. The switch is cost-neutral to slightly cheaper. It
+draws 10–28 fewer objects per view, 2–5 % fewer triangles (e.g. t60-overhead 901 vs 929 draws, 6.09 M vs 6.22 M
+triangles; t90-fpv 494 vs 511, 3.17 M vs 3.35 M), and it loads 37 fewer mapscene objects (4,423 vs 4,460).
+An earlier off run is not counted: before `applyLaunchRoundLayers` the launch-time `R6_EXPERIMENT` did not reach
+`mapLoad`, so that run was really on.
 
 ## Look parity (spec 86)
 
-TBD
+Spec 86 `-g real` (Chalet R04: 1 exterior and 3 interior views, `R6_86_EXP='{}'`) under the GPU lock, once with
+`roundLayers` off and twice on. Mean pixel difference (0–255) and the share of pixels differing by more than 8:
+
+| View | on vs on (repeat) | off vs on    | off vs on (2nd) |
+| ---- | ----------------- | ------------ | --------------- |
+| ext1 | 0.48, 0.72 %      | 1.44, 2.3 %  | 1.22, 1.6 %     |
+| int1 | 0.22, 0.02 %      | 0.28, 0.03 % | 0.10, 0.01 %    |
+| int2 | 0.45, 0.78 %      | 0.59, 1.1 %  | 0.29, 0.36 %    |
+| int3 | 0.17, 0.05 %      | 0.24, 0.10 % | 0.09, 0.05 %    |
+
+The interior views match within repeat noise. The exterior view differs in one place: in an 8 × 8 grid of the
+frame, every cell matches the repeat's count of differing pixels except one, which has 659 against 26. There, a
+lit beige strip behind a snow-covered rock is gone and the trees behind it show. Projecting the left-off groups
+into the camera finds one: a 143 × 45 × 39 m emissive static mesh (mesh 3942, material 4623140280) 98 m away and
+16–55 m up, in the optional layer tagged 423855621. Nothing in the corpus switches that tag on. The same tag holds
+lights ranked Bomb leaves off, so the layer looks like another lighting setup of the map. This is the intended
+selection, but no in-game shot confirms it (below).
 
 ## Still not like the game
 
 - **Lights.** 404 of Chalet's 489 lights sit only in optional layers; 19 of them in layers ranked Bomb leaves off
   (tags 423855621 and 457147765943). The lighting build (`lighting/extract.ts`) still keeps every light and GI
   volume.
+- **Distant backdrops.** The rule also leaves out scenery nothing in a replay hits, such as the 423855621 backdrop
+  in spec 86's exterior view. The corpus check cannot confirm those (no hits either way). The rule is the same as
+  for the panels, but no in-game screenshot was compared.
 - **Unknown activators.** A mode that is not in `@r6/game-data` and not listed by a known playlist draws every
   layer, as before. Settings and playlists the scene does not list add nothing (in the corpus they only repeat the
   mode's tags or the 423855620 tag the header also gives).
