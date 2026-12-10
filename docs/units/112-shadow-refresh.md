@@ -100,7 +100,43 @@ On by default: the change is exact (see "Same look").
 
 ## Measurements
 
-MEASUREMENTS
+Real Chalet R04, spec 46 `real round: hitches`, flows `play` (the whole round at 1×, first person) and `seek`
+(8 seeks), 1600×900 high, `R6_46_HEXP={"shadowCache": …}`, on a GPU shared with other workers (each run under the GPU
+lock). Order: off (`base`, before the switch existed: the same code path), off1, on1, on2, off2. off1 overlapped a
+mock e2e run of this unit on the same machine and is slower everywhere; it is listed but not used for the totals.
+"Refresh frames" are the frames with a `shadow:render` section among the trace's long frames (tick or gap ≥ its
+threshold); "refresh + next" adds the frame right after each, which pays the GPU work.
+
+| `play` flow                          | base (off) | off1 (loaded) | on1     | on2     | off2    |
+| ------------------------------------ | ---------- | ------------- | ------- | ------- | ------- |
+| frames                               | 8276       | 6975          | 8965    | 8657    | 9369    |
+| gap p90 / p99 (ms)                   | 37 / 110   | 55 / 132      | 37 / 91 | 37 / 91 | 37 / 91 |
+| frames over 50 ms                    | 534 (6.5 %) | 844 (12.1 %) | 434 (4.8 %) | 449 (5.2 %) | 457 (4.9 %) |
+| frames over 100 ms                   | 103        | 169           | 49      | 49      | 58      |
+| refresh frames among long frames     | 60         | 60            | 36      | 35      | 59      |
+| — tick median (ms)                   | 100        | 114           | 73      | 79      | 71      |
+| — `scene` median (ms)                | 53         | 54            | 25      | 24      | 46      |
+| — `shadow:render` median (ms)        | 9          | 10            | 5       | 5       | 8       |
+| refresh + next frame over 50 ms      | 75         | 81            | 42      | 41      | 70      |
+| refresh + next frame over 100 ms     | 29         | 39            | 6       | 9       | 17      |
+
+| `seek` flow                        | off1 (loaded) | on1      | on2      | off2     |
+| ---------------------------------- | ------------- | -------- | -------- | -------- |
+| frames over 50 / 100 ms            | 76 / 16       | 62 / 9   | 56 / 7   | 55 / 12  |
+| gap p99 / max (ms)                 | 164 / 292     | 109 / 309 | 109 / 307 | 128 / 327 |
+| refresh frames: `scene` median (ms) | 83           | 45       | 57       | 68       |
+
+- A destruction refresh frame no longer draws the whole map from the camera: the `scene` section in those frames
+  halves (46–54 → 24–25 ms median), the shadow pass itself drops from 8–10 to 5 ms, and the frames over 100 ms
+  caused by refreshes (the refresh frame and the GPU catch-up after it) go from 17–29 to 6–9 over a round.
+- Over the whole `play` flow, frames over 100 ms: 58–103 off, 49 on. Frames over 50 ms move less (457–534 → 434–449):
+  most of them are not refreshes (unit 46's steady scene cost).
+- What is left in a refresh frame is mostly the minimap: its tiles re-render on the same destruction change
+  (`minimap` 35–59 ms in most refresh frames, both ways), which is the remaining spike in those frames.
+- The seek flow's long frames are mostly other seek work; the refresh frames' `scene` drops there too.
+
+Mock (spec 112): a full refresh of the mock map 0.5 ms CPU, a destruction refresh 0.4 ms; real refreshes are in the
+table above (`shadow:render`).
 
 ## Same look
 
