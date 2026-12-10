@@ -7,53 +7,85 @@ multisampled canvas with depth that only ever receives full-screen quads.
 
 | Switch       | Default | What                                                                                                       |
 | ------------ | ------- | ---------------------------------------------------------------------------------------------------------- |
-| `keyFix`     | on      | Clip variants for clipped draws and shadow depth materials per caster kind: no program re-derivation.      |
+| `keyFix`     | on      | Shadow depth materials per caster kind: the shadow pass no longer re-derives its depth programs.           |
 | `renderWrap` | on      | Sort reads program ids once per render, gate pass memo, clip warm-up memo, one HDR clear.                  |
 | `leanCanvas` | off     | The canvas without MSAA, depth or alpha. Read at launch only: `R6_EXPERIMENT='{"leanCanvas":true}'` (e2e). |
 
 `engine.experiment({ reset: true })` restores `keyFix` and `renderWrap`; `engine.experiment` reports all three
-(`keyFix.clip` and `keyFix.shadowKinds` count the redirected draws and the variants).
+(`keyFix.shadowKinds` counts the redirected shadow draws and the variants).
+
+## Regression after the merge (#79), and the fix (`fix/121-regression`)
+
+The first version of this unit also had **clip variants** (`EngineClipVariants.ts`, under `keyFix`): every draw
+of the main scene with a clipping plane (the minimap's tile renders) went through an `Object.create` variant of
+its material, so the map's materials stopped re-deriving their program at each tile render. After the merge
+master was much slower, and the bisect of the master merges pointed at #79. Reproduced on real Chalet R04, fpv
+at t = 30.04 s with play, GPU lock held, drift-balanced:
+
+| Build (spec 46 per-pass, fpv t30.04)                           | fps   | Scene CPU ms / frame |
+| -------------------------------------------------------------- | ----- | -------------------- |
+| 271697c (before #79), two launches                             | 46    | 14.6, 14.6           |
+| a7facee (master with #79), six launches                        | 29–33 | 21.3–23.5            |
+| a7facee, `{"renderWrap":false,"keyFix":false}` in-launch       | 32–34 | 21.1–21.7            |
+| a7facee with #79's source reverted                             | 47–50 | 13.2, 14.2           |
+| a7facee without key diagnostics (`startKeyDiag`, counter)      | 32–35 | 20.4, 21.1           |
+| a7facee with the gate, sort, clip warm-up, HDR clear as before | 31–34 | 20.6, 22.3           |
+| a7facee without clip and shadow variants                       | 47–51 | 12.9, 14.3           |
+| a7facee without clip variants (shadow variants kept)           | 51–52 | 12.4, 12.8           |
+| a7facee without shadow variants (clip variants kept)           | 27–31 | 22.2, 24.5           |
+
+So the clip variants alone, and the cost stayed when they were switched off at runtime. A V8 CPU profile without
+`engine.profile`'s instrumentation (`R6_46_CPUPROF=1`, 4 s of the same replay time) put the extra time in three's
+per-draw path, spread over every function: `projectObject` 123 → 280 ms self, `refreshUniformsCommon` 220 → 336,
+`setProgram` 210 → 316, `setMaterial` 57 → 149, `renderObject` 23 → 82 (over ~4.5 s, with fewer frames on master).
+The cause is V8's object shapes: every object that becomes a prototype gets a hidden class of its own, and the
+clip variants made ~2,100 of the map's materials prototypes (`keyFix.clip.variants` 2,084). three's per-draw reads
+of material properties then see thousands of shapes and go megamorphic, for every draw of every view, and an
+object that was a prototype stays one. The profile's instrumentation was not the cause (the CPU profile shows the
+same, and a build without it stayed slow). The larger `visibleInstances` and draw counts in the slow runs were an
+effect, not a cause: a slower build covers more replay time in its 240 frames, and the player walks into a view
+with more of the map in it (a per-frame trace of the culler gives the same sequence on both builds).
+
+The fix removes the clip variants (wrapper, clipped-compile stand-in, stats). The clipped compiles build the
+materials' own clipped programs again, and the minimap's tile renders re-derive programs as before this unit.
+The shadow-kind variants stay (one shared depth material, ~20 variants). `makeVariant` (`EngineVariants.ts`) now
+documents the limit.
 
 ## Results
 
-Real Chalet R04 (`Match-2026-11-25_…-R04`), 1600×900, default preset, one GPU-locked session. Spec 46
-per-pass with play (`R6_46_PLAY=1`, 240 frames per view at t = 60 s, order new, old, old2, new2; "old" is
-`{"renderWrap":false,"keyFix":false}`), means per frame:
+With the fix (on master ce9d296), real Chalet R04, 1600×900, default preset, GPU lock held, nothing else
+running. Spec 46 per-pass with play (`R6_46_PLAY=1`, 240 frames per view, `R6_46_BENCH=0`), launches in the order
+base, fix, master, master, fix, base, then fix, base, base, fix for overhead and fpv at t = 60 s. Base is 271697c
+(master before #79), master is ce9d296 (with #79). Scene CPU in ms per frame, one value per launch:
 
-| View     | Program-key derivations new / new2 | old / old2 | Minimap CPU ms new / new2 | old / old2  | Scene CPU ms new / new2 | old / old2  |
-| -------- | ---------------------------------- | ---------- | ------------------------- | ----------- | ----------------------- | ----------- |
-| fpv      | 1 / 1                              | 51 / 68    | 4.98 / 4.75               | 5.36 / 7.00 | 27.7 / 26.1             | 26.2 / 28.8 |
-| follow3p | 0 / 1                              | 65 / 69    | 5.10 / 4.68               | 6.24 / 6.43 | 29.0 / 27.6             | 28.9 / 29.3 |
-| overhead | 0 / 0                              | 0 / 0      | (no minimap)              |             | 25.0 / 27.3             | 25.0 / 28.1 |
+| View         | 271697c                | fix                    | master ce9d296 |
+| ------------ | ---------------------- | ---------------------- | -------------- |
+| fpv t30      | 13.0, 14.8             | 13.6, 13.9             | 22.9, 22.0     |
+| follow3p t30 | 15.3, 16.5             | 15.8, 12.8             | 23.2, 22.8     |
+| overhead t30 | 12.6, 13.6             | 13.4, 11.2             | 19.2, 17.9     |
+| fpv t60      | 16.4, 18.6, 18.3, 17.3 | 18.8, 16.2, 19.0, 17.6 | 26.3, 27.4     |
+| follow3p t60 | 16.0, 17.7             | 17.6, 15.0             | 26.3, 26.2     |
+| overhead t60 | 14.5, 15.4, 12.7, 14.1 | 14.2, 20.1, 12.7, 14.6 | 21.6, 19.4     |
 
-- Derivations: steady play re-derives ~0 program keys per frame (was 51–69 in the player views, all `clip`
-  from the minimap's tiles). What is left is one-off: side variants' first program (`new`), the particle
-  shader material's clip flips (`ShaderMaterial|6|clip`, ~0.15 per frame) and first uses of decal and foliage
-  prepass materials.
-- Program switches per frame are unchanged (fpv 198 / 198 vs 198 / 209, follow3p 197 / 190 vs 198 / 200,
-  overhead 171 / 173 vs 171 / 173): the derivations happened on top of the switches, not instead of them.
-- Spec 104 (10 s windows at t = 60 s): three's `getParameters` (~45 MB per window, ~200 KB per frame, the
-  derivations' parameter objects and key strings) is gone from the top allocators. KB per frame fpv 2,283 vs
-  2,270, follow3p 2,183 vs 2,554; GC counts the same (minor 63–66, major 3).
-- Spec 94 (real round): 0 programs and 0 first uses at the reveal; later programs are the same destruction
-  variants (`+destrH`, `+destrHF`, `+destrS`) as on the reference run before this unit.
-- Spec 86 (look, Chalet R04 int1, int2, ext1, `same` vs `after` within a launch): max difference ≤ 1, 0 pixels
-  above 8, with every switch on. The lean canvas needs two launches; see below.
-
-Timings in this session are far above the batch baseline (scene CPU 25–29 ms against 19–22 ms in a diagnostic
-run earlier the same day; ~22–30 fps): other workers' builds loaded the CPU while the GPU lock was held. The
-minimap's CPU drops by 0.4–2.3 ms in the player views in both A/B pairs; the scene's CPU moves less than its
-run-to-run spread (±1.5 ms), so this unit claims no scene-CPU gain on real data. The spec 46 hitch runs (45 s
-of play, old then new) are not comparable: in the "new" run every section, including ones this unit does not
-touch (audio, cull, tactical, characters), was ~1.2× slower than in the "old" run; long frames with a program
-built were 5 in each.
-
-Node micro benchmarks: opaque sort 556–573 → 326–339 µs (1,500 items), gate
-filter 65–70 → 23–31 µs (1,500 items), clip warm-up walk 2.7–2.9 → 0.43–0.44 ms (8,000 drawables).
-
-The shadow pass's depth material keeps its programs too (mock round, spec 46 `keyNames`: re-derived ×8 for
-instancing and ×5 for skinning over the profiled frames with `keyFix` off, never with it on). On real Chalet
-they did not show among the top 25 reasons in either state (the minimap's clip flips outnumbered everything).
+- fps (the window's average): fpv t30 50.1 / 45.2 base, 49.1 / 47.7 fix, 29.9 / 31.2 master; overhead t30 55 /
+  54 base, 54 / 55 fix, 41 / 44 master.
+- Draws and triangles (the profile's last frame) are back at base: fpv t30 837 / 718 draws, 4.13 / 3.80 M
+  triangles base; 749 / 732 and 3.93 / 3.92 M fix; 1,178 / 1,304 and 4.81 / 4.95 M master. The overhead draws
+  the same 889 / 5.99 M in all three.
+- The fix's one high value (overhead t60, 20.1 ms) did not repeat: in the same launch the in-launch "old"
+  variant measured 13.0, and two more launches gave 12.7 and 14.6.
+- What remains of this unit does not show on real data. In-launch "old" (`{"renderWrap":false,"keyFix":false}`)
+  against the fix: fpv t30 16.4 / 13.5 vs 13.6 / 13.9, follow3p t60 17.9 / 18.1 vs 17.6 / 15.0, overhead t30
+  14.9 / 11.2 vs 13.4 / 11.2. That is within run-to-run spread (±2 ms). Node micro benchmarks: opaque sort
+  556–573 → 326–339 µs (1,500 items), gate filter 65–70 → 23–31 µs (1,500 items), clip warm-up walk 2.7–2.9 →
+  0.43–0.44 ms (8,000 drawables).
+- Program-key derivations per frame are back to before this unit: fpv / follow3p 13 at t30 and 27–31 at t60
+  (the minimap's clip flips), overhead 0. The new counter counts every material.
+- The shadow pass's depth material keeps its programs (mock round, spec 46 `keyNames`: re-derived ×8 for
+  instancing and ×5 for skinning over the profiled frames with `keyFix` off, never with it on).
+- The numbers measured for #79 (derivations 0–1 per frame, spec 104's `getParameters` allocations gone, scene
+  CPU 25–29 ms) were the regressed build: the derivations it saved cost much less than the megamorphic
+  per-draw reads it caused. The 25–29 ms was put down to machine load at the time. It was the regression.
 
 ## What changed
 
@@ -77,24 +109,16 @@ they did not show among the top 25 reasons in either state (the minimap's clip f
 Baselines counted with the old counter (lit only) are therefore not comparable with the new one; the A/B
 numbers below use the new counter in both states.
 
-### Clip variants (`engine/EngineClipVariants.ts`, `keyFix`)
+### The minimap's clip flips (found, not fixed)
 
 three keys a program on the number of clipping planes and keeps one current program per material. On real
-Chalet R04 in the player views, every program-key derivation of steady play had reason `clip` (spec 46
-`keyNames`, a diagnostic run with the new counter): the minimap's tile renders draw the map with the floor's
-clipping plane, so every map material they drew re-derived twice per tile render, once in the tile and once
-back in the next main view (fpv 4–21 derivations per frame on average, in bursts of hundreds whenever a tile
-re-renders; follow3p 4; overhead 0).
-
-Every draw of the main scene made while `renderer.clippingPlanes` holds a plane now goes through a clip variant
-of its material (`makeVariant`, as below). The variant only ever draws clipped and the material only unclipped,
-so both keep their program; their cache keys are the material's in each state, so the programs are the ones
-three already has (the map's clipped programs are compiled ahead). Clipped compiles (`compileKeys`, the gate's
-clipped warm-ups) build the variants' programs through a stand-in root (`view`) whose traversal hands three a
-copy of each drawable holding the variants, so a compile never switches a material to its clipped program
-either. The wrapper sits below the side variants: a double-sided transparent pass gets its side variant, then
-that variant's clip variant. Shadow passes, other scenes and shader materials (their uniforms live on the
-material and three writes `uniformsNeedUpdate` on it) are left alone.
+Chalet R04 in the player views, every program-key derivation of steady play has reason `clip` (spec 46
+`keyNames`): the minimap's tile renders draw the map with the floor's clipping plane, so every map material
+they draw re-derives twice per tile render, once in the tile and once back in the next main view (fpv 4–21
+derivations per frame on average, in bursts of hundreds whenever a tile re-renders; follow3p 4; overhead 0).
+The clip variants that removed them were taken out again (see the regression above): a fix must not make the
+map's materials prototypes, e.g. tiles drawn without a clipping plane (the live minimap already cuts with its
+near plane), or clipped copies made with `clone()` and kept in step.
 
 ### Shadow depth materials per caster kind (`engine/EngineShadowVariants.ts`, `keyFix`)
 
@@ -184,10 +208,6 @@ decision at merge) until a look run shows full-vs-lean within the repeat run's s
 - `engine/EngineShadowVariants.test.ts`: instanced and skinned casters draw through two stable variants, plain
   casters, scene draws and other materials are untouched; per-caster state and real updates read through; the
   switch; disposing the original disposes the variants.
-- `engine/EngineClipVariants.test.ts`: clipped main-scene draws use one stable variant per material, values and
-  version bumps read through, unclipped draws keep the material; shadow passes, other scenes, shader materials
-  and the switch off are untouched; the compile stand-in carries the same variants; side then clip variant for
-  a double-sided transparent pass, stable across frames; disposing the material disposes its variant.
 - `engine/renderWrap.test.ts`: the primed sort gives three's order with one lookup per item and falls back
   when an item's material changed; the gate memo passes and holds exactly as without it (material, render
   state, geometry and instance-colour changes at a position); the clip warm-up hands over the same objects
@@ -195,17 +215,11 @@ decision at merge) until a look run shows full-vs-lean within the repeat run's s
 
 ## Known gaps
 
-- No frame-time gain is shown on real data: the session ran on a loaded machine and the scene's CPU moved less
-  than its spread. The derivation count, the minimap CPU and the allocation numbers are the evidence; a quiet
-  interleaved spec 46 run (`R6_46_PLAY=1`, `R6_46_EXP='{"old":{"renderWrap":false,"keyFix":false}}'`) should
-  repeat the timings.
-- Shader materials (the particle material) still flip between clipped and unclipped programs when the minimap
-  draws them: their uniforms live on the material, so a prototype variant cannot hold them apart. ~0.15
-  derivations per frame on Chalet.
-- A variant's first draw derives its program once (`new`) and runs the material's `onBeforeCompile` once; the
-  program itself is already cached. A material first drawn clipped and not compiled ahead still compiles once,
-  as before.
+- No frame-time gain from `renderWrap` or `keyFix` shows on real data (in-launch A/B within ±2 ms); only the
+  Node micro benchmarks and the mock round's shadow derivations show their effect.
+- The minimap's clip flips still re-derive the map's programs (13–31 derivations per frame in the player views,
+  in bursts at tile renders). A fix must not make the map's materials prototypes (see the regression above).
+- A shadow-kind variant's first draw derives its program once (`new`) and runs the depth material's
+  `onBeforeCompile` once; the program itself is already cached.
 - Morph-target casters keep the shared depth material (three's morph state is per object, not per kind).
 - The lean canvas's A/B needs a relaunch, and launches differ by themselves on foliage (table above).
-- The hitch runs (spec 46 `hitches`, old then new) were taken minutes apart under changing load and are not
-  comparable.
