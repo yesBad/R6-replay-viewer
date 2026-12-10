@@ -106,8 +106,9 @@ import {
   uniformCacheStats,
 } from './EngineUniformCache';
 import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineVariants';
-import { frameReadbackFlags } from './frameReadback';
+import { frameReadbackFlags, METER_QUERY_DEFAULT } from './frameReadback';
 import { LightingRig, type LightingStats, setLightingRig } from './lighting';
+import { BOUNCE_GPU_ALBEDO_DEFAULT, bounceFlags } from './lightingBounce';
 import { lightCostSwitches } from './lightingCostSwitches';
 import { setLookFlags } from './lightingLook';
 import {
@@ -705,6 +706,7 @@ export class Engine {
       this.contextRestores++;
       this.adaptive.contextRestored();
       this.lighting.setShadows(shadowsOn(this.ctx.settings) ? qualityOf(this.ctx.settings).shadowMapSize : 0);
+      this.lighting.requestRelight(); // unit 113: the relit atlas came back empty
       installUniformCache(this.ctx.renderer); // three made a new program list (unit 106)
       console.warn('[engine] WebGL context restored');
     };
@@ -1638,6 +1640,11 @@ export class Engine {
       programSortFlags.on = true;
       programSortFlags.occluderFirst = false;
       frameReadbackFlags.on = true;
+      frameReadbackFlags.query = METER_QUERY_DEFAULT;
+      if (bounceFlags.gpuAlbedo !== BOUNCE_GPU_ALBEDO_DEFAULT) {
+        bounceFlags.gpuAlbedo = BOUNCE_GPU_ALBEDO_DEFAULT;
+        this.lighting.requestRelight();
+      }
       cameraPoseFlags.rootOnly = true;
       installChangeOnlyMatrices(true);
       setLookFlags(null);
@@ -1684,6 +1691,13 @@ export class Engine {
     if (typeof o.programSort === 'boolean') programSortFlags.on = o.programSort;
     if (typeof o.occluderFirst === 'boolean') programSortFlags.occluderFirst = o.occluderFirst;
     if (typeof o.frameReadback === 'boolean') frameReadbackFlags.on = o.frameReadback;
+    if (typeof o.meterQuery === 'boolean') frameReadbackFlags.query = o.meterQuery;
+    // unit 113: the switch takes effect at the next relight; one is queued when it changes
+    const gpuAlbedo = typeof o.bounceGpuAlbedo === 'boolean' ? o.bounceGpuAlbedo : bounceFlags.gpuAlbedo;
+    if (gpuAlbedo !== bounceFlags.gpuAlbedo) {
+      bounceFlags.gpuAlbedo = gpuAlbedo;
+      this.lighting.requestRelight();
+    }
     if (typeof o.cameraRootOnly === 'boolean') cameraPoseFlags.rootOnly = o.cameraRootOnly;
     if (typeof o.clipUse === 'boolean') {
       this.clipUseOn = o.clipUse;
@@ -1790,6 +1804,8 @@ export class Engine {
       programSort: programSortFlags.on,
       occluderFirst: programSortFlags.occluderFirst,
       frameReadback: frameReadbackFlags.on,
+      meterQuery: frameReadbackFlags.query,
+      bounceGpuAlbedo: bounceFlags.gpuAlbedo,
       cameraRootOnly: cameraPoseFlags.rootOnly,
       changeOnlyMatrices: changeOnlyMatricesInstalled(),
       look,
