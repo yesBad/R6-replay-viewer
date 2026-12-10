@@ -19,7 +19,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getSceneAt, ScenePool } from '../playback/scene';
 import { MediaFetchError } from './bufferCache';
-import { AudioEngine, type AudioEngineOptions, type AudioFrame } from './engine';
+import { AudioEngine, type AudioEngineOptions, type AudioFrame, audioRoundFlags } from './engine';
 import { FakeAudioContext, type FakeBufferSource, type FakeGain, type FakePanner } from './fakeAudioContext';
 import { LOOKAHEAD_S, RESYNC_CAP_MS, STALE_S, WARM_REST_MS } from './policy';
 import { dbToGain, distanceDb, distanceModelFor } from './spatial';
@@ -933,5 +933,76 @@ describe('AudioEngine · warm window and resume (unit 95)', () => {
     h.pump({ playing: false });
     await h.run(2600);
     expect(h.ctx.state).toBe('suspended');
+  });
+});
+
+describe('AudioEngine · deferred round build (unit 111)', () => {
+  function deferred() {
+    const builds: (() => void)[] = [];
+    let n = 0;
+    const map = createMockSoundMap();
+    const recipe = Object.keys(map.recipes)[0];
+    const eng = new AudioEngine({
+      createContext: () => new FakeAudioContext(() => 0) as unknown as AudioContext,
+      now: () => 0,
+      fetchBytes: async () => new ArrayBuffer(0),
+      buildCues: () => {
+        n++;
+        return [{ t: 1, kind: 'shot', recipe } as SoundCue];
+      },
+      roundSchedule: (b) => builds.push(b),
+    });
+    eng.setSoundMap(map);
+    return { eng, map, builds, built: () => n };
+  }
+
+  afterEach(() => {
+    audioRoundFlags.defer = true;
+  });
+
+  it('builds the new round’s cues when the scheduler runs, the warm signal waiting meanwhile', () => {
+    const h = deferred();
+    expect(h.built()).toBe(0); // no round yet
+    h.eng.setRound(createMockRound(1));
+    expect(h.builds).toHaveLength(1);
+    expect(h.built()).toBe(0);
+    expect(h.eng.stats().cuesTotal).toBe(0);
+    expect(h.eng.warmStatus()).toMatchObject({ complete: false, total: 0 });
+    h.builds[0]();
+    expect(h.built()).toBe(1);
+    expect(h.eng.stats().cuesTotal).toBe(1);
+  });
+
+  it('playing before the scheduler ran builds at the first pump', () => {
+    const h = deferred();
+    h.eng.setRound(createMockRound(1));
+    const frame: AudioFrame = {
+      time: 0,
+      playing: false,
+      speed: 1,
+      audio: { ...defaultSettings().audio },
+      snapshot: null,
+      cameraMode: 'fpv',
+      followed: 0,
+    };
+    h.eng.pump(frame);
+    expect(h.built()).toBe(0);
+    h.eng.pump({ ...frame, playing: true });
+    expect(h.built()).toBe(1);
+    h.builds[0]();
+    expect(h.built()).toBe(1);
+  });
+
+  it('a build that happened meanwhile (sound map) makes the scheduled one a no-op; off: built at once', () => {
+    const h = deferred();
+    h.eng.setRound(createMockRound(1));
+    h.eng.setSoundMap(h.map);
+    expect(h.built()).toBe(1);
+    h.builds[0]();
+    expect(h.built()).toBe(1);
+    audioRoundFlags.defer = false;
+    h.eng.setRound(createMockRound(2));
+    expect(h.built()).toBe(2);
+    expect(h.builds).toHaveLength(1);
   });
 });

@@ -10,11 +10,12 @@ import { crc32, type Vec3 } from '@r6/shared';
 import * as THREE from 'three';
 import { applyLightingHook } from '../engine/lightingShader';
 import { warmFlags } from '../engine/warmFlags';
-import type { LoadedCharacter, LoadedPart, LoadedWeapon } from './assets';
+import type { LoadedCharacter, LoadedPart, LoadedWeapon, SkinnedSource } from './assets';
 import { CharacterCull } from './cull';
 import { gripCurl } from './hands';
 import { asViewmodelMaterial, cloneForCharacter, RENDER_ORDER, type TeamMaterials } from './materials';
 import { type Delta, deltaMatrix, qrot, qz, vadd } from './math3';
+import { sharedOutline } from './outlineShare';
 import { deathCurves, type Tier } from './pose';
 import { charCpuFlags, charCpuStats } from './poseSkip';
 import {
@@ -27,6 +28,7 @@ import {
 } from './proxy';
 import type { RigPose, WeaponKind } from './rig';
 import { MergedRigSkeleton, RigFrameSkeleton, RigSkinnedMesh } from './rigSkin';
+import { roundViewFlags } from './roundViews';
 import {
   CANON,
   hashFromName,
@@ -141,6 +143,125 @@ export interface RigBuildOptions {
   material: (m: THREE.Material) => THREE.Material;
   renderOrder: number;
   castShadow?: boolean;
+  /**
+   * Unit 111: the model the parts come from (the LoadedCharacter): the merged outline geometry is shared by
+   * every rig of it (./outlineShare.ts). Unset: the rig builds and owns its own.
+   */
+  shareKey?: object;
+}
+
+type OutlineAttr = THREE.BufferAttribute | THREE.InterleavedBufferAttribute;
+
+/** A tightly packed, non-normalized attribute of `n` items of `size` whose array can be copied as it is. */
+function plainArray(a: OutlineAttr, size: number, n: number): boolean {
+  return (
+    !(a as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute &&
+    !a.normalized &&
+    a.itemSize === size &&
+    a.array.length >= n * size
+  );
+}
+
+/** Copy a plain float attribute (`plainArray`) into `out` at item `at`; false when it is not one. */
+function copyPlain(a: OutlineAttr, size: number, n: number, out: Float32Array, at: number): boolean {
+  if (!plainArray(a, size, n) || !(a.array instanceof Float32Array)) return false;
+  out.set(n * size === a.array.length ? a.array : a.array.subarray(0, n * size), at * size);
+  return true;
+}
+
+/** Copy a plain skin index attribute offset by `base`; false when it is not one. */
+function copySkinIndex(a: OutlineAttr, n: number, base: number, out: Uint16Array, at: number): boolean {
+  if (!plainArray(a, 4, n)) return false;
+  const src = a.array;
+  const o = at * 4;
+  for (let k = 0; k < n * 4; k++) out[o + k] = src[k] + base;
+  return true;
+}
+
+/**
+ * Unit 111: a rig bone. Rig bones stay out of the scene graph and only their `matrix` (and `name`) is read
+ * (./rigSkin.ts), so with `roundViewFlags.rigShare` they are plain records instead of `THREE.Bone`s, whose
+ * Object3D construction was ~3 µs each: 8,800 per round change's view build on real Chalet R04.
+ */
+class RigBone {
+  readonly isBone = true;
+  readonly type = 'Bone';
+  readonly matrix = new THREE.Matrix4();
+  matrixAutoUpdate = false;
+  constructor(public name: string) {}
+}
+
+function rigBone(name: string): THREE.Bone {
+  if (roundViewFlags.rigShare) return new RigBone(name) as unknown as THREE.Bone;
+  const b = new THREE.Bone();
+  b.name = name;
+  return b;
+}
+
+/** What a skinned source's entry derives from the source and the skeleton alone (never written after). */
+interface PartBinding {
+  drivers: Int16Array;
+  /** Bind world per joint (inverse of the glTF inverse bind). */
+  bindWorld: THREE.Matrix4[];
+  /** The same with the grip curl on the finger joints (the bind the pose uses). */
+  curled: THREE.Matrix4[];
+  /** Inverses of `bindWorld` (the skin's inverse binds). */
+  inverses: THREE.Matrix4[];
+  joints: NonNullable<SkinEntry['joints']>;
+}
+
+/** Unit 111: part bindings per source, skeleton and fallback socket (`roundViewFlags.rigShare`). */
+const bindings = new WeakMap<SkinnedSource, { skeleton: RigSkeleton; fallback: number; b: PartBinding }[]>();
+
+function partBinding(src: SkinnedSource, skeleton: RigSkeleton, fallback: number): PartBinding {
+  if (!roundViewFlags.rigShare) return derivePartBinding(src, skeleton, fallback);
+  let list = bindings.get(src);
+  if (!list) {
+    list = [];
+    bindings.set(src, list);
+  }
+  const hit = list.find((x) => x.skeleton === skeleton && x.fallback === fallback);
+  if (hit) return hit.b;
+  const b = derivePartBinding(src, skeleton, fallback);
+  list.push({ skeleton, fallback, b });
+  return b;
+}
+
+function derivePartBinding(src: SkinnedSource, skeleton: RigSkeleton, fallback: number): PartBinding {
+  const drivers = Int16Array.from(
+    src.jointNames.map((n, j) => {
+      const d = jointDriver(skeleton, n);
+      if (d >= 0) return d;
+      const inv = src.boneInverses[j];
+      return inv ? nearestCanon(skeleton.canon, inverseBindPosition(inv.elements)) : fallback;
+    }),
+  );
+  const bindWorld = src.boneInverses.map((m) => m.clone().invert());
+  const curl = gripCurl(
+    src.jointNames,
+    (j) => {
+      const m = bindWorld[j];
+      return m ? [m.elements[12], m.elements[13], m.elements[14]] : undefined;
+    },
+    src.jointParents,
+  );
+  const curled = curl.some(Boolean)
+    ? bindWorld.map((m, j) => {
+        const c = curl[j];
+        return c ? c.clone().multiply(m) : m;
+      })
+    : bindWorld;
+  return {
+    drivers,
+    bindWorld,
+    curled,
+    inverses: bindWorld.map((m) => m.clone().invert()),
+    joints: {
+      hash: Uint32Array.from(src.jointNames, (n) => jointHash(n)),
+      parent: Int16Array.from(src.jointNames, (_, j) => src.jointParents?.[j] ?? -1),
+      bind: bindWorld,
+    },
+  };
 }
 
 /** Outline draws: merged over a character's parts (`SkinnedRig.mergeOutlines`); `engine.experiment({ outlineMerge })`. */
@@ -156,8 +277,10 @@ export class SkinnedRig {
   private xray: THREE.Object3D[] = [];
   /** One outline hull and x-ray mesh for every skinned part (`mergeOutlines`). */
   private merged: { hull: THREE.SkinnedMesh; xray: THREE.SkinnedMesh } | null = null;
-  /** Merged outline geometry per LOD level (built on first use). */
+  /** Merged outline geometry per LOD level (built on first use; shared per model, ./outlineShare.ts). */
   private mergedGeo: (THREE.BufferGeometry | undefined)[] = [];
+  /** Levels whose geometry this rig built for itself (disposed with it); the others belong to the share. */
+  private mergedOwned: boolean[] = [];
   /** Character LODs (./lod.ts): the parts' nodes with LOD meshes, the highest level and the one drawn. */
   private lodGroups: LodGroup[] = [];
   private lodMax = 0;
@@ -177,30 +300,22 @@ export class SkinnedRig {
 
   /** Proxy mannequin (identity binds, bone i = canonical i). */
   addProxy(material: THREE.Material, only?: readonly number[]): void {
-    const geometry = buildMannequin(this.skeleton, only);
-    const bones = CANON.map(() => new THREE.Bone());
+    // unit 111: one mannequin per skeleton and part list, shared by the rigs (built ~2.5 ms each before)
+    const shared = roundViewFlags.rigShare;
+    const geometry = shared ? sharedMannequin(this.skeleton, only) : buildMannequin(this.skeleton, only);
+    const bones = CANON.map(() => rigBone(''));
     const drivers = Int16Array.from(CANON.map((_, i) => i));
-    this.addEntry(geometry, material, bones, drivers, null, [], true);
+    this.addEntry(geometry, material, bones, drivers, null, [], !shared);
+    if (shared) this.entries[this.entries.length - 1].meshes[0].userData.sharedMannequin = geometry;
   }
 
   /** GLB part: skinned meshes re-bound to flat bones by joint name; rigid meshes follow a socket bone. */
   addPart(part: LoadedPart, fallbackSocket: number): void {
     const first = this.entries.length;
     for (const src of part.skinned) {
-      const bones = src.jointNames.map((n) => {
-        const b = new THREE.Bone();
-        b.name = n;
-        return b;
-      });
-      const drivers = Int16Array.from(
-        src.jointNames.map((n, j) => {
-          const d = jointDriver(this.skeleton, n);
-          if (d >= 0) return d;
-          const inv = src.boneInverses[j];
-          return inv ? nearestCanon(this.skeleton.canon, inverseBindPosition(inv.elements)) : fallbackSocket;
-        }),
-      );
-      const bindWorld = src.boneInverses.map((m) => m.clone().invert());
+      const bones = src.jointNames.map((n) => rigBone(n));
+      // unit 111: what follows from the source and the skeleton alone is derived once per model (read-only)
+      const bind = partBinding(src, this.skeleton, fallbackSocket);
       const mats = (Array.isArray(src.material) ? src.material : [src.material]).map((m) =>
         this.opts.material(m),
       );
@@ -208,32 +323,17 @@ export class SkinnedRig {
         src.geometry,
         Array.isArray(src.material) ? mats : mats[0],
         bones,
-        drivers,
-        bindWorld,
+        bind.drivers,
+        bind.bindWorld,
         mats,
         false,
-      );
-      // hands hold the weapon: finger joints pose from a grip-curled bind (inverse binds stay original)
-      const curl = gripCurl(
-        src.jointNames,
-        (j) => {
-          const m = bindWorld[j];
-          return m ? [m.elements[12], m.elements[13], m.elements[14]] : undefined;
-        },
-        src.jointParents,
+        bind.inverses,
       );
       const entry = this.entries[this.entries.length - 1];
       entry.node = src.node;
-      entry.joints = {
-        hash: Uint32Array.from(src.jointNames, (n) => jointHash(n)),
-        parent: Int16Array.from(src.jointNames, (_, j) => src.jointParents?.[j] ?? -1),
-        bind: bindWorld,
-      };
-      if (entry.bindWorld && curl.some(Boolean))
-        entry.bindWorld = entry.bindWorld.map((m, j) => {
-          const c = curl[j];
-          return c ? c.clone().multiply(m) : m;
-        });
+      entry.joints = bind.joints;
+      // hands hold the weapon: finger joints pose from a grip-curled bind (inverse binds stay original)
+      entry.bindWorld = bind.curled;
       if (charCpuFlags.skinShare) this.shareSkin(this.entries.length - 1);
     }
     for (const r of part.rigid) {
@@ -368,12 +468,14 @@ export class SkinnedRig {
     bindWorld: THREE.Matrix4[] | null,
     owned: THREE.Material[],
     ownsGeometry: boolean,
+    /** The inverses of `bindWorld` when already known (unit 111: shared, read-only). */
+    knownInverses?: THREE.Matrix4[],
   ) {
     // the bones stay out of the scene graph: their matrices are in the rig frame (./rigSkin.ts)
     for (const b of bones) b.matrixAutoUpdate = false;
-    const inverses = bindWorld
-      ? bindWorld.map((m) => m.clone().invert())
-      : bones.map(() => new THREE.Matrix4());
+    const inverses =
+      knownInverses ??
+      (bindWorld ? bindWorld.map((m) => m.clone().invert()) : bones.map(() => new THREE.Matrix4()));
     const skeleton = new RigFrameSkeleton(bones, inverses);
     const make = (mat: THREE.Material | THREE.Material[], order: number) => {
       const m = new RigSkinnedMesh(geometry, mat, skeleton);
@@ -442,6 +544,17 @@ export class SkinnedRig {
   private outlineGeometry(level: number): THREE.BufferGeometry | undefined {
     const hit = this.mergedGeo[level];
     if (hit) return hit;
+    const { geometry, owned } = sharedOutline(this.opts.shareKey, level, () =>
+      this.buildOutlineGeometry(level),
+    );
+    if (geometry) {
+      this.mergedGeo[level] = geometry;
+      this.mergedOwned[level] = owned;
+    }
+    return geometry;
+  }
+
+  private buildOutlineGeometry(level: number): THREE.BufferGeometry | undefined {
     const parts: { geometry: THREE.BufferGeometry; entry: number }[] = [];
     const shown = new Set<number>();
     for (const g of this.lodGroups) {
@@ -485,6 +598,23 @@ export class SkinnedRig {
       const a = g.attributes;
       const b0 = boneBase[p.entry];
       const n = a.position.count;
+      // unit 111: plain attributes are copied as arrays (the same values `getX` reads)
+      if (
+        copyPlain(a.position, 3, n, pos, v0) &&
+        copyPlain(a.normal, 3, n, nor, v0) &&
+        copyPlain(a.skinWeight, 4, n, sw, v0) &&
+        copySkinIndex(a.skinIndex, n, b0, si, v0)
+      ) {
+        const idx = g.index;
+        const m = idx?.count ?? n;
+        if (idx && plainArray(idx, 1, m)) {
+          const src = idx.array;
+          for (let k = 0; k < m; k++) index[i0 + k] = src[k] + v0;
+        } else for (let k = 0; k < m; k++) index[i0 + k] = (idx ? idx.getX(k) : k) + v0;
+        v0 += n;
+        i0 += m;
+        continue;
+      }
       for (let k = 0; k < n; k++) {
         const v = v0 + k;
         pos[3 * v] = a.position.getX(k);
@@ -514,7 +644,6 @@ export class SkinnedRig {
     geo.setAttribute('skinIndex', new THREE.BufferAttribute(si, 4));
     geo.setAttribute('skinWeight', new THREE.BufferAttribute(sw, 4));
     geo.setIndex(new THREE.BufferAttribute(index, 1));
-    this.mergedGeo[level] = geo;
     return geo;
   }
 
@@ -635,6 +764,11 @@ export class SkinnedRig {
     for (const e of this.entries) {
       for (const m of e.owned) m.dispose();
       if (e.meshes[0]?.userData.ownsGeometry) e.meshes[0].geometry.dispose();
+      const mannequin = e.meshes[0]?.userData.sharedMannequin as THREE.BufferGeometry | undefined;
+      if (mannequin) {
+        e.meshes[0].userData.sharedMannequin = undefined;
+        releaseMannequin(mannequin);
+      }
       // unit 120: a shared skeleton is disposed with the entry that owns it
       if (e.shareOf === undefined) e.meshes[0]?.skeleton.dispose();
     }
@@ -646,8 +780,11 @@ export class SkinnedRig {
       this.merged.hull.skeleton.dispose();
       this.merged = null;
     }
-    for (const g of this.mergedGeo) g?.dispose();
+    this.mergedGeo.forEach((g, i) => {
+      if (this.mergedOwned[i]) g?.dispose();
+    });
     this.mergedGeo = [];
+    this.mergedOwned = [];
     // LOD meshes: geometries belong to the cached GLTF, materials and skeletons to their LOD0 entries
     this.lodGroups = [];
     this.lodMax = 0;
@@ -954,6 +1091,8 @@ export class CharacterView {
   readonly tier: Tier;
   readonly skeleton: RigSkeleton;
   readonly character?: LoadedCharacter;
+  /** The team materials it was built with. */
+  readonly mats: TeamMaterials;
   readonly flash: THREE.Sprite;
   readonly weapon: WeaponHolder;
   /** Unit 71: the left hand's item (the knife during a melee swing), body frame. */
@@ -982,6 +1121,7 @@ export class CharacterView {
     this.tier = o.tier;
     this.skeleton = o.skeleton;
     this.character = o.character;
+    this.mats = o.mats;
     this.root.name = `pawn${o.index}`;
     this.root.userData.playerIndex = o.index;
     // unit 93: lit from the first draw (the lighting rig's scan would hook the clone a frame later, after its
@@ -1009,13 +1149,14 @@ export class CharacterView {
       this.root.add(inner);
       this.capsule = { inner, hull, xray };
     } else {
+      const c = o.character;
       const rig = new SkinnedRig(o.skeleton, {
         outline: o.mats,
         material: adapt,
         renderOrder: RENDER_ORDER.body,
         castShadow: true,
+        shareKey: c?.body ? c : undefined,
       });
-      const c = o.character;
       if (c?.body) {
         rig.addPart(c.body, 0);
         if (c.head) rig.addPart(c.head, 5);
@@ -1140,6 +1281,57 @@ export class CharacterView {
     (this.flash.material as THREE.Material).dispose();
     this.root.clear();
   }
+}
+
+/**
+ * Unit 111: proxy mannequins by skeleton and part list (`SkinnedRig.addProxy`), counted by the rigs that use them;
+ * the last rig's dispose frees one, so mannequins of released skeletons do not pile up.
+ */
+interface SharedMannequin {
+  refs: number;
+  skeleton: RigSkeleton;
+  key: string;
+}
+let mannequins = new WeakMap<RigSkeleton, Map<string, THREE.BufferGeometry>>();
+const mannequinRefs = new Map<THREE.BufferGeometry, SharedMannequin>();
+
+function sharedMannequin(skeleton: RigSkeleton, only?: readonly number[]): THREE.BufferGeometry {
+  let bySkeleton = mannequins.get(skeleton);
+  if (!bySkeleton) {
+    bySkeleton = new Map();
+    mannequins.set(skeleton, bySkeleton);
+  }
+  const key = only ? only.join(',') : '*';
+  let g = bySkeleton.get(key);
+  if (!g) {
+    g = buildMannequin(skeleton, only);
+    bySkeleton.set(key, g);
+    mannequinRefs.set(g, { refs: 0, skeleton, key });
+  }
+  const ref = mannequinRefs.get(g);
+  if (ref) ref.refs++;
+  return g;
+}
+
+function releaseMannequin(g: THREE.BufferGeometry): void {
+  const ref = mannequinRefs.get(g);
+  if (!ref || --ref.refs > 0) return;
+  mannequinRefs.delete(g);
+  const bySkeleton = mannequins.get(ref.skeleton);
+  if (bySkeleton?.get(ref.key) === g) bySkeleton.delete(ref.key);
+  g.dispose();
+}
+
+/** Shared proxy mannequins alive now (tests). */
+export function sharedMannequinCount(): number {
+  return mannequinRefs.size;
+}
+
+/** Free the shared proxy mannequins (the characters system's dispose). */
+export function disposeSharedMannequins(): void {
+  for (const g of mannequinRefs.keys()) g.dispose();
+  mannequinRefs.clear();
+  mannequins = new WeakMap();
 }
 
 export function disposeCapsuleGeometry(): void {

@@ -15,6 +15,7 @@ import { invoke } from '../../bridge';
 import { type AudioGraphStats, markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext } from '../engine/context';
 import { profileMark } from '../engine/EngineProfile';
+import { afterNextFrame, roundWork } from '../engine/EngineRoundCost';
 import { registerSystem } from '../engine/registry';
 import { playbackClock, usePlayback } from '../playback/store';
 import { AudioEngine, type AudioFrame } from './engine';
@@ -150,7 +151,16 @@ export function register(): void {
           markReady('audio', false);
         };
       }
-      const e = new AudioEngine({ budgetBytes: decodedBudgetBytes(deviceMemoryGb()) });
+      const e = new AudioEngine({
+        budgetBytes: decodedBudgetBytes(deviceMemoryGb()),
+        // unit 111: a new round's cues are built after the round change's frame
+        roundSchedule: (build) =>
+          afterNextFrame(() => {
+            const t0 = performance.now();
+            build();
+            roundWork('audio:cues', performance.now() - t0);
+          }),
+      });
       eng = e;
       frame = null;
       let alive = true;

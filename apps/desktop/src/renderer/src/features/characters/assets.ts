@@ -13,6 +13,7 @@ import { invoke } from '../../bridge';
 import { assetBuildOptions, getSettings, ipcErrorMessage } from '../../data';
 import { memoryFlags } from '../engine/memoryFlags';
 import { qualityOf } from '../engine/quality';
+import { releaseOutlines } from './outlineShare';
 import { type RigSkeleton, resolveSkeleton } from './skeleton';
 import {
   clearSharedTextures,
@@ -232,6 +233,7 @@ function holdGlbs(c: LoadedCharacter, urls: string[]): void {
 
 /** Drop a character's GLBs: geometries and (last-user) textures are freed. */
 export function releaseCharacter(c: LoadedCharacter): void {
+  releaseOutlines(c); // unit 111: its views' shared outline geometry
   const keys = characterGlbs.get(c);
   if (!keys) return;
   characterGlbs.delete(c);

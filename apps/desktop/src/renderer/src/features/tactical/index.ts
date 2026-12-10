@@ -24,6 +24,7 @@ import { RegionTiles } from '../destruction/regions';
 import type { CameraModeController, EngineContext } from '../engine/context';
 import { experimentEpoch, minimapTuning } from '../engine/EngineProfile';
 import { programGateEpoch } from '../engine/EngineProgramGate';
+import { afterNextFrame } from '../engine/EngineRoundCost';
 import { getLightingRig } from '../engine/lighting';
 import { SLAB_PREPASS_LAYER, setDepthSlab } from '../engine/map/depthBatch';
 import { registerSystem } from '../engine/registry';
@@ -42,7 +43,7 @@ import {
   stepFloor,
 } from './floors';
 import { walkedMask } from './footprint';
-import { MarkerLayer, type MarkerView } from './markers';
+import { MarkerLayer, type MarkerView, markerBuildFlags } from './markers';
 import {
   activeMinimapSink,
   MinimapRenderer,
@@ -671,9 +672,17 @@ export function register(): void {
         },
       });
       ctx.world.add(caps.group, markers.group);
-      const rebuild = () => {
+      let markerSeq = 0;
+      const rebuild = (later = false) => {
         colorsKey = ctx.teamColors.join(',');
-        markers?.build(ctx.round, ctx.teamColors);
+        // unit 111: on a round change the markers (canvas discs, cones, trails) are built after its frame
+        const m = markers;
+        const seq = ++markerSeq;
+        const build = () => {
+          if (seq === markerSeq && m === markers) m?.build(ctx.round, ctx.teamColors);
+        };
+        if (later && markerBuildFlags.defer) afterNextFrame(build);
+        else build();
         overheadAuto = undefined;
         minimapAuto = undefined;
         lastFollowed = -1;
@@ -697,7 +706,7 @@ export function register(): void {
           if (s.ui.state === 'done' && key !== uiKey) loadManifest();
           uiKey = key;
         }),
-        ctx.on('round', rebuild),
+        ctx.on('round', () => rebuild(true)),
         ctx.on('seek', () => {
           snapNext = true;
         }),
