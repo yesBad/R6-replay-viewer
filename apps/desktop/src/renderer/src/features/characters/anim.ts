@@ -26,6 +26,8 @@ import {
   animLibraryUrl,
   decodeAnimClip,
 } from '@r6/shared';
+import { recordFallback } from '../diagnostics/fallbacks';
+import { recordAnimLibraryGaps } from './animGaps';
 import { clamp, type Delta, deltaApply, deltaBlend, deltaChild, hypot4, smoothstep } from './math3';
 import type { RigPose } from './rig';
 import { B, CANON, CANON_PARENT, type RigSkeleton } from './skeleton';
@@ -133,9 +135,11 @@ export class AnimLibraryStore {
       this.bin = new Uint8Array(bin);
       this.clips.clear();
       this.state = 'ready';
+      recordAnimLibraryGaps(lib); // unit 124: empty sections play procedurally
       return true;
     } catch (e) {
       console.warn('[characters] animation library unreadable', e);
+      if (!keep) recordFallback('animation', 'library', 'procedural motion', e);
       if (!keep) this.state = 'missing';
       return false;
     }

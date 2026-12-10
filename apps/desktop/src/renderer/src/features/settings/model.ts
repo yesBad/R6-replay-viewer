@@ -24,6 +24,8 @@ export const SECTION_INTRO: Record<SettingsSectionId, string> = {
   hud: 'Choose which replay HUD elements are shown, and tune the interface itself.',
   playback: 'What happens when a round opens.',
   storage: 'Extracted assets are cached on disk and rebuilt on demand when cleared.',
+  diagnostics:
+    'When something looks wrong (a placeholder gun, odd animations, missing sounds), copy the diagnostics or save a debug report and attach it to a bug report. Nothing here contains player or account names.',
 };
 
 export const HUD_LABELS: Record<HudElementKey, { label: string; description: string }> = {
@@ -166,6 +168,8 @@ export function sectionDefaults(section: SettingsSectionId): DeepPartial<Setting
       return { playback: d.playback };
     case 'storage':
       return { assets: { cacheDir: CLEARED } };
+    case 'diagnostics':
+      return {}; // unit 124: no options of its own
   }
 }
 

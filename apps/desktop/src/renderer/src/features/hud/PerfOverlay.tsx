@@ -5,11 +5,13 @@
  *
  * Cheap by construction: the engine measures frames only while the overlay (or the Target 60 fps prompt, or the
  * controller) watches; the overlay reads `engine.perf()` 4 times a second and writes text nodes directly, so
- * React renders it only when it is switched on or moves (minimap shown or not).
+ * React renders it only when it is switched on or moves (minimap shown or not). Unit 124: a last line counts the
+ * fallbacks of the session (Settings › Diagnostics lists them).
  */
 
 import { useEffect, useRef } from 'react';
 import { useSettings } from '../../data';
+import { FallbackBadge } from '../diagnostics/FallbackBadge';
 import { getEngine } from '../engine';
 import type { PerfSummary } from '../engine/AdaptiveQuality';
 import { QUALITY_STEPS, watchPerf } from '../engine/AdaptiveQuality';
@@ -106,6 +108,8 @@ export function PerfOverlay() {
       {LINES.map((l) => (
         <div key={l} data-line={l} className={l === 'fps' ? 'font-semibold' : undefined} />
       ))}
+      {/* unit 124: the stand-ins this session (re-renders only when the count changes) */}
+      <FallbackBadge className="block" testId="perf-fallbacks" />
     </div>
   );
 }

@@ -13,6 +13,7 @@
 import type { AttachmentLens, AttachmentReticle } from '@r6/shared';
 import * as THREE from 'three';
 import { adsPolish, adsTuning } from '../characters/adsPolish';
+import { recordFallback } from '../diagnostics/fallbacks';
 
 /** Lens opacity (a guess: the materials carry no glass parameters, see attachments.md). */
 export const GLASS_OPACITY = 0.1;
@@ -284,6 +285,7 @@ export function loadReticleTexture(url: string): Promise<THREE.Texture | null> {
       })
       .catch((e) => {
         console.warn('[optics] reticle texture failed', url, e instanceof Error ? e.message : e);
+        recordFallback('optics', `reticle ${url.split('/').pop() ?? url}`, 'no reticle', e); // unit 124
         return null;
       });
     textures.set(url, p);
