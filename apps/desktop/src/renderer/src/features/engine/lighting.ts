@@ -29,7 +29,8 @@
  * auto-exposure (no game camera to match).
  *
  * The shadow map is static (`shadowMap.autoUpdate = false`): the map system re-renders it with every
- * instance visible after a load / quality change (`shadowPending`).
+ * instance visible after a load / quality change (`shadowPending`). Destruction changes (`shadowDestruction`)
+ * redraw only the breakables over the cached static layer (unit 112, ./shadowCache.ts).
  *
  * Sun bounce (unit 60, lightingBounce.ts): the GI bake holds no sunlight, the game's probe update adds it.
  * In the frame the map system renders the shadow map (every instance visible) after a GI load or a sun /
@@ -73,6 +74,7 @@ import type { MeterReading } from './post/PostPipeline';
 import type { QualityPreset } from './quality';
 import { AddedRoots } from './sceneScans';
 import { DragDeferred, dragging } from './scrubSystems';
+import { StaticShadowCache } from './shadowCache';
 
 /** Fallback palette (maps without lighting data, the ghost map): the pre-unit-38 look. */
 export const SKY = {
@@ -462,6 +464,20 @@ export class LightingRig {
   readonly fog: THREE.FogExp2;
   /** Set when the static shadow map must be re-rendered (map system consumes it). */
   shadowPending = true;
+  /**
+   * Unit 112: the breakables changed (destruction): refresh the shadow map's breakables over its cached static
+   * layer (./shadowCache.ts; a full refresh while the cache cannot). The map system consumes it.
+   */
+  shadowDestruction = false;
+  /**
+   * The refresh the map system set `shadowMap.needsUpdate` for this frame: `full` (after an `all` cull) or
+   * `partial` (the cache's overlay); null: someone else's (a plain render). Consumed by the shadow render.
+   */
+  shadowPass: 'full' | 'partial' | null = null;
+  /** Static shadow map: the static layer cache (unit 112). */
+  readonly shadowCache: StaticShadowCache;
+  /** Static shadow map renders so far and the CPU ms of the last one (unit 112). */
+  readonly shadowStats = { renders: 0, lastMs: 0 };
   /** The probes need relighting with the sun (done in the next shadow-map frame; unit 60). */
   private bounceDirty = false;
   /** The key (log2) the room fills were last made with: a `hubKey` switch relights them (§ Level). */
@@ -556,6 +572,7 @@ export class LightingRig {
     private renderer: THREE.WebGLRenderer,
   ) {
     this.group.name = 'lighting';
+    this.shadowCache = new StaticShadowCache(renderer);
     this.hemi = new THREE.HemisphereLight(0xffffff, 0xffffff, 1);
     this.sun = new THREE.DirectionalLight(0xffffff, 1);
     this.sun.name = 'sun';
@@ -593,6 +610,7 @@ export class LightingRig {
     scene.add(this.group);
     this.applySunSky(DEFAULT_SUNSKY);
     this.fitShadow(this.lastBox);
+    this.wrapShadowRender();
     this.unsubs.push(
       registerTestHook('lighting.near', ((near: number) => {
         this.nearOverride = Math.max(0, Number(near) || 0);
@@ -606,6 +624,13 @@ export class LightingRig {
         this.bounceOn && this.bounce
           ? this.bounce.readProbe(this.renderer, vol, i, j, k)
           : null) as unknown as () => unknown),
+      // unit 112: ask for a static shadow refresh (`full`, or `destruction`: over the cached static layer when it
+      // can); no argument: the cache's stats
+      registerTestHook('lighting.shadowRefresh', ((kind?: 'full' | 'destruction') => {
+        if (kind === 'full') this.shadowPending = true;
+        else if (kind === 'destruction') this.shadowDestruction = true;
+        return { ...this.shadowCache.stats, ...this.shadowStats };
+      }) as unknown as () => unknown),
     );
   }
 
@@ -671,6 +696,7 @@ export class LightingRig {
     const prev = this.quality;
     this.quality = q;
     this.bounceDirty = true; // the post chain may have gone (unit 60)
+    this.shadowPending = true; // the relight runs in a full refresh (destruction refreshes skip it, unit 112)
     const giOn = !!this.state?.gpu || !this.state;
     setLightingShaderConfig({ gi: giOn ? q.gi : 0, lights: q.lights });
     const reload =
@@ -909,6 +935,41 @@ export class LightingRig {
   }
 
   /**
+   * Static shadow map refreshes (three's `shadowMap.render` with `needsUpdate`) go through the static-layer cache
+   * (unit 112, ./shadowCache.ts) as the map system asked (`shadowPass`), counted, timed on the CPU and profiled as
+   * `shadow:render` (`engine.profile` / `engine.trace` sections).
+   */
+  private wrapShadowRender() {
+    const sm = this.renderer.shadowMap;
+    const render = sm.render;
+    const stats = this.shadowStats;
+    const plain = (lights: THREE.Light[], scene: THREE.Object3D, camera: THREE.Camera) =>
+      render.call(sm, lights, scene as THREE.Scene, camera);
+    sm.render = (lights: THREE.Light[], scene: THREE.Scene, camera: THREE.Camera) => {
+      if (!sm.enabled || (!sm.autoUpdate && !sm.needsUpdate) || !lights.length) return;
+      const pass = this.shadowPass;
+      this.shadowPass = null;
+      const tok = profileMark('shadow:render');
+      const t0 = performance.now();
+      try {
+        if (scene === this.scene)
+          this.shadowCache.render(plain, lights, scene, camera, this.sun.shadow, pass);
+        else {
+          // another scene or light set: drawn as three would; the map system's refresh is redone
+          this.shadowCache.invalidate();
+          plain(lights, scene, camera);
+          if (pass) this.shadowPending = true;
+        }
+        if (this.shadowCache.takeFailed()) this.shadowPending = true;
+      } finally {
+        stats.renders++;
+        stats.lastMs = performance.now() - t0;
+        profileResume(tok);
+      }
+    };
+  }
+
+  /**
    * Fit the sun's orthographic shadow camera around replay-frame bounds (capped to ~260 m), widened by the
    * low-sun margin (`shadowMargin`, or the `shadowReach` tune).
    */
@@ -1012,9 +1073,12 @@ export class LightingRig {
       this.bounceDirty = true;
       this.shadowPending = true; // the relight runs in the map system's next full shadow-map frame
     }
+    // (unit 112: not in a destruction refresh, which leaves the map culled for the camera)
     if (
       this.bounceDirty &&
-      (this.renderer.shadowMap.needsUpdate || !this.sun.castShadow || !(this.quality?.post.enabled ?? true))
+      ((this.renderer.shadowMap.needsUpdate && this.shadowPass !== 'partial') ||
+        !this.sun.castShadow ||
+        !(this.quality?.post.enabled ?? true))
     )
       this.relight();
     // adaptation
@@ -1352,6 +1416,7 @@ export class LightingRig {
     this.sky.geometry.dispose();
     this.skyMat.dispose();
     this.sun.shadow.map?.dispose();
+    this.shadowCache.dispose();
     if (this.scene.environment === this.envRT?.texture) this.scene.environment = null;
     this.envRT?.dispose();
     this.pmrem?.dispose();
