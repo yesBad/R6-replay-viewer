@@ -652,6 +652,7 @@ From phase 5 on, work landed as pull requests into `master` (merge commits, type
 | #42 | Top-level docs brought up to date with #32–#41                                                                         | —                                                                                                                              |
 | #43 | Exposure key fitted to the registered hub frames (`hubKey`, +0.93 EV)                                                  | [Exposure level](#exposure-level-43)                                                                                           |
 | #44 | Map depth pre-pass (`foliagePrepass`); **Target 60 fps** dynamic resolution (off by default)                           | [Depth pre-pass](#depth-pre-pass-and-target-60-fps-44)                                                                         |
+| #45 | Release 0.2.0-beta.5                                                                                                   | [Releases](#releases-32-40)                                                                                                    |
 | #46 | Library match scoreboard fills in round by round (`MatchDetail.statsRounds`); README library shot waits for full stats | —                                                                                                                              |
 | #47 | Cancel abandoned loads; cached rounds decode off the main thread                                                       | [unit 97](docs/units/97-cancel-load.md)                                                                                        |
 | #48 | Keep the 3D view loaded across replay opens (Settings › Graphics, `auto` off at ≤ 8 GB RAM)                            | [unit 99](docs/units/99-engine-reuse.md)                                                                                       |
@@ -673,6 +674,7 @@ From phase 5 on, work landed as pull requests into `master` (merge commits, type
 | #64 | Round equipment prefetched and compiled during the load                                                                | [unit 93](docs/units/93-equipment-prefetch.md)                                                                                 |
 | #65 | r6-dissect: 17 patches on upstream `e6c2ca8` (Siege X operators and maps, one winner, kill credit, plants, no panics)  | [unit 109](docs/units/109-r6-dissect-patches.md)                                                                               |
 | #66 | Integration of #47–#64 (one PR): reconciliations and the quiet-machine A/B                                             | [60 fps batch](#the-60-fps-batch-47-to-64)                                                                                     |
+| #67 | Release 0.2.0-beta.6: the 60 fps batch, the r6-dissect patches                                                         | [Releases](#releases-32-40)                                                                                                    |
 
 ### Per-frame CPU and GPU attribution (#30, #31)
 
@@ -726,6 +728,8 @@ Details: [unit 46 § CPU frame time and hitches](docs/units/46-frame-cost.md#cpu
 
 - **0.2.0-beta.3 (#32).** Background-parsed library updates (`library:matchUpdated`) were overlaid on the match detail without the name tracking, so the scoreboard and "Recorded by" showed real account names with Hide player names on. They are now tracked like every loaded match. The README-shots spec fails if any real name of the match, or of another match the library shows, is on screen.
 - **0.2.0-beta.4 (#40).** Version bump and regenerated README shots. #41 then retook the shots without x-ray outlines, aim indicators or name tags (the reference round's follow moment is picked by eye, `PICKS` in the spec), and added `CLAUDE.md` with the agent conventions ([RELEASING.md](docs/RELEASING.md#readme-screenshots)).
+- **0.2.0-beta.5 (#45).** Version bump and regenerated README shots. #46 then retook the library shot once the match scoreboard had filled in.
+- **0.2.0-beta.6 (#67).** Version bump and regenerated README shots after [the 60 fps batch](#the-60-fps-batch-47-to-64) (#66) and the r6-dissect patches (#65, [unit 109](docs/units/109-r6-dissect-patches.md)).
 
 ### The 60 fps batch (#47 to #64)
 
