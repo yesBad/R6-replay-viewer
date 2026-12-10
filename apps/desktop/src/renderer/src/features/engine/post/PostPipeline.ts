@@ -19,6 +19,7 @@ import { EV_MAX, EV_MIN, EV_SCALE, GAME_EXPO_SCALE_LOG2 } from '../lightingExpos
 import { lookFlags } from '../lightingLook';
 import type { PostPreset } from '../quality';
 import { QUERY_RING, QueryReadback, type QueryReadbackStats } from '../queryReadback';
+import { BLOOM_CURVE, bloomChainGain, WB_KELVIN, WB_REF_K, whiteBalanceMatrix } from './grade';
 import { getPostLook, type HableParams, hable } from './look';
 import {
   BLOOM_PRE_FRAG,
@@ -173,6 +174,11 @@ export class PostPipeline {
    */
   dataTone = true;
   dataLut = true;
+  /** Unit 132: scale on the `gameBloom` intensity (engine.tune `bloomGain`; 0 = no bloom, research only). */
+  bloomGain = 1;
+  /** Unit 132: white-balance temperature for look switch `whiteBalance` (engine.tune `wbKelvin`; 0 = `WB_KELVIN`). */
+  wbKelvin = 0;
+  private wbAt = -1;
   private hableKey: HableParams | null = null;
   private hableS = 1;
   readonly grade: Grade = {
@@ -280,6 +286,7 @@ export class PostPipeline {
       texel: { value: new THREE.Vector2() },
       exposure: { value: 1 },
       threshold: { value: 1 },
+      curve: { value: new THREE.Vector3(0, BLOOM_CURVE.scale, BLOOM_CURVE.power) },
     });
     this.downMat = pass(DOWN_FRAG, { tSrc: { value: null }, texel: { value: new THREE.Vector2() } });
     this.upMat = pass(UP_FRAG, {
@@ -304,6 +311,8 @@ export class PostPipeline {
       aoPower: { value: 1 },
       useBloom: { value: 0 },
       bloomStrength: { value: 0.06 },
+      bloomGame: { value: new THREE.Vector4() },
+      bloomNorm: { value: 1 },
       exposure: { value: 1 },
       saturation: { value: 1 },
       contrast: { value: 1 },
@@ -317,6 +326,8 @@ export class PostPipeline {
       hableB: { value: new THREE.Vector4() },
       useLut: { value: 0 },
       tLut: { value: this.black },
+      useWb: { value: 0 },
+      wb: { value: new THREE.Matrix3() },
       dither: { value: 1 },
     });
     this.upscaleMat = pass(UPSCALE_FRAG, {
@@ -691,6 +702,7 @@ export class PostPipeline {
       p.texel.value.set(1 / this.rw, 1 / this.rh);
       p.exposure.value = this.exposure;
       p.threshold.value = this.bloomThreshold;
+      p.curve.value.set(lookFlags.gameBloom ? 1 : 0, BLOOM_CURVE.scale, BLOOM_CURVE.power);
       this.draw(this.preMat, this.bloom[0]);
       for (let i = 1; i < this.bloom.length; i++) {
         const d = this.downMat.uniforms;
@@ -720,6 +732,15 @@ export class PostPipeline {
     c.tBloom.value = bloomTex;
     c.useBloom.value = bloomTex === this.black ? 0 : 1;
     c.bloomStrength.value = this.bloomStrength;
+    // unit 132 (look switch gameBloom): the game's composite, the chain normalised to unit energy × the intensity
+    c.bloomGame.value.set(
+      lookFlags.gameBloom ? 1 : 0,
+      BLOOM_CURVE.scale,
+      BLOOM_CURVE.power,
+      BLOOM_CURVE.intensity * this.bloomGain,
+    );
+    c.bloomNorm.value =
+      1 / bloomChainGain(this.upMat.uniforms.scatter.value, this.bloom.length || BLOOM_LEVELS);
     c.exposure.value = this.exposure;
     c.saturation.value = this.grade.saturation;
     c.contrast.value = this.grade.contrast;
@@ -727,6 +748,7 @@ export class PostPipeline {
     c.gain.value.copy(this.grade.gain);
     c.vignette.value = this.grade.vignette;
     c.resolution.value.set(this.w, this.h);
+    this.applyWhiteBalance(c);
     this.applyLook(c);
     if (this.ldr) {
       // dynamic resolution: composite at the render size, then upscale (and dither) to the canvas
@@ -754,6 +776,21 @@ export class PostPipeline {
     r.autoClear = prevAutoClear;
   }
 
+  /**
+   * Unit 132, look switch `whiteBalance`: the white-balance matrix of `wbKelvin` (engine.tune `wbKelvin`; 0 =
+   * the switch's `WB_KELVIN`), recomputed only when the temperature changes.
+   */
+  private applyWhiteBalance(c: Record<string, THREE.IUniform>) {
+    const k = this.wbKelvin > 0 ? this.wbKelvin : WB_KELVIN;
+    const on = lookFlags.whiteBalance && Math.abs(k - WB_REF_K) > 1;
+    c.useWb.value = on ? 1 : 0;
+    if (on && k !== this.wbAt) {
+      const m = whiteBalanceMatrix(k);
+      (c.wb.value as THREE.Matrix3).set(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]);
+      this.wbAt = k;
+    }
+  }
+
   /** Map tone curve / LUT uniforms (post/look.ts); the ACES path and the unit-38 grade without them. */
   private applyLook(c: Record<string, THREE.IUniform>) {
     const look = getPostLook(this.renderer);
@@ -775,7 +812,8 @@ export class PostPipeline {
 
   /**
    * Look-dev overrides: bloom, bloomThreshold, ao, aoPower, aoRadius, aoRadiusVm (unit 60), saturation, contrast, vignette (unit-38 grade),
-   * dataTone / dataLut (0 = ignore the map's tone curve / grading LUT).
+   * dataTone / dataLut (0 = ignore the map's tone curve / grading LUT), wbKelvin (unit 132, look switch
+   * `whiteBalance`'s temperature), bloomGain (unit 132, `gameBloom`'s intensity scale).
    */
   setTune(p: Record<string, number>): void {
     if ('reset' in p) {
@@ -790,6 +828,8 @@ export class PostPipeline {
       Object.assign(this.grade, { saturation: 1.04, contrast: 1.06, vignette: 0.18 });
       this.dataTone = true;
       this.dataLut = true;
+      this.wbKelvin = 0;
+      this.bloomGain = 1;
     }
     const n = (k: string) => (typeof p[k] === 'number' && Number.isFinite(p[k]) ? p[k] : undefined);
     this.bloomStrength = n('bloom') ?? this.bloomStrength;
@@ -803,6 +843,8 @@ export class PostPipeline {
     this.grade.vignette = n('vignette') ?? this.grade.vignette;
     if (n('dataTone') !== undefined) this.dataTone = n('dataTone') !== 0;
     if (n('dataLut') !== undefined) this.dataLut = n('dataLut') !== 0;
+    this.wbKelvin = n('wbKelvin') ?? this.wbKelvin;
+    this.bloomGain = n('bloomGain') ?? this.bloomGain;
   }
 
   stats(): PostStats {
