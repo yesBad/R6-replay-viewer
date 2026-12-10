@@ -6,8 +6,8 @@ measures that gain. It ports two per-frame, pure-compute kernels from the render
 to WebAssembly with SIMD128, wires each one in behind a switch, and times both paths on this machine. Both ports give
 the same output as the TypeScript, bit for bit.
 
-**Answer:** Rust as WebAssembly runs these kernels 2–3.6 times faster than TypeScript. That saves 0.2–1.2 ms of a
-16.6 ms frame on this VM. The frame's main CPU cost is three.js draw submission (about 14.5 ms), and WASM cannot
+**Answer:** Rust as WebAssembly runs these kernels 1.7–3.6 times faster than TypeScript. That saves about 0.5–1.5 ms
+of a 16.6 ms frame on this VM (micro-benchmarks; the real-round A/B could not get the shared GPU lock). The frame's main CPU cost is three.js draw submission (about 14.5 ms), and WASM cannot
 touch it. The round-change freeze is not a compute kernel either. Rust is not the lever for 60 fps here. Details
 and the per-kernel verdict are under [Verdict](#verdict).
 
@@ -29,15 +29,15 @@ To rebuild: `rustup target add wasm32-unknown-unknown`, then `node native/kernel
 
 ### The TS side (`engine/wasm/`)
 
-| File            | What                                                                                                                                                                                                                                                                                                            |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kernels.ts`    | Async instantiation of the committed module (Chromium limits synchronous compiles on the main thread), an ABI check, and `WasmHeap`, a 16-byte-aligned bump allocator over the memory. It re-makes its typed views after `memory.grow`, and past 256 MB of registrations it resets (registrations are rebuilt). |
-| `flags.ts`      | The switch state and the two hooks the call sites test. It has no side effects, so the kernels' owners import only this file.                                                                                                                                                                                   |
-| `index.ts`      | `setWasmKernels` (the `engine.experiment` key), `wasmKernelState`, and the hook installation. Turning a kernel on starts the load. The TS path runs until the module is ready.                                                                                                                                  |
-| `pose.ts`       | `sampleBlend` on `blend_pose`.                                                                                                                                                                                                                                                                                  |
-| `clusters.ts`   | `LightClusters.build` on `cell_world`, `bin_lights` and `pack_clusters`.                                                                                                                                                                                                                                        |
-| `*.test.ts`     | Exactness tests, the source-hash check, and the opt-in benchmark (`kernels.bench.test.ts`).                                                                                                                                                                                                                     |
-| `testWorkloads` | The synthetic inputs (test-only).                                                                                                                                                                                                                                                                               |
+| File            | What                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kernels.ts`    | Async instantiation of the committed module (Chromium limits synchronous compiles on the main thread), an ABI check, and `WasmHeap`, a 16-byte-aligned bump allocator over the memory. It re-makes its typed views after `memory.grow`, and past 64 MB of registrations it resets (registrations are rebuilt). A failed `memory.grow` drops the kernels for the session (`kernelFailed`), and every caller keeps its TS path. |
+| `flags.ts`      | The switch state and the two hooks the call sites test. It has no side effects, so the kernels' owners import only this file.                                                                                                                                                                                                                                                                                                 |
+| `index.ts`      | `setWasmKernels` (the `engine.experiment` key), `wasmKernelState`, and the hook installation. Turning a kernel on starts the load. The TS path runs until the module is ready.                                                                                                                                                                                                                                                |
+| `pose.ts`       | `sampleBlend` on `blend_pose`.                                                                                                                                                                                                                                                                                                                                                                                                |
+| `clusters.ts`   | `LightClusters.build` on `cell_world`, `bin_lights` and `pack_clusters`.                                                                                                                                                                                                                                                                                                                                                      |
+| `*.test.ts`     | Exactness tests, the source-hash check, and the opt-in benchmark (`kernels.bench.test.ts`).                                                                                                                                                                                                                                                                                                                                   |
+| `testWorkloads` | The synthetic inputs (test-only).                                                                                                                                                                                                                                                                                                                                                                                             |
 
 The call sites are one line each. Unit 120 owns `characters/animLoco.ts` and unit 119 owns `engine/lightingClusters.ts`,
 and neither kernel's logic was changed:
@@ -104,9 +104,9 @@ R6_122_BENCH=1 R6_REAL=1 R6_122_CACHE=<asset cache> R6_122_OUT=<file.json> \
 
 The benchmark ran in Node 26 (V8, the same engine family as Electron's renderer) on the QEMU vCPU at 2.2 GHz, with
 other workers loading the machine. Each round times every variant once, alternating the order. There are 4 warm-up
-rounds, then 40 recorded ones (after 30 unrecorded passes for the JIT). The tables give µs per call. Three runs were
-made, and the ranges span runs 2 and 3. The 256-light rows of run 3 ran under heavier load (p50 up to 1.7 times p10),
-so p10 is the steadier figure.
+rounds, then 40 recorded ones (after 30 unrecorded passes for the JIT). The tables give µs per call. Four runs were
+made, and the ranges span runs 2–4; the clusters' WASM build with its cell cache is from runs 3–4 (it came after run
+2). Some rows ran under heavier load (p50 up to 1.8 times p10), so p10 is the steadier figure.
 
 **Locomotion blend, real data:** the game's animation library and a real operator's 96-bone body skeleton. The 75
 blends come from `locoSamples` over 5 speeds × 5 directions × 3 crouch levels, with 1–6 clips each (mean 2.2).
@@ -115,7 +115,7 @@ blends come from `locoSamples` over 5 speeds × 5 directions × 3 crouch levels,
 | ---------------------------------------------------------------- | --------- | --------- |
 | `sampleBlend`, TS                                                | 21.7–22.5 | 23.0–27.6 |
 | `sampleBlend`, WASM as the app calls it (hook, writes, copy-out) | 6.1–6.8   | 6.4–7.2   |
-| `blend_pose` kernel alone                                        | 4.6–4.8   | 4.8–5.3   |
+| `blend_pose` kernel alone                                        | 4.5–4.8   | 4.8–5.3   |
 | `locoPose` (whole locomotion pose), TS                           | 52.9–56.6 | 57.8–65.4 |
 | `locoPose`, WASM blend                                           | 34.2–35.5 | 36.6–40.9 |
 
@@ -132,32 +132,66 @@ frame cap, which Villa and Outback reach (unit 65: 199–256 lights). p10 in µs
 
 | Lights / cap per cell | TS build  | of which `updateCells` | WASM build (cells cached) | WASM build, cells every call (run 2) | Kernels alone |
 | --------------------- | --------- | ---------------------- | ------------------------- | ------------------------------------ | ------------- |
-| 62 / 16               | 778–784   | 272                    | 274                       | 548                                  | 236           |
-| 160 / 16              | 1199–1211 | 272                    | 512                       | 779                                  | 417–418       |
-| 256 / 16              | 2504–2570 | 272–276                | 1264                      | 1461                                 | 1055–1094     |
-| 256 / 8 (more drops)  | 2780–2893 | 272–281                | 1534                      | 1672                                 | 1291–1327     |
+| 62 / 16               | 778–811   | 272–274                | 274–291                   | 548                                  | 236–238       |
+| 160 / 16              | 1199–1243 | 272–293                | 512–553                   | 779                                  | 417–431       |
+| 256 / 16              | 2496–2570 | 272–276                | 1185–1264                 | 1461                                 | 1055–1094     |
+| 256 / 8 (more drops)  | 2780–2893 | 272–281                | 1514–1534                 | 1672                                 | 1291–1327     |
 
-Without the cell cache, the binning and packing go from 510–2,510 µs in TS to 275–1,400 µs with WASM, 1.8–2.1 times
-faster. That is less than the pose kernel gains, because the TS binning loop already runs over typed arrays without
-allocating, and V8 compiles such a loop well. The kernels alone take about 2–5 ns per cell test, and SIMD barely
-helped there. Moving the sphere and box tests to `f64x2` lanes cut the kernels by about 6 % (254 → 239 µs at 62
-lights).
+Leaving the cell rebuild aside, the rest of the build (the binning, the packing and the TS around them) goes from
+about 0.51–2.6 ms in TS to 0.27–1.53 ms with WASM, 1.7–1.9 times faster. That is less than the pose kernel gains,
+because the TS binning loop already runs over typed arrays without allocating, and V8 compiles such a loop well.
+SIMD barely helped: moving the sphere and box tests to `f64x2` lanes cut the kernels by about 6 % (254 → 239 µs at
+62 lights), since the loop is branchy and scalar at heart. The replica's TS around the kernels (the light records,
+the corner projections and the copies out) costs 40–200 µs of its build.
 
 **Per frame on this machine (16.6 ms budget):**
 
 | Kernel                                | Saving per frame                                                      | Share of budget |
 | ------------------------------------- | --------------------------------------------------------------------- | --------------: |
 | Pose blend, 10 posed players          | about 0.2 ms (fewer players are posed while the pose cull skips them) |       about 1 % |
-| Clusters, WASM part (62 → 256 lights) | 0.24 → 0.96 ms                                                        |           1–6 % |
+| Clusters, WASM part (62 → 256 lights) | 0.23 → 1.0 ms                                                         |           1–6 % |
 | Clusters, the cell cache (a TS fix)   | 0.27 ms                                                               |     about 1.6 % |
 
 ### Real round (spec 46)
 
-<!-- filled from the locked run -->
+**Not measured.** The run was queued under the shared GPU lock (13 workers on one Quadro P2200) and did not get the
+lock within 2 hours, so this report rests on the micro-benchmarks. The command to take it:
+
+```sh
+export PATH="/c/Program Files/nodejs:$PATH"; source .cache/realenv.sh
+export R6_SHOTS_ROUND=<Chalet R04 .rec> R6_SHOTS_CACHE=<asset cache>
+cd apps/desktop && npx electron-vite build
+export R6_46_PLAY=1 R6_46_VIEWS=fpv,follow3p R6_46_TIMES=60 R6_46_FRAMES=240 R6_46_BENCH=0 R6_46_TAG=u122
+export R6_46_EXP='{"new":{"wasmKernels":true},"new2":{"wasmKernels":true},"old2":{}}'
+npx playwright test 46-frame-cost.spec.ts -g "real round: per-pass" --retries=0
+```
+
+The base measurement is `old` (switch off), then `new`, `new2`, `old2`: drift-balanced. Compare the `chars` and
+`lighting` sections' CPU (expected: about −0.2 ms and −0.5 to −0.8 ms) and the totals. In Electron the module did
+load (spec 46 `stress` with the switch: `ready: true`, no console errors), but the stress scene has no lamps and no
+clip locomotion, so it does not exercise the kernels.
 
 ## Verdict
 
-<!-- filled after the real-round run -->
+| Kernel                        | Faster than TS                          | Saved per frame here (of 16.6 ms)            | Default                             |
+| ----------------------------- | --------------------------------------- | -------------------------------------------- | ----------------------------------- |
+| Locomotion blend (`pose`)     | 3.3–3.6× (kernel), 3.2–3.4× (as called) | about 0.2 ms at 10 posed players (about 1 %) | off                                 |
+| Light clusters (`clusters`)   | 1.7–1.9× (binning and packing)          | 0.23–1.0 ms (1–6 %)                          | off                                 |
+| Cluster cell rebuild (TS bug) | n/a: a cache-key fix                    | 0.27 ms (1.6 %)                              | in the replica; TS fix for unit 119 |
+
+- **Both switches stay off for now.** They are exact by construction (bit-identical output, so the image cannot
+  change), and they are faster in the micro-benchmark. The real-round A/B could not run, though. They are also
+  parallel copies of code that units 119 and 120 are changing in this batch. If either unit changes
+  `LightClusters.build` or `sampleBlend`, the exactness tests here fail, which is the intended alarm, and the Rust
+  port must follow. Turn them on once the batch has merged, the exactness tests still pass, and spec 46 shows the
+  `chars` and `lighting` drops.
+- **The cell-rebuild fix belongs in TypeScript.** Making `LightClusters.cellProj` a `Float64Array` saves 0.27 ms per
+  frame with no Rust. Here that is as much as the WASM clusters gain at 62 lights.
+- **Rust is not the lever for 60 fps on this machine.** Together the kernels save about 0.5–1.5 ms of a frame whose
+  CPU p50 is 15–23 ms. About 14.5 ms of that is three.js draw submission (`scene`): per-draw JavaScript in
+  `setProgram`, uniform refresh and uploads. WASM cannot reach it without a different renderer architecture
+  (multi-draw or `BatchedMesh`, persistent uniform buffers, fewer program switches), which units 116 and 121 attack in
+  TypeScript. The round-change freeze is not a compute kernel either (see below).
 
 ## Where else Rust could pay (estimates, not implemented)
 
@@ -201,11 +235,12 @@ match, `error` says why, and both kernels stay on their TS paths.
 - `engine/wasm/pose.test.ts` (4): the switch and the hook; 600 random blends on 4 skeleton and clip sets (with 1-key
   and up to 70-key tracks), checked bit-exact; that the kernel ran every time rather than handing back to TS; the edge
   cases; the inputs it leaves to TS.
-- `engine/wasm/clusters.test.ts` (3): 8 frames of perspective and ortho views with 0–300 lights and caps of 4–32, with
-  the texture data bit-exact and the same stats and upload ranges; `clear()` and switching paths mid-run; drops under a
-  cap of 2.
-- `engine/wasm/kernels.test.ts` (2): the module is the build of the committed crate sources (SHA-256), it loads, the
-  ABI matches, and the heap grows.
+- `engine/wasm/clusters.test.ts` (4): 8 frames of perspective and ortho views with 0–300 lights and caps of 4–32, with
+  the texture data bit-exact and the same stats and upload ranges; `clear()` and switching paths mid-run; a light with
+  a NaN box left out as the TS loops leave it; drops under a cap of 2.
+- `engine/wasm/kernels.test.ts` (3): the module is the build of the committed crate sources (SHA-256); it loads, the
+  ABI matches, and the heap grows; a failed `memory.grow` drops the kernels (the hook returns false) instead of
+  throwing out of the frame.
 - `engine/wasm/kernels.bench.test.ts`: the benchmark (opt-in).
 - E2e: spec 46 `stress` (mock) passes with `R6_46_EXP='{"wasm":{"wasmKernels":true}}'`. In Electron the module loads
   (`ready: true` from the second variant on), and the console shows no errors.

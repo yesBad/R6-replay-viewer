@@ -53,17 +53,22 @@ other workers.
 | Kernel (per frame)                                                 | TS          | Rust / WASM, boundary included   | Saved per frame           | Share of 16.6 ms |
 | ------------------------------------------------------------------ | ----------- | -------------------------------- | ------------------------- | ---------------: |
 | Locomotion blend (`sampleBlend`), per posed player, real clips     | 22–23 µs    | 6.1–6.8 µs (kernel alone 4.7)    | about 0.2 ms (10 players) |        about 1 % |
-| Light-cluster binning and packing (62 → 256 lights)                | 0.51–2.3 ms | 0.27–1.26 ms                     | 0.24–0.96 ms              |            1–6 % |
+| Light-cluster binning and packing (62 → 256 lights)                | 0.51–2.3 ms | 0.27–1.26 ms                     | 0.23–1.0 ms               |            1–6 % |
 | (The clusters' cell rebuild, a TS cache bug, fixed in the replica) | 0.27 ms     | 0 (rebuilt on projection change) | 0.27 ms, a TS fix         |      about 1.6 % |
 
 - **Where WASM wins.** On code that allocates (the blend: a tuple per key lookup, a 4-argument `Math.hypot`), WASM
-  was 3.3–3.6 times faster. On a typed-array loop that does not allocate (the cluster binning), it was 1.8–2.1 times
+  was 3.3–3.6 times faster. On a typed-array loop that does not allocate (the cluster binning), it was 1.7–1.9 times
   faster. V8 already compiles that kind of loop well. SIMD128 added about 6 % to the binning, because the loop is
   branchy and scalar at heart.
 - **What the boundary costs.** Copying 672 doubles out and the per-sample writes cost 1.5–2 µs per blend call. The
   cluster replica writes its inputs straight into linear memory and copies out only the headers and the index lists
-  in use, 20–40 µs per frame. Big inputs (clips, skeletons) are copied in once.
-- **Ship it on by default?** <!-- filled after the real-round run -->
+  in use. With the light records and corner projections that stay in TS, that is 40–200 µs of its build. Big inputs
+  (clips, skeletons) are copied in once.
+- **Ship it on by default? Not yet.** Both kernels are exact by construction and faster in the micro-benchmark.
+  The real-round A/B (spec 46) could not get the shared GPU lock within 2 hours. The kernels are also parallel copies
+  of code that units 119 and 120 change in the same batch, and their exactness tests are the alarm if those changes
+  drift. The switch stays off until the batch has merged and spec 46 confirms the drops. The 0.27 ms cell-rebuild fix
+  needs no Rust: make `LightClusters.cellProj` a `Float64Array`.
 - **The main CPU cost is untouched.** Draw submission (three.js's per-draw JavaScript: `setProgram`, uniform
   uploads, about 14.5 ms of CPU per frame on Chalet R04) is most of the frame, and a WASM kernel cannot reach it. It
   is a cost of the renderer's architecture, not of the language. Cutting it needs fewer, fatter draws: multi-draw or
