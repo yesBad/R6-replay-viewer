@@ -26,8 +26,12 @@ decode in a worker.
   - the round's load signal goes, so the loading screen does not start from the abandoned load's progress or
     show its error.
 - A released request that settles later finishes nothing: no `finishRound`, no error signal.
-- `useAsync` now deletes a failed cache entry only if it is still its own. A released request that rejects
-  later must not delete the new request for the same key.
+- `prefetchRound(ref, signal)` (unit 101's next-round warm-up) holds its key while its request is pending, also
+  when it shares a view's pending request, until `signal` aborts (the warm-up rebinds or unbinds). Once nothing
+  holds the request, it is released as usual. Before the integration batch a prefetch held nothing, so its
+  request was released on the next tick and main cancelled the parse (`data/prefetch.test.ts`).
+- `useAsync` and the prefetch cache now delete a failed cache entry only if it is still their own. A released
+  request that rejects later must not delete the new request for the same key.
 
 ### Contract (additive)
 

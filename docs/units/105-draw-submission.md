@@ -216,6 +216,11 @@ Villa R04:
   wall reinforcements, a hatch reinforcement, a Shock Wire, a Claymore, a Zoto canister). The few pixels
   that differ elsewhere are in the corner minimap and on name tags, which redraw on their own timers.
 
+- **Integration batch, quiet machine (2026-12-10).** Spec 86 with the three switches off (`old105`, same rounds
+  and views): mean ≤ 0.02/255, no pixel over 8 levels, as the repeat. Spec 46 player views (Chalet R04 and
+  Clubhouse R03 at 60 s, names hidden): off against the repeat is identical to 1–3/255 in first person,
+  follow3p and overhead.
+
 All three switches are on by default.
 
 ## Tests

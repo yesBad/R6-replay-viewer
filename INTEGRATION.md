@@ -653,6 +653,25 @@ From phase 5 on, work landed as pull requests into `master` (merge commits, type
 | #43 | Exposure key fitted to the registered hub frames (`hubKey`, +0.93 EV)                                                  | [Exposure level](#exposure-level-43)                                                                                           |
 | #44 | Map depth pre-pass (`foliagePrepass`); **Target 60 fps** dynamic resolution (off by default)                           | [Depth pre-pass](#depth-pre-pass-and-target-60-fps-44)                                                                         |
 | #46 | Library match scoreboard fills in round by round (`MatchDetail.statsRounds`); README library shot waits for full stats | —                                                                                                                              |
+| #47 | Cancel abandoned loads; cached rounds decode off the main thread                                                       | [unit 97](docs/units/97-cancel-load.md)                                                                                        |
+| #48 | Keep the 3D view loaded across replay opens (Settings › Graphics, `auto` off at ≤ 8 GB RAM)                            | [unit 99](docs/units/99-engine-reuse.md)                                                                                       |
+| #49 | Loading screen: every build phase, time left, alive during stalls                                                      | [unit 96](docs/units/96-loading-eta.md)                                                                                        |
+| #50 | Operator readiness: no forced ready, "Watch with stand-ins"                                                            | [unit 92](docs/units/92-operator-readiness.md)                                                                                 |
+| #51 | Scrubber and timeline controls                                                                                         | [unit 100](docs/units/100-scrub.md)                                                                                            |
+| #52 | Audio warm before the reveal, sound follows the drag, decoded-sound disk cache                                         | [unit 95](docs/units/95-audio-warm.md)                                                                                         |
+| #53 | Performance overlay (F3); Target 60 fps drives a CPU + GPU quality ladder                                              | [unit 102](docs/units/102-adaptive-quality.md)                                                                                 |
+| #54 | Character CPU: no pose for players off the view, bones written only on change                                          | [unit 103](docs/units/103-character-cpu.md)                                                                                    |
+| #55 | Top bar: round spinner; Extracting and the Oodle badge on one line                                                     | —                                                                                                                              |
+| #56 | Engine systems during scrub and round change                                                                           | [unit 101](docs/units/101-scrub-systems.md)                                                                                    |
+| #57 | Per-frame allocation churn                                                                                             | [unit 104](docs/units/104-frame-alloc.md)                                                                                      |
+| #58 | The reveal waits for the map lighting and every warm-up                                                                | [unit 94](docs/units/94-scene-gate.md)                                                                                         |
+| #59 | Uniform uploads and culling cost                                                                                       | [unit 106](docs/units/106-uniforms-culling.md)                                                                                 |
+| #60 | Low-end devices: graphics chosen for this PC, a usable Low preset                                                      | [unit 107](docs/units/107-low-end.md)                                                                                          |
+| #61 | Map load: geometry, merge and BVHs in a worker; byte progress                                                          | [unit 98](docs/units/98-map-load.md)                                                                                           |
+| #62 | Map build: why a map's World is missing; lossy forge indexes healed                                                    | [unit 108](docs/units/108-world-not-found.md)                                                                                  |
+| #63 | Draw submission: chunk pre-pass batches, side variants, device merge                                                   | [unit 105](docs/units/105-draw-submission.md)                                                                                  |
+| #64 | Round equipment prefetched and compiled during the load                                                                | [unit 93](docs/units/93-equipment-prefetch.md)                                                                                 |
+| —   | Integration of #47–#64 (one PR): reconciliations and the quiet-machine A/B                                             | [60 fps batch](#the-60-fps-batch-47-to-64)                                                                                     |
 
 ### Per-frame CPU and GPU attribution (#30, #31)
 
@@ -706,3 +725,224 @@ Details: [unit 46 § CPU frame time and hitches](docs/units/46-frame-cost.md#cpu
 
 - **0.2.0-beta.3 (#32).** Background-parsed library updates (`library:matchUpdated`) were overlaid on the match detail without the name tracking, so the scoreboard and "Recorded by" showed real account names with Hide player names on. They are now tracked like every loaded match. The README-shots spec fails if any real name of the match, or of another match the library shows, is on screen.
 - **0.2.0-beta.4 (#40).** Version bump and regenerated README shots. #41 then retook the shots without x-ray outlines, aim indicators or name tags (the reference round's follow moment is picked by eye, `PICKS` in the spec), and added `CLAUDE.md` with the agent conventions ([RELEASING.md](docs/RELEASING.md#readme-screenshots)).
+
+### The 60 fps batch (#47 to #64)
+
+Eighteen worker branches merged into `integrate/batch-60fps` in this order, `--no-ff`, with typecheck and the unit
+tests after each: #49, #47, #51, #57, #63, #59, #54, #50, #64, #52, #58, #56, #61, #53, #60, #48, #55, #62.
+
+**Merges.** #49, #47, #51, #57 and #55 merged cleanly. The rest needed these resolutions; each kept both sides'
+behaviour:
+
+- **Warm-up registry (#64 into #58's).** One registry, unit 94's (`engine/warmups.ts`). Unit 93's equipment
+  prefetch registers `equipment` there and reports 0 once its loading stage is complete or capped, so the loading
+  screen counts equipment once (in the Equipment stage, never again in "Compiling shaders (N left)").
+  `warmFlags` carries both units' switches.
+- **Loading stages and ETA.** The Equipment stage (#64) runs after the map and the operators (the ETA's critical
+  path adds it after the parallel map / operators branch; prior 10 s, or 2 s on a same-map switch, which reuses
+  the compiled groups and is recorded as `equipment:switch`), beside #52's sound warm-up and #62's
+  "Updating the game file index" build phase. The overlay's degraded titles cover the operators, the equipment and
+  the map, with #62's build hint.
+- **Characters (`setRound`).** #50's round loader with #64's `heroesSettled`; #48's retry also clears the missing
+  animation library.
+- **Raycast (#61 against #57).** #61's packed ray items and prebuilt BVHs, with #57's per-ray scratch (no
+  allocation per ray) re-applied to the new layout.
+- **Quality (#53 against #60).** #60's Low preset (`charLod` 0.6, minimap at 10 Hz) applies first; Target 60 fps's
+  minimap step (`MINIMAP_STEP_MS`, 66 ms) never makes the minimap faster than the preset's own rate.
+- **Engine reuse (#48 against #57).** Listener counts read #57's copy-on-write arrays (`.length`).
+- **Tests.** `mapPrep.test` snapshots #63's `r6DepthBatches` by their stats (their objects carry random uuids);
+  the #62 overlay test sets the stages #64 added.
+
+**Reconciliations** (own commits):
+
+- **Animation rate in Target 60 fps.** Unit 103's `charAnimRate` is a CPU step of unit 102's ladder, after the
+  minimap refresh (`ANIM_RATE_STEP`, `extra.charAnimRate`). The experiment switch is left alone, and
+  `charCpuState` reports `charAnimRateActive`. Target 60 fps stays off by default, and the one-time prompt stays.
+- **Memory-tight PCs** (`engine/memoryDefaults.ts`). `mapLoad.worker` and `prepassBatch` start off on the hardware
+  detection's low tier (unit 107) or with 8 GB of RAM or less (unit 99's threshold). The worker raises the load's
+  peak by 290–770 MB (unit 98), and the pre-pass batches hold 83–175 MB of GPU memory that is never freed
+  (unit 105). A map load waits for the RAM figure still on its way at launch (at most 1 s); experiment switches
+  are pinned until `reset`.
+- **Spec 76.** The newest local replays are Y11S4 (10050079): the fake install's manifest now resolves to it, and
+  the Y11S3.3 codes need a Steam login rather than a manifest. The test assumptions changed, not the code.
+
+- **Next-round warm-up (regression found here, fixed).** Unit 97 releases a round request no view holds on the
+  next tick, and unit 101's `prefetchRound` was such a request: main cancelled the next round's parse, the
+  warm-up ended `failed` and the round change compiled 26 programs (master 16). A prefetch now holds its round
+  key while pending, until the warm-up moves on (its rebind or unbind aborts the load, and the request is then
+  released if no view holds it), so closing the player still stops the parse (`data/index.ts`,
+  `data/prefetch.test.ts`, `nextRoundWarm.test.ts`). The warm-up reaches `done` and the change builds 14.
+- **E2E after merging (four specs, fixed).** Specs 22, 25, 35 and 96 failed on the merged branch: three from
+  test assumptions the new loading screen and timeline changed, one (96) from the Equipment stage's place in the
+  time left. Details under Measurements below.
+
+**Measurements** (quiet machine, 2026-12-09 and 10: Quadro P2200, 1600 × 900, a 54 Hz display, so 54 fps is the
+ceiling; master `2cd8b63` against this branch, interleaved A B B A, means of two runs per side). Spec 46
+`-g "real round"`, paused views at 30 / 60 / 90 s. "Uncapped fps" is the bench render without vsync; "Ready" is
+open to playable.
+
+High:
+
+| Round     | View     | fps p10     | fps p50     | CPU p50 (ms) | GPU p50 (ms) | Draws       | Uncapped fps | Ready (s) |
+| --------- | -------- | ----------- | ----------- | ------------ | ------------ | ----------- | ------------ | --------- |
+| Chalet    | fpv      | 44.6 → 53.3 | 54.5 → 54.4 | 18.3 → 13.1  | 18.2 → 16.4  | 821 → 606   | 39.1 → 45.4  | 43 → 58   |
+| Chalet    | follow3p | 36.1 → 53.2 | 54.3 → 54.1 | 20.1 → 14.5  | 18.0 → 16.9  | 945 → 651   | 38.1 → 42.1  |           |
+| Chalet    | overhead | 36.0 → 53.3 | 54.9 → 54.1 | 20.1 → 13.9  | 19.5 → 17.6  | 1352 → 922  | 34.9 → 39.9  |           |
+| Clubhouse | fpv      | 24.2 → 35.9 | 33.4 → 45.8 | 34.8 → 25.3  | 33.8 → 25.5  | 1758 → 1151 | 24.6 → 30.0  | 48 → 57   |
+| Clubhouse | follow3p | 24.1 → 27.4 | 28.6 → 45.5 | 35.4 → 26.6  | 29.0 → 23.7  | 1858 → 1230 | 26.4 → 31.7  |           |
+| Clubhouse | overhead | 24.2 → 27.2 | 27.5 → 31.9 | 34.6 → 29.3  | 33.9 → 30.1  | 1986 → 1945 | 21.6 → 24.0  |           |
+| Villa     | fpv      | 21.0 → 27.2 | 27.3 → 45.2 | 35.7 → 26.4  | 34.4 → 26.5  | 1910 → 1202 | 20.8 → 24.0  | 42 → 61   |
+| Villa     | follow3p | 24.1 → 27.2 | 27.3 → 40.9 | 35.6 → 27.6  | 31.7 → 26.2  | 1958 → 1237 | 20.5 → 24.5  |           |
+| Villa     | overhead | 16.9 → 16.5 | 24.3 → 27.2 | 41.4 → 35.1  | 44.8 → 43.1  | 2521 → 2198 | 14.5 → 15.6  |           |
+
+Low (unit 107's preset):
+
+| Round     | View     | fps p10     | fps p50     | CPU p50 (ms) | GPU p50 (ms) | Draws       | Uncapped fps | Ready (s) |
+| --------- | -------- | ----------- | ----------- | ------------ | ------------ | ----------- | ------------ | --------- |
+| Chalet    | fpv      | 37.1 → 53.3 | 53.7 → 53.7 | 14.0 → 10.7  | 15.8 → 15.5  | 757 → 545   | 53.6 → 50.4  | 72 → 53   |
+| Chalet    | follow3p | 53.3 → 53.4 | 53.7 → 53.9 | 12.5 → 10.0  | 14.5 → 15.2  | 840 → 547   | 54.7 → 49.5  |           |
+| Chalet    | overhead | 53.4 → 53.2 | 53.7 → 53.7 | 11.4 → 11.0  | 15.8 → 16.3  | 1215 → 787  | 49.7 → 50.9  |           |
+| Clubhouse | fpv      | 22.8 → 36.0 | 36.6 → 45.9 | 28.3 → 21.7  | 27.7 → 20.7  | 1651 → 1047 | 33.2 → 34.9  | 79 → 60   |
+| Clubhouse | follow3p | 31.7 → 36.0 | 45.7 → 45.6 | 25.5 → 22.6  | 22.6 → 20.8  | 1717 → 1091 | 33.2 → 37.0  |           |
+| Clubhouse | overhead | 27.4 → 27.3 | 45.2 → 40.9 | 26.4 → 25.9  | 26.2 → 24.6  | 1895 → 1856 | 29.5 → 33.0  |           |
+| Villa     | fpv      | 16.6 → 36.0 | 31.8 → 45.8 | 30.9 → 22.1  | 28.7 → 21.5  | 1799 → 1094 | 29.9 → 31.3  | 72 → 63   |
+| Villa     | follow3p | 25.7 → 31.7 | 36.6 → 45.8 | 27.5 → 22.9  | 23.8 → 21.1  | 1828 → 1111 | 30.4 → 34.1  |           |
+| Villa     | overhead | 27.1 → 27.2 | 27.5 → 31.9 | 31.4 → 29.6  | 32.6 → 29.9  | 2348 → 2028 | 20.2 → 25.5  |           |
+
+- **Per frame** the CPU tick falls 15–31 % and the draws 2–37 % (a third in the first-person and follow views).
+  GPU time falls by up to 25 % on Clubhouse and Villa and by 1–2 ms on Chalet. fps p10 is up or level in every
+  view. Chalet now holds the display's 54 fps in all three views at High (p10 36–45 → 53). Clubhouse and Villa
+  gain 12–18 fps p50 in first person and follow. Villa's overhead view stays GPU-bound (16–17 fps p10).
+  Clubhouse's overhead p50 at Low drops 45 → 41 with p10 level. Low's Chalet bench is 3–5 fps lower in first
+  person and follow: unit 107's Low draws the real characters where master drew capsules.
+- **Per unit**, each unit's switches off on this branch (60 s, paused): unit 103 saves 1.7–4.2 ms of CPU and
+  0.8–2.9 ms of GPU, unit 105 250–430 draws and 0.4–4.5 ms of CPU, unit 106 0–1.6 ms; unit 104 moves no p50
+  (its gain is allocation and GC). Tables:
+  [103](docs/units/103-character-cpu.md), [105](docs/units/105-draw-submission.md),
+  [106](docs/units/106-uniforms-culling.md).
+- **Ready time** is longer at High (Chalet 43 → 58 s, Clubhouse 48 → 57 s, Villa 42 → 61 s): the loading screen
+  now waits for the equipment, the scene's programs and the sound (units 93, 94, 95) instead of revealing a scene
+  that still compiles (play: 64 → 15 programs built while playing). At Low it is shorter (72 → 53, 79 → 60,
+  72 → 63 s).
+- **Target 60 fps** (unit 102; off by default, the banner offers it): while playing (spec 102, Chalet R04 and
+  Clubhouse R03) it raised the mean fps in all eight segments, by 0.6–4.6. Paused views at the display's cap gain
+  nothing: an interval of 18.5 ms is over the controller's 18.3 ms threshold, so it engages and releases steps
+  until it learns the cap (Chalet: about a minute, fps p10 53 → 48). Details in
+  [102](docs/units/102-adaptive-quality.md).
+
+Hitches (spec 46 `-g "real round: hitches"`, Chalet R04, three master and two integration runs):
+
+| Flow    | Gap p50 (ms) | Gap p90 (ms)  | Worst gap (ms) | Gaps > 100 ms | Gaps > 250 ms | Tick p50 (ms) | Programs built |
+| ------- | ------------ | ------------- | -------------- | ------------- | ------------- | ------------- | -------------- |
+| play    | 18.6 → 18.1  | 36.6 → 36.5   | 325 → 243      | 63 → 64       | 1.3 → 0.5     | 24.4 → 19.8   | 64 → 15        |
+| seek    | 30.1 → 18.1  | 54.3 → 45.4   | 325 → 299      | 10 → 9        | 1.3 → 1.0     | 24.5 → 21.0   | 2 → 0          |
+| drag    | 54.5 → 36.5  | 121.4 → 99.6  | 176 → 155      | 19 → 10       | 0.0 → 0.0     | 50.0 → 35.4   | 0 → 0          |
+| dragoff | 54.4 → 36.8  | 115.2 → 108.8 | 159 → 156      | 17 → 15       | 0.0 → 0.0     | 47.5 → 40.5   | 0 → 0          |
+| camera  | 36.0 → 18.3  | 36.7 → 36.5   | 127 → 100      | 7 → 1         | 0.0 → 0.0     | 27.1 → 22.9   | 6 → 0          |
+| follow  | 36.1 → 36.0  | 90.2 → 72.8   | 187 → 175      | 41 → 31       | 0.0 → 0.0     | 34.6 → 28.0   | 0 → 0          |
+| round   | 36.6 → 36.0  | 195.1 → 118.6 | 905 → 1683     | 41 → 41       | 6.7 → 3.5     | 36.0 → 28.1   | 16 → 14        |
+
+Drags run at a 30 % shorter tick with half the frames over 100 ms, and the camera flow has one such frame instead
+of seven. The play flow's 15 programs are the warm-up's destruction variants, compiled on quiet frames (19–74 ms).
+The round change's worst gap doubles while its total does not: in the 3 s after it, every run loses 2.8–3.1 s of
+frame time (master, this branch, and with the warm-up or the pre-pass batches off). On master it falls in four or
+five frames of 0.26–0.77 s; with the warm-up done, in one of 1.6–1.7 s. It is work the rebind queues in the GPU
+process (it lands in whichever GL call waits first), not traced yet ([101](docs/units/101-scrub-systems.md)).
+
+Map load (spec 90, warm asset cache, one run per side; peaks are Windows' peak working sets over the load):
+
+| Round         | Build                             | Ready (s) | Map / scene / sound stage (s) | Load: frames > 100 ms, worst (ms) | Peak MB: renderer / GPU / main | First 10 s after ready: worst gap (ms) |
+| ------------- | --------------------------------- | --------- | ----------------------------- | --------------------------------- | ------------------------------ | -------------------------------------- |
+| Chalet R04    | master                            | 40        | 26 / 13 / 0                   | 81, 5346                          | 2364 / 2573 / 1875             | 310                                    |
+| Chalet R04    | this branch                       | 49        | 22 / 4 / 6                    | 105, 5338                         | 3197 / 2638 / 1834             | 148                                    |
+| Clubhouse R03 | master                            | 51        | 33 / 17 / 0                   | 85, 5035                          | 2716 / 1962 / 1774             | 239                                    |
+| Clubhouse R03 | this branch                       | 62        | 27 / 6 / 7                    | 102, 5902                         | 3239 / 2191 / 1790             | 272                                    |
+| Outback R02   | master                            | 43        | 30 / 11 / 0                   | 67, 5761                          | 2631 / 2726 / 1590             | 544                                    |
+| Outback R02   | this branch                       | 71        | 29 / 11 / 7                   | 95, 7050                          | 3572 / 2227 / 1645             | 254                                    |
+| Clubhouse R03 | this branch, worker and batch off | 65        | 31 / 6 / 6                    | 108, 6046                         | 3022 / 2090 / 1774             | 271                                    |
+
+- **Ready time** is longer by 9–28 s. All of it is unit 93's Equipment stage (43 s Chalet, 55 s Clubhouse, 59 s
+  Outback, against its 60 s cap), which holds the reveal until every operator's weapons, gadgets and their
+  programs are in, by design: in unit 93's own runs no equipment program was built in play. The map stage got
+  1–6 s faster (unit 98's worker) and the scene stage 8–11 s shorter on Chalet and Clubhouse (level on Outback).
+  The worst gap in the first 10 s after the reveal halves on Chalet and Outback (310 → 148, 544 → 254 ms).
+- **Memory while loading** peaks 0.5–0.9 GB higher in the renderer. The map worker and the pre-pass batches are
+  about 0.2 GB of it on Clubhouse (both off: 3239 → 3022 MB); the rest is the warm-ups holding equipment and
+  sound. Both switches start off on the low tier or with 8 GB of RAM or less.
+- **Memory after the load** (spec 83, Clubhouse R03, settled): main 892 → 312 MB, renderer 1834 → 1876 MB, GPU
+  process 1638 → 1831 MB, together 345 MB less than master. GL allocations 2147 → 2412 MB: the pre-pass batches
+  (about 175 MB) and the equipment's textures (+87 MB).
+
+Loading (spec 32 `-g "real round"`, Chalet R04):
+
+- **Warm** (asset cache built): ready 49.4 → 49.7 s. The time left appears at 11 s (30 s shown, 39 s to go) and
+  never rises; the bar never goes back.
+- **Cold** (empty asset cache, built from the game files; two pairs in opposite orders): 106–113 s → 162–197 s.
+  The build and the map take the same time; the branch then waits 34 s for the operator models and 25 s for the
+  equipment, which master extracted after the reveal. On a cold build the time left rises once after the map
+  (60 s → 150–240 s with 50–64 s to go). Details in [96](docs/units/96-loading-eta.md).
+
+Re-open (spec 99 `-g real`, unit 99's Keep 3D view loaded, Off against On; master always disposes): the same round
+again is ready in 4 s instead of 41–42 s, the next round on the same map in 13–14 s instead of 46 s, another map
+and the first round again in 29–41 s instead of 45–50 s. The kept engine holds about 1.5 GB more in the library.
+Details in [99](docs/units/99-engine-reuse.md).
+
+Sound (spec 95 `-g "real round"`, Villa R04, two runs each): master reveals with the AudioContext suspended and
+nothing decoded; its first cue sounds 5.0 and 5.7 s after the reveal, and in the next 8–16 s 3–7 cues come late
+and 10–27 are dropped. This branch reveals with 42 buffers decoded and the first cue on the reveal frame, with none
+late or dropped ([95](docs/units/95-audio-warm.md)).
+
+Look parity (spec 86, Chalet R04, Clubhouse R02 and Outback R02, 12 clean free-camera views; mean level difference
+of 255 / share of pixels off by more than 8 levels):
+
+- Each unit's default-on switches off against the shipped image: 103, 104, 105 and 106 all ≤ 0.03 / 0 %, the same
+  as a repeat shot. No switch is turned off for its look.
+- Against master: Clubhouse and Outback 0.00 / 0 % in every view. Chalet differs in two views (0.13–0.14 / 0.3 %) and
+  slightly in two more (≤ 0.04 / 0.02 %), always on alpha-tested foliage edges (single needle and bush pixels),
+  not visible at 3× zoom. It is deterministic (master's repeat is identical) and no switch changes it, so it comes
+  from code without a switch; not traced.
+- Player views (spec 46 shots, Chalet R04 and Clubhouse R03 at 60 s, names hidden): units 103 and 105 off against
+  the repeat are identical to 1–3 / 255. The 3D view is identical to master in every view. The HUD differs where
+  the batch changed it (the control bar's previous / next buttons, the timeline's event ticks). The corner minimap
+  differs by tile timing: after an `engine.experiment` call it re-renders 8.8 % differently on master as well.
+
+Stability: no GL errors, lost contexts or renderer crashes in any of the runs' main logs (about 45 sessions,
+including every real-round run above); the shadow pass's compressed-texture re-upload crash did not occur.
+
+Mock e2e (`--retries=0`; the core specs on master, then on this branch, back to back; then specs 92 to 107):
+
+- Master: 22, 23, 25, 26, 32 and 35 pass. Spec 24's stress check fails (aerial orbit 26.7 and 25.9 fps against a
+  floor of 58, on a 54 Hz display).
+- This branch: spec 24's stress check fails the same way (22.9 and 29.7 fps). Four specs failed that pass on
+  master or on their unit's branch. CI runs no e2e, so nothing had combined the units before. All four are fixed:
+  - Specs 22 and 35 acted while the loading screen was still up. Units 93 and 94 keep it up a few seconds longer.
+    Keys work under it, the pointer does not, and the engine ticks at 4 Hz under it (unit 98). Both specs now
+    wait for the player's `data-ready`, as specs 97 and 102 do.
+  - Spec 25 seeked with a timeline click 1 s after a DBNO marker. Since unit 100 that click jumps 2 s before
+    the event. The spec now seeks through the playback store.
+  - Spec 96: a round switch's time left stayed hidden through the 6 s parse. Guesses for the stages after the
+    parse made up 49 % of the estimate, above the 40 % limit (39.7 % without the Equipment stage, from the same
+    history). Before the round arrives, a switch inside the match now assumes the match's map, so those stages
+    use its history. A same-map switch's equipment is a 2 s guess until a switch is recorded (`session.ts`,
+    `eta.ts`, unit tests).
+- After the fixes: 22, 23, 25, 26, 32, 35, 92, 93, 94, 96, 97 and 101 pass (21 tests; the 6 real-data cases
+  are skipped without `R6_REAL`), and 25, 32, 93, 94, 96 and 101 again on the final build after the review
+  fixes. In the first run of specs 92 to 107 every mock test except spec 96 passed (21), and the 10 real-data
+  cases were skipped.
+
+**Gaps** (none blocks the batch; each is in its unit doc):
+
+- The round change still stalls about 3 s (as on master), now in one long frame instead of four or five
+  ([101](docs/units/101-scrub-systems.md)).
+- Ready time includes unit 93's Equipment stage: 43–59 s on these rounds, against its 60 s cap
+  ([93](docs/units/93-equipment-prefetch.md)).
+- With Keep 3D view loaded set to Off (master's only behaviour), memory grows over re-opens: the renderer
+  1.7 → 3.0 GB and the JS heap 149 → 242 MB in five opens. Not traced ([99](docs/units/99-engine-reuse.md)).
+- Target 60 fps on a display below 55 Hz engages and releases steps while paused at the cap until it learns the
+  cap, about a minute; it stays off by default ([102](docs/units/102-adaptive-quality.md)).
+- Chalet's foliage edges differ from master in 0.3 % of the pixels in two views (not visible, deterministic, not
+  traced). The corner minimap re-renders differently after an `engine.experiment` call, on master too.
+- On a cold build the time left rises once after the map stage and over-estimates until the last 25 s
+  ([96](docs/units/96-loading-eta.md)).
+- A cold first open takes 50–90 s longer than on master: the operator and equipment models are extracted before
+  the reveal instead of after it.

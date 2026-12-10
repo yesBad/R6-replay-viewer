@@ -143,12 +143,12 @@ Without the warm-up pass, the first pass after launch showed a different tactica
 (the followed player's marker), in `new` against both `old` and `same` alike, which pins it on the pass order. The
 overlay draws markers from the snapshot, not from the poses.
 
-Spec 86 on the real maps could not run in this session: with about 15 parallel workers on one 5 GB GPU, VRAM was
-full (4.9 GB used, 5–6 GB more in shared memory), real frames took over 100 s, and a Chalet run passed its 1 h
-limit without completing one measured block. The switches only decide which players are posed and whether
-unchanged bones are rewritten, so a real map adds no new way for the image to change. Running spec 86 with
-`R6_86_EXP='{"old":{"charPoseCull":false,"boneUploadDirty":false},"same":{}}'` on a free GPU is the remaining
-check.
+**Real maps, quiet machine (integration batch, 2026-12-10).** Spec 86 with
+`R6_86_EXP={"old103":{"charPoseCull":false,"boneUploadDirty":false},"same":{}}` (Chalet R04, Clubhouse R02,
+Outback R02, 12 clean views): off against shipped differs by at most 0.02/255 on average with no pixel over 8
+levels, the same as the repeat. Spec 86's views are free-camera eye poses with few bodies in them, so spec 46 also
+shot the player views (`R6_46_SHOTS=1`, Chalet R04 and Clubhouse R03 at 60 s, player names hidden): the
+switches off against the repeat run are identical to 1/255 in every view.
 
 ## Switches
 

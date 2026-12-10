@@ -210,23 +210,34 @@ id replaces it until unregistered.
 
 ## Measurements
 
-**Real rounds: not measured under representative conditions yet.** The A/B (spec 102 `-g "real round"`, Target 60
-fps off / on / off / on on the same played segments of Chalet R04 and Clubhouse R03) ran while the parallel units'
-e2e suites shared the machine: 35–81 Electron processes, CPU at 70–100 %, and the GPU (Quadro P2200, 5 GB) at
-92 % with 4.85 GB of video memory in use. Both arms drew 0.1–6 fps (GPU 60–300 ms and a CPU tick of 45–190 ms per
-frame, gaps of 1–60 s between frames), so their fps p10 / p50 say nothing about the controller. To measure on an
-idle machine:
+**Real rounds on a quiet machine** (integration of #47 to #64, 2026-12-09; Quadro P2200, a display at 54 Hz,
+so 54 fps is the ceiling). Spec 102 `-g "real round"`, Target 60 fps off / on / off / on on the same played
+segments, means of the two runs per arm:
 
-```
-source .cache/realenv.sh   # R6_REAL=1 and the game paths; never print or commit its values
-R6_SHOTS_ROUND=<Chalet R04 .rec> R6_SHOTS_CACHE=<copy of an asset cache> R6_102_VIEWS=fpv,overhead \
-  R6_102_TIMES=30,60 bun run --cwd apps/desktop e2e 102-perf-overlay.spec.ts -g "real round" --retries=0
-```
+| Round         | Segment        | Off: fps mean / p10 | On: fps mean / p10 | Steps engaged while on                                                  |
+| ------------- | -------------- | ------------------- | ------------------ | ----------------------------------------------------------------------- |
+| Chalet R04    | 30 s, fpv      | 44.9 / 27.8         | 47.3 / 40.1        | minimap, charAnimRate, prepass, draw300, draw200, msaa, scale11         |
+| Chalet R04    | 30 s, overhead | 53.2 / 54.0         | 54.8 / 54.2        | charAnimRate, ssao, draw200, draw300                                    |
+| Chalet R04    | 60 s, fpv      | 38.0 / 27.5         | 38.8 / 27.3        | minimap, charAnimRate, draw200, draw300                                 |
+| Chalet R04    | 60 s, overhead | 43.2 / 27.6         | 47.0 / 27.8        | charAnimRate, prepass, draw300                                          |
+| Clubhouse R03 | 30 s, fpv      | 38.2 / 27.5         | 42.8 / 27.4        | minimap, charAnimRate, draw300, prepass, ssao, scale11, scale10, scale9 |
+| Clubhouse R03 | 30 s, overhead | 26.7 / 22.8         | 27.3 / 22.9        | charAnimRate, prepass, draw200                                          |
+| Clubhouse R03 | 60 s, fpv      | 29.9 / 22.6         | 32.1 / 27.1        | minimap, charAnimRate, draw300, draw200                                 |
+| Clubhouse R03 | 60 s, overhead | 28.9 / 27.4         | 29.6 / 27.4        | charAnimRate                                                            |
 
-Each row (console and `%TEMP%\r6-e2e\102\<tag>-real.json`) has fps mean / p10 / p50, frame p99, the CPU and GPU
-medians while on, the engaged steps and the controller's log.
+While playing, Target 60 fps raised the mean frame rate in every row (+0.6 to +4.6 fps); p10 rose in two rows and
+stayed within noise elsewhere (the drops are vsync multiples: 27 fps is two 54 Hz refreshes).
 
-What the contended runs do show:
+Paused (spec 46, the same rounds at High, 30 / 60 / 90 s), it does not help on this display. The paused views
+already run at the 54 Hz cap, and an interval of 18.5 ms is over the 18.3 ms threshold (budget × slack), so every
+frame counts as slow until the controller learns the cap. On Chalet it engaged minimap, charAnimRate, draw200,
+prepass and msaa, found two steps flat, learned `capIv` 18.65 ms and had released every step by 90 s (up to 30
+changes in the run). Against Target 60 fps off, the churn cost fps p10 in Chalet's fpv (53.3 → 47.5) and
+follow (53.2 → 48.9) views. Clubhouse and Villa, which are below the cap, moved by ±3 fps p10 either way, about
+the runs' noise. Target 60 fps stays off by default; the banner offers it when frames stay slow.
+
+The earlier runs (before the merge) shared the machine with the parallel units' e2e suites (35–81 Electron
+processes, the GPU at 92 %) and drew 0.1–6 fps. What they show:
 
 - On real rounds the controller gets CPU ticks and GPU timer readings and acts on them. Examples: `scale11` on
   Chalet's overhead (GPU-bound, 67–104 ms GPU); `scale11`, then `draw300` on Clubhouse's overhead when the CPU
@@ -264,11 +275,13 @@ costs 130–600 draws and 1–3 ms of CPU, and saves up to 10 ms of GPU on Chale
 
 ## Known gaps
 
-- The CPU ladder is short. Unit 103 adds the characters' animation rate through `registerQualityStep`.
+- The CPU ladder is short: unit 103's animation rate (`charAnimRate`, after the minimap) is its fourth step.
 - The banner's 20 s counts only while the window has focus. A user who watches with the window unfocused (a second
   monitor) is never asked.
 - MSAA and SSAO changes reconfigure the post chain: one frame of reallocation per change, as with the render
   scale.
 - Each decision needs 20 fresh samples after 8 settle frames. At 3 fps that is about 10 s per step, so a very slow
   machine takes minutes to walk the ladder.
-- The real-round A/B above is still to be run on an idle machine.
+- On a display under 55 Hz the controller treats the display cap as slow frames until two flat steps teach it the
+  cap: about a minute of engaging and releasing steps on Chalet, which costs fps p10 while paused. Reading the
+  refresh rate up front (an idle rAF interval) would avoid it.

@@ -76,11 +76,34 @@ load: p50 gaps 147 vs 326 ms) had 15 vs 27 refreshes and 58 vs 91 minimap render
 **Next round warm-up (mock):** reaches `done` 110–330 ms after it starts (next round 5, 5 variant materials, all
 compiled already: the mock rounds share their events).
 
-**Real round (Chalet R04, spec 46 hitches `seek,drag,dragoff,drag,dragoff,round`, warm-up on / off interleaved):**
-not measured. With the other units' apps running, the real round ran at about 0.1 fps (the seek flow drew 16 frames,
-p50 gap 8.5 s) and a screenshot timed out, so the numbers would say nothing. The flows and switches are in place for
-the run (`R6_46_HEXP='{"nextRoundWarm":false}'` for the off side; `warmBeforeRound` in the report says how far the
-warm-up got before the change).
+**Real round (Chalet R04, quiet machine, integration batch, 2026-12-10).** Spec 46 `-g "real round: hitches"`,
+flows `play,seek,drag,dragoff,camera,follow,round`, master `2cd8b63` against the integration branch. Means of
+three master and two integration runs:
+
+| Flow    | Gap p90 (ms) | Worst gap (ms) | Gaps > 100 ms | Tick p50 (ms) | Programs built |
+| ------- | ------------ | -------------- | ------------- | ------------- | -------------- |
+| drag    | 121 → 100    | 176 → 155      | 19 → 10       | 50 → 35       | 0 → 0          |
+| dragoff | 115 → 109    | 159 → 156      | 17 → 15       | 48 → 41       | 0 → 0          |
+| round   | 195 → 119    | 905 → 1683     | 41 → 41       | 36 → 28       | 16 → 14        |
+
+The drag throttles hold on real data: a third fewer frames over 100 ms in a drag and a CPU tick 30 % shorter.
+
+The next-round warm-up first measured `failed`: unit 97 releases a round request that no view holds, and the
+warm-up's `prefetchRound` was such a request, so main cancelled the parse ("Round load cancelled") and the round
+change compiled 26 programs. Since the integration batch, a prefetch holds its round key while it is pending,
+until the warm-up moves on: `WarmDeps.next` gets an `AbortSignal` that a rebind or unbind aborts, and the
+request is then released if no view holds it (`data/index.ts`, tests `data/prefetch.test.ts` and
+`nextRoundWarm.test.ts`). The warm-up then reaches `done` in 10 s of play (67 variants, 21 compiled in 11
+batches) and the round change builds 14 programs, against 16 on master.
+
+The round change still stalls. In the 3 s after it, every run loses 2.8–3.1 s of frame time: master, the
+integration, with the warm-up on or off, and with unit 105's pre-pass batches on or off (`R6_46_HEXP`). What
+changes is how the time is split. On master it is four or five frames of 0.26–0.77 s (one waits for the variant
+programs). With the warm-up done it is one frame of 1.6–1.7 s, so the worst gap doubles while the total stays.
+The time shows up in whichever GL call waits
+first (a buffer upload, a texture upload, or the next frame's `decal:tint` program link), so it is work queued
+in the GPU process by the rebind, not one call. Finding it needs a GPU-process trace (a known gap below).
+The warm-up stays on: it takes the programs out of the change and does not add stall time.
 
 **Mock specs 35, 34, 27, 38, 22:** 22 and 27 pass. Spec 35 (destruction and stress) and spec 38's quality-preset test
 time out at this load on master as well (run back to back against a master checkout: same failures at the same
@@ -116,6 +139,8 @@ holes) passes on this branch (6.5 min).
 - **No warm-up** when the current round is left before 6 s of play, for the last round of a match, or on a machine
   whose frames are always over 150 ms apart.
 - **Memory.** The next round's data is held from the prefetch (as every opened round already is).
+- **The round change's stall** (2.8–3.1 s of frame time over 3 s on real Chalet, master as well): work the rebind
+  queues in the GPU process, not traced yet. With the warm-up done it lands in one frame of 1.6–1.7 s.
 - **Minimap tiles after a discrete seek (not from this unit).** After a seek, or a drag without the throttle, the
   fpv minimap's tiles can miss content the live render shows (in spec 101: specks of the cabinet's landed pieces near
   2F, about 60 minimap pixels): a tile drawn on those frames is not drawn again, as nothing its epoch tracks changes

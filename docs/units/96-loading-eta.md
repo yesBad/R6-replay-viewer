@@ -76,12 +76,18 @@ The loading screen of unit 32 showed real progress, but it had four problems:
 - **Expected duration.**
   - It comes from the history for this map and this kind of work, else from any map, else from a built-in prior.
   - The kind of work is one of: `round:parse|memory|disk|cache|mock`, `build:built|cached|loaded`,
-    `map:load|loaded`, `characters:extract|load`, `scene:settle`.
+    `map:load|loaded`, `characters:extract|load`, `equipment:load|switch` (unit 93), `scene:settle`.
+  - A same-map switch's map counts as short and known without a record. Its equipment, which reuses the compiled
+    groups, is a 2 s guess (`PRIOR_EQUIPMENT_SWITCH_MS`) until a switch is recorded (`equipment:switch`).
+  - Before the round arrives, a round switch inside the match assumes the match's map (the rounds of a match share
+    it; the match comes from the last round's data, never from a file path), so the stages after the parse use
+    that map's history at once. A stage that then runs differently (a map reload) takes its real kind of work. Added in the integration batch: the
+    Equipment stage's guess otherwise kept the time left hidden through a 6 s parse (spec 96).
   - Only a record of the kind of work this load does counts as known. Priors, and any record used while the kind
     of work is still unknown, are guesses. Example: a map seen before is guessed as cached, a new map as a cold
     build (`PRIOR_BUILT_MS` 40 s).
 - **Overall.** Replay data, then the longer of (map scene + map) and the other gate stages (operators), then the
-  renderer gate. Background stages (sound) never count.
+  equipment (unit 93), then the renderer gate. Background stages (sound) never count.
 - **When it shows.** At least 60 % of the time left comes from measured rates or history (`CONFIDENT_SHARE`).
   The time appears after 0.8 s of confidence and disappears after 2 s without it. A first load ever, or a new
   map, shows no time until the build or map rate is known.
@@ -143,6 +149,26 @@ The loading screen of unit 32 showed real progress, but it had four problems:
 | sweep                                                 | 1.6 s per pass         | LoadingOverlay.tsx |
 
 ## Measurements
+
+**Quiet machine (integration batch, 2026-12-10).** Chalet R04, spec 32 `-g "real round"`, master `2cd8b63`
+(no time left, no Equipment stage) against the integration branch. Cold is an empty asset cache (the build reads
+the game files); the two cold pairs ran in opposite orders, since the first run of a pair reads the game files
+from disk and the second partly from the OS cache:
+
+| run              | master  | integration | time left (integration): shown vs actual                                   |
+| ---------------- | ------- | ----------- | -------------------------------------------------------------------------- |
+| warm             | 49.4 s  | 49.7 s      | first at 11 s: 30 s vs 39 s; up to 16 s low mid-way; within 2 s at the end |
+| cold, run first  | 105.9 s | 196.6 s     | first at 59 s: 300 s vs 138 s; 60 s vs 102 s at 95 s, then up to 180–240 s |
+| cold, run second | 113.4 s | 162.4 s     | first at 33 s: 180 s vs 129 s; 60 s vs 106 s at 56 s, then up to 150–180 s |
+
+- **Never backwards.** The bar never went back in any of the six runs.
+- **Stalls.** The longest stretch without a visible change was 5.0 s warm and 4.4–6.9 s cold. Every run of
+  both builds has one frame of 5.3–6.4 s that ends the map stage.
+- **Cold is longer by design.** In the second pair the build (74 s) and the map (done at 97–98 s) take the same
+  time on both. The integration then waits 34 s for the operator models (unit 92) and 25 s for the gadget models
+  and equipment (unit 93), which master extracted after the reveal.
+- **Time left on a cold build** counted down with the build, then rose once the map was done and the operators'
+  and equipment's models were extracting, and over-estimated until the last 25 s (see Known gaps).
 
 Real round: Chalet, `Match-2026-11-25_20-06-26-22976` R04, spec 32 `-g "real round"`. The machine was
 heavily loaded during every run: about 65 other Electron processes from parallel work shared the CPU and the
@@ -206,5 +232,8 @@ P2200. All times are therefore several times longer than on an idle machine. The
     the loaded machine, the cold run without history showed 60 s left with 620 s to go. The next load had
     history and was within 10 %. A prior scaled by how much slower the measured stages ran than their own
     priors would help.
+  - On the quiet machine's cold builds (integration batch) the time left went the other way after the map:
+    from 60 s up to 150–240 s while the operator models and the equipment extracted (50–64 s to go), so it
+    went up once on a first open.
 - **History is per machine and per user-data dir.** It is not shared between installs, and it does not know
   about texture-quality changes, which change map load time.

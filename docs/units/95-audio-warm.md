@@ -84,7 +84,18 @@ No `engine.experiment` switch: nothing here changes the image. The warm gate is 
 
 - **Disk cache.** The first branch start converted and wrote 50 files (0.98 MB) for the window at 60 s. The second start found them (same `<fingerprint>-d1` folder) and served the window from disk: 48 of the 50 files were touched (hit) during that run, none rewritten. After the second run's playback the folder held 107 files (3.56 MB).
 - Under this load even disk hits trickled in over four minutes (renderer and main process saturated), which is why the 6 s cap let the reveal go on at "0 / 48": the cap is what keeps sound from ever holding the reveal on a slow machine.
-- First-cue latency on an idle machine is the mock result above (scheduled on the reveal frame); a quiet-machine real rerun is listed under known gaps.
+
+**Real, Villa R04, quiet machine** (integration batch, 2026-12-10; master `2cd8b63` against the integration branch,
+two runs each, interleaved, each from a hard-linked cache copy without decoded sound):
+
+| After the reveal           | master                                          | integration                           |
+| -------------------------- | ----------------------------------------------- | ------------------------------------- |
+| AudioContext at the reveal | `suspended`, 0 buffers                          | `running`, 42 buffers decoded         |
+| First cue sounds           | 5.0 s, 5.7 s after the reveal                   | on the reveal frame (0 ms, both runs) |
+| Next 8–16 s                | 33 and 27 cues: 7 and 3 late, 27 and 10 dropped | 13 and 13 cues: none late or dropped  |
+| Ready                      | 37 s, 49 s (sound never waited for)             | 69 s, 73 s                            |
+
+Ready includes unit 93's Equipment stage as well as the sound stage; spec 90 times the stages separately.
 
 ## Known gaps
 
@@ -92,4 +103,3 @@ No `engine.experiment` switch: nothing here changes the image. The warm gate is 
 - The warm window covers 3 s at the start time; a cue later than that, whose conversion is cold, can still be late on its first play (the 8 s prefetch usually covers it).
 - The disk cache is keyed on the live install only (the sound path reads the live install); a per-build key is needed if sound for other builds is added.
 - The renderer budget uses `navigator.deviceMemory` (capped at 8 GB by Chromium).
-- The real Villa R04 before / after was measured on a saturated machine (see Measurements); rerun `95-audio-warm.spec.ts -g "real round"` (`R6_REAL=1`, `R6_95_ROUND`, `R6_95_SEEK=60`, `R6_95_CACHE=<%TEMP% copy>`, `R6_95_WAIT_MS`) on a quiet machine for first-cue latency numbers.

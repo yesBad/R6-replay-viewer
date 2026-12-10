@@ -120,12 +120,27 @@ Memory over five mock cycles (spec 99 (a)): JS heap after GC 18.1 → 19.4 MB, t
 programs 67 → 76 (once per new operator and view combination), no listener growth. In the library the kept engine
 holds what the player held for its last round and nothing more (see above).
 
-**Real rounds: not measured yet.** Two attempts on Chalet R04 on 2026-12-09 ran next to 14 app instances of
-parallel units, with 4.5–4.8 GB of the GPU's 5 GB in use before the app started and the CPU at 100 %. The first
-open took 13 minutes to ready, at 0.1–3 fps while 340 programs linked; such timings say nothing about this change.
-The real test records, for Off and On: open-to-ready time, the loading stages, programs, textures and geometries,
+**Real rounds, quiet machine (integration batch, 2026-12-10).** Spec 99 `-g real`, Chalet R04, then R05 (same
+map), Clubhouse R03 (other map) and R04 again, Off / On / On / Off in one session each, warm asset cache. Open to
+ready, wall time (the two runs per setting):
+
+| Open                 | Off (disposed on leave) | On (kept)    |
+| -------------------- | ----------------------- | ------------ |
+| First                | 48.4 s, 46.2 s          | 57.6, 48.0 s |
+| Same round again     | 42.1 s, 41.2 s          | 4.1, 4.2 s   |
+| Same map, next round | 45.8 s, 45.6 s          | 13.6, 13.4 s |
+| Other map            | 50.3 s, 50.4 s          | 41.3, 35.9 s |
+| First round again    | 45.0 s, 46.0 s          | 34.8, 28.8 s |
+
+Kept re-opens say "Already loaded" for the build and the map (the same round also "36 sounds ready"); every
+open still runs the Equipment stage (unit 93). In the library, the kept engine holds about
+1.5 GB more (all processes: 2.3 GB with Off, 3.8–3.9 GB with On), as designed. Over the five opens, Off grows: the
+renderer's working set 1.7 → 3.0 GB and the JS heap 149 → 242 MB at the fifth open, against 2.0–2.2 GB and
+150–180 MB with On. The engine is disposed each time, so something outside it accumulates (a known gap below).
+
+The test records, for Off and On: open-to-ready time, the loading stages, programs, textures and geometries,
 the JS heap and the working sets per process (`app.getAppMetrics()`, so the GPU process too), in the library and
-in the player. Run it on a quiet machine:
+in the player. To run it again:
 
 ```
 source .cache/realenv.sh
@@ -189,8 +204,8 @@ the real re-open measurement.
   Unit 107 (hardware tiers) may refine it.
 - A context loss while a round is shown rebuilds the scene without bringing the loading screen back (the session
   is complete). The map and operators pop in as they load, as before this unit.
-- Re-open times on real rounds are not measured yet (see Measurements): the machine was saturated by parallel
-  runs.
+- With Off (dispose on leave, master's only behaviour), memory grows over re-opens on real rounds: the
+  renderer 1.7 → 3.0 GB and the JS heap 149 → 242 MB over five opens (Measurements). Not traced yet.
 - Weapon attachments (`optics/index.ts`): an open of another game build drops the attachment models without
   disposing their GPU buffers. That happened before within one player mount; a kept engine meets it whenever
   matches of different seasons are opened in turn. The parts are small (sights, grips, muzzles), and the memory
