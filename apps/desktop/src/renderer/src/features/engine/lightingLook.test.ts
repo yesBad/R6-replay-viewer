@@ -16,6 +16,7 @@ import { HUB_KEY_EV, LOOK_DEFAULTS, lookFlags, lookKeyLog2, setLookFlags } from 
 import {
   DIFFUSE_LOSS_DIRECT,
   DIFFUSE_LOSS_INDIRECT,
+  DIRECT_SPECULAR,
   lightingUniforms,
   patchLightingShader,
   physicalParsChunk,
@@ -28,8 +29,15 @@ afterEach(() => {
 });
 
 describe('look switches', () => {
-  it('ships diffuseEnergy and hubKey on and the meter off; set by known boolean keys only, reset by null', () => {
-    expect(LOOK_DEFAULTS).toEqual({ meter: false, diffuseEnergy: true, hubKey: true });
+  it('ships everything but the meter on; set by known boolean keys only, reset by null', () => {
+    expect(LOOK_DEFAULTS).toEqual({
+      meter: false,
+      diffuseEnergy: true,
+      hubKey: true,
+      gameBloom: true,
+      whiteBalance: true,
+      gameSpecular: true,
+    });
     expect(setLookFlags({})).toEqual(LOOK_DEFAULTS);
     const off = setLookFlags({ meter: true, diffuseEnergy: 0 as unknown as boolean, bogus: true } as never);
     expect(off.meter).toBe(true);
@@ -107,5 +115,16 @@ describe('shader patches', () => {
     expect(s.fragmentShader).not.toContain('#include <lights_physical_pars_fragment>');
     expect(s.fragmentShader).toContain('r6DiffuseLoss');
     expect(s.uniforms.r6DiffuseLoss).toBe(lightingUniforms.r6DiffuseLoss);
+  });
+
+  it("unit 132: puts three's direct specular line behind r6GameSpec, with the Blinn-Phong lobe before BRDF_GGX", () => {
+    const c = physicalParsChunk() ?? '';
+    expect(THREE.ShaderChunk.lights_physical_pars_fragment).toContain(DIRECT_SPECULAR);
+    expect(c).not.toContain(DIRECT_SPECULAR);
+    expect(c).toContain('r6GameSpec > 0.5 ? r6BlinnPhong(');
+    expect(c.indexOf('vec3 r6BlinnPhong(')).toBeLessThan(c.indexOf('vec3 BRDF_GGX('));
+    expect(c.indexOf('struct PhysicalMaterial')).toBeLessThan(c.indexOf('vec3 r6BlinnPhong('));
+    const s = patched();
+    expect(s.uniforms.r6GameSpec).toBe(lightingUniforms.r6GameSpec);
   });
 });

@@ -21,6 +21,17 @@
  *   each map's minimum-EV clamp; Fortress' frame meters at its range's edge, where only the key moves the level,
  *   so the gap is not a radiance scale. Off: unit 60's key (`engine.tune({ expoKey })` still overrides the base).
  *
+ * - `gameBloom` (unit 132): the game's bloom form. Bright pass x · saturate(x / 16)² per channel (compute s00301:
+ *   x · I · saturate(k · x)^p, no threshold) instead of unit 38's soft knee at 1 that let lit walls and floors
+ *   bloom; composite x + I · max(B − x · w(x), 0) = max(x · (1 − I · w) + I · B, x) with the chain at unit energy
+ *   (s02320) instead of adding 0.06 × the chain, so flat bright areas are not lifted; I = 0.25 fitted to the
+ *   garage window's halo (post/grade.ts, docs/units/132-bloom-grade.md).
+ * - `whiteBalance` (unit 132): a Bradford white balance from a 5400 K Planckian white to 6504 K on the exposed HDR
+ *   colour before the display curve, fitted on the four registered in-engine frames (`engine.tune({ wbKelvin })`).
+ * - `gameSpecular` (unit 132): sun and lamp specular as the game's world resolve forms it, normalised Blinn-Phong
+ *   F0 · (n + 2) / 8 · N·H^n without Fresnel or visibility, instead of three's GGX · Smith · Schlick, whose Fresnel
+ *   reaches 1 at grazing angles (a low sun glares off floors 10–25× brighter than F0).
+ *
  * Checked and not changed: the game's world resolve applies the SSAO to the GI, the clustered lamps and the
  * sun specular (strength `SSAOProvider[4].x`) and to the sun diffuse (`[4].y`), i.e. to nearly all light, as
  * the viewer's composite does; both strengths are CPU constants (docs/research/lighting.md § Look parity).
@@ -30,12 +41,18 @@ export interface LookFlags {
   meter: boolean;
   diffuseEnergy: boolean;
   hubKey: boolean;
+  gameBloom: boolean;
+  whiteBalance: boolean;
+  gameSpecular: boolean;
 }
 
 export const LOOK_DEFAULTS: Readonly<LookFlags> = Object.freeze({
   meter: false,
   diffuseEnergy: true,
   hubKey: true,
+  gameBloom: true,
+  whiteBalance: true,
+  gameSpecular: true,
 });
 
 /**
