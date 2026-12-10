@@ -675,8 +675,63 @@ depends only on the map's range and on the rendered radiance ratio.
 
 Unit 57 read the post-curve additive term as the bloom; it is the grain. The bloom texture comes from
 `BloomFilter` (s00322, s01888: a 15-tap Gaussian). The viewer's composite adds its bloom at
-the same point (after the exposure, before the curve), so the order already matches; its strength
-(0.06) and threshold stay unit 38's, since the game's are not in the shaders.
+the same point (after the exposure, before the curve), so the order already matches.
+
+**Bloom bright pass and composite** (unit 132). The bloom source is s00301 (`MaskColors` cbuffer, a 16 × 16
+compute shader): per channel, with x the exposed HDR colour (× exp2 of the log exposure, as in step 1),
+
+    w = sqrt(saturate(10 · min(1 − |2u − 1|, 1 − |2v − 1|))) · reg2.y · saturate(reg2.x · x)^reg2.w
+        + saturate(mask.r)        (mask: a 4-tap sample of a mask texture)
+    out.rgb = x · w,  out.a = the edge fade
+
+There is **no threshold**: every pixel gives away a share of itself that grows with its exposed value up to
+1 / reg2.x, and the edge fade keeps the screen border out. `BloomFilter` (s00302–s00318, s00322–s00339,
+s01888 …) is a separable 15-tap Gaussian whose offsets and weights are CPU constants (15 + 15 vec4 and a size
+at reg 30). The composite's w(x) in step 2 has the same form as the bright pass (cb7.x, cb7.w ↔ reg2.x,
+reg2.w), so the composite first removes what the pixel gave to the blur and then adds the blur back: a flat
+bright area keeps its level, light only moves from bright pixels to their surroundings, and the max() never
+darkens. The constants k (reg2.x / cb7.x), I (reg2.y / cb7.y) and p (reg2.w / cb7.w) are set by the CPU.
+
+The post settings' `0x1B7CA120` component (45 B: u8 1, u8 1, six f32, two zero f32, u32 `0xA79412B6`, u8 1) is
+the only bloom-shaped data found:
+
+| Map       | six f32                   |
+| --------- | ------------------------- |
+| Fortress  | 8, 1, 1, 0.05, 0.3, 2     |
+| Clubhouse | 0, 1, 0, 0.002, 1.5, 1.75 |
+| Chalet    | 1, 1, 1, 0.001, 1, 1.5    |
+| Villa     | 1, 1, 1, 0.025, 1, 1.75   |
+| Calypso   | 3, 1, 0.5, 0.01, 2, 4.5   |
+| Kanal     | 15, 1, 0.5, 0.001, 0.3, 2 |
+| Outback   | 3, 1, 0.5, 0.05, 2, 4.5   |
+
+They read like two (k, I, p) triples or a lens-flare / dirt set; which value feeds which register is not in
+the shaders, so the viewer does not use them.
+
+**Grading LUT generation.** `ColorLUTGeneration` (s00397, s00433, s00464; cbuffer {float, 5 × vec4, [4 × vec4]})
+computes LUT = saturate(M · (id + s · (lerp(stripA, stripB, t) − id))): M = rows at regs 6–8, s = reg1.w,
+t = reg0.x, all CPU constants. In the grading component (`0xDD20F8A5`) the u32 after the selector
+`0x3B9A54D9` is 2 on maps with a LUT and 0 without. The main menu's world LUT is the identity. No white-balance
+or colour-temperature component was found in the post settings: apart from the LUT, the game's frames are not
+re-balanced after the lighting. The LUTs grade differently per map: Fortress warms and lifts (grey diagonal
+102 → 132 / 125 / 120 of 255, mean shift +37 / +21 / +17), Chalet lifts and cools towards purple (3 / 3 / 11 at
+black, 125 / 122 / 131 at mid grey), Outback warms the shadows and cools the highlights, Villa is close to the
+identity; Clubhouse, Calypso and Kanal have none.
+
+**Colour of the frames** (unit 132, the four registered hub frames of § Level, grey-world CCT of the mean
+display-linear colour, McCamy; chroma = mean (max − min) of the 8-bit channels / 255). See
+docs/units/132-bloom-grade.md for the viewer's numbers before and after.
+
+| Frame            | game CCT | game chroma | viewer (unit 131) CCT | chroma |
+| ---------------- | -------- | ----------- | --------------------- | ------ |
+| Clubhouse garage | 5411 K   | 0.048       | 4215 K                | 0.092  |
+| Kanal            | 7030 K   | 0.042       | 4860 K                | 0.063  |
+| Fortress         | 4138 K   | 0.15        | 4159 K                | 0.16   |
+| Calypso          | 5993 K   | 0.079       | 5707 K                | 0.136  |
+
+The warm cast is not from any one light: turning off the lamps, the room fills, the emissive, the sun or the sun
+bounce one at a time moves the garage and Kanal CCT by at most about 8 mired. It is in the GI × albedo, i.e. the
+baked probes' warm lamp light on the beige / brown albedos, which the game's frames show as near-neutral grey.
 
 The HDR-output variants run Uchimura's GT curve instead, with the peak (`× 0.01`) and five shape
 constants. The tone component's 500 is likely that peak in nits.
@@ -837,8 +892,10 @@ s00565 are the skin / SSS variants and s00443 / s00459 / s00504 / s00566 the ref
   scattering) off the indirect diffuse. Look switch `diffuseEnergy` (**on**) drops both
   (`lightingShader.ts` `physicalParsChunk`, three's chunk with the two lines behind `r6DiffuseLoss`).
 - Sun and lamp specular are normalised Blinn-Phong, (n + 2) / 8 · N·H^n · F0 with n = 2 / α⁴ − 2, with no
-  Fresnel or visibility term (three: GGX, Smith, Schlick). Not changed: on rough interiors it moves little,
-  and it changes highlights, not levels.
+  Fresnel or visibility term (three: GGX, Smith, Schlick). Look switch `gameSpecular` (unit 132) draws it
+  that way, with three's 1 / π convention ((n + 2) / 8π, as the viewer's Lambert term has 1 / π): the peak
+  is within about 0.8–1.3× of GGX, but at grazing angles (a low sun on a wet-looking floor or a window
+  frame) there is no Schlick rise towards 1.
 - The reflection passes add (SSLR · w + (1 − w) · probes) × envBRDF × specular occlusion to the lit target
   (unit 70); s00443 / s00459 run with AO = 1, s00504 / s00566 with AO_a. A G-buffer flag (bit 64) enables
   the SSAO per material, bit 32 the SSLR.
@@ -1236,3 +1293,6 @@ Chalet's view under a tree (metered 4.08, inside its range; § Contrast) is left
   diffuse without three's Fresnel / multiple-scattering loss, as the game's world resolve does; `meter` (off
   until the key is refitted) meters every pixel the same within the game's EV100 −10 … 21 (§ Look parity);
   `hubKey` (on) raises the exposure key factor by 0.93 EV to the registered hub frames' level (§ Level).
+  Unit 132 adds `gameBloom` (the game's bright pass and energy-moving composite, § SDR display chain),
+  `whiteBalance` (a Bradford white balance before the curve) and `gameSpecular` (the game's normalised
+  Blinn-Phong direct specular without Fresnel); defaults and numbers in docs/units/132-bloom-grade.md.

@@ -12,7 +12,9 @@
  * view is rendered with every look switch off (`before`), as shipped (`after`) and with each switch flipped
  * from the shipped state, after the eye adaptation settles. Per shot, in the page (960 × 540 canvas, canvas pixels only):
  * the mean display-linear luminance (sRGB decode, as unit 53 / 57 quote frame means), its p5 / p50 / p95,
- * and the log2 exposed luminance (inverse of the game's SDR chain) mean and p5 … p95 spread.
+ * and the log2 exposed luminance (inverse of the game's SDR chain) mean and p5 … p95 spread; colour (unit 132):
+ * `cct` (McCamy, of the mean display-linear colour: grey-world white point), `chroma` (mean (max − min) / 255)
+ * and `clipped` (share of pixels with a channel ≥ 250).
  *
  * Reference images (REFS below): fetched at run time into the output folder when missing (never committed),
  * measured the same way. They are marketing stills, not registered to a pose: they bound the level and
@@ -110,7 +112,14 @@ test('look switches reach the engine and every combination renders', async () =>
     await hook(page, 'engine.setQuality', 'high');
     const def = await lookOf(page);
     const keys = Object.keys(def);
-    expect(def).toEqual({ meter: false, diffuseEnergy: true, hubKey: true });
+    expect(def).toEqual({
+      meter: false,
+      diffuseEnergy: true,
+      hubKey: true,
+      gameBloom: true,
+      whiteBalance: true,
+      gameSpecular: true,
+    });
     const off = Object.fromEntries(keys.map((k) => [k, false]));
     const now = (await hook<{ look: Look }>(page, 'engine.experiment', { look: off })).look;
     expect(now).toEqual(off);
@@ -172,6 +181,11 @@ export interface LumStats {
   /** log2 of the exposed luminance (inverse game SDR chain): mean and p95 − p5 spread (EV). */
   logMean: number;
   spread: number;
+  /** Unit 132: grey-world colour temperature (McCamy, of the mean display-linear rgb) and mean chroma (max − min). */
+  cct: number;
+  chroma: number;
+  /** Unit 132: share of pixels with a channel at 250+ (clipped highlights). */
+  clipped: number;
 }
 
 /** Luminance statistics of images (PNG / JPEG bytes), measured in the page at 640 × 360. */
@@ -199,12 +213,27 @@ async function lumStats(page: Page, files: Record<string, string>): Promise<Reco
         };
         const L: number[] = [];
         const E: number[] = [];
+        const rgb = [0, 0, 0];
+        let chroma = 0;
+        let clipped = 0;
         for (let i = 0; i < W * H; i++) {
           const [r, g, b] = [d[i * 4], d[i * 4 + 1], d[i * 4 + 2]];
+          rgb[0] += srgb(r);
+          rgb[1] += srgb(g);
+          rgb[2] += srgb(b);
+          chroma += (Math.max(r, g, b) - Math.min(r, g, b)) / 255;
+          if (Math.max(r, g, b) >= 250) clipped++;
           L.push(0.2126 * srgb(r) + 0.7152 * srgb(g) + 0.0722 * srgb(b));
           E.push(Math.log2(Math.max(1e-4, 0.2126 * inv(r) + 0.7152 * inv(g) + 0.0722 * inv(b))));
         }
         const mean = L.reduce((a, b) => a + b, 0) / L.length;
+        // McCamy CCT of the mean colour (sRGB primaries → XYZ)
+        const [mr, mg, mb] = rgb;
+        const X = 0.4124 * mr + 0.3576 * mg + 0.1805 * mb;
+        const Y = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb;
+        const Z = 0.0193 * mr + 0.1192 * mg + 0.9505 * mb;
+        const nn = (X / (X + Y + Z) - 0.332) / (0.1858 - Y / (X + Y + Z));
+        const cct = 449 * nn ** 3 + 3525 * nn ** 2 + 6823.3 * nn + 5520.33;
         const logMean = E.reduce((a, b) => a + b, 0) / E.length;
         L.sort((a, b) => a - b);
         E.sort((a, b) => a - b);
@@ -216,6 +245,9 @@ async function lumStats(page: Page, files: Record<string, string>): Promise<Reco
           p95: q(L, 0.95),
           logMean,
           spread: q(E, 0.95) - q(E, 0.05),
+          cct: Number.isFinite(cct) ? cct : 0,
+          chroma: chroma / (W * H),
+          clipped: clipped / (W * H),
         };
       }
       return out;
