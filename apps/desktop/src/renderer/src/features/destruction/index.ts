@@ -71,11 +71,11 @@ export function register(): void {
   /** Engine context of the bound system (for the warm-up's compile). */
   let bound: EngineContext | null = null;
   const warm = new NextRoundWarm({
-    next: async (round) => {
+    next: async (round, signal) => {
       if (!round.matchId || round.roundIndex === undefined) return null;
       const ref = nextRoundOf(await prefetchMatch(round.matchId), round);
       if (!ref) return null;
-      const next = await prefetchRound(ref);
+      const next = await prefetchRound(ref, signal);
       return next.header?.worldId === round.header?.worldId ? next : null;
     },
     plan: (next) => {

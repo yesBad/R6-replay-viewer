@@ -163,9 +163,13 @@ async function loadMatch(matchId: string): Promise<MatchDetail | null> {
 function cached<T>(key: string, fn: () => Promise<T>): Promise<T> {
   let p = promiseCache.get(key) as Promise<T> | undefined;
   if (!p) {
-    p = fn();
-    promiseCache.set(key, p);
-    p.catch(() => promiseCache.delete(key));
+    const mine = fn();
+    p = mine;
+    promiseCache.set(key, mine);
+    // only its own entry: a released round request (unit 97) may fail after a new one took the key
+    mine.catch(() => {
+      if (promiseCache.get(key) === mine) promiseCache.delete(key);
+    });
   }
   return p;
 }
@@ -178,24 +182,35 @@ function cached<T>(key: string, fn: () => Promise<T>): Promise<T> {
 export function prefetchMatch(matchId: string): Promise<MatchDetail | null> {
   return cached(`library:match:${matchId}`, () => loadMatch(matchId));
 }
-export function prefetchRound(ref: RoundRef): Promise<RoundData> {
+/**
+ * Unit 97 releases a round request no view holds. A prefetch wants its round until it arrives or `signal`
+ * aborts (the warm-up moved on), so it holds the key meanwhile, also when it shares a view's pending request.
+ * Once nothing holds a pending request, it is released as usual.
+ */
+export function prefetchRound(ref: RoundRef, signal?: AbortSignal): Promise<RoundData> {
   initLoadSignals();
   const key = roundKey(ref);
-  return cached(`round:${key}`, () => {
-    // unit 97 releases a request no view holds; a prefetch (unit 101's next-round warm-up) wants its round
-    // until it arrives, so it holds the key while pending (a finished request stays cached, nothing to release)
-    const unhold = roundHolds.hold(key);
-    return loadRound(ref)
-      .catch((e) => {
-        // a failed background load leaves no error signal behind: opening the round later loads it afresh
-        useLoadSignals.setState((s) => {
-          const { [key]: _, ...rounds } = s.rounds;
-          return { rounds };
-        });
-        throw e;
-      })
-      .finally(unhold);
+  if (signal?.aborted) return Promise.reject(new Error('Round prefetch aborted'));
+  const unhold = roundHolds.hold(key);
+  signal?.addEventListener('abort', unhold, { once: true });
+  const p = cached(`round:${key}`, () => {
+    const load = loadRound(ref);
+    // a failed background load leaves no error signal behind: opening the round later loads it afresh
+    load.catch(() =>
+      useLoadSignals.setState((s) => {
+        const { [key]: _, ...rounds } = s.rounds;
+        return { rounds };
+      }),
+    );
+    // the cache holds the request itself, so a released request is forgotten (`dropped` matches it)
+    return load;
   });
+  const done = () => {
+    signal?.removeEventListener('abort', unhold);
+    unhold();
+  };
+  p.then(done, done);
+  return p;
 }
 
 /** Replay data as the renderer shows it: player names hidden when the setting says so (./playerNames). */

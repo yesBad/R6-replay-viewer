@@ -189,6 +189,29 @@ describe('NextRoundWarm', () => {
     expect(h.batches).toHaveLength(0);
   });
 
+  it('a rebind or unbind aborts the pending load (its round request can be released)', async () => {
+    const signals: AbortSignal[] = [];
+    const h = harness(items(2));
+    const next: WarmDeps['next'] = (_r, signal) => {
+      signals.push(signal);
+      return new Promise(() => {}); // never arrives
+    };
+    const w = new NextRoundWarm({ ...h.deps, next });
+    w.bind(round(1));
+    await untilLoaded(w);
+    expect(w.stats.state).toBe('loading');
+    expect(signals.map((s) => s.aborted)).toEqual([false]);
+    const r2 = round(2);
+    w.bind(r2);
+    expect(signals[0].aborted).toBe(true);
+    await untilLoaded(w);
+    // the same round bound again (a 'round' event) still wants its next round
+    w.bind(r2);
+    expect(signals.map((s) => s.aborted)).toEqual([true, false]);
+    w.bind(null);
+    expect(signals.map((s) => s.aborted)).toEqual([true, true]);
+  });
+
   it('off: nothing starts', () => {
     const h = harness(items(2));
     const w = new NextRoundWarm(h.deps);

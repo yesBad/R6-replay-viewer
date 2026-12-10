@@ -38,8 +38,11 @@ export interface WarmItem {
 }
 
 export interface WarmDeps {
-  /** The round after `round` in its match (null: last round, no match, another map). */
-  next(round: RoundData): Promise<RoundData | null>;
+  /**
+   * The round after `round` in its match (null: last round, no match, another map). `signal` aborts when the
+   * warm-up no longer wants it (rebind, unbind): a load nothing else waits for is then released (unit 97).
+   */
+  next(round: RoundData, signal: AbortSignal): Promise<RoundData | null>;
   /** The chunk meshes the next round draws with a variant, with that variant (null: the map changed). */
   plan(next: RoundData): WarmItem[] | null;
   /** Has this material been compiled (drawn or compiled ahead) before? */
@@ -69,6 +72,8 @@ export class NextRoundWarm {
   /** The next round, loaded and waiting for a quiet frame to be planned. */
   private nextRound: RoundData | null = null;
   private gen = 0;
+  /** Aborts the pending `next` load on a rebind. */
+  private loadAbort: AbortController | null = null;
   private played = 0;
   private queue: WarmItem[] = [];
   private inFlight = false;
@@ -86,6 +91,11 @@ export class NextRoundWarm {
 
   bind(round: RoundData | null): void {
     this.gen++;
+    // the same round bound again (a 'round' event re-binds it): its next round is still wanted
+    if (round !== this.round) {
+      this.loadAbort?.abort();
+      this.loadAbort = null;
+    }
     this.round = round;
     this.nextRound = null;
     this.played = 0;
@@ -149,15 +159,20 @@ export class NextRoundWarm {
     const st = this.stats;
     st.state = 'loading';
     this.startedAt = this.now();
-    this.deps.next(round).then(
+    const abort = new AbortController();
+    this.loadAbort = abort;
+    this.deps.next(round, abort.signal).then(
       (next) => {
         if (gen !== this.gen) return;
+        this.loadAbort = null;
         this.nextRound = next;
         st.next = next?.roundIndex;
         st.state = next ? 'planning' : 'none';
       },
       () => {
-        if (gen === this.gen) st.state = 'failed';
+        if (gen !== this.gen) return;
+        this.loadAbort = null;
+        st.state = 'failed';
       },
     );
   }
