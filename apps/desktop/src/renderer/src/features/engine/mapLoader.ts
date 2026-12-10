@@ -59,6 +59,7 @@ import {
   prepareGeometry,
 } from './map/prepare';
 import { type BlasData, MapRaycaster, type TlasData } from './map/raycast';
+import { type LayerRound, type RoundLayers, roundLayers, skippedPlacements } from './map/roundLayers';
 import {
   type BuiltTexture,
   buildMapTexture,
@@ -108,6 +109,11 @@ export interface MapLoadOptions {
   manifestUrl?: string;
   /** Prepare the geometry in the map worker (default: `mapLoadTuning.worker`). */
   worker?: boolean;
+  /**
+   * Unit 135: the round whose map layers to draw (./map/roundLayers.ts; `mapLoadTuning.roundLayers`). Absent:
+   * every layer.
+   */
+  round?: LayerRound | null;
   /** `detail`: a readable line for the loading screen (unit 98). */
   onProgress?(p: { phase: string; done: number; total: number; detail?: string }): void;
 }
@@ -138,6 +144,8 @@ export interface MapSceneStats {
   chunking: { mode: 'manifest' | 'grid' | 'mixed'; cellSize: number; draws: number };
   droppedSubmeshes: number;
   cells: number;
+  /** Unit 135: the optional map layers the round draws (./map/roundLayers.ts). */
+  layers: RoundLayers & { skippedGroups: number; skippedInstances: number };
   loadMs: number;
   phases: Record<string, number>;
   /** `mapLoad.digest` on: a hash of the built map (map/mapDigest.ts). */
@@ -364,8 +372,14 @@ export async function loadMapSceneGroup(
     matInfo.set(id, materialInfo(m));
   }
   const infoFor = (id: number) => matInfo.get(id) ?? { castShadow: true, renderOrder: 0, blend: false };
+  // unit 135: the optional layers this round leaves off are not drawn (nor raycast, nor breakable)
+  const layerSel = mapLoadTuning.roundLayers
+    ? roundLayers(manifest, opts.round)
+    : { ...roundLayers(manifest, null), reason: 'switch-off' as const };
+  const skipPlacements = skippedPlacements(manifest, layerSel);
   const prepInput: Omit<PrepInput, 'manifest'> = {
     canon,
+    skipPlacements,
     blend: new Set([...matInfo].filter(([, i]) => i.blend).map(([id]) => id)),
     glass: new Set(
       materialsSrc
@@ -935,6 +949,11 @@ export async function loadMapSceneGroup(
       chunking: prep.chunking,
       droppedSubmeshes: prep.dropped,
       cells: cells.length,
+      layers: {
+        ...layerSel,
+        skippedGroups: skipPlacements.length,
+        skippedInstances: skipPlacements.reduce((n, i) => n + (placementsSrc[i]?.count ?? 0), 0),
+      },
       loadMs: Math.round(performance.now() - t0),
       phases,
       breakables: {

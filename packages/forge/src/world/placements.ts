@@ -14,6 +14,7 @@ import type { MapPlacements, PlacementInstance } from '../contracts';
 import { parseMaterialTints, type TintSet } from '../material/tints';
 import { type BreakableGroupEvidence, type BreakableSurfaceInfo, parseBreakableGroup } from './breakables';
 import { COMPONENT, ENTITY_COMPONENTS_AT, KIND } from './kinds';
+import { entityLayers, layerSources, type WorldLayerRef, worldLayerRefs } from './layers';
 import { WorldNotFoundError } from './missing';
 import {
   type Box,
@@ -110,8 +111,20 @@ declare module '../contracts' {
      * of the mesh's bounding radius (`parseLodSelector`). Absent when the wrapper has none.
      */
     lodDistances?: number[];
+    /**
+     * Unit 135: the optional World layers (indices into `MapPlacements.worldLayers`) that hold this instance's
+     * entity, when no main layer does. The game draws it only in rounds that switch one of them on.
+     */
+    layers?: number[];
   }
   interface MapPlacements {
+    /** Unit 135: the World's optional layers that hold instances (`PlacementInstance.layers` indexes this). */
+    worldLayers?: { uid: bigint; tag: bigint }[];
+    /**
+     * Unit 135: known activator uid (game mode, game-mode setting, playlist; decimal) → the `worldLayers` it
+     * switches on (`world/layers.ts`). An empty list marks a known activator that switches none on.
+     */
+    layerSources?: Record<string, number[]>;
     /** Breakable object instances; `PlacementInstance.breakableGroup` indexes this array. */
     breakables?: BreakableInfo[];
     /** Bounds of every instance including backdrop (`bounds` excludes backdrop and fragments). */
@@ -124,7 +137,7 @@ declare module '../contracts' {
  * Version of the placement walker's output. Bump it whenever the same forge data would yield different
  * placements, so caches keyed on it (unit 12's MapScene) are rebuilt.
  */
-export const MAP_PLACEMENTS_VERSION = 4; // 3: BreakableInfo surfaces / surfaceTypes / bodies (unit 34); 4: lodDistances
+export const MAP_PLACEMENTS_VERSION = 5; // 3: BreakableInfo surfaces / surfaceTypes / bodies (unit 34); 4: lodDistances; 5: optional layers (unit 135)
 
 export interface ReadPlacementsOptions {
   /**
@@ -172,6 +185,11 @@ export interface CollectedEntities {
   layers: number;
   layerUids: bigint[];
   groupEntities: number;
+  /** Unit 135: the World's layer records (`world/layers.ts`). */
+  layerRefs: WorldLayerRef[];
+  /** Every layer's members, and every group entity's child entities (layer membership, unit 135). */
+  layerChildren: Map<bigint, bigint[]>;
+  groupChildren: Map<bigint, bigint[]>;
 }
 
 /**
@@ -199,9 +217,10 @@ export function readWorld(src: WorldSource, worldUid: bigint): WorldResource {
 /** Entities reachable from the World's layers (deduplicated, children of group entities included). */
 export function collectEntities(src: WorldSource, worldUid: bigint): CollectedEntities {
   const world = readWorld(src, worldUid);
-  const work = scanUids(src, world.payload, { from: 4, exclude: worldUid })
-    .map((r) => r.uid)
-    .filter((u) => src.kindOf(u) === KIND.LAYER);
+  const layerRefs = worldLayerRefs(src, world, worldUid);
+  const work = layerRefs.map((r) => r.uid);
+  const layerChildren = new Map<bigint, bigint[]>();
+  const groupChildren = new Map<bigint, bigint[]>();
   const seen = new Set<bigint>([worldUid]);
   const entities: bigint[] = [];
   const resources = new Map<bigint, WorldResource>();
@@ -216,7 +235,9 @@ export function collectEntities(src: WorldSource, worldUid: bigint): CollectedEn
     if (!r) continue;
     if (r.kind === KIND.LAYER) {
       layerUids.push(u);
-      for (const c of parseLayer(r.payload)) if (!seen.has(c)) work.push(c);
+      const members = parseLayer(r.payload);
+      layerChildren.set(u, members);
+      for (const c of members) if (!seen.has(c)) work.push(c);
       continue;
     }
     if (!ENTITYISH.has(r.kind)) continue;
@@ -224,12 +245,25 @@ export function collectEntities(src: WorldSource, worldUid: bigint): CollectedEn
     resources.set(u, r);
     if (r.kind !== KIND.GROUP_ENTITY) continue;
     groupEntities++;
+    const kids: bigint[] = [];
     for (const x of scanUids(src, r.payload, { from: ENTITY_COMPONENTS_AT, exclude: u })) {
       const k = src.kindOf(x.uid);
-      if (k !== undefined && ENTITYISH.has(k) && !seen.has(x.uid)) work.push(x.uid);
+      if (k === undefined || !ENTITYISH.has(k)) continue;
+      kids.push(x.uid);
+      if (!seen.has(x.uid)) work.push(x.uid);
     }
+    groupChildren.set(u, kids);
   }
-  return { entities, resources, layers: layerUids.length, layerUids, groupEntities };
+  return {
+    entities,
+    resources,
+    layers: layerUids.length,
+    layerUids,
+    groupEntities,
+    layerRefs,
+    layerChildren,
+    groupChildren,
+  };
 }
 
 /** Build placements for a World uid from any `WorldSource`. */
@@ -243,7 +277,13 @@ export function buildPlacements(
   const withFragments = opts.fragments ?? false;
   const withScatter = opts.scatter ?? true;
   const propMax = opts.propMaxExtent ?? 1.5;
-  const { entities, resources, layers, layerUids, groupEntities } = collectEntities(src, worldUid);
+  const { entities, resources, layers, layerUids, groupEntities, layerRefs, layerChildren, groupChildren } =
+    collectEntities(src, worldUid);
+  // unit 135: optional layers by entity; `worldLayers` keeps the ones that end up holding instances
+  const byEntity = entityLayers(layerRefs, layerChildren, groupChildren);
+  const layerSlot = new Map<number, number>();
+  const worldLayers: { uid: bigint; tag: bigint }[] = [];
+  let entityLayerSlots: number[] | undefined;
 
   const wrapperCache = new Map<bigint, WrapperInfo | null>();
   const wrapperOf = (uid: bigint): WrapperInfo | undefined => {
@@ -321,6 +361,7 @@ export function buildPlacements(
     const lodDistances = w.lodSelector !== undefined ? lodDistancesOf(w.lodSelector) : undefined;
     if (lodDistances) inst.lodDistances = lodDistances;
     if (linearDet(matrix) < 0) inst.mirrored = true;
+    if (entityLayerSlots) inst.layers = [...entityLayerSlots];
     instances.push(inst);
     forgeInstances[forge] = (forgeInstances[forge] ?? 0) + 1;
     return instances.length - 1;
@@ -337,6 +378,15 @@ export function buildPlacements(
     }
     // per-instance material swaps apply to every visual of this entity (wrappers, lists, pieces, scatter)
     swaps = parseMaterialSwaps(src, r.payload, ENTITY_COMPONENTS_AT);
+    entityLayerSlots = byEntity.get(eu)?.map((li) => {
+      let s = layerSlot.get(li);
+      if (s === undefined) {
+        s = worldLayers.length;
+        layerSlot.set(li, s);
+        worldLayers.push({ uid: layerRefs[li].uid, tag: layerRefs[li].tag as bigint });
+      }
+      return s;
+    });
     tints = parseMaterialTints(r.payload, ENTITY_COMPONENTS_AT);
     const refs = scanUids(src, r.payload, { from: ENTITY_COMPONENTS_AT, exclude: eu });
     const pd = new DataView(r.payload.buffer, r.payload.byteOffset, r.payload.byteLength);
@@ -544,6 +594,7 @@ export function buildPlacements(
     },
     breakables,
     boundsAll: finiteBox(boundsAll),
+    ...(worldLayers.length ? { worldLayers, layerSources: layerSources(src, worldLayers) } : {}),
     detail: {
       layers,
       entities: entities.length,

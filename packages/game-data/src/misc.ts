@@ -38,6 +38,12 @@ export const MATCH_TYPES: Record<number, string> = {
 };
 /** Header `playlistcategory` values seen locally (all ranked). */
 export const PLAYLIST_CATEGORIES: Record<string, string> = { '245225348570': 'Ranked' };
+/**
+ * Header `playlistcategory` values of the local replays (Y11S3). The map scene builder reads which optional map
+ * layers each one, the modes it lists and their settings switch on (unit 135, forge `world/layers.ts`); a round
+ * whose game mode is not among them draws every layer.
+ */
+export const LAYER_PLAYLISTS: readonly string[] = ['245225348570', '414625537378', '416350367764'];
 
 export function gameModeName(id: string | undefined): string {
   return (id && GAME_MODES[id]) || 'Unknown mode';

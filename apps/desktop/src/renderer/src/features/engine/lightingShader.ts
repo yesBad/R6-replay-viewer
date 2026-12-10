@@ -140,7 +140,32 @@ export const lightingUniforms = {
    * 1 − single − multi scattering), 0 = none (the game's world resolve: diffuse colour albedo · (1 − metal)).
    */
   r6DiffuseLoss: { value: 1 },
+  /**
+   * Unit 132, look switch `gameSpecular`: 1 = direct specular (sun, lamps, effect lights) as the game's normalised
+   * Blinn-Phong without Fresnel or visibility (post/grade.ts `gameSpecular`), 0 = three's GGX · Smith · Schlick.
+   */
+  r6GameSpec: { value: 0 },
 };
+
+/** Unit 132: the line of three's `RE_Direct_Physical` that forms the direct specular BRDF. */
+export const DIRECT_SPECULAR =
+  'vec3 specularBRDF = BRDF_GGX( directLight.direction, geometryViewDir, geometryNormal, material );';
+
+/** Unit 132: the game's direct specular lobe (`gameSpecular` in post/grade.ts), in three's units (/ π). */
+const GAME_SPECULAR = /* glsl */ `
+uniform float r6GameSpec;
+vec3 r6BlinnPhong( const in vec3 lightDir, const in vec3 viewDir, const in vec3 normal, const in PhysicalMaterial material ) {
+	float a = max( material.roughness, 0.045 );
+	float a2 = a * a;
+	float n = max( 2.0 / ( a2 * a2 ) - 2.0, 0.0 );
+	// no NaN where the light is straight behind the view (L + V = 0), and pow( x, n ) with x > 0 (pow( 0, 0 ) is
+	// undefined in GLSL: a fully rough surface turned away from the half vector would bloom white)
+	vec3 h = lightDir + viewDir;
+	float hh = dot( h, h );
+	float dotNH = hh > 1e-12 ? saturate( dot( normal, h ) * inversesqrt( hh ) ) : 0.0;
+	return material.specularColorBlended * ( ( n + 2.0 ) / ( 8.0 * PI ) * pow( max( dotNH, 1e-6 ), n ) );
+}
+`;
 
 /** The two lines of three's `lights_physical_pars_fragment` that carry the diffuse energy loss. */
 export const DIFFUSE_LOSS_DIRECT = 'reflectedLight.directDiffuse += irradiance * diffuseBRDF * ( 1.0 - F );';
@@ -159,7 +184,14 @@ export function physicalParsChunk(): string | null {
     'reflectedLight.directDiffuse += irradiance * diffuseBRDF * mix( vec3( 1.0 ), 1.0 - F, r6DiffuseLoss );';
   const indirect =
     'vec3 diffuse = material.diffuseContribution * mix( vec3( 1.0 ), 1.0 - totalScatteringDielectric, r6DiffuseLoss );';
-  return `uniform float r6DiffuseLoss;\n${c.replace(DIFFUSE_LOSS_DIRECT, direct).replace(DIFFUSE_LOSS_INDIRECT, indirect)}`;
+  const out = `uniform float r6DiffuseLoss;\n${c.replace(DIFFUSE_LOSS_DIRECT, direct).replace(DIFFUSE_LOSS_INDIRECT, indirect)}`;
+  // unit 132 (`gameSpecular`): only where three's line is found; else three's specular stays
+  // the lobe goes in before three's BRDF_GGX (after the PhysicalMaterial struct it reads)
+  const at = out.indexOf('vec3 BRDF_GGX(');
+  if (!out.includes(DIRECT_SPECULAR) || at < 0) return out;
+  const spec =
+    'vec3 specularBRDF = r6GameSpec > 0.5 ? r6BlinnPhong( directLight.direction, geometryViewDir, geometryNormal, material ) : BRDF_GGX( directLight.direction, geometryViewDir, geometryNormal, material );';
+  return `${out.slice(0, at)}${GAME_SPECULAR}${out.slice(at).replace(DIRECT_SPECULAR, spec)}`;
 }
 
 export function lightingShaderConfig(): LightingShaderConfig {

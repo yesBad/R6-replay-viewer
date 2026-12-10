@@ -140,6 +140,8 @@ export interface MapSceneBuildReport {
   gameLodGroups: number;
   /** Instanced groups whose instances have different LOD selectors (the first one is used). */
   gameLodConflicts: number;
+  /** Unit 135: optional World layers the placements refer to, their placement groups and source instances. */
+  optionalLayers?: { layers: number; groups: number; instances: number };
   mergedParts: number;
   mergedChunks: number;
   materials: number;

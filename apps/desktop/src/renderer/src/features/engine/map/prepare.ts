@@ -64,6 +64,11 @@ export interface PrepInput {
   chunkItemLods: boolean;
   /** Unit 116: a material's merged chunks share one vertex array (mapLoadTuning.chunkShare, ./chunkShare.ts). */
   chunkShare?: boolean;
+  /**
+   * Unit 135: placement groups the round does not draw (optional map layers it leaves off, ./roundLayers.ts).
+   * They are left out like empty groups, and so are the breakable objects they hold.
+   */
+  skipPlacements?: number[];
 }
 
 /** A mesh drawn through instanced groups: its GPU attributes (native format) and LOD / submesh ranges. */
@@ -157,6 +162,25 @@ export interface PrepHooks {
   onProgress?(phase: 'merge', done: number, total: number): void;
 }
 
+/**
+ * Unit 135: the manifest with the skipped placement groups emptied (count 0: indices stay, nothing is drawn or
+ * raycast) and the breakable objects whose intact visuals all sit in them dropped.
+ */
+export function withoutPlacements(
+  manifest: PrepInput['manifest'],
+  skip: readonly number[] | undefined,
+): PrepInput['manifest'] {
+  if (!skip?.length) return manifest;
+  const off = new Set(skip);
+  const placements = (manifest.placements ?? []).map((p, i) => (off.has(i) ? { ...p, count: 0 } : p));
+  const breakables = manifest.breakables?.filter((b) => {
+    const pairs = Array.isArray(b?.intact) ? b.intact : [];
+    for (let k = 0; k + 1 < pairs.length; k += 2) if (!off.has(pairs[k])) return true;
+    return pairs.length === 0;
+  });
+  return { ...manifest, placements, ...(manifest.breakables ? { breakables } : {}) };
+}
+
 /** Prepare the scene's geometry from the fetched buffers (see the file comment). */
 export async function prepareGeometry(
   input: PrepInput,
@@ -164,7 +188,8 @@ export async function prepareGeometry(
   hooks: PrepHooks = {},
 ): Promise<{ geometry: PreparedGeometry; state: PrepState }> {
   const step = hooks.step ?? (async () => {});
-  const { manifest, canon } = input;
+  const { canon } = input;
+  const manifest = withoutPlacements(input.manifest, input.skipPlacements);
   const meshes = manifest.meshes ?? [];
   const placementsSrc = manifest.placements ?? [];
   const phases: Record<string, number> = {};

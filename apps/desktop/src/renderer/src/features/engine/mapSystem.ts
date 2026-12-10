@@ -20,6 +20,7 @@ import { getLightingRig } from './lighting';
 import { prefetchMapLighting } from './lightingData';
 import { prewarmMapWorker } from './map/mapPrepClient';
 import { buildMapMaterial } from './map/materials';
+import { roundLayerKey } from './map/roundLayers';
 import { loadMapSceneGroup, type MapLoadOptions, type MapSceneHandle } from './mapLoader';
 import { mapLoadTuning } from './mapTuning';
 import { memoryFactsSettled } from './memoryDefaults';
@@ -159,6 +160,7 @@ export function register(): void {
       mipSkip: mapMipSkip(ctx.settings.render?.reducedTextures),
       aoStrength: q.ao,
       msaa: true,
+      round: ctx.round?.header ?? null, // unit 135: the round's map layers
       onProgress: mapLoadProgress.progress,
     });
     if (ac.signal.aborted) {
@@ -226,7 +228,11 @@ export function register(): void {
     const worldId = override ? `override:${override.manifest.worldId}` : ctx.round?.header.worldId;
     // the loaded map is the world's map from one game build (unit 99: a kept map meets rounds of other
     // matches, e.g. an older season's replay of the same world)
-    const loadKey = override || !worldId ? worldId : `${buildTag()}|${worldId}`;
+    // unit 135: and the round's map layers (a kept map meets a round of another game mode)
+    const loadKey =
+      override || !worldId
+        ? worldId
+        : `${buildTag()}|${worldId}|${mapLoadTuning.roundLayers ? roundLayerKey(ctx.round?.header) : 'all'}`;
     // a kept map built at another quality (Settings changed while the library was shown) loads again now,
     // under the loading screen, not on the first frame after it is gone
     const stale = !!current && !loading && loadQualityKey(ctx) !== loadedQuality;
