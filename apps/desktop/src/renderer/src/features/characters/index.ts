@@ -31,26 +31,48 @@ import * as THREE from 'three';
 import { assetBuildKey } from '../../data/assetBuild';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { eyeHeight, sampleView } from '../camera';
+import { registerQualityStep } from '../engine/AdaptiveQuality';
 import type { EngineContext } from '../engine/context';
-import { profileMark } from '../engine/EngineProfile';
+import { minimapTuning, profileMark } from '../engine/EngineProfile';
 import { registerSystem } from '../engine/registry';
+import { warmFlags } from '../engine/warmFlags';
+import { registerWarmup, trackWarmup, warmupState } from '../engine/warmups';
 import { setFlashSpriteProvider } from '../fx/muzzle';
 import { OpticsLibrary } from '../optics';
 import { adsPolish, adsPolishHook } from './adsPolish';
 import { animLibrary, clipSkeleton, type MeleePlay, meleeLayer, meleePosture } from './anim';
 import { animActionsHook, deathInfo, downStateAt, reviveTail } from './animActions';
-import { animatePose, animLocoHook, footMarks, footPhase, LocoLibraryPoll } from './animLoco';
+import {
+  advanceLocoPhase,
+  animatePose,
+  animLocoHook,
+  deathClip,
+  footMarks,
+  footPhase,
+  type LocoInfo,
+  type LocoInfoAction,
+  LocoLibraryPoll,
+} from './animLoco';
 import {
   clearGltfCache,
   evictStaleCharacters,
   type LoadedCharacter,
   type LoadedWeapon,
-  loadRoundCharacters,
+  releaseCharacter,
 } from './assets';
 import { CharacterView, disposeCapsuleGeometry, disposeSharedWeaponResources, showFlash } from './character';
 import { DeviceProxies } from './devices';
-import { type DriveResult, type DriveState, drivePlayer, newDriveState, weaponIndex } from './drive';
+import {
+  type DriveOptions,
+  type DriveResult,
+  type DriveState,
+  drivePlayer,
+  newDriveState,
+  stepDrive,
+  weaponIndex,
+} from './drive';
 import { type AimEntry, AimIndicators, KILL_LINE_S, type KillLine, KillLines, NameTag } from './effects';
+import { EquipmentPrefetch } from './equipment';
 import {
   animFpHook,
   type FpFrame,
@@ -97,7 +119,22 @@ import {
 import { clamp, qrot } from './math3';
 import { isMockRound, mockMeleeEvents } from './mockMelee';
 import { isBodyVisible, isSelfHidden, selectPoseKind, selectTier, stanceIndex, type Tier } from './pose';
+import {
+  ANIM_RATE_STEP,
+  animRateEvery,
+  animRateOn,
+  type CharCpuFlags,
+  charCpuFlags,
+  charCpuStats,
+  DYING_S,
+  EDGE_MARGIN_PX,
+  PoseCuller,
+  poseSkipOf,
+  TAG_MARGIN_PX,
+} from './poseSkip';
+import { characterLoadSignal, setCharacterLoad } from './readiness';
 import { type RigInput, type RigPose, solveRig, solveViewmodel, staticInput } from './rig';
+import { loadRound } from './roundLoad';
 import {
   clearShieldCache,
   type PawnShieldState,
@@ -135,6 +172,7 @@ import {
   MIRROR_MIN,
   mirrorAt,
   mirrorPairs,
+  type TpAimInput,
   type TpAimResult,
   type TpSwitchLayer,
   tpAimCategory,
@@ -153,7 +191,6 @@ import { litNow, ViewmodelWarm, vmWarmFlags, type WarmStats } from './vmWarm';
 export { solveTwoBone } from './ik';
 export { selectPoseKind, selectTier } from './pose';
 
-const ASSET_READY_TIMEOUT_MS = 12_000;
 const TAG_FADE_NEAR = 45;
 const TAG_FADE_FAR = 65;
 
@@ -183,6 +220,26 @@ export interface CharactersStats {
   lods: number[];
   /** Unit 46: viewmodel warm-up (./vmWarm.ts). */
   vmWarm: WarmStats;
+  /**
+   * Unit 103 (./poseSkip.ts): players posed this frame, pose skipped off screen / by the animation rate, and
+   * the running count of pose writes skipped / done because the pose was unchanged.
+   */
+  cpu: { posed: number; culled: number; rated: number; boneSkips: number; boneWrites: number };
+}
+
+/** Unit 103: what the pose skip of a frame reads (./poseSkip.ts). */
+interface SkipFrame {
+  /** Either skip switch is on. */
+  on: boolean;
+  /** The switches in effect this frame (the animation rate: the switch or Target 60 fps's step). */
+  flags: Pick<CharCpuFlags, 'poseCull' | 'animRate'>;
+  /** Another view draws the characters this frame. */
+  otherViews: boolean;
+  /** Seconds after death a body is always posed. */
+  dyingFor: number;
+  /** Animation-rate frame counter. */
+  frame: number;
+  drive: Pick<DriveOptions, 'dt' | 'snap'>;
 }
 
 /** The viewmodel's drawn materials (ids), to prepare its programs when they change. */
@@ -209,6 +266,10 @@ class CharacterSystem {
   /** Loaded characters by hero, kept across rounds (operators repeat within a match). */
   private loaded = new Map<string, LoadedCharacter>();
   private unavailable = new Set<string>();
+  /** Unit 92: what failed to load per hero (files or the whole operator), a note for later rounds. */
+  private failed = new Map<string, string[]>();
+  /** Unit 92: why an earlier round found no animation library (a note for later rounds, not a failure). */
+  private animMissing: string | undefined;
   /** Game build `loaded` came from: a round on another build (older season) reloads its characters. */
   private loadedBuild: string | undefined;
   private readonly team: [TeamMaterials, TeamMaterials];
@@ -227,6 +288,29 @@ class CharacterSystem {
   private lastTime = Number.NaN;
   /** Character LODs: per-frame projection (./lod.ts). */
   private readonly lodPicker = new CharacterLodPicker();
+  /** Unit 103: the main view for the pose skip (./poseSkip.ts), the frame counter of the animation rate. */
+  private readonly poseCuller = new PoseCuller();
+  private poseFrame = 0;
+  private readonly skipFrame: SkipFrame = {
+    on: false,
+    flags: { poseCull: true, animRate: false },
+    otherViews: true,
+    dyingFor: DYING_S,
+    frame: 0,
+    drive: { dt: 0, snap: true },
+  };
+  /** The library `skipFrame.dyingFor` was read from. */
+  private dyingLib: unknown;
+  /** Unit 103: per-frame scratch (no allocations per player). */
+  private readonly camPos = new THREE.Vector3();
+  private readonly tagPos = new THREE.Vector3();
+  private readonly aims: AimEntry[] = [];
+  private readonly aimPool: AimEntry[] = [];
+  private readonly locoInfo: LocoInfo & LocoInfoAction = { clips: 0, phase: 'feet' };
+  private readonly clipAimInput = {} as RigInput;
+  private readonly meleeInput = {} as RigInput;
+  private readonly meleeWeapon = {} as RigInput['weapon'];
+  private readonly tpAimIn: TpAimInput = { pitch: 0, aimYaw: 0, lean: 0, prone: 0, ads: 0, aim: 0 };
   private seeked = true;
   private fp: { p: PlayerSnapshot; d: DriveResult } | null = null;
   private offs: (() => void)[] = [];
@@ -243,6 +327,10 @@ class CharacterSystem {
   private flinches = 0;
   /** Unit 55: the replay weapons with their real attachments. */
   private readonly optics = new OpticsLibrary();
+  /** Unit 93: the round's equipment prefetched and compiled under the loading screen (./equipment.ts). */
+  private readonly equipment: EquipmentPrefetch;
+  /** Unit 93: the round's operator models have loaded (or are known missing). */
+  private heroesSettled = true;
   /** Unit 56: how the last first-person frame was drawn (`characters.vmSight`). */
   private vmLast: {
     path: 'clip' | 'procedural' | 'hidden' | 'item';
@@ -280,10 +368,18 @@ class CharacterSystem {
     this.colours = ctx.teamColors.join();
     this.quality = ctx.settings.render.quality;
     this.overlay.add(this.kills.group, this.devices.group);
-    this.devices.warm = (template) =>
-      void ctx
-        .compilePrograms?.(template, ctx.activeCamera ?? ctx.camera, { clipped: 'later' })
-        .catch(() => undefined);
+    this.equipment = new EquipmentPrefetch(ctx, {
+      optics: this.optics,
+      rim: () => this.team[0].rim,
+      character: (hero) => this.loaded.get(hero),
+      charactersSettled: () => this.heroesSettled,
+    });
+    // unit 94: a warm-up the loading screen waits for (engine/warmups.ts)
+    this.devices.warm = (template) => {
+      const clipped = warmFlags.scene ? 'load' : 'later';
+      const p = ctx.compilePrograms?.(template, ctx.activeCamera ?? ctx.camera, { clipped });
+      if (p) void trackWarmup('gadgets', p).catch(() => undefined);
+    };
     ctx.world.add(this.group, this.overlay);
     ctx.scene.add(this.viewmodel.root, this.viewmodel.light);
     // unit 59: fx asks for the third-person flash sprites through this provider (not a scan by name); while
@@ -306,6 +402,9 @@ class CharacterSystem {
       },
     });
     this.offs.push(() => setFlashSpriteProvider(null));
+    this.offs.push(registerWarmup('viewmodels', () => this.viewmodelsPending()));
+    // unit 103's animation rate as a Target 60 fps CPU step (unit 102), after the minimap refresh
+    this.offs.push(registerQualityStep(ANIM_RATE_STEP, { after: 'minimap' }));
     this.offs.push(
       ctx.on('round', (r) => this.setRound(r)),
       ctx.on('seek', () => {
@@ -327,6 +426,8 @@ class CharacterSystem {
         }
       }),
       registerTestHook('characters', () => this.stats()),
+      // unit 92: the round's operator load as the loading screen sees it
+      registerTestHook('characters.load', () => characterLoadSignal()),
       // unit 55: attachment stats + the viewmodel's sight line; `optics.enabled` switches real attachments (A/B)
       registerTestHook('optics', () => ({
         ...this.optics.stats(),
@@ -462,8 +563,12 @@ class CharacterSystem {
     const gen = ++this.gen;
     const build = assetBuildKey();
     if (build !== this.loadedBuild) {
+      // unit 99: the engine outlives the open, so the other build's operators are released, not just dropped
+      for (const c of this.loaded.values()) releaseCharacter(c);
       this.loaded.clear();
       this.unavailable.clear();
+      this.failed.clear();
+      this.animMissing = undefined;
       this.loadedBuild = build;
     }
     this.timeline = round ? buildTimeline(round) : null;
@@ -475,6 +580,7 @@ class CharacterSystem {
       ),
     );
     this.optics.setRound(round);
+    this.equipment.setRound(round);
     this.vmWarm.reset();
     this.drive = (round?.players ?? []).map(() => newDriveState());
     this.fp = null;
@@ -501,26 +607,56 @@ class CharacterSystem {
       ? [...new Set(round.players.map((p) => p.operator.heroName).filter((h): h is string => !!h))]
       : [];
     // memory unit: free the GLBs of operators neither this round nor the previous one uses
-    evictStaleCharacters(this.loaded, heroes);
-    // only heroes not loaded (or known missing) yet; the views above already use the cached ones
-    const missing = heroes.filter((h) => !this.loaded.has(h) && !this.unavailable.has(h));
-    if (!missing.length) {
+    for (const h of evictStaleCharacters(this.loaded, heroes)) this.failed.delete(h);
+    if (!round) {
+      this.heroesSettled = true;
+      setCharacterLoad(null);
       markReady('characters');
       return;
     }
+    // only heroes not loaded (or known missing) yet; the views above already use the cached ones
+    const missing = heroes.filter((h) => !this.loaded.has(h) && !this.unavailable.has(h));
+    this.heroesSettled = !missing.length;
+    // unit 92: ready once every operator's models and the animation library are in, or failed with a
+    // reason the loading screen shows (./roundLoad.ts); never a silent stand-in after a timeout
     markReady('characters', false);
-    const timer = setTimeout(() => gen === this.gen && markReady('characters'), ASSET_READY_TIMEOUT_MS);
-    loadRoundCharacters(missing)
-      .then((map) => {
+    const load = loadRound({
+      round,
+      missing,
+      carried: heroes.filter((h) => !missing.includes(h)).flatMap((h) => this.failed.get(h) ?? []),
+      animKnownUnavailable: this.animMissing,
+      store: animLibrary,
+      current: () => gen === this.gen,
+      onModels: (map, failed) => {
+        // a round of another build replaced the caches meanwhile: these belong to none of them
+        if (this.loadedBuild !== build) {
+          for (const c of map.values()) releaseCharacter(c);
+          return;
+        }
         for (const h of missing) if (!map.has(h)) this.unavailable.add(h);
         for (const [h, c] of map) this.loaded.set(h, c);
-        if (gen === this.gen && map.size) this.rebuildViews();
-      })
-      .catch((e) => console.warn('[characters] asset load failed', e))
-      .finally(() => {
-        clearTimeout(timer);
-        if (gen === this.gen) markReady('characters');
-      });
+        for (const [h, f] of failed) {
+          if (f.length) this.failed.set(h, f);
+          else this.failed.delete(h);
+        }
+        if (gen === this.gen) {
+          this.heroesSettled = true;
+          if (map.size) this.rebuildViews();
+        }
+      },
+    });
+    this.locoPoll.waitFor(round, load.anim);
+    void load.anim.then((ok) => {
+      if (this.loadedBuild !== build) return;
+      if (ok) this.animMissing = undefined;
+      else this.animMissing = load.tracker.animUnavailable ?? this.animMissing;
+    });
+    void load.done.then(() => {
+      if (gen !== this.gen) return;
+      // unit 93: the equipment prefetch derives held items once the operators settled (or were capped)
+      this.heroesSettled = true;
+      markReady('characters');
+    });
   }
 
   private rebuildViews() {
@@ -556,6 +692,27 @@ class CharacterSystem {
     });
   }
 
+  /** Unit 46: queue what every player's viewmodel can show (./vmWarm.ts; known groups are skipped). */
+  private queueViewmodels(round: RoundData): void {
+    for (const p of round.players) {
+      const hero = p.operator.heroName;
+      this.vmWarm.add(hero ? this.loaded.get(hero) : undefined, this.optics.playerWeapons(p.index));
+    }
+  }
+
+  /**
+   * Unit 94: viewmodel warm-up items the loading screen waits for (engine/warmups.ts): 1 while the replay
+   * weapons load, then the groups queued or compiling. While loading, queues what is new first (the per-frame
+   * check runs every 30 frames only); otherwise it only reads.
+   */
+  private viewmodelsPending(): number {
+    const round = this.ctx.round;
+    if (!vmWarmFlags.on || !round) return 0;
+    if (!this.optics.ready) return 1;
+    if (warmupState.loading) this.queueViewmodels(round);
+    return this.vmWarm.pending;
+  }
+
   /** Test hook: local mock melee events merged into the timeline of a mock round (never a real one). */
   private injectMockMelee() {
     const round = this.ctx.round;
@@ -570,6 +727,7 @@ class CharacterSystem {
 
   update() {
     const ctx = this.ctx;
+    this.equipment.step();
     const snap = ctx.snapshot;
     const round = ctx.round;
     const tl = this.timeline;
@@ -594,9 +752,37 @@ class CharacterSystem {
     const overhead = ctx.cameraMode === 'overhead';
     for (const tm of this.team) setOutlines(tm, outlines, ctx.size.height);
     const camera = ctx.activeCamera;
-    const camPos = camera.getWorldPosition(new THREE.Vector3());
+    const camPos = camera.getWorldPosition(this.camPos);
     this.lodPicker.begin(camera, ctx.world, ctx.size.height * (ctx.size.dpr || 1));
-    const aims: AimEntry[] = [];
+    // unit 103: whose pose can wait (./poseSkip.ts): the main view widened by the name tag, every other view
+    // that draws characters this frame (the static shadow map's refresh, the minimap's live 3D pass)
+    if (charCpuFlags.poseCull)
+      this.poseCuller.begin(
+        camera,
+        ctx.world,
+        ctx.size.width,
+        ctx.size.height,
+        tagsOn ? TAG_MARGIN_PX : EDGE_MARGIN_PX,
+      );
+    const skip = this.skipFrame;
+    skip.flags.poseCull = charCpuFlags.poseCull;
+    skip.flags.animRate = animRateOn();
+    skip.on = skip.flags.poseCull || skip.flags.animRate;
+    // the minimap draws the whole scene without a map (no tiles) or with its live 3D pass
+    skip.otherViews =
+      ctx.renderer.shadowMap.needsUpdate || !ctx.map || !(minimapTuning.icons && minimapTuning.tiles);
+    if (skip.on && animLibrary.lib !== this.dyingLib) {
+      this.dyingLib = animLibrary.lib;
+      skip.dyingFor = Math.max(DYING_S, deathClip(animLibrary)?.duration ?? 0);
+    }
+    skip.frame = this.poseFrame++;
+    skip.drive.dt = dt;
+    skip.drive.snap = snapState;
+    charCpuStats.posed = 0;
+    charCpuStats.culled = 0;
+    charCpuStats.rated = 0;
+    const aims = this.aims;
+    aims.length = 0;
     this.fp = null;
     this.flashes = 0;
     this.melees = 0;
@@ -612,11 +798,7 @@ class CharacterSystem {
     // unit 49: clip locomotion on a real round, a bounded number of fetches once its characters are loaded
     this.locoPoll.poll(animLibrary, round, this.loaded.size > 0);
     // unit 46: the viewmodels of every player, compiled ahead (a check every 30 frames, one group at a time)
-    if (vmWarmFlags.on && this.optics.ready && this.vmWarmTick++ % 30 === 0)
-      for (const p of round.players) {
-        const hero = p.operator.heroName;
-        this.vmWarm.add(hero ? this.loaded.get(hero) : undefined, this.optics.playerWeapons(p.index));
-      }
+    if (vmWarmFlags.on && this.optics.ready && this.vmWarmTick++ % 30 === 0) this.queueViewmodels(round);
     if (vmWarmFlags.on) this.vmWarm.step(ctx);
 
     for (const p of snap.players) {
@@ -641,7 +823,12 @@ class CharacterSystem {
         st.init = false;
         tag?.place([0, 0, 0], camera, ctx.size.height, 0);
         continue;
+      } else if (visible && !followed && view.tier !== 0 && skip.on && this.skipPose(view, p, st, t, skip)) {
+        // unit 103: not posed this frame (off the view, or between its animation-rate frames); the state
+        // carried between frames advanced, the root moved, the bones keep their last pose
       } else {
+        charCpuStats.posed++;
+        view.shownAt = skip.frame;
         const d = drivePlayer(round, tl, p, t, st, { dt, snap: snapState, weapons: this.weapons });
         if (followed) this.fp = { p, d };
         if (!visible) {
@@ -667,7 +854,7 @@ class CharacterSystem {
             );
           // a game melee clip replaces the procedural swing (the rig solves the plain hold under it)
           const play = view.tier === 2 ? this.meleePlay(view.skeleton, p, d, t) : null;
-          const input = play ? { ...d.input, weapon: { ...d.input.weapon, melee: -1 } } : d.input;
+          const input = play ? this.withoutMelee(d.input) : d.input;
           // unit 64: the gun's 3P aim clips replace the procedural aim, lean and hold (alive, upright or
           // prone, not swinging, not down or reviving)
           const down =
@@ -680,20 +867,16 @@ class CharacterSystem {
           if (view.tier === 2 && d.input.flinch) this.flinches++;
           // unit 49: the game's locomotion / death clips on tier 2, else the procedural rig; unit 51: the
           // death machine's clip for the kill, DBNO entry / idle / crawl and revive clips
-          const info: {
-            clips: number;
-            phase: 'feet' | 'distance';
-            action?: 'death' | 'down';
-            sprint?: number;
-          } = {
-            clips: 0,
-            phase: 'feet',
-          };
+          const info = this.locoInfo;
+          info.clips = 0;
+          info.phase = 'feet';
+          info.action = undefined;
+          info.sprint = undefined;
           const clipPose =
             view.tier === 2
               ? animatePose(
                   view.skeleton,
-                  aim3p ? { ...input, clipAim: true } : input,
+                  aim3p ? this.withClipAim(input) : input,
                   {
                     store: animLibrary,
                     time: t,
@@ -720,17 +903,16 @@ class CharacterSystem {
                 ? this.switch3p(pt, aim3p, t, input.weapon.ads)
                 : null;
             const lower = sw ? (p.viewing ? 1 : 0) : clamp(input.weapon.lower, 0, 1);
-            const a = {
-              pitch: input.aimPitch,
-              aimYaw: input.aimYaw,
-              lean: leanAt(round, p.index, t),
-              prone: input.prone,
-              ads: input.weapon.ads,
-              aim: (1 - sprint) * (1 - lower),
-              mirror: tpWeaponFlags.mirrorDamp ? mirrorAt(round, p.index, t) : undefined,
-              shield: aim3p.shield,
-              switch: sw ?? undefined,
-            };
+            const a = this.tpAimIn;
+            a.pitch = input.aimPitch;
+            a.aimYaw = input.aimYaw;
+            a.lean = leanAt(round, p.index, t);
+            a.prone = input.prone;
+            a.ads = input.weapon.ads;
+            a.aim = (1 - sprint) * (1 - lower);
+            a.mirror = tpWeaponFlags.mirrorDamp ? mirrorAt(round, p.index, t) : undefined;
+            a.shield = aim3p.shield;
+            a.switch = sw ?? undefined;
             const res = tpAimLayer(view.skeleton, clipPose, aim3p.clips, aim3p.mirror, a, input);
             tpAimStats.ms += performance.now() - a0;
             if (res) {
@@ -804,7 +986,17 @@ class CharacterSystem {
         if (v) {
           const ls = shots ? lastShot(shots, t) : null;
           const shot = ls && ls.age < FLASH_TIME * 2 ? 1 - ls.age / (FLASH_TIME * 2) : 0;
-          aims.push({ index: p.index, eye: v.eye, q: p.viewQ, color: this.team[p.teamIndex].color, shot });
+          let e = this.aimPool[p.index];
+          if (!e) {
+            e = { index: p.index, eye: v.eye, q: p.viewQ, color: this.team[p.teamIndex].color, shot };
+            this.aimPool[p.index] = e;
+          }
+          e.index = p.index;
+          e.eye = v.eye;
+          e.q = p.viewQ;
+          e.color = this.team[p.teamIndex].color;
+          e.shot = shot;
+          aims.push(e);
         }
       }
 
@@ -817,11 +1009,11 @@ class CharacterSystem {
             color: ctx.teamColors[p.teamIndex] ?? '#FFFFFF',
             state: p.dbno ? 'dbno' : 'alive',
           });
-          const top = view.headTop();
-          const at: Vec3 = [top[0], top[1], top[2] + 0.28];
+          const at = view.headTop();
+          at[2] += 0.28;
           let opacity = 1;
           if (!overhead) {
-            const w = this.ctx.world.localToWorld(new THREE.Vector3(at[0], at[1], at[2]));
+            const w = this.ctx.world.localToWorld(this.tagPos.set(at[0], at[1], at[2]));
             const dist = w.distanceTo(camPos);
             opacity = 1 - THREE.MathUtils.smoothstep(dist, TAG_FADE_NEAR, TAG_FADE_FAR);
           }
@@ -847,6 +1039,76 @@ class CharacterSystem {
       },
       hideDevice,
     );
+  }
+
+  /**
+   * Unit 103 (./poseSkip.ts): skip this player's pose this frame when nothing shows it: off the main view
+   * (widened by the name tag) or between its animation-rate frames, and nothing else reads the pose (see
+   * `mustPose`). The state carried between frames advances as the full pose would advance it (`stepDrive`,
+   * the locomotion phase), the root follows the replay, the bones keep their last pose. False: pose it.
+   */
+  private skipPose(view: CharacterView, p: PlayerSnapshot, st: DriveState, t: number, f: SkipFrame): boolean {
+    const round = this.ctx.round;
+    const tl = this.timeline;
+    if (!round || !tl) return false;
+    const shots = tl.players[p.index]?.shots;
+    const down =
+      view.tier === 2 && p.alive && downStateAt(round, tl, p.index, t, reviveTail(animLibrary.lib)) !== null;
+    const yaw = yawPitchFromQuat(p.bodyQ).yaw;
+    const kind = poseSkipOf(
+      {
+        followed: false,
+        // a shown flash sprite: fx draws the flash mesh and its light at its muzzle
+        flashing: !!shots && p.alive && flashAt(shots, t) !== null,
+        otherViews: f.otherViews,
+        down: down || (p.alive && p.dbno),
+        alive: p.alive,
+        deadFor: p.deadFor,
+        dyingFor: f.dyingFor,
+      },
+      {
+        outside: f.flags.poseCull && this.poseCuller.outside(p.pos, yaw),
+        every: f.flags.animRate ? animRateEvery(this.lodPicker.height(p.pos)) : 1,
+        frame: f.frame,
+        index: p.index,
+        fresh: view.pose !== null && view.shownAt === f.frame - 1,
+        snap: f.drive.snap || !st.init,
+      },
+      f.flags,
+    );
+    if (!kind) return false;
+    const step = stepDrive(round, p, t, st, f.drive);
+    // the cycle phase of a living player's clip locomotion (`animatePose` → `locoPose`)
+    if (view.tier === 2 && p.alive)
+      advanceLocoPhase(
+        view.skeleton,
+        { crouch: st.crouch, prone: st.prone, speed: step.speed, moveDir: step.moveDir },
+        { store: animLibrary, time: t, phase: footPhase(footMarks(round, p.index), t), st },
+      );
+    view.placeRoot(p.pos, step.bodyYaw);
+    view.flash.visible = false;
+    if (kind === 'rate') {
+      view.shownAt = f.frame;
+      view.setLod(this.lodPicker.level(p.pos));
+      charCpuStats.rated++;
+    } else charCpuStats.culled++;
+    return true;
+  }
+
+  /** Unit 103: the rig input without the procedural melee swing (a game clip plays it), in a scratch object. */
+  private withoutMelee(input: RigInput): RigInput {
+    const w = Object.assign(this.meleeWeapon, input.weapon);
+    w.melee = -1;
+    const out = Object.assign(this.meleeInput, input);
+    out.weapon = w;
+    return out;
+  }
+
+  /** Unit 103: the rig input with `clipAim` (unit 64's aim clips replace the procedural aim), in a scratch object. */
+  private withClipAim(input: RigInput): RigInput {
+    const out = Object.assign(this.clipAimInput, input);
+    out.clipAim = true;
+    return out;
   }
 
   /**
@@ -971,7 +1233,8 @@ class CharacterSystem {
       this.vmLast = {
         path: 'clip',
         weapon: fp.d.weapon,
-        layers: { ...fpStats.layers },
+        // a fresh object per frame (`fpStats.layers = pose.layers`): kept, not copied (unit 103)
+        layers: fpStats.layers,
         hipFrom: this.fpWeaponHipFrom,
         shift: this.fpShift,
       };
@@ -1661,7 +1924,23 @@ class CharacterSystem {
       assets: this.loaded.size,
       lods: this.views.map((v) => (v.root.visible && v.tier > 0 ? v.lod : -1)),
       vmWarm: { ...this.vmWarm.stats },
+      cpu: {
+        posed: charCpuStats.posed,
+        culled: charCpuStats.culled,
+        rated: charCpuStats.rated,
+        boneSkips: charCpuStats.boneSkips,
+        boneWrites: charCpuStats.boneWrites,
+      },
     };
+  }
+
+  /**
+   * Unit 99: the next open of a kept engine tries operators that failed to load again (setup may be fixed),
+   * and the animation library a previous round found unavailable (unit 92).
+   */
+  retryUnavailable() {
+    this.unavailable.clear();
+    this.animMissing = undefined;
   }
 
   dispose() {
@@ -1675,6 +1954,7 @@ class CharacterSystem {
     this.aim?.dispose();
     this.kills.dispose();
     this.devices.dispose();
+    this.equipment.dispose();
     this.viewmodel.dispose();
     this.optics.dispose();
     this.ctx.world.remove(this.group, this.overlay);
@@ -1705,6 +1985,9 @@ export function register(): void {
   registerSystem({
     id: 'characters',
     order: 50,
+    resume() {
+      sys?.retryUnavailable();
+    },
     init(ctx) {
       sys = new CharacterSystem(ctx);
       return () => {

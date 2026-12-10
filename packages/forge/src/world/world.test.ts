@@ -430,7 +430,7 @@ describe('buildPlacements (synthetic world)', () => {
     const q = buildPlacements(src, U.world.toString(), { scatter: false });
     expect(q.instances).toHaveLength(4);
     expect(q.instances.some((x) => x.fragment || x.scatter)).toBe(false);
-    expect(() => buildPlacements(src, '123', {})).toThrow(/not found/);
+    expect(() => buildPlacements(src, '123', {})).toThrow(/map world 123 is not in these game files/);
   });
 
   it('inline wrappers and scatter parsing are layout-checked', () => {

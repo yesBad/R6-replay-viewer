@@ -490,7 +490,7 @@ function translate(D: Delta[], bones: Iterable<number>, d: Vec3) {
 /** The locomotion clip samples for a rig input (empty: no locomotion in the library). */
 export function locoSamples(
   lib: AnimLibrary,
-  inp: RigInput,
+  inp: LocoInput,
   ratio: number,
   phase: number,
   time: number,
@@ -541,16 +541,22 @@ function strideOf(samples: readonly ClipSampleRef[]): number {
   return w > 0 ? s / w : 0;
 }
 
+/** The rig input fields the locomotion blend and its phase read. */
+export type LocoInput = Pick<RigInput, 'crouch' | 'prone' | 'speed' | 'moveDir'>;
+
 /**
- * Locomotion pose (body frame) for a living, non-DBNO rig input, or null when the library has no
- * locomotion or the skeleton can't play clips.
+ * The locomotion blend's samples with the cycle phase advanced (`ctx.st.phase`): the replay feet, else the
+ * distance integrated over the blend's stride. Null (phase untouched) without locomotion clips for the skeleton.
  */
-export function locoPose(sk: RigSkeleton, inp: RigInput, ctx: LocoContext, info?: LocoInfo): RigPose | null {
+function locoStep(
+  sk: RigSkeleton,
+  inp: LocoInput,
+  ctx: LocoContext,
+): { samples: ClipSampleRef[]; ratio: number; cs: ClipSkeleton } | null {
   const lib = ctx.store.lib;
   const cs = clipSkeleton(sk);
   if (!lib?.locomotion?.length || !cs) return null;
   const ratio = sizeRatio(sk, lib);
-  // phase: the replay feet, else integrated distance over the blend's stride
   const st = ctx.st;
   const samples = locoSamples(lib, inp, ratio, ctx.phase ?? st?.phase ?? 0, ctx.time, ctx.store);
   if (!samples.length) return null;
@@ -561,6 +567,27 @@ export function locoPose(sk: RigSkeleton, inp: RigInput, ctx: LocoContext, info?
     if (stride > 0.05) st.phase = (((st.phase + (inp.speed * st.dt) / stride) % 1) + 1) % 1;
     setPhase(samples, st.phase, ctx.time);
   }
+  return { samples, ratio, cs };
+}
+
+/**
+ * Unit 103: what `animatePose` does to the carried cycle phase of a living player who is not down, without
+ * sampling a clip: for a player whose pose is skipped this frame (off screen, or between its animation-rate
+ * frames), so the phase is where the full pose would have left it when the player is posed again.
+ */
+export function advanceLocoPhase(sk: RigSkeleton, inp: LocoInput, ctx: LocoContext): void {
+  if (!locoStats.enabled || !ctx.store.ready || !ctx.st) return;
+  locoStep(sk, inp, ctx);
+}
+
+/**
+ * Locomotion pose (body frame) for a living, non-DBNO rig input, or null when the library has no
+ * locomotion or the skeleton can't play clips.
+ */
+export function locoPose(sk: RigSkeleton, inp: RigInput, ctx: LocoContext, info?: LocoInfo): RigPose | null {
+  const step = locoStep(sk, inp, ctx);
+  if (!step) return null;
+  const { samples, ratio, cs } = step;
   if (info) {
     info.clips = samples.length;
     info.phase = ctx.phase === undefined ? 'distance' : 'feet';
@@ -880,22 +907,49 @@ export function animLocoHook(on?: boolean): { enabled: boolean; calls: number; m
 export const LOCO_LIBRARY_ATTEMPTS = 3;
 
 /**
+ * The library has what a real round draws with: locomotion (unit 49), the death machine (unit 51) and the
+ * first-person clips (unit 54). Older libraries lack sections; the main process rebuilds them.
+ */
+export function locoLibraryComplete(store: AnimLibraryStore): boolean {
+  return !!(store.ready && store.lib?.locomotion?.length && store.lib.deaths && store.lib.fp);
+}
+
+/**
  * Fetches the animation library for clip locomotion on a real round (unit 45 fetches it only for rounds
  * with melee events). The main process builds the library right after it ensures the round's characters,
  * so the first fetch waits until they are loaded. A missing library is a 404 that Chromium logs as a
  * console error, so the fetches are bounded per round, `retryMs` apart. A library without locomotion
  * (built before version 2; the main process rebuilds it) is re-read the same way. Mock rounds never
  * fetch here: the mock library has no locomotion.
+ * Unit 92: the round load (./roundLoad.ts) normally reads the library once the main process has built it
+ * (`waitFor`): no fetch while that wait runs, none after it when the main process has no library for the
+ * round; this poll stays as the fallback.
  */
 export class LocoLibraryPoll {
   private round: RoundData | null = null;
   private tries = 0;
   private last = Number.NEGATIVE_INFINITY;
+  /** The round whose library wait (unit 92) is still running; the round it ended without the library. */
+  private waiting: RoundData | null = null;
+  private resume: RoundData | null = null;
 
   constructor(
     private readonly attempts = LOCO_LIBRARY_ATTEMPTS,
     private readonly retryMs = 20_000,
   ) {}
+
+  /**
+   * Unit 92: `round`'s library wait (resolves false without the library). No reads while it runs; after one
+   * that ended without the library the bounded retries start over, the first `retryMs` later.
+   */
+  waitFor(round: RoundData, done: Promise<boolean>): void {
+    this.waiting = round;
+    const end = (ok: boolean) => {
+      if (this.waiting === round) this.waiting = null;
+      if (!ok) this.resume = round;
+    };
+    done.then(end, () => end(false));
+  }
 
   poll(store: AnimLibraryStore, round: RoundData | null, charactersLoaded: boolean, now = Date.now()): void {
     if (round !== this.round) {
@@ -904,9 +958,16 @@ export class LocoLibraryPoll {
       this.last = Number.NEGATIVE_INFINITY;
     }
     if (!round || isMockRound(round) || !charactersLoaded || store.state === 'loading') return;
+    if (round === this.waiting) return;
+    if (round === this.resume) {
+      this.resume = null;
+      this.tries = 0;
+      this.last = now;
+      return;
+    }
     // unit 51: a library without the death machine (version 2) is re-read too while the main process rebuilds it;
     // unit 54: likewise one without the first-person section (version 3)
-    if (store.ready && store.lib?.locomotion?.length && store.lib.deaths && store.lib.fp) return;
+    if (locoLibraryComplete(store)) return;
     if (this.tries >= this.attempts || now - this.last < this.retryMs) return;
     this.tries++;
     this.last = now;

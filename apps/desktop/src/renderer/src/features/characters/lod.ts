@@ -31,6 +31,13 @@ export const CHAR_LOD_PX: readonly number[] = [400, 200, 120, 64, 32];
 
 export const charLodFlags: { on: boolean; px: number[] } = { on: true, px: [...CHAR_LOD_PX] };
 
+/**
+ * Unit 107: the quality preset's scale on the projected height (`QualityPreset.charLod`; the engine sets it
+ * with the preset): below 1 a character switches to its lower levels sooner (Low: 0.6). 1 = the thresholds
+ * above. Not an `engine.experiment` switch, so a reset keeps it.
+ */
+export const charLodQuality = { scale: 1 };
+
 /** Level for a projected height (px): the first k with height ≥ px[k], else px.length. */
 export function lodForHeight(heightPx: number, px: readonly number[] = charLodFlags.px): number {
   for (let k = 0; k < px.length; k++) if (heightPx >= px[k]) return k;
@@ -72,6 +79,6 @@ export class CharacterLodPicker {
 
   /** LOD level for a character with its feet at `pos` (0 when the switch is off). */
   level(pos: readonly number[]): number {
-    return charLodFlags.on ? lodForHeight(this.height(pos)) : 0;
+    return charLodFlags.on ? lodForHeight(this.height(pos) * charLodQuality.scale) : 0;
   }
 }

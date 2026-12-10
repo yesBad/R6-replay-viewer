@@ -6,7 +6,8 @@
  *  2. the ghost map (grid + pawn cloud) renders when there is no scene;
  *  3. WebGL context loss → restore recovers the map;
  *  4. Target 60 fps (Settings › Graphics, off by default): with a simulated slow GPU the 3D render scale steps
- *     down to 2/3 and back up, the canvas keeps its size;
+ *     down to 2/3 (with MSAA and SSAO off on the way) and back up, the canvas keeps its size; with a simulated
+ *     slow CPU the CPU steps engage (minimap refresh, depth pre-pass, draw distance) and the scale stays 1;
  *  5. a synthetic Clubhouse-scale stress scene (~20k instances, ~11M instanced tris, 470 materials)
  *     holds ≥ 60 fps (rAF-paced) and renders a frame in < 16.7 ms with a GPU sync (bench).
  * Screenshots: e2e/artifacts/24-engine/*.png; evidence (stats JSON + copies) in %TEMP%\r6-e2e\24.
@@ -75,6 +76,8 @@ interface Bench {
 }
 
 const SLUG = '24-engine';
+/** Target 60 fps' GPU steps (a loaded machine may also engage CPU steps on the real tick). */
+const GPU_STEPS = /^(scale\d+|msaa|ssao|gi)$/;
 const OUT = scratchDir('24');
 const evidence: Record<string, unknown> = {};
 
@@ -238,6 +241,8 @@ test('WebGL context loss → restore reloads the map', async () => {
 
 interface DynRes {
   enabled: boolean;
+  engaged: string[];
+  bound: 'gpu' | 'cpu' | null;
   scale: number;
   ms: number | null;
   steps: number;
@@ -246,7 +251,7 @@ interface DynRes {
 }
 
 test('Target 60 fps (dynamic resolution): the 3D render scale follows the GPU time, the canvas does not', async () => {
-  test.setTimeout(120_000);
+  test.setTimeout(240_000);
   const app = await launchMock();
   const { page } = app;
   try {
@@ -261,12 +266,15 @@ test('Target 60 fps (dynamic resolution): the 3D render scale follows the GPU ti
         return [c.width, c.height];
       });
     const full = await canvasSize();
+    // fewer frames per decision: the test window may draw only a few frames a second (the ladder, holds and
+    // gain checks are the defaults)
+    await hook(page, 'engine.experiment', { adaptive: { tuning: { settleFrames: 3, minSamples: 10 } } });
     d = await hook<DynRes>(page, 'engine.dynres', { setting: true });
     expect(d.enabled).toBe(true);
     // a GPU 2.4× over budget at full resolution (scaled by the pixel count): steps down to 2/3
     await hook(page, 'engine.dynres', { simulateMs: 40 });
     await expect
-      .poll(async () => (await hook<DynRes>(page, 'engine.dynres')).scale, { timeout: 20_000 })
+      .poll(async () => (await hook<DynRes>(page, 'engine.dynres')).scale, { timeout: 60_000 })
       .toBeCloseTo(2 / 3, 2);
     d = await hook<DynRes>(page, 'engine.dynres');
     expect(d.renderSize[0]).toBe(Math.round(d.size[0] * (2 / 3)));
@@ -274,17 +282,56 @@ test('Target 60 fps (dynamic resolution): the 3D render scale follows the GPU ti
     // the canvas (and so the HUD over it) keeps its size; the frame is upscaled into it
     expect(await canvasSize()).toEqual(full);
     expect(await canvasNonBlank(page)).toBe(true);
+    // the GPU ladder interleaves the render scale with MSAA and SSAO
+    expect(d.engaged).toEqual(expect.arrayContaining(['scale11', 'scale10', 'msaa', 'scale9', 'scale8']));
+    const post = await hook<{ post: { msaa: number } }>(page, 'engine.lighting');
+    expect(post.post.msaa).toBe(0);
     await snap(page, 'dynres-067');
     evidence.dynres = { down: d };
     // a fast GPU: back up to full resolution, one step per hold
     await hook(page, 'engine.dynres', { simulateMs: 9 });
     await expect
-      .poll(async () => (await hook<DynRes>(page, 'engine.dynres')).scale, { timeout: 30_000 })
+      .poll(async () => (await hook<DynRes>(page, 'engine.dynres')).scale, { timeout: 60_000 })
       .toBe(1);
+    await expect
+      .poll(
+        async () => (await hook<DynRes>(page, 'engine.dynres')).engaged.filter((id) => GPU_STEPS.test(id)),
+        {
+          timeout: 30_000,
+        },
+      )
+      .toEqual([]);
+    expect((await hook<{ post: { msaa: number } }>(page, 'engine.lighting')).post.msaa).toBe(4);
+    // a slow CPU (simulated tick 30 ms, GPU 8 ms): the CPU steps, never the render scale
+    await hook(page, 'engine.adaptive', { simulate: { gpuMs: 8, cpuMs: 30 } });
+    await expect
+      .poll(async () => (await hook<DynRes>(page, 'engine.dynres')).engaged, { timeout: 30_000 })
+      .toEqual(expect.arrayContaining(['minimap', 'prepass', 'draw300', 'draw200']));
+    d = await hook<DynRes>(page, 'engine.dynres');
+    expect(d.engaged.filter((id) => id.startsWith('scale'))).toEqual([]);
+    expect(d.renderSize).toEqual(d.size);
+    const exp = await hook<{ minimap: { interval: number }; foliagePrepass: { mode: number } }>(
+      page,
+      'engine.experiment',
+      {},
+    );
+    expect(exp.minimap.interval).toBe(66);
+    expect(exp.foliagePrepass.mode).toBe(0);
+    evidence.dynresCpu = d;
+    await hook(page, 'engine.adaptive', { simulate: null });
     // switched off: full resolution, no measuring
     d = await hook<DynRes>(page, 'engine.dynres', { setting: false, simulateMs: null });
     expect(d.enabled).toBe(false);
+    expect(d.engaged).toEqual([]);
     expect(d.renderSize).toEqual(d.size);
+    // what the CPU steps replaced is back
+    const back = await hook<{ minimap: { interval: number }; foliagePrepass: { mode: number } }>(
+      page,
+      'engine.experiment',
+      {},
+    );
+    expect(back.minimap.interval).toBe(33);
+    expect(back.foliagePrepass.mode).toBe(5);
     expect(await canvasNonBlank(page)).toBe(true);
     await pose(page, null);
     expectNoConsoleErrors(app);

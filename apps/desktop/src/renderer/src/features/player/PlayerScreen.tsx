@@ -1,6 +1,7 @@
 /**
  * Player screen (FROZEN composition; unit 22 owns): loads the round, then
- * `<Viewport3D/> <HudLayer/> <Scoreboard/>(Tab) <ControlBar/> <RoundMenu/>(U)` and the game hotkeys.
+ * `<Viewport3D/> <HudLayer/> <Scoreboard/>(Tab) <ControlBar/> <RoundMenu/>(U)` and the game hotkeys,
+ * plus (unit 102) the performance overlay (F3) and the one-time Target 60 fps prompt.
  *
  * Loading rules:
  *  - first open: settings.playback defaults (speed, autoplay, follow recording player, default view);
@@ -19,7 +20,10 @@
  */
 import type { CameraMode, RoundData, RoundRef } from '@r6/shared';
 import { useEffect, useRef, useState } from 'react';
+import { invoke } from '../../bridge';
 import {
+  beginAssetDemand,
+  endAssetDemand,
   invalidate,
   ipcErrorMessage,
   roundKey,
@@ -33,6 +37,7 @@ import { goBack } from '../../screens';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { Viewport3D } from '../engine';
 import { HudLayer } from '../hud';
+import { PerfOverlay } from '../hud/PerfOverlay';
 import {
   beginLoading,
   endLoading,
@@ -48,6 +53,7 @@ import { onEnded, playback, playbackClock, usePlayback } from '../playback/store
 import { Scoreboard } from '../scoreboard';
 import { ControlBar } from './ControlBar';
 import { bindGameHotkeys } from './hotkeys';
+import { PerfPrompt } from './PerfPrompt';
 import { RoundMenu } from './RoundMenu';
 import { nextRoundRef, switchRound } from './rounds';
 
@@ -102,6 +108,15 @@ export function PlayerScreen({ round: ref }: PlayerScreenProps) {
   // Retry after a failed load: drop the round's cached request and remount the view
   const [attempt, setAttempt] = useState(0);
   const key = roundKey(ref);
+  // unit 97: asset jobs requested while the player is open belong to this session; closing it releases them
+  // (round switches keep it: same map). The round request itself is held by useRound per round.
+  useEffect(() => {
+    const token = beginAssetDemand();
+    return () =>
+      endAssetDemand(token, (t) => {
+        invoke('assets:releaseDemand', t).catch(() => undefined);
+      });
+  }, []);
   return (
     <PlayerView
       key={attempt}
@@ -295,6 +310,8 @@ function PlayerView({ round: ref, onRetry }: PlayerScreenProps & { onRetry(): vo
       {shown && <HudLayer />}
       {shown && scoreboard && <Scoreboard round={shown} />}
       {shown && <ControlBar />}
+      {shown && <PerfOverlay />}
+      {shown && <PerfPrompt loading={loadingActive} />}
       {shown && !loadingActive && <LoadingBackground />}
       <LoadingOverlay
         roundKey={key}

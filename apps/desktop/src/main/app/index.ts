@@ -1,4 +1,5 @@
 /** `app:*` handlers (coordinator-owned; extend via new channels only). */
+import os from 'node:os';
 import { app, dialog, shell } from 'electron';
 import type { MainContext } from '../context';
 
@@ -14,6 +15,8 @@ export function registerApp(ctx: MainContext): void {
       userData: ctx.paths.userData,
       isPackaged: app.isPackaged,
     }),
+    // unit 99: the renderer's keep-the-3D-view policy (engine/engineKeep.ts)
+    'app:getMemoryInfo': () => ({ totalBytes: os.totalmem(), freeBytes: os.freemem() }),
     'app:showOpenDialog': async (o) => {
       const win = ctx.getWindow();
       const opts = {

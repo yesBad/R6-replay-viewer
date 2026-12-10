@@ -183,6 +183,14 @@ export interface CharacterRef {
   manifestUrl: string;
 }
 
+/** `assets:ensureAnimLibrary` (unit 92): the animation library (unit 45) after the main process ensured it. */
+export interface AnimLibraryEnsure {
+  /** A fresh library is in the cache (`animLibraryUrl()`). */
+  ready: boolean;
+  /** Why not: cannot extract, forge index not built, the build failed (its message). */
+  reason?: string;
+}
+
 // ─────────────── r6asset:// URL builders (frozen) ───────────────
 
 export const R6ASSET_SCHEME = 'r6asset';
@@ -233,4 +241,35 @@ export function buildCacheUrl(buildKey: string | undefined, relPath: string): st
  */
 export interface AssetBuildOptions {
   buildKey?: string;
+  /**
+   * Demand token (unit 97): the renderer's player session that waits for this asset. Every job the request
+   * waits for is held by the token until `assets:releaseDemand(token)`; a job whose every holder released it
+   * is dropped (queued) or yields to newer demand (running). Omitted = a holder that never releases.
+   */
+  demand?: string;
+}
+
+/**
+ * `assets:diagnostics` (unit 108): a plain-text report about the game files a map is built from, for support
+ * requests. Every field is optional; give what the screen knows about the round.
+ */
+export interface AssetDiagnosticsQuery {
+  worldId?: U64;
+  /** Build the assets were read from (`RoundData.build.buildKey` when available; omitted = the live install). */
+  buildKey?: string;
+  /** The replay header's `version` and build `code`. */
+  version?: string;
+  code?: number;
+  /** Also put the text on the clipboard. */
+  copy?: boolean;
+}
+
+export interface AssetDiagnostics {
+  /**
+   * The report. The Windows user folder is redacted in paths (`C:/Users/<user>/…`); it holds no player, account
+   * or Steam names.
+   */
+  text: string;
+  /** The text is on the clipboard. */
+  copied?: boolean;
 }

@@ -10,21 +10,28 @@
  */
 import type { MapSceneManifest } from '@r6/shared';
 import * as THREE from 'three';
-import { loadMapScene, mapLoadProgress } from '../../data';
+import { buildTag, loadMapScene, mapLoadProgress } from '../../data';
 import { markReady, registerTestHook } from '../../test/r6test';
+import { effectiveDrawDistance } from './AdaptiveQuality';
 import type { EngineContext } from './context';
 import { buildGhost } from './ghost';
 import { getLightingRig } from './lighting';
 import { prefetchMapLighting } from './lightingData';
+import { prewarmMapWorker } from './map/mapPrepClient';
 import { buildMapMaterial } from './map/materials';
 import { loadMapSceneGroup, type MapLoadOptions, type MapSceneHandle } from './mapLoader';
 import { mapLoadTuning } from './mapTuning';
+import { memoryFactsSettled } from './memoryDefaults';
 import { qualityOf } from './quality';
 import { registerSystem } from './registry';
+import { mapMipSkip } from './textureBudget';
+import { warmFlags } from './warmFlags';
 
 export interface SceneSource {
   manifest: MapSceneManifest;
   baseUrl: string;
+  /** The manifest's URL (the map worker fetches it itself; unit 98). */
+  manifestUrl?: string;
   fetchBytes?: MapLoadOptions['fetchBytes'];
 }
 
@@ -86,13 +93,16 @@ export function register(): void {
   let showBreakables = true;
   let override: SceneSource | null = null;
   let loading: Promise<void> | null = null;
+  let suspendHook: (() => void) | null = null;
   /** First frames after a map is shown: their durations go to the map's `phases` (load stalls). */
   let firstFrames: { left: number; last: number } | null = null;
   /** Quality parameters baked into the loaded scene (textures, anisotropy, AO); a change reloads it. */
   let loadedQuality = '';
+  /** Map scenes attached so far (the `engine.map` hook: unit 107 checks a single load at the tier's preset). */
+  let attaches = 0;
   const loadQualityKey = (ctx: EngineContext) => {
     const q = qualityOf(ctx.settings);
-    return `${q.maxTextureSize ?? 0}|${q.anisotropy}|${q.ao}`;
+    return `${q.maxTextureSize ?? 0}|${q.anisotropy}|${q.ao}|${mapMipSkip(ctx.settings.render?.reducedTextures)}`;
   };
 
   const unload = (ctx: EngineContext) => {
@@ -125,9 +135,14 @@ export function register(): void {
     if (rig) rig.shadowPending = true;
   };
 
+  /** Unit 94: the clipped programs before the reveal (with the scene gate's sweep), or 15 s after the map shows. */
+  const clipMode = () =>
+    !mapLoadTuning.clipLater ? 'now' : mapLoadTuning.clipDuringLoad && warmFlags.scene ? 'load' : 'later';
+
   const attach = async (ctx: EngineContext, src: SceneSource, ac: AbortController) => {
     const q = qualityOf(ctx.settings);
     loadedQuality = loadQualityKey(ctx);
+    attaches++;
     // the lighting files stream alongside the textures (unit 38 takes them when the map event fires)
     prefetchMapLighting(src.manifest, src.baseUrl);
     const res = await loadMapSceneGroup(src.manifest, {
@@ -136,8 +151,10 @@ export function register(): void {
       showBreakables,
       signal: ac.signal,
       fetchBytes: src.fetchBytes,
+      manifestUrl: src.fetchBytes ? undefined : src.manifestUrl,
       anisotropy: q.anisotropy,
       maxTextureSize: q.maxTextureSize,
+      mipSkip: mapMipSkip(ctx.settings.render?.reducedTextures),
       aoStrength: q.ao,
       msaa: true,
       onProgress: mapLoadProgress.progress,
@@ -159,7 +176,7 @@ export function register(): void {
       res.root.updateMatrixWorld(true);
       const t0 = performance.now();
       const done = ctx.compilePrograms
-        ? ctx.compilePrograms(res.root, cam, { clipped: mapLoadTuning.clipLater ? 'later' : 'now' })
+        ? ctx.compilePrograms(res.root, cam, { clipped: clipMode() })
         : typeof ctx.renderer.compileAsync === 'function'
           ? ctx.renderer.compileAsync(res.root, cam, ctx.scene)
           : null;
@@ -192,19 +209,33 @@ export function register(): void {
   };
 
   const load = async (ctx: EngineContext, force = false) => {
+    // unit 99: the player closed (no round) and the engine is kept: a fully loaded map stays for the next
+    // open (same world: reused as is; another world: disposed before that one loads). A load still running
+    // is abandoned below, as before.
+    if (!force && !override && !ctx.round && current && !loading) return;
     const worldId = override ? `override:${override.manifest.worldId}` : ctx.round?.header.worldId;
-    if (!force && worldId === loadedWorld && (current || ghost || loading)) {
+    // the loaded map is the world's map from one game build (unit 99: a kept map meets rounds of other
+    // matches, e.g. an older season's replay of the same world)
+    const loadKey = override || !worldId ? worldId : `${buildTag()}|${worldId}`;
+    // a kept map built at another quality (Settings changed while the library was shown) loads again now,
+    // under the loading screen, not on the first frame after it is gone
+    const stale = !!current && !loading && loadQualityKey(ctx) !== loadedQuality;
+    if (!force && !stale && loadKey === loadedWorld && (current || ghost || loading)) {
       if (ghost && !current && !loading) showGhost(ctx); // new round, same (missing) map: new pawn cloud
       return;
     }
     unload(ctx);
-    loadedWorld = worldId;
+    loadedWorld = loadKey;
     markReady('map', false);
     mapLoadProgress.begin(worldId);
     const ac = new AbortController();
     abort = ac;
     const run = (async () => {
       try {
+        // memory-tight PCs load without the worker (./memoryDefaults.ts): wait for the RAM figure at launch
+        await memoryFactsSettled();
+        if (ac.signal.aborted) return;
+        if (worldId && mapLoadTuning.worker) prewarmMapWorker(); // unit 98: started while the manifest loads
         if (override) await attach(ctx, override, ac);
         else if (!worldId) showGhost(ctx);
         else {
@@ -233,11 +264,21 @@ export function register(): void {
   registerSystem({
     id: 'map',
     order: 0,
+    suspend() {
+      suspendHook?.();
+    },
     init(ctx) {
       showBreakables = ctx.settings.render?.showBreakables !== false;
       const offRound = ctx.on('round', () => void load(ctx));
       const onRestored = () => void load(ctx, true);
       ctx.canvas.addEventListener('webglcontextrestored', onRestored);
+      // unit 99: a test scene (loadStress / loadWorld) belongs to the open that loaded it
+      suspendHook = () => {
+        if (!override) return;
+        override = null;
+        unload(ctx);
+        loadedWorld = undefined;
+      };
 
       const offFrame = ctx.on('frame', () => {
         const rig = getLightingRig(ctx.scene);
@@ -278,7 +319,8 @@ export function register(): void {
           camera: ctx.activeCamera,
           root: current.root,
           clipZ: Number.isFinite(ctx.clipZ) ? ctx.clipZ : Number.POSITIVE_INFINITY,
-          maxDrawDistance: ctx.settings.render?.maxDrawDistance ?? 600,
+          // Settings › Graphics › Draw distance, capped by a Target 60 fps step (./AdaptiveQuality.ts)
+          maxDrawDistance: effectiveDrawDistance(ctx.settings.render?.maxDrawDistance ?? 600),
           lodBias: q.lodBias,
           showBreakables,
           // the tactical overhead (top-down ortho): no backdrop lid over the floor plan
@@ -297,7 +339,15 @@ export function register(): void {
 
       const hooks = [
         registerTestHook('engine.map', () =>
-          current ? { ...current.stats, cull: current.culler.stats, baseUrl: ctx.map?.baseUrl } : null,
+          current
+            ? {
+                ...current.stats,
+                cull: current.culler.stats,
+                baseUrl: ctx.map?.baseUrl,
+                attaches,
+                quality: loadedQuality,
+              }
+            : null,
         ),
         registerTestHook('engine.ghost', () => {
           override = null;
@@ -315,7 +365,7 @@ export function register(): void {
         // replay, e.g. the game's own videos); null returns to the round's world
         registerTestHook('engine.loadWorld', ((worldId: string | null) =>
           (worldId ? loadMapScene(worldId) : Promise.resolve(null)).then(async (s) => {
-            override = s ? { manifest: s.manifest, baseUrl: s.baseUrl } : null;
+            override = s ? { manifest: s.manifest, baseUrl: s.baseUrl, manifestUrl: s.manifestUrl } : null;
             await load(ctx, true);
             return current?.stats ?? null;
           })) as unknown as () => unknown),
@@ -343,13 +393,15 @@ export function register(): void {
           far = 200,
         ) => {
           const h = ctx.raycast(o, d, far);
-          return h ? { distance: h.distance, point: h.point } : null;
+          // the engine reuses its hit (valid until the next ray): copy the point out
+          return h ? { distance: h.distance, point: [h.point[0], h.point[1], h.point[2]] } : null;
         }) as unknown as () => unknown),
         registerTestHook('engine.shaderCheck', (() => shaderCheck(ctx)) as () => unknown),
       ];
 
       void load(ctx);
       return () => {
+        suspendHook = null;
         offRound();
         offFrame();
         ctx.canvas.removeEventListener('webglcontextrestored', onRestored);

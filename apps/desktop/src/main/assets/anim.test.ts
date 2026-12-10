@@ -111,6 +111,43 @@ describe('AnimLibraryService', () => {
     expect(d.logs.length).toBe(n); // no further attempt
   });
 
+  it('unit 92: says why it has no library; serves a cached one when it cannot extract', async () => {
+    const c = tmp();
+    let fresh = false;
+    let fail = false;
+    let can = false;
+    const d = deps(c, {
+      canExtract: async () =>
+        can
+          ? {
+              ok: true as const,
+              env: { gameDir: 'G', indexPath: 'I', oodlePath: 'O', cacheDir: c, textureTier: 2 },
+            }
+          : { ok: false as const, reason: 'game not found' },
+      indexFresh: async () => fresh,
+      build: async () => {
+        if (fail) throw new Error('boom');
+        writeLib(c);
+        return {};
+      },
+    });
+    const s = new AnimLibraryService(d);
+    expect(await s.ensure()).toBe(false);
+    expect(s.reason).toBe('cannot extract (game not found)');
+    can = true;
+    expect(await s.ensure()).toBe(false);
+    expect(s.reason).toBe('forge index not built yet');
+    fresh = true;
+    fail = true;
+    expect(await s.ensure()).toBe(false);
+    expect(s.reason).toBe('build failed: boom');
+    fail = false;
+    expect(await s.ensure()).toBe(true);
+    expect(s.reason).toBeUndefined();
+    can = false;
+    expect(await s.ensure()).toBe(true);
+  });
+
   it('writes the procedural library under R6_MOCK (decodable clips, impact phase)', async () => {
     const c = tmp();
     const s = new AnimLibraryService(deps(c, { mock: true }));

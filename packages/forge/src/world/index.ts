@@ -22,6 +22,14 @@ export {
   parseGroupSurfaces,
 } from './breakables';
 export {
+  ensureWorldIndexed,
+  parseWorldMissing,
+  type WorldMissingDetail,
+  type WorldMissingReason,
+  WorldNotFoundError,
+  worldPackageForges,
+} from './missing';
+export {
   type BreakableInfo,
   buildPlacements,
   type CollectedEntities,
@@ -29,6 +37,7 @@ export {
   MAP_PLACEMENTS_VERSION,
   type MapPlacementDetail,
   type ReadPlacementsOptions,
+  readWorld,
 } from './placements';
 export {
   forgeWorldSource,

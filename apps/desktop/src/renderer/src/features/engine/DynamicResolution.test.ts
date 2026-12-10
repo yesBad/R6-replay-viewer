@@ -1,101 +1,102 @@
 import { describe, expect, it } from 'vitest';
-import {
-  DYNRES_STEPS,
-  DYNRES_TUNING,
-  DynamicResolution,
-  type DynResState,
-  decideStep,
-  initialDynResState,
-} from './DynamicResolution';
+import { DYNRES_STEPS, GpuFrameTimer } from './DynamicResolution';
 
-const T = DYNRES_TUNING;
-
-function state(step: number, ms: number, o: Partial<DynResState> = {}): DynResState {
-  return { ...initialDynResState(), step, ms, samples: T.minSamples, lastChange: 0, ...o };
+/** A WebGL2 context with the timer extension: queries finish `lag` polls after they end. */
+function fakeGl(opts: { ext?: boolean; lag?: number; ns?: number; disjoint?: () => boolean } = {}) {
+  const ext = { TIME_ELAPSED_EXT: 0x88bf, GPU_DISJOINT_EXT: 0x8fbb };
+  let open: object | null = null;
+  const ended = new Map<object, number>();
+  let polls = 0;
+  const log: string[] = [];
+  const gl = {
+    QUERY_RESULT_AVAILABLE: 0x8867,
+    QUERY_RESULT: 0x8866,
+    getExtension: () => (opts.ext === false ? null : ext),
+    createQuery: () => ({}),
+    deleteQuery: () => {},
+    beginQuery: (_t: number, q: object) => {
+      if (open) throw new Error('nested query');
+      open = q;
+      log.push('begin');
+    },
+    endQuery: () => {
+      if (open) ended.set(open, polls);
+      open = null;
+      log.push('end');
+    },
+    getParameter: (p: number) => {
+      polls++;
+      return p === ext.GPU_DISJOINT_EXT ? !!opts.disjoint?.() : 0;
+    },
+    getQueryParameter: (q: object, p: number) => {
+      if (p === 0x8867) return polls - (ended.get(q) ?? polls) >= (opts.lag ?? 2);
+      return opts.ns ?? 12e6;
+    },
+  };
+  return { gl: gl as unknown as WebGL2RenderingContext, log };
 }
 
-describe('decideStep', () => {
-  it('holds until enough samples', () => {
-    expect(decideStep({ ...state(0, 40), samples: T.minSamples - 1 }, 10_000)).toBe(0);
-    expect(decideStep({ ...state(0, 40), ms: null }, 10_000)).toBe(0);
-  });
-
-  it('steps down over budget, one step at a time, after the down hold', () => {
-    expect(decideStep(state(0, 30), T.downHoldMs)).toBe(1);
-    expect(decideStep(state(0, 30), T.downHoldMs - 1)).toBe(0);
-    expect(decideStep(state(DYNRES_STEPS.length - 1, 30), 10_000)).toBe(DYNRES_STEPS.length - 1);
-  });
-
-  it('stays inside the hysteresis band', () => {
-    expect(decideStep(state(0, 14.5), 10_000)).toBe(0);
-    // 13 ms at 10/12: the step up predicts 13 × (12/11 ÷ 10/12 …) over upMs
-    expect(decideStep(state(2, 13), 10_000)).toBe(2);
-  });
-
-  it('steps up when the step above is predicted under budget, after the up hold', () => {
-    expect(decideStep(state(2, 8), T.upHoldMs)).toBe(1);
-    expect(decideStep(state(2, 8), T.upHoldMs - 1)).toBe(2);
-  });
-
-  it('does not go down when the step below was measured and was no faster (triangle-bound frame)', () => {
-    const seen = DYNRES_STEPS.map(() => null) as DynResState['seen'];
-    seen[1] = { ms: 29.5, at: 5_000 };
-    expect(decideStep(state(0, 30, { seen }), 6_000)).toBe(0);
-    // remembered for memoryMs only
-    expect(decideStep(state(0, 30, { seen }), 5_000 + T.memoryMs + 1)).toBe(1);
-  });
-
-  it('goes back up when the step above was measured no slower than here', () => {
-    const seen = DYNRES_STEPS.map(() => null) as DynResState['seen'];
-    seen[0] = { ms: 30.5, at: 1_000 };
-    expect(decideStep(state(1, 30, { seen }), 1_000 + T.upHoldMs)).toBe(0);
-    // a real gain down here, still over budget: further down
-    seen[0] = { ms: 40, at: 1_000 };
-    expect(decideStep(state(1, 30, { seen }), 1_000 + T.upHoldMs)).toBe(2);
-    // a real gain, inside the band: stay
-    expect(decideStep(state(1, 14, { seen }), 1_000 + T.upHoldMs)).toBe(1);
+describe('DYNRES_STEPS', () => {
+  it('runs from full resolution down to 2/3 in twelfths', () => {
+    expect(DYNRES_STEPS[0]).toBe(1);
+    expect(DYNRES_STEPS.at(-1)).toBeCloseTo(2 / 3);
+    for (let i = 1; i < DYNRES_STEPS.length; i++)
+      expect(DYNRES_STEPS[i - 1] - DYNRES_STEPS[i]).toBeCloseTo(1 / 12);
   });
 });
 
-describe('DynamicResolution', () => {
-  /** A context without the timer extension. */
-  const gl = { getExtension: () => null } as unknown as WebGL2RenderingContext;
-
-  it('applies full resolution when switched on and off, and steps down on a simulated slow GPU', () => {
-    const applied: number[] = [];
-    const d = new DynamicResolution(gl, (s) => applied.push(s));
-    d.setEnabled(true);
-    expect(applied.at(-1)).toBe(1);
-    d.simulateMs = 40;
-    let t = 0;
-    const realNow = performance.now;
-    try {
-      performance.now = () => t;
-      for (let i = 0; i < 400; i++) {
-        t += 16;
-        d.begin(true);
-        d.end(t, 5);
-      }
-    } finally {
-      performance.now = realNow;
+describe('GpuFrameTimer', () => {
+  it('reports one GPU ms per tick, a few frames late', () => {
+    const { gl } = fakeGl({ lag: 2, ns: 12.5e6 });
+    const got: number[] = [];
+    const t = new GpuFrameTimer(gl, (ms) => got.push(ms));
+    expect(t.available).toBe(true);
+    for (let i = 0; i < 10; i++) {
+      t.begin(true);
+      t.end();
     }
-    expect(d.scale).toBeCloseTo(DYNRES_STEPS[DYNRES_STEPS.length - 1]);
-    expect(applied.at(-1)).toBeCloseTo(8 / 12);
-    expect(d.stats().steps).toBe(DYNRES_STEPS.length - 1);
-    d.setEnabled(false);
-    expect(applied.at(-1)).toBe(1);
+    expect(got.length).toBeGreaterThan(5);
+    expect(got.length).toBeLessThan(10);
+    expect(got.every((ms) => ms === 12.5)).toBe(true);
+    expect(t.inFlight).toBe(10 - got.length);
   });
 
-  it('stays at full resolution on a fast GPU', () => {
-    const applied: number[] = [];
-    const d = new DynamicResolution(gl, (s) => applied.push(s));
-    d.setEnabled(true);
-    d.simulateMs = 9;
-    for (let i = 0; i < 300; i++) {
-      d.begin(true);
-      d.end(i * 16, 5);
-    }
-    expect(d.scale).toBe(1);
-    expect(d.stats().steps).toBe(0);
+  it('stands aside while another timer user runs, and never nests', () => {
+    const { gl, log } = fakeGl();
+    const t = new GpuFrameTimer(gl, () => {});
+    t.begin(false);
+    t.end();
+    expect(log).toEqual([]);
+    t.begin(true);
+    t.begin(true);
+    t.end();
+    expect(log).toEqual(['begin', 'end']);
+  });
+
+  it('drops the results of a disjoint period', () => {
+    let disjoint = true;
+    const { gl } = fakeGl({ lag: 0, disjoint: () => disjoint });
+    const got: number[] = [];
+    const t = new GpuFrameTimer(gl, (ms) => got.push(ms));
+    t.begin(true);
+    t.end();
+    t.begin(true);
+    t.end();
+    // the first query was dropped with the disjoint period; the second one reads once it is over
+    expect(got).toEqual([]);
+    disjoint = false;
+    t.begin(true);
+    expect(got.length).toBe(1);
+    t.end();
+  });
+
+  it('does nothing without the extension', () => {
+    const { gl, log } = fakeGl({ ext: false });
+    const t = new GpuFrameTimer(gl, () => {});
+    expect(t.available).toBe(false);
+    t.begin(true);
+    t.end();
+    expect(log).toEqual([]);
+    expect(t.inFlight).toBe(0);
   });
 });

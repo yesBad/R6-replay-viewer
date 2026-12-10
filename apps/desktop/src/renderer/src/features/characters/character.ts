@@ -8,12 +8,15 @@
  */
 import { crc32, type Vec3 } from '@r6/shared';
 import * as THREE from 'three';
+import { applyLightingHook } from '../engine/lightingShader';
+import { warmFlags } from '../engine/warmFlags';
 import type { LoadedCharacter, LoadedPart, LoadedWeapon } from './assets';
 import { CharacterCull } from './cull';
 import { gripCurl } from './hands';
 import { asViewmodelMaterial, cloneForCharacter, RENDER_ORDER, type TeamMaterials } from './materials';
 import { type Delta, deltaMatrix, qrot, qz, vadd } from './math3';
 import { deathCurves, type Tier } from './pose';
+import { charCpuFlags, charCpuStats } from './poseSkip';
 import {
   buildCapsule,
   buildMannequin,
@@ -125,6 +128,9 @@ export class SkinnedRig {
   private lodGroups: LodGroup[] = [];
   private lodMax = 0;
   private lodLevel = 0;
+  /** Unit 103 (`boneUploadDirty`): the canonical matrices the bones were last written from (`samePose`). */
+  private lastDm = new Float64Array(CANON.length * 16);
+  private lastValid = false;
 
   constructor(
     readonly skeleton: RigSkeleton,
@@ -202,6 +208,7 @@ export class SkinnedRig {
       mesh.frustumCulled = false;
       const d = r.socket ? jointDriver(this.skeleton, r.socket) : -1;
       this.rigid.push({ mesh, driver: d >= 0 ? d : fallbackSocket, local: r.matrix.clone() });
+      this.lastValid = false;
       this.group.add(mesh);
     }
     if (part.lods) this.addLods(part, part.lods, first);
@@ -330,6 +337,7 @@ export class SkinnedRig {
       meshes.push(hull, xray);
     }
     this.entries.push({ meshes, bones, skeleton, drivers, bindWorld, owned });
+    this.lastValid = false;
   }
 
   setOutline(hull: boolean, xray: boolean): void {
@@ -448,6 +456,14 @@ export class SkinnedRig {
   /** Write bone matrices from the pose deltas; `hidden(driver)` collapses bones to `collapseAt`. */
   apply(deltas: readonly Delta[], hidden?: (driver: number) => boolean, collapseAt?: Vec3): void {
     for (let i = 0; i < CANON.length; i++) deltaMatrix(deltas[i], this.dm[i].elements);
+    // unit 103: the pose of the last write (paused, a settled body): the bones, their skin matrices and the
+    // bone texture upload stay as they are
+    if (!hidden && this.samePose()) {
+      charCpuStats.boneSkips++;
+      return;
+    }
+    if (hidden) this.lastValid = false;
+    charCpuStats.boneWrites++;
     for (const e of this.entries) {
       for (let j = 0; j < e.bones.length; j++) {
         const bone = e.bones[j];
@@ -468,12 +484,38 @@ export class SkinnedRig {
   }
 
   /**
+   * Unit 103 (`boneUploadDirty`, ./poseSkip.ts): whether `dm` equals the matrices of the last write without
+   * hidden bones; otherwise records it (the write follows).
+   */
+  private samePose(): boolean {
+    const last = this.lastDm;
+    const n = CANON.length;
+    if (charCpuFlags.boneDirty && this.lastValid) {
+      let same = true;
+      for (let i = 0; i < n && same; i++) {
+        const e = this.dm[i].elements;
+        const o = i * 16;
+        for (let k = 0; k < 16; k++)
+          if (e[k] !== last[o + k]) {
+            same = false;
+            break;
+          }
+      }
+      if (same) return true;
+    }
+    for (let i = 0; i < n; i++) last.set(this.dm[i].elements, i * 16);
+    this.lastValid = charCpuFlags.boneDirty;
+    return false;
+  }
+
+  /**
    * Unit 54: pose GLB joints from explicit transforms (rig frame), matched by bone hash. A joint without
    * one follows its nearest posed ancestor joint rigidly (bind-relative: twist / helper bones); a joint
    * with neither collapses. Proxy parts and rigid meshes are hidden. Returns the joints matched.
    */
   applyJoints(pose: JointPose): number {
     let matched = 0;
+    this.lastValid = false;
     for (const e of this.entries) {
       const J = e.joints;
       const n = e.bones.length;
@@ -534,6 +576,7 @@ export class SkinnedRig {
     this.lodLevel = 0;
     this.entries = [];
     this.rigid = [];
+    this.lastValid = false;
     this.group.clear();
   }
 }
@@ -765,6 +808,15 @@ export class CharacterView {
   pose: RigPose | null = null;
   yaw = 0;
   pos: Vec3 = [0, 0, 0];
+  /** The capsule's own copy of its feet position: the snapshot's `pos` is reused every tick (unit 104). */
+  private readonly capsulePos: Vec3 = [0, 0, 0];
+  /** `placeRoot`'s own position array. */
+  private readonly rootPos: Vec3 = [0, 0, 0];
+  /**
+   * Unit 103: the characters system's frame when this view was last drawn with a current pose (posed, or kept
+   * by the animation rate); a rate skip needs it to be the previous frame (./poseSkip.ts).
+   */
+  shownAt = -1;
 
   constructor(o: CharacterViewOptions) {
     this.tier = o.tier;
@@ -772,7 +824,13 @@ export class CharacterView {
     this.character = o.character;
     this.root.name = `pawn${o.index}`;
     this.root.userData.playerIndex = o.index;
-    const adapt = (m: THREE.Material) => cloneForCharacter(m, o.mats.rim);
+    // unit 93: lit from the first draw (the lighting rig's scan would hook the clone a frame later, after its
+    // first draw built a throwaway unlit program), so it uses the program the equipment prefetch compiled
+    const adapt = (m: THREE.Material) => {
+      const c = cloneForCharacter(m, o.mats.rim);
+      if (warmFlags.equipment) applyLightingHook(c);
+      return c;
+    };
     this.weapon = new WeaponHolder(false, adapt, RENDER_ORDER.body);
     this.held = new WeaponHolder(false, adapt, RENDER_ORDER.body);
     this.shield = new WeaponHolder(false, adapt, RENDER_ORDER.body);
@@ -861,9 +919,28 @@ export class CharacterView {
     this.weapon.place(pose.weapon);
   }
 
+  /**
+   * Unit 103: move the root (feet position, body yaw) and keep the last pose: a frame whose pose is skipped
+   * (./poseSkip.ts). The position is copied (the caller's array may be reused).
+   */
+  placeRoot(pos: Readonly<Vec3>, yaw: number): void {
+    const own = this.rootPos;
+    own[0] = pos[0];
+    own[1] = pos[1];
+    own[2] = pos[2];
+    this.pos = own;
+    this.yaw = yaw;
+    this.root.position.set(own[0], own[1], own[2]);
+    this.root.quaternion.set(0, 0, Math.sin(yaw / 2), Math.cos(yaw / 2));
+  }
+
   /** T0: capsule scaled by stance, tipped over when dead. */
   applyCapsule(stance: 0 | 1 | 2, alive: boolean, deadFor: number | undefined, pos: Vec3, yaw: number): void {
-    this.pos = pos;
+    const own = this.capsulePos;
+    own[0] = pos[0];
+    own[1] = pos[1];
+    own[2] = pos[2];
+    this.pos = own;
     this.yaw = yaw;
     this.pose = null;
     this.root.position.set(pos[0], pos[1], pos[2]);

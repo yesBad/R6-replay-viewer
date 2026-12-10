@@ -22,6 +22,13 @@
  * parse (e.g. a truncated `.rec`) fails alone with a clear message; the match's other rounds still open.
  * `getRound` sets `RoundData.build` from the build resolver (`ctx.use('builds')`); when nothing local serves the
  * round and `settings.depot.autoDownload` is on, it queues the download (core + map) without waiting for it.
+ *
+ * Cancellation (unit 97): a `getRound` with `opts.handle` is cancelled by `releaseRound(handle)` (the renderer
+ * left the round: Back, round switch, unmount). It rejects at once with CancelledError, emits no further progress
+ * and no `error`, then `library:roundCancelled`. Its consumer leaves the round cache load, which stops the parse
+ * (or cache decode) when no other request waits for it — the launch prefetch and the stats warm-up hold no
+ * handle, so they keep their loads. Rounds parse and decode in a WorkerPool (./index.ts), not the shared parse
+ * worker, so a cancelled parse ends its own worker and nothing else.
  */
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -41,11 +48,13 @@ import {
   type ReplayBuildNeed,
   type ReplayBuildQuery,
   type RoundData,
+  type RoundLoadOptions,
   type RoundLoadProgress,
   type RoundRef,
   type RoundStats,
   type Settings,
 } from '@r6/shared';
+import { abortableDelay, CancelledError, isCancelled, throwIfAborted } from '../workers/abort';
 import { archiveMatchFolder, assertSafeArchiveRoot, isArchiveComplete } from './archive';
 import {
   fileSig,
@@ -81,7 +90,12 @@ export interface LibraryDeps {
   onSettingsChange?(cb: (next: Settings, prev: Settings) => void): () => void;
   detectInstall(): Promise<InstallInfo>;
   summarize(folder: string, source: MatchSource): Promise<MatchSummary>;
-  parse(file: string, onProgress?: (p: ParseProgressStep) => void): Promise<RoundData>;
+  /** Parse a round (`signal`: nobody waits for it any more, unit 97). */
+  parse(file: string, onProgress?: (p: ParseProgressStep) => void, signal?: AbortSignal): Promise<RoundData>;
+  /** Decode a round cache file off the main thread (unit 97; RoundCacheOptions.decode). Default: in-thread. */
+  decodeCached?(file: string, signal?: AbortSignal): Promise<RoundData>;
+  /** A round is likely to be opened soon (a match was opened): e.g. start the parse worker (unit 97). */
+  prewarm?(): void;
   emit<E extends IpcEvent>(event: E, payload: IpcEventMap[E]): void;
   log(msg: string): void;
   /** Allow file watching (default true; settings.library.watch still applies). */
@@ -121,6 +135,9 @@ const MOCK_PARSE_STEPS: { phase: RoundLoadProgress['phase']; step?: string }[] =
 
 /** Share of a getRound's progress before the hand-off to the renderer. */
 export const ROUND_LOAD_SHARE = 0.9;
+
+/** Message of the CancelledError a cancelled `getRound` rejects with. */
+export const ROUND_CANCELLED = 'Round load cancelled';
 
 type ReportRound = (p: Omit<RoundLoadProgress, 'ref'>) => void;
 
@@ -167,6 +184,8 @@ export class LibraryService {
   private disposed = false;
   /** `<code>:<scope>:<worldId>` → job id of downloads this service queued that have not ended yet. */
   private downloads = new Map<string, Promise<string>>();
+  /** Pending `getRound` requests with a handle (unit 97): handle → its abort controller and ref. */
+  private requests = new Map<string, { ac: AbortController; ref: RoundRef | { mock: number } }>();
 
   constructor(private readonly d: LibraryDeps) {
     const cacheDir = d.mock ? undefined : d.dataCache;
@@ -176,7 +195,8 @@ export class LibraryService {
       d.log,
     );
     this.rounds = new RoundCache({
-      parse: (f, cb) => d.parse(f, cb),
+      parse: (f, cb, signal) => d.parse(f, cb, signal),
+      decode: d.decodeCached,
       dir: cacheDir ? path.join(cacheDir, 'rounds') : undefined,
       buildId: d.buildId,
       log: d.log,
@@ -453,13 +473,33 @@ export class LibraryService {
     if (!m) return null;
     const detail = this.detailOf(m);
     if (detail.statsRounds && m.format !== 'unsupported') this.scheduleWarm(matchId);
+    // a round of this match is likely next: have the parse worker ready (unit 97)
+    this.d.prewarm?.();
     return detail;
   }
 
-  /** Load a round for the player, reporting `library:roundProgress` for `ref` (see the header). */
-  async getRound(ref: RoundRef | { mock: number }): Promise<RoundData> {
+  /**
+   * Load a round for the player, reporting `library:roundProgress` for `ref` (see the header). `opts.handle`:
+   * `releaseRound(handle)` cancels it (unit 97); `opts.signal` does the same for main-process callers.
+   */
+  async getRound(
+    ref: RoundRef | { mock: number },
+    opts: RoundLoadOptions & { signal?: AbortSignal } = {},
+  ): Promise<RoundData> {
+    const handle = typeof opts.handle === 'string' && opts.handle ? opts.handle : undefined;
+    let ac: AbortController | undefined;
+    if (handle) {
+      ac = new AbortController();
+      this.requests.get(handle)?.ac.abort(); // a reused handle replaces its older request
+      this.requests.set(handle, { ac, ref });
+      opts.signal?.addEventListener('abort', () => ac?.abort(), { once: true });
+      if (opts.signal?.aborted) ac.abort();
+    }
+    const signal = ac?.signal ?? opts.signal;
     let last = 0;
     const report: ReportRound = (p) => {
+      // a cancelled request says nothing more: the renderer already dropped its load signal
+      if (signal?.aborted) return;
       last = Math.max(last, p.progress);
       try {
         this.d.emit('library:roundProgress', { ref, ...p, progress: last });
@@ -469,16 +509,43 @@ export class LibraryService {
     };
     report({ phase: 'queued', progress: 0 });
     try {
-      let round = await this.fetchRound(ref, report);
+      throwIfAborted(signal, ROUND_CANCELLED);
+      let round = await this.fetchRound(ref, report, signal);
+      throwIfAborted(signal, ROUND_CANCELLED);
       if (!this.d.mock && !('mock' in ref) && !('file' in ref && ref.file.startsWith('mock://')))
         round = await this.withBuild(round, report);
+      throwIfAborted(signal, ROUND_CANCELLED);
       report({ phase: 'transfer', progress: ROUND_LOAD_SHARE });
       return round;
     } catch (e) {
+      if (signal?.aborted || isCancelled(e)) throw new CancelledError(ROUND_CANCELLED);
       const message = errorText(e);
       report({ phase: 'error', progress: last, message });
       throw e;
+    } finally {
+      if (handle && this.requests.get(handle)?.ac === ac) this.requests.delete(handle);
     }
+  }
+
+  /**
+   * The renderer no longer waits for the request `handle` (unit 97): cancel it and tell the renderer once its
+   * progress events are over. Unknown or finished handles are ignored.
+   */
+  releaseRound(handle: string): void {
+    const r = typeof handle === 'string' ? this.requests.get(handle) : undefined;
+    if (!r) return;
+    this.requests.delete(handle);
+    r.ac.abort();
+    try {
+      this.d.emit('library:roundCancelled', { ref: r.ref, handle });
+    } catch {
+      /* best-effort */
+    }
+  }
+
+  /** Pending requests with a handle (tests). */
+  get pendingRequests(): number {
+    return this.requests.size;
   }
 
   /**
@@ -564,7 +631,11 @@ export class LibraryService {
     return job;
   }
 
-  private async fetchRound(ref: RoundRef | { mock: number }, report: ReportRound): Promise<RoundData> {
+  private async fetchRound(
+    ref: RoundRef | { mock: number },
+    report: ReportRound,
+    signal?: AbortSignal,
+  ): Promise<RoundData> {
     const onCache = (p: RoundCacheProgress) =>
       report({
         phase: p.phase,
@@ -573,21 +644,26 @@ export class LibraryService {
         source: p.source,
         bytes: p.bytes,
       });
-    if ('mock' in ref) return this.mockRound(() => createMockRound(ref.mock), report);
+    if ('mock' in ref) return this.mockRound(() => createMockRound(ref.mock), report, signal);
     if ('file' in ref) {
       if (ref.file.startsWith('mock://') || this.d.mock) {
         const file = ref.file;
-        return this.mockRound(() => {
-          if (/^mock:\/\/error\//i.test(file))
-            throw new Error(`Replay could not be read: ${file} (mock parse failure)`);
-          const m = /mock:\/\/(.+?)\/R(\d+)\.rec$/.exec(file);
-          return createMockRound({ matchId: m?.[1], roundIndex: m ? Number(m[2]) - 1 : 0 });
-        }, report);
+        return this.mockRound(
+          () => {
+            if (/^mock:\/\/error\//i.test(file))
+              throw new Error(`Replay could not be read: ${file} (mock parse failure)`);
+            const m = /mock:\/\/(.+?)\/R(\d+)\.rec$/.exec(file);
+            return createMockRound({ matchId: m?.[1], roundIndex: m ? Number(m[2]) - 1 : 0 });
+          },
+          report,
+          signal,
+        );
       }
       const file = await resolveRecFile(ref.file);
       const known = this.fileIndex.get(normPath(file));
       const ids = { matchId: known?.matchId, roundIndex: known?.roundIndex };
-      const round = await this.loadRound(file, ids, false, onCache).catch((e: unknown) => {
+      const round = await this.loadRound(file, ids, false, onCache, signal).catch((e: unknown) => {
+        if (isCancelled(e)) throw e;
         throw new Error(roundErrorMessage(e, file), { cause: e });
       });
       if (!known && !this.findSummary(round.matchId)) this.opened.set(round.matchId, path.dirname(file));
@@ -597,8 +673,10 @@ export class LibraryService {
       return this.mockRound(
         () => createMockRound({ matchId: ref.matchId, roundIndex: ref.roundIndex }),
         report,
+        signal,
       );
     const m = await this.summaryFor(ref.matchId);
+    throwIfAborted(signal, ROUND_CANCELLED);
     if (!m) throw new Error(`Match not found: ${ref.matchId}`);
     const r = m.rounds[ref.roundIndex];
     if (!r) throw new Error(`Round not found: ${ref.matchId} #${ref.roundIndex + 1}`);
@@ -608,20 +686,27 @@ export class LibraryService {
       { matchId: m.matchId, roundIndex: r.roundIndex },
       false,
       onCache,
+      signal,
     ).catch((e: unknown) => {
+      if (isCancelled(e)) throw e;
       throw new Error(roundErrorMessage(e, r.file, m), { cause: e });
     });
     return { ...round, ref: { matchId: m.matchId, roundIndex: r.roundIndex } };
   }
 
-  /** A mock round, after a simulated parse with progress when `mockParseMs` is set. */
-  private async mockRound(make: () => RoundData, report: ReportRound): Promise<RoundData> {
+  /** A mock round, after a simulated parse with progress when `mockParseMs` is set (cancellable). */
+  private async mockRound(
+    make: () => RoundData,
+    report: ReportRound,
+    signal?: AbortSignal,
+  ): Promise<RoundData> {
     const ms = this.d.mockParseMs ?? 0;
     const n = MOCK_PARSE_STEPS.length;
     for (let i = 0; i < n && ms > 0; i++) {
       report({ ...MOCK_PARSE_STEPS[i], progress: (i / n) * ROUND_LOAD_SHARE, source: 'mock' });
-      await new Promise((r) => setTimeout(r, ms / n));
+      await abortableDelay(ms / n, signal);
     }
+    throwIfAborted(signal, ROUND_CANCELLED);
     const round = make();
     report({ phase: 'assemble', progress: ROUND_LOAD_SHARE * 0.99, source: 'mock' });
     return round;
@@ -633,10 +718,11 @@ export class LibraryService {
     ids: { matchId?: string; roundIndex?: number },
     background = false,
     onProgress?: (p: RoundCacheProgress) => void,
+    signal?: AbortSignal,
   ): Promise<RoundData> {
     if (!background) this.interactive++;
     try {
-      const lr = await this.rounds.get(file, { keep: !background, onProgress });
+      const lr = await this.rounds.get(file, { keep: !background, onProgress, signal });
       const round: RoundData = {
         ...lr.round,
         matchId: ids.matchId ?? lr.round.matchId,

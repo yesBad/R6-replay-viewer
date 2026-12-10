@@ -101,6 +101,12 @@ test('settings: team colours, FOV and HUD toggles persist; every section renders
     await dynres.click();
     await expect.poll(async () => (await getSettings(page)).render.dynamicResolution).toBe(true);
     await expect(dynres).toHaveAttribute('aria-checked', 'true');
+    // Graphics › Performance overlay (unit 102): off by default, persists when on
+    const overlay = page.getByTestId('setting-render-perf-overlay');
+    await expect(overlay).toHaveAttribute('aria-checked', 'false');
+    await overlay.click();
+    await expect.poll(async () => (await getSettings(page)).render.perfOverlay).toBe(true);
+    await expect(overlay).toHaveAttribute('aria-checked', 'true');
     await page.getByTestId('settings-tab-storage').click();
     await page.getByTestId('clear-mapscene').click();
     await expect(page.getByTestId('clear-confirm')).toBeVisible();
@@ -116,6 +122,60 @@ test('settings: team colours, FOV and HUD toggles persist; every section renders
     expect(s.ui.teamColors[1]).toBe('#9D5CF6');
     expect(s.camera.fovDeg).toBe(before + 5);
     expect(s.render.dynamicResolution).toBe(true);
+    expect(s.render.perfOverlay).toBe(true);
+    expectNoConsoleErrors(app);
+  } finally {
+    await app.close();
+  }
+});
+
+test('graphics chosen for this PC (unit 107): the note, an own pick, restore defaults', async () => {
+  // a medium PC (forced: the detection only runs under e2e with R6_HW_TIER)
+  const app = await launchApp({ mock: true, screen: 'settings', env: { R6_HW_TIER: 'medium' } });
+  const { page } = app;
+  try {
+    await waitForFeature(page, 'settings');
+    await page.getByTestId('settings-tab-graphics').click();
+    const note = page.getByTestId('setting-auto-quality');
+    await expect(note).toHaveAttribute('data-kind', 'chosen');
+    await expect(note).toContainText('Chosen for this PC: Medium');
+    let s = await getSettings(page);
+    expect(s.render.quality).toBe('medium');
+    expect(s.render.autoQuality?.tier).toBe('medium');
+    expect(s.render.qualityChosen).toBeUndefined();
+    await snap(page, 'settings-graphics-auto');
+
+    // an own pick is remembered: the detection never changes it again; the note becomes a recommendation
+    await page.getByTestId('setting-render-quality-high').click();
+    await expect.poll(async () => (await getSettings(page)).render.quality).toBe('high');
+    s = await getSettings(page);
+    expect(s.render.qualityChosen).toBe(true);
+    await expect(note).toHaveAttribute('data-kind', 'recommended');
+    await expect(note).toContainText('Recommended for this PC: Medium');
+
+    // Reduced texture memory persists
+    const reduced = page.getByTestId('setting-render-reduced-textures');
+    await expect(reduced).toHaveAttribute('aria-checked', 'false');
+    await reduced.click();
+    await expect.poll(async () => (await getSettings(page)).render.reducedTextures).toBe(true);
+
+    // persisted across navigation
+    await page.getByTestId('nav-library').click();
+    await waitForFeature(page, 'library');
+    s = await getSettings(page);
+    expect(s.render).toMatchObject({ quality: 'high', qualityChosen: true, reducedTextures: true });
+
+    // Restore defaults on Graphics: the detection chooses again
+    await page.getByTestId('nav-settings').click();
+    await page.getByTestId('settings-tab-graphics').click();
+    await page.getByTestId('settings-reset').click();
+    await page.getByTestId('reset-confirm-ok').click();
+    await expect.poll(async () => (await getSettings(page)).render.quality).toBe('medium');
+    s = await getSettings(page);
+    expect(s.render.qualityChosen).toBeUndefined();
+    // this GPU has enough memory for medium: full textures
+    expect(s.render.reducedTextures ?? false).toBe(false);
+    await expect(page.getByTestId('setting-auto-quality')).toHaveAttribute('data-kind', 'chosen');
     expectNoConsoleErrors(app);
   } finally {
     await app.close();

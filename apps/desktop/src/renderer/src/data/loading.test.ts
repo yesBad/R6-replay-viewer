@@ -43,9 +43,14 @@ describe('load signals', () => {
     expect(round()).toMatchObject({ phase: 'done', progress: 1 });
     applyRoundProgress({ ref: REF, phase: 'transfer', progress: 0.9 }); // the prefetch's own transfer
     expect(round().phase).toBe('done');
-    // reopening the round is a new request
+    // reopening the round is a new request; it remembers where the finished one got the round from
     applyRoundProgress({ ref: REF, phase: 'queued', progress: 0 });
-    expect(round()).toMatchObject({ phase: 'queued', progress: 0 });
+    expect(round()).toMatchObject({ phase: 'queued', progress: 0, earlier: [{ source: 'parse', bytes: 9 }] });
+    expect(round().source).toBeUndefined();
+    // a third request lists both finished ones, oldest first
+    applyRoundProgress({ ref: REF, phase: 'done', progress: 1, source: 'memory' });
+    applyRoundProgress({ ref: REF, phase: 'queued', progress: 0 });
+    expect(round().earlier?.map((e) => e.source)).toEqual(['parse', 'memory']);
   });
 
   it('keeps main’s error message over the invoke rejection', () => {

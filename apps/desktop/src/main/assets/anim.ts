@@ -3,9 +3,10 @@
  * contracts/animation.ts), built once per install by the animation worker (`anim.worker.ts`: openForge +
  * the forge animation module) and served to the renderer through r6asset:// (`animLibraryUrl()`).
  *
- * Its own cached asset beside the job kinds (no IPC / JobKind change), like the decal library: `ensure()`
- * returns at once when the library is fresh (same builder version and install fingerprint) and otherwise
- * builds it in the background (~0.2 s from a fresh index). The renderer retries the URL until it appears.
+ * Its own cached asset beside the job kinds (no JobKind), like the decal library: `ensure()` returns at once
+ * when the library is fresh (same builder version and install fingerprint) and otherwise builds it in the
+ * background (~0.2 s from a fresh index), deduplicated. Unit 92: the renderer's round load waits for it
+ * through `assets:ensureAnimLibrary` (resolves with `reason` when there is none) before reading the URL.
  * Under R6_MOCK a small procedural library is written instead (`animMock.ts`).
  *
  * Wiring (coordinator, apps/desktop/src/main/assets/index.ts): see docs/units/45-animations.md
@@ -67,6 +68,8 @@ export class AnimLibraryService {
   private inflight: Promise<boolean> | null = null;
   private failures = 0;
   lastError?: string;
+  /** Why the last `ensure()` resolved false (unit 92: the loading screen shows it). */
+  reason?: string;
 
   constructor(private readonly d: AnimLibraryDeps) {}
 
@@ -80,20 +83,27 @@ export class AnimLibraryService {
 
   private async run(): Promise<boolean> {
     const cacheDir = this.d.cacheDir();
+    const no = (reason: string) => {
+      this.reason = reason;
+      return false;
+    };
+    this.reason = undefined;
     try {
       if (this.d.mock) {
         if (animLibraryState(cacheDir, { mock: true }) !== 'fresh') writeMockAnimLibrary(cacheDir);
         return true;
       }
       const can = await this.d.canExtract();
-      if (!can.ok) return false;
+      // unit 92: no install to build from, but a library of this builder version is in the cache: serve it
+      if (!can.ok) return animLibraryState(cacheDir, {}) === 'fresh' || no(`cannot extract (${can.reason})`);
       const fingerprint = this.d.fingerprint(can.env.gameDir);
       const st = animLibraryState(cacheDir, { fingerprint });
       if (st === 'fresh') return true;
-      if (this.failures >= 3) return false; // a broken install: don't retry on every round
+      // a broken install: don't retry on every round
+      if (this.failures >= 3) return no(`build failed: ${this.lastError ?? 'unknown error'}`);
       if (!(await this.d.indexFresh())) {
         this.d.log('anims: forge index not fresh yet, library build deferred');
-        return false;
+        return no('forge index not built yet');
       }
       const t0 = Date.now();
       const stats = await this.d.build({ ...can.env, fingerprint });
@@ -105,7 +115,7 @@ export class AnimLibraryService {
       this.failures++;
       this.lastError = e instanceof Error ? e.message : String(e);
       this.d.log(`anims: library build failed: ${this.lastError}`);
-      return false;
+      return no(`build failed: ${this.lastError}`);
     }
   }
 }

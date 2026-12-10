@@ -12,6 +12,22 @@ export type HudElementKey =
   | 'nameTags'
   | 'crosshair';
 
+/** Unit 107: the hardware class the first-run detection puts a PC in. */
+export type HardwareTier = 'low' | 'medium' | 'high';
+
+/** Unit 107: the hardware detection's decision for this PC (`Settings.render.autoQuality`). */
+export interface AutoQualityRecord {
+  tier: HardwareTier;
+  /** GPU the decision was made for (the WebGL renderer string); another GPU runs the detection again. */
+  gpu: string;
+  /** Epoch ms of the decision. */
+  at: number;
+  /** Why, in short words ("integrated GPU", "4 GB memory"); empty when nothing held it back. */
+  reasons: string[];
+  /** The values it set. A setting changed since then is the user's and is never touched again. */
+  applied: { quality: Settings['render']['quality']; maxDrawDistance?: number; reducedTextures?: boolean };
+}
+
 export interface Settings {
   core: {
     /** Siege install dir; auto-detected when undefined. */
@@ -76,8 +92,40 @@ export interface Settings {
     /**
      * "Target 60 fps" (unit 46): scale the 3D render resolution (not the HUD) between 0.67 and 1 from the
      * measured GPU frame time. Off by default: full resolution.
+     * Unit 102: the same switch drives the adaptive quality ladder (render scale, MSAA, SSAO, GI for a frame
+     * bound by the GPU; minimap refresh, depth pre-pass, draw distance for one bound by the CPU).
      */
     dynamicResolution: boolean;
+    /**
+     * (additive, unit 102) Performance overlay in the player: fps, frame / CPU / GPU ms, draws, triangles, the
+     * render scale and the Target 60 fps steps. Undefined = off.
+     */
+    perfOverlay?: boolean;
+    /**
+     * (additive, unit 102) The answer to the one-time "Enable Target 60 fps?" prompt that playback below 55 fps
+     * may show: 'enabled' (Enable) or 'never' (Don't ask again). Undefined = not answered ("Not now" lasts for
+     * the session only).
+     */
+    targetFpsPrompt?: 'enabled' | 'never';
+    /**
+     * Unit 107: skip each map texture's largest mip level at upload (about a quarter of the map's texture
+     * memory, slightly softer surfaces up close). Undefined = off; the hardware detection turns it on for
+     * devices with little video memory (integrated GPUs).
+     */
+    reducedTextures?: boolean;
+    /**
+     * Unit 107: the user picked a render quality in Settings. The hardware detection never changes the
+     * quality (or anything else it set) after that. Undefined = never picked.
+     */
+    qualityChosen?: boolean;
+    /** Unit 107: what the hardware detection chose for this PC (Settings › Graphics shows it). */
+    autoQuality?: AutoQualityRecord;
+    /**
+     * Unit 99: keep the 3D view (WebGL context, shader programs, the last map and the last round's operators)
+     * loaded while the library is shown, so opening another round of the same map is near instant.
+     * `auto` (default when missing): kept unless the machine has 8 GB of RAM or less or memory runs low.
+     */
+    keepLoaded?: 'auto' | 'on' | 'off';
   };
   audio: {
     master: number; // 0..1
@@ -124,6 +172,7 @@ export function defaultSettings(): Settings {
       outlines: true,
       trails: false,
       dynamicResolution: false,
+      perfOverlay: false,
     },
     audio: {
       master: 0.8,

@@ -13,6 +13,8 @@ import { markReady } from '../../test/r6test';
 import { loadGameFonts } from '../../theme';
 import { Badge, Button, Heading, Kbd, PathPicker, Spinner } from '../../ui';
 import { AnimatePresence, motion } from '../../ui/motion';
+import { autoQualityNote } from '../settings/autoQuality';
+import { QUALITY_LABEL } from '../settings/hardwareTier';
 import { CLEARED, pathOrUnset } from '../settings/model';
 import { isActive, runSetupJobs, SETUP_JOBS, useJobs } from './jobs';
 import { JobRow, OodlePicker } from './parts';
@@ -121,6 +123,9 @@ export function FirstRunScreen() {
       navigate('library');
     }
   };
+
+  // unit 107: the graphics preset the hardware detection chose for this PC (one-time note)
+  const gfx = autoQualityNote(settings);
 
   const idx = FIRST_RUN_STEPS.findIndex((s) => s.id === step);
   const next = () => setStep(FIRST_RUN_STEPS[Math.min(FIRST_RUN_STEPS.length - 1, idx + 1)].id);
@@ -287,6 +292,16 @@ export function FirstRunScreen() {
                       <Badge tone={allDone ? 'ok' : 'warn'}>{allDone ? 'OK' : 'Later'}</Badge> Interface art,
                       fonts &amp; sound index
                     </li>
+                    {gfx?.kind === 'chosen' && (
+                      <li className="flex items-center gap-3" data-testid="firstrun-graphics">
+                        <Badge tone="ok">{QUALITY_LABEL[gfx.quality]}</Badge>
+                        <span>
+                          Graphics chosen for this PC
+                          {gfx.reasons.length ? ` (${gfx.reasons.join(', ')})` : ''}. Change any time in
+                          Settings › Graphics.
+                        </span>
+                      </li>
+                    )}
                   </ul>
                   <div className="flex items-center gap-4 text-xs text-slate">
                     <Kbd>Space</Kbd> play / pause <Kbd>C</Kbd> first person / overhead <Kbd>F</Kbd> free cam

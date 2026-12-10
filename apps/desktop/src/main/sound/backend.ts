@@ -5,6 +5,7 @@
  * unit 16's `parseBank` / `resolveEvent`, names from `<cacheDir>/sound/wwnames.txt` when present).
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   buildMediaIndex,
@@ -22,6 +23,7 @@ import {
   wemToPlayable,
 } from '@r6/forge';
 import type { PlugInfo, SoundCatalogItem, SoundCatalogPage, SoundCatalogQuery } from '@r6/shared';
+import { forgeCacheBytes } from './budget';
 import { mediaUrl, pageItems, type TagMap } from './catalog';
 import { pcmWemToWav, plugToWav } from './fallback';
 
@@ -131,7 +133,8 @@ export function createForgeBackend(
         gameDir: opts.gameDir,
         indexPath: opts.indexPath,
         oodlePath: opts.oodlePath,
-        cacheBytes: 96 << 20,
+        // payload LRU, scaled with RAM (unit 95)
+        cacheBytes: forgeCacheBytes(os.totalmem()),
       });
       const index = await buildMediaIndex(forge, { cachePath: mediaIndexPath(opts.cacheDir) });
       // forge's shared lookup: a repeated id prefers its non-inmemory (complete) copy; hash32 = first entry

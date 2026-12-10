@@ -28,6 +28,7 @@ The builds are **not code-signed**. On first launch Windows SmartScreen may say 
 2. **Oodle**: the app picks the first working DLL it finds. You can change it in **Settings › Assets**.
 3. **Asset index**: the app scans the game's `.forge` archives once (about 1–2 minutes, read-only) and stores the index in your profile at `<cache>\index\forge-index.bin`.
 4. **Open a round**: the first time you open a map, its 3D scene is rebuilt and cached (roughly 15–40 s). Later opens take a few seconds. The sound index is built once in the same way.
+   The loading screen stays up until the map, every operator's models (body, head, their detail levels, first-person arms, weapons), the game's animations and the round's equipment (gadgets, weapon attachments, items in hand) are loaded and their shaders compiled, so nothing pops in or stutters when the round starts. If an operator model fails to load, the **Operators** row turns red and the screen says which ones (for example **1 operator model failed: THERMITE body**); **Watch anyway** (or waiting 10 s) plays the round with a plain figure in its place. Later rounds with the same operator do not stop again; the row notes what is still missing. If some equipment cannot be extracted, the screen says why and **Watch with stand-ins** plays the round with simple stand-in shapes for it.
 
 Your settings and caches live in `%APPDATA%\R6 Replay Viewer`:
 
@@ -43,37 +44,62 @@ Your settings and caches live in `%APPDATA%\R6 Replay Viewer`:
 
 The match **scoreboard** in the library (kills, deaths, assists, headshots and more per player) needs every round of the match read once. The app reads them in the background after the library opens: the scoreboard fills in round by round and its header says **Reading rounds 3/9** until it is done. If a round cannot be read, the scoreboard shows the other rounds and says so (for example **8 of 9 rounds**). Opening a round in the player also reads it.
 
-Open a match in the library and pick a round. The control bar at the bottom has play/pause, rewind, speed, the camera modes, the player buttons and the timeline. Kills, the plant, the defuse and the end of the prep phase are marked on the timeline.
+Open a match in the library and pick a round. The control bar at the bottom has play/pause, rewind, speed, the camera modes, the player buttons and the timeline.
+
+The timeline marks kills (tall ticks in the killer's team colour, a white cap for a headshot), players downed (short ticks), the plant and the defuse (diamonds), the detonation and the end of the prep phase. Gadget deployments (drones, cameras and other placed gadgets) are small dots below the line. Hover a marker to see what happened; **click it** to watch from 2 s before it. Drag anywhere on the timeline to scrub: the view follows the pointer and lands exactly where you let go. **Previous / next event** (the buttons on either side of play in windows 1280 px and wider, or `↑` / `↓`) jumps from one marker to the next in the same way, skipping the gadget dots. `,` and `.` pause and step one frame (1/60 s) back or forward; holding them steps continuously. `-` and `=` step the speed through 0.25×, 0.5×, 1×, 1.5×, 2× and 4×, and so does the mouse wheel over the speed button; `K` keeps the in-game cycle.
+
+Until the round is ready, a loading screen shows each step (replay data, map scene, map, operators, renderer) with its progress, and where the round came from (for example **From memory cache** or **Parsed (9.1 MB)**). Once the app has seen how long a step takes on your computer, it also shows the time left, for example **About 12 s left**. That estimate improves with every load. The first time a map is opened, and again after a game update, its scene is built from the game files, which takes about a minute.
 
 **Hide player names** (Settings › HUD & interface) is a streamer mode: every player name in the HUD, kill feed, scoreboard, name tags, timeline and library becomes a neutral label, "Blue 1" … "Blue 5" and "Orange 1" … "Orange 5", numbered in the same order as the follow keys below. This includes the match details the library fills in while it parses in the background, such as the scoreboard and "Recorded by".
 
 The same section turns single HUD elements on and off: top bar, kill feed, player cards, minimap, first-person HUD, control bar, aim indicators, name tags and crosshair. The team-coloured operator outlines are under **Settings › Graphics › Operator outlines**.
 
-**Settings › Graphics › Target 60 fps** (off by default) lowers the 3D view's resolution, down to two thirds, while the graphics card is what holds the frame rate back; the HUD stays sharp and the image is sharpened after upscaling. It cannot help when the processor is the limit.
+**Settings › Graphics › Target 60 fps** (off by default) trades detail for frame rate while playback runs below 60 fps. It works out whether the graphics card or the processor holds the frame rate back and lowers one thing at a time. For the graphics card: the 3D view's resolution (down to two thirds; the HUD stays sharp and the image is sharpened after upscaling), anti-aliasing, ambient occlusion and, last, the bounced light. For the processor: the minimap's refresh rate, the depth pre-pass and the draw distance (300 m, then 200 m). When there is headroom again it puts them back, newest first. A change that did not help is undone and left alone for a while, so the picture does not keep flipping.
+
+**Performance overlay** (Settings › Graphics, or `F3`) shows the frame rate, frame times (median and worst 1 %), the processor's and the graphics card's milliseconds per frame, draw calls and triangles, and what Target 60 fps has changed. The fps figure is green at 55 and above, amber from 40, red below.
+
+If playback stays under 55 fps for about 20 seconds while Target 60 fps is off, the player asks once: **Playback is running at N fps. Enable Target 60 fps?** **Enable** turns it on. **Not now** hides the question until the next start. **Don't ask again** stops it for good. It only counts while a round plays in the focused window, not while paused, loading or seeking, and only when the viewer itself is the limit.
+
+**Settings › Graphics › Render quality** has four presets:
+
+| Preset | What it renders                                                                                                                                                                                                                                                                                       |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Low    | For integrated graphics and older laptops. The same exposure and colour grading, an edge-smoothing pass instead of multisampling, no ambient occlusion or bloom, a 1024 px shadow map, 4 shaded lights per surface, operators switch to simpler models sooner, the minimap redraws 10 times a second. |
+| Medium | 4× multisampling and bloom, no screen-space ambient occlusion, 2048 px shadows, 8 lights per surface.                                                                                                                                                                                                 |
+| High   | The default on a desktop graphics card: up to 1.5× resolution on high-DPI screens, 4× multisampling, ambient occlusion, bloom, 4096 px shadows, 16 lights per surface.                                                                                                                                |
+| Ultra  | Up to 2× resolution on high-DPI screens, stronger ambient occlusion, finer indirect light, 24 lights per surface and no texture size cap.                                                                                                                                                             |
+
+On the first start the app looks at the graphics card, its texture limit, the number of processor cores and the memory, and picks a preset for this PC: Low on integrated graphics (Intel UHD / Iris Xe, most AMD Radeon Graphics APUs, GeForce MX), Medium on entry cards (GTX 1050–1650, RX 550–6500) and fast APUs (Radeon 780M), High otherwise. Settings › Graphics then says **Chosen for this PC: Medium · change any time**. Low also sets the draw distance to 400 m. On cards with little video memory the app also turns on **Reduced texture memory**, which leaves out the largest size of every map texture (about a quarter of the map's texture memory; textures look slightly softer up close). Your own choice always wins: once you pick a preset, the app never changes it, and the note turns into **Recommended for this PC**. **Restore defaults** in the Graphics section clears your pick and checks the PC again; so does starting the app on a different graphics card, as long as you have not picked a preset.
+
+**Settings › Graphics › Keep 3D view loaded** (Auto by default) keeps the 3D view's shaders, the last map and the last round's operators while you are back in the library, so the next round skips most of the loading: the shaders are compiled already, and on the same map the map is already there. Auto gives that memory back on computers with 8 GB of RAM or less and whenever memory runs low; On always keeps it, Off frees it every time you leave a round.
 
 ### Keys
 
 Keys follow the in-game Match Replay, with a few additions.
 
-| Key               | Action                                       |
-| ----------------- | -------------------------------------------- |
-| `Space`           | Play / pause                                 |
-| `L`               | Rewind 5 s                                   |
-| `←` / `→`         | Seek −5 s / +5 s                             |
-| `K`               | Cycle speed (0.5× → 1× → 1.5× → 2×)          |
-| `U`               | Round select                                 |
-| `Q` / `E`         | Previous / next player                       |
-| `1`–`5` / `6`–`0` | Follow a blue / orange player                |
-| `C`               | Toggle overhead ↔ first person               |
-| `F`               | Free camera                                  |
-| `T`               | Third-person follow                          |
-| `V`               | View the drone or camera the player is using |
-| `[` / `]` / `\`   | Floor down / up / automatic (overhead view)  |
-| `PgUp` / `PgDn`   | Zoom                                         |
-| `H`               | Hide / show the HUD                          |
-| `R`               | Hide / show the control bar                  |
-| `Tab` (hold)      | Scoreboard                                   |
-| `Esc`             | Release the mouse, or go back to the library |
+| Key               | Action                                                            |
+| ----------------- | ----------------------------------------------------------------- |
+| `Space`           | Play / pause                                                      |
+| `L`               | Rewind 5 s                                                        |
+| `←` / `→`         | Seek −5 s / +5 s                                                  |
+| `K`               | Cycle speed (0.5× → 1× → 1.5× → 2×)                               |
+| `-` / `=`         | Slower / faster: 0.25× to 4× (or the wheel over the speed button) |
+| `↑` / `↓`         | Previous / next event (2 s before it)                             |
+| `,` / `.`         | One frame back / forward (pauses)                                 |
+| `U`               | Round select                                                      |
+| `Q` / `E`         | Previous / next player                                            |
+| `1`–`5` / `6`–`0` | Follow a blue / orange player                                     |
+| `C`               | Toggle overhead ↔ first person                                    |
+| `F`               | Free camera                                                       |
+| `T`               | Third-person follow                                               |
+| `V`               | View the drone or camera the player is using                      |
+| `[` / `]` / `\`   | Floor down / up / automatic (overhead view)                       |
+| `PgUp` / `PgDn`   | Zoom                                                              |
+| `H`               | Hide / show the HUD                                               |
+| `R`               | Hide / show the control bar                                       |
+| `Tab` (hold)      | Scoreboard                                                        |
+| `F3`              | Performance overlay                                               |
+| `Esc`             | Release the mouse, or go back to the library                      |
 
 ### Free camera
 

@@ -188,3 +188,51 @@ describe('BufferCache', () => {
     expect(bufferBytes({ length: 48000, numberOfChannels: 2 })).toBe(384000);
   });
 });
+
+describe('BufferCache.cancelQueued (unit 95)', () => {
+  it('withdraws queued loads only (in flight and ready ones stay), resolving their waiters with null', async () => {
+    const l = deferredLoader();
+    const c = new BufferCache<Buf>({ load: l.load, maxConcurrent: 1 });
+    const a = c.request('a', 'urgent');
+    const b = c.request('b', 'urgent');
+    const p = c.request('p', 'prefetch');
+    expect(l.order).toEqual(['a']);
+    expect(c.cancelQueued('a')).toBe(false); // in flight
+    expect(c.cancelQueued('b')).toBe(true);
+    expect(c.cancelQueued('p')).toBe(true);
+    expect(c.cancelQueued('nope')).toBe(false);
+    expect(await b).toBeNull();
+    expect(await p).toBeNull();
+    await l.finish('a');
+    expect(await a).not.toBeNull();
+    expect(c.cancelQueued('a')).toBe(false); // ready
+    expect(l.order).toEqual(['a']); // the withdrawn loads never started
+    expect(c.stats()).toMatchObject({ entries: 1, queued: 0 });
+    // a withdrawn URL can be requested again
+    void c.request('b');
+    expect(l.order).toEqual(['a', 'b']);
+  });
+
+  it('keeps the retry backoff of a withdrawn retry', async () => {
+    let now = 0;
+    const l = deferredLoader();
+    const c = new BufferCache<Buf>({ load: l.load, maxConcurrent: 1, now: () => now });
+    const first = c.request('busy');
+    await l.fail('busy', new MediaFetchError('busy', 503)); // attempt 1 → 1 s
+    expect(await first).toBeNull();
+    now += 1100;
+    const hold = c.request('x'); // occupies the only slot
+    void c.request('busy'); // the retry queues behind it
+    expect(c.cancelQueued('busy')).toBe(true);
+    await l.finish('x');
+    await hold;
+    // still a retry: the next failure backs off 2 s (attempt 2), not 1 s again
+    const again = c.request('busy');
+    await l.fail('busy', new MediaFetchError('busy', 503));
+    expect(await again).toBeNull();
+    now += 1500;
+    expect(c.isBlocked('busy')).toBe(true);
+    now += 600;
+    expect(c.isBlocked('busy')).toBe(false);
+  });
+});

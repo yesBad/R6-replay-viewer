@@ -37,6 +37,14 @@ export interface ForgeFileInfo {
   packageName?: string;
   /** u64 at descriptor+0x5C (== replay worldid for map forges). */
   packageWorldId?: string;
+  /**
+   * Assets whose TOC could not be decoded when the forge was indexed (Oodle failure, read error, a file being
+   * written): their resources are missing from the index. Set only when > 0; such a forge is walked again when
+   * the index is refreshed with another Oodle DLL (`staleForges`), or when a job asks for it (`rewalk`).
+   */
+  skipped?: number;
+  /** The first of those errors. */
+  skipError?: string;
 }
 
 const SCAN_BLOCK = 1 << 20;
@@ -57,6 +65,8 @@ export interface WalkOptions {
   onAsset: (a: WalkedAsset) => void;
   /** Called with bytes walked so far. */
   onProgress?: (pos: number, size: number) => void;
+  /** An asset whose TOC could not be decoded (it is left out). */
+  onSkip?: (s: { offset: number; error: string }) => void;
   signal?: AbortSignal;
 }
 
@@ -87,8 +97,9 @@ export function walkForge(file: string, opts: WalkOptions): number {
         const raw = readAt(fd, pos, tocH.totalSize);
         const h = parseContainerHeader(raw);
         if (h) toc = parseToc(decompressContainer(raw, 0, h, opts.oodle));
-      } catch {
+      } catch (e) {
         toc = [];
+        opts.onSkip?.({ offset: pos, error: e instanceof Error ? e.message : String(e) });
       }
       if (toc.length) {
         opts.onAsset({ offset: pos, toc, dataOffset, dataSize: dataH.totalSize, dataRawSize: dataH.rawSize });

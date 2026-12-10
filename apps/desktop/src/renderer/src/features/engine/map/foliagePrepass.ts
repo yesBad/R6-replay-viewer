@@ -21,6 +21,7 @@
  * materials, cut-outs without a map, or opaque materials with their own offset or displacement.
  */
 import * as THREE from 'three';
+import { prepassBatchFlags, registerDepthMember, setDepthBatchChunks } from './depthBatch';
 
 /**
  * Which map surfaces get the pre-pass, a bit mask: 1 = cut-out cards, 2 = opaque instanced props, 4 = opaque
@@ -176,6 +177,8 @@ export function addPrepass(mesh: THREE.Mesh | THREE.InstancedMesh): THREE.Mesh |
   kid.userData = { prepass: kind };
   mesh.add(kid);
   kids.add(new WeakRef(kid));
+  // opaque chunks: their depth goes through the map's few batch meshes once the load finished (./depthBatch.ts)
+  if (kind === PREPASS_CHUNKS) registerDepthMember(mesh, kid);
   return kid;
 }
 
@@ -185,8 +188,12 @@ export function setFoliagePrepass(mode: PrepassMode): void {
   for (const r of [...kids]) {
     const k = r.deref();
     if (!k) kids.delete(r);
-    else k.visible = (foliagePrepassFlags.mode & (k.userData.prepass as number)) !== 0;
+    else
+      k.visible =
+        (foliagePrepassFlags.mode & (k.userData.prepass as number)) !== 0 &&
+        !(k.userData.batched && prepassBatchFlags.on);
   }
+  setDepthBatchChunks((foliagePrepassFlags.mode & PREPASS_CHUNKS) !== 0);
 }
 
 /** Pre-pass children alive (stats). */

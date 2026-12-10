@@ -17,9 +17,17 @@
  *    See ./builds.ts and docs/units/77-asset-per-build.md.
  * Under R6_MOCK the mock MapScene / characters are written directly (as before) and jobs run on a mock
  * executor that simulates progress.
+ *
+ * Demand tokens (unit 97, ./demand.ts): `ensure*` requests tagged `opts.demand` hold the jobs they wait for until
+ * `releaseDemand(token)` (the player closed). A job every holder released is "abandoned": queued, it is cancelled
+ * (re-opening queues it again; nothing was built yet); running, it drops to warm-up priority and finishes as
+ * cache warm-up, unless the next replay asks for another asset of the same kind (another map, other operators)
+ * before it reached its last phases (`preemptAbandoned`): then it is cancelled. Index jobs, untagged requests and
+ * user / warm-up jobs are never touched. See docs/units/97-cancel-load.md.
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { oodleTooOld, parseWorldMissing, retrySkipped, worldPackageForges } from '@r6/forge';
 import {
   type AssetBuildOptions,
   type AssetBuildStatus,
@@ -38,6 +46,7 @@ import {
   type JobKind,
   type JobRequest,
   type JobState,
+  LIVE_BUILD_KEY,
   type MapSceneRef,
   MOCK_WORLD_ID,
   type OodleCandidate,
@@ -79,9 +88,11 @@ import {
   fingerprintOf,
   forgeEntries,
   INDEX_REL,
+  incompleteIndexForges,
   isU64,
   listForgeStats,
   listKeys,
+  lookupIndexUid,
   mtimeOf,
   readIndexHeader,
   removeDir,
@@ -90,6 +101,7 @@ import {
   staleForgeNames,
   writeStamp,
 } from './cache';
+import { DemandTracker } from './demand';
 import type { ExtractExecutor, JobEnv } from './executors';
 import {
   dedupeKey,
@@ -102,6 +114,7 @@ import {
 } from './jobRunner';
 import { writeMockCharacter, writeMockGadget, writeMockMapScene } from './mock';
 import type { OodleBackend, OodleProbe } from './oodle';
+import { oodleVersionOf, precheckWorld, worldFailureMessage } from './world';
 
 export const PRIORITY = { demand: 20, user: 10, warmup: 0 } as const;
 /**
@@ -124,6 +137,18 @@ const OODLE_RETRY_MS = 30_000;
 /** Kinds the loading screen waits for, and the kinds that yield to them (`preemptWarmup`). */
 const YIELDS_TO: ReadonlySet<JobKind> = new Set(['mapScene', 'characters', 'gadgets', 'attachments']);
 const WARMUP_KINDS: ReadonlySet<JobKind> = new Set(['ui', 'sound']);
+/** Map scene phases that write the output (pack, bake, validate): an abandoned map build this far finishes. */
+const MAP_FINAL_PHASES: ReadonlySet<string> = new Set(['pack', 'emissive-bake', 'validate', 'done']);
+
+/**
+ * Whether an abandoned running job is close enough to done that finishing it (as cache warm-up) beats
+ * restarting it later: a map build in its writing phases, any other job 60 % through its counted work
+ * (characters, gadgets, attachments count operators / models).
+ */
+function nearlyDone(job: JobRecord): boolean {
+  if (job.kind === 'mapScene') return MAP_FINAL_PHASES.has(job.phase);
+  return job.total > 0 && job.done / job.total >= 0.6;
+}
 
 const JOB_KINDS: ReadonlySet<JobKind> = new Set([
   'index',
@@ -136,6 +161,12 @@ const JOB_KINDS: ReadonlySet<JobKind> = new Set([
 ]);
 /** Kinds whose job key is a comma-separated list of asset keys (one output dir + stamp each). */
 const MULTI_KEY: ReadonlySet<JobKind> = new Set(['characters', 'gadgets', 'attachments']);
+
+/** The demand token of a request (unit 97), when it is a usable string. */
+function demandToken(opts: AssetBuildOptions | undefined): string | undefined {
+  const t = opts?.demand;
+  return typeof t === 'string' && t ? t : undefined;
+}
 
 /** Spawn resource uids as cache keys: canonical decimal (no leading zeros), never '0' (map objects). */
 function gadgetKeys(list: readonly unknown[]): string[] {
@@ -175,6 +206,12 @@ export interface AssetServiceDeps {
   installCacheMs?: number;
   runner?: Partial<Omit<JobRunnerOptions, 'executor' | 'onProgress' | 'onStateChange'>>;
   statusDebounceMs?: number;
+  /**
+   * e2e under R6_MOCK (unit 92): `job` runs a mock characters job (with progress) before the mock characters
+   * are written (R6_MOCK_CHARACTERS_MS); `broken` gives the first n heroes (sorted) a body GLB that fails to
+   * load (R6_MOCK_CHARACTER_FAIL).
+   */
+  mockCharacters?: { job?: boolean; broken?: number };
 }
 
 export interface ResolvedOodle {
@@ -192,6 +229,13 @@ export interface IndexInfo {
   entries?: number;
   builtAt?: string;
   staleForges?: number;
+  /**
+   * Forges whose walk could not decode some TOCs (unit 108): their resources are missing from the index. Such an
+   * index is `stale` when the DLL jobs use now differs from the one that walked it (it may read them); with the
+   * same DLL it stays `fresh` (re-walking would fail the same way); a map whose World is missing still has its
+   * package forge walked again by the worker (`ensureWorldIndexed`), and its failure explains the gaps.
+   */
+  incomplete?: { forges: number; tables: number; oodle?: string; error?: string };
 }
 
 type ExtractCheck = { ok: true; env: JobEnv } | { ok: false; reason: string };
@@ -216,11 +260,38 @@ export interface BuildScope {
   additive: boolean;
 }
 
+/** `AssetService.diagnose`: the asset side of the diagnostics report (unit 108). */
+export interface AssetDiagnosis {
+  /** `live` or a downloaded build's key. */
+  buildKey?: string;
+  label: string;
+  gameDir?: string;
+  /** Why the build cannot be read (unknown key, folder missing). */
+  error?: string;
+  scopes?: string[];
+  forges?: { count: number; bytes: number };
+  oodle?: { file?: string; version?: number; source?: string; ok: boolean; error?: string };
+  index?: IndexInfo & { forges?: number };
+  world?: {
+    worldId: string;
+    inIndex?: boolean;
+    /** Forges of the index that hold the map's package. */
+    packageForges: string[];
+    precheck?: string;
+    cache?: 'fresh' | 'stale' | 'missing';
+    job?: { state: string; error?: string; message?: string };
+  };
+  builds: { key: string; label?: string; source?: string; scopes?: string[]; complete?: boolean }[];
+  mock?: boolean;
+}
+
 /** What `onBuildChanged` did. */
 export type BuildChangeAction = 'cleared' | 'refreshed' | 'kept';
 
 export class AssetService {
   readonly runner: JobRunner;
+  /** Unit 97: which demand tokens wait for which jobs. */
+  readonly demand = new DemandTracker();
   private oodleState: { explicit?: string; result: ResolvedOodle; at: number } | undefined;
   private oodleResolving: { explicit?: string; promise: Promise<ResolvedOodle> } | undefined;
   private probes = new Map<string, OodleProbe>();
@@ -283,7 +354,7 @@ export class AssetService {
     const want = await this.freshness('ui');
     for (const kind of ['ui', 'sound'] as const)
       if (assetState(this.cacheDir(), kind, undefined, want) !== 'fresh')
-        await this.submit({ kind }, PRIORITY.warmup);
+        await this.submit({ kind }, PRIORITY.warmup, { token: undefined });
   }
 
   // ───────────────────────── paths / install ─────────────────────────
@@ -403,16 +474,35 @@ export class AssetService {
     if (!h) return { state: 'missing', path: file };
     const cur = await this.forgeStats(scope.gameDir);
     const stale = cur ? staleForgeNames(h, cur.forges).length : 0;
+    const inc = incompleteIndexForges(h);
+    const incomplete = inc.tables
+      ? {
+          forges: inc.forges.length,
+          tables: inc.tables,
+          oodle: h.oodle,
+          error: inc.forges.find((f) => f.skipError)?.skipError,
+        }
+      : undefined;
+    // a lossy index walked with another DLL than the current one: walk it again (the same rule as forge's
+    // `staleForges`; with the same DLL it stays fresh, its gaps are explained when a map needs them)
+    const otherDll = !!incomplete && retrySkipped(h.oodle, this.currentOodleName());
     return {
-      state: stale ? 'stale' : 'fresh',
+      state: stale || otherDll ? 'stale' : 'fresh',
       path: file,
       entries: h.entries,
       builtAt: h.builtAt,
       staleForges: stale || undefined,
+      ...(incomplete ? { incomplete } : {}),
     };
   }
 
   // ───────────────────────── Oodle ─────────────────────────
+
+  /** File name of the DLL jobs use now (resolved earlier; undefined before that or when there is none). */
+  private currentOodleName(): string | undefined {
+    const r = this.oodleState?.result;
+    return r?.ok && r.path ? path.basename(r.path) : undefined;
+  }
 
   private explicitOodle(): string | undefined {
     return this.d.settings.get().assets.oodlePath || undefined;
@@ -449,6 +539,19 @@ export class AssetService {
       for (const deep of [false, true]) {
         const cands = await this.d.oodle.find({ explicit, deep });
         for (const c of cands.slice(0, 8)) {
+          // unit 108: a DLL older than Oodle 2.6 loads fine but cannot decode a single Leviathan chunk
+          const tooOld = oodleTooOld(c.version);
+          if (tooOld) {
+            firstBad ??= {
+              path: c.path,
+              source: c.source,
+              version: c.version,
+              size: c.size,
+              ok: false,
+              error: tooOld,
+            };
+            continue;
+          }
           // probe = static PE check first (no load when that fails), then koffi load
           const p = await this.probe(c.path);
           if (p.ok) {
@@ -511,6 +614,8 @@ export class AssetService {
   async setOodlePath(p: string | null): Promise<AssetStatus> {
     const file = p?.trim() || '';
     if (file && !this.d.mock) {
+      const tooOld = oodleTooOld(oodleVersionOf(file));
+      if (tooOld) throw new Error(`Not a usable Oodle DLL (${tooOld}): ${file}`);
       this.probes.delete(file.toLowerCase());
       const probe = await this.probe(file);
       if (!probe.ok) throw new Error(`Not a usable Oodle DLL (${probe.error ?? 'unknown error'}): ${file}`);
@@ -615,7 +720,11 @@ export class AssetService {
    * Queue a job behind its build's index (when that index must be built first). `req.buildKey` must already be
    * canonical (`normalizeRequest`, or a scope's key): undefined for the live install.
    */
-  async submit(req: JobRequest, priority: number): Promise<JobHandle> {
+  async submit(
+    req: JobRequest,
+    priority: number,
+    holder?: { token: string | undefined },
+  ): Promise<JobHandle> {
     let after: string | undefined;
     if (!this.d.mock && req.kind !== 'index') {
       const b = req.buildKey;
@@ -626,10 +735,64 @@ export class AssetService {
           priority,
         }).jobId;
     }
-    const h = this.runner.submit(req, { priority, after });
+    // unit 97: `holder` waits for the job (undefined token: pinned). A session that closed while this request
+    // was on its way boosts nothing and keeps nothing alive: its job is dropped unless someone else waits for it.
+    const closed = !!holder && this.demand.isReleased(holder.token);
+    const h = this.runner.submit(req, { priority: closed ? PRIORITY.warmup : priority, after });
+    if (holder) this.demand.hold(h.jobId, holder.token);
+    if (closed) {
+      this.settleAbandoned(h.jobId);
+      return h;
+    }
     // after queueing, so the demanded job is what runs next once the warm-up job has stopped
-    if (priority >= PRIORITY.demand && YIELDS_TO.has(req.kind)) this.preemptWarmup(req.kind, priority);
+    if (priority >= PRIORITY.demand && YIELDS_TO.has(req.kind)) {
+      this.preemptWarmup(req.kind, priority);
+      this.preemptAbandoned(req.kind, h.jobId);
+    }
     return h;
+  }
+
+  /**
+   * Unit 97: a replay asked for a `kind` asset (`jobId`: the job it waits for; none on a cache hit) while the
+   * running job is another `kind` job nobody waits for any more (its player closed): another map, other
+   * operators. Cancel it, so the new replay's assets do not wait behind it — unless it is `nearlyDone`
+   * (finishing beats rebuilding it later). Only the same kind: a request of another kind cannot tell yet whether
+   * its replay needs the running job (a map request still on its way may join it), and an index job is shared
+   * by every asset of its build.
+   */
+  private preemptAbandoned(kind: JobKind, jobId?: string): void {
+    const run = this.runner.active()[0];
+    if (run?.state !== 'running' || run.kind !== kind || run.jobId === jobId) return;
+    if (!this.demand.abandoned(run.jobId) || nearlyDone(run) || this.runner.isCancelling(run.jobId)) return;
+    if (this.runner.cancel(run.jobId))
+      this.d.log(`abandoned ${run.kind} job ${run.jobId} cancelled: the next replay needs another ${kind}`);
+  }
+
+  /** Unit 97: an abandoned job is dropped when still queued, and lowered to warm-up priority when running. */
+  private settleAbandoned(jobId: string): void {
+    const job = this.runner.get(jobId);
+    if (!job || job.kind === 'index' || !this.demand.abandoned(jobId)) return;
+    if (job.state === 'queued') {
+      if (this.runner.cancel(jobId)) this.d.log(`abandoned ${job.kind} job ${jobId} dropped from the queue`);
+    } else if (job.state === 'running' && job.priority > PRIORITY.warmup) {
+      this.runner.demote(jobId, PRIORITY.warmup);
+      this.d.log(`abandoned ${job.kind} job ${jobId} continues as cache warm-up`);
+    }
+  }
+
+  /**
+   * Unit 97: the player session `token` closed. Its jobs that nobody else waits for are dropped when still
+   * queued, and lowered to warm-up priority when running (they finish as cache warm-up unless newer demand
+   * preempts them, see `preemptAbandoned`). Unknown tokens are a no-op.
+   */
+  releaseDemand(token: string): void {
+    if (typeof token !== 'string' || !token) return;
+    for (const jobId of this.demand.release(token)) this.settleAbandoned(jobId);
+  }
+
+  /** Unit 97: the renderer reloaded or crashed: every player session it had is gone. */
+  releaseAllDemand(): void {
+    for (const jobId of this.demand.releaseAll()) this.settleAbandoned(jobId);
   }
 
   /**
@@ -653,7 +816,7 @@ export class AssetService {
     if (!can.ok) throw new Error(`cannot extract assets: ${can.reason}`);
     const { buildKey: _b, ...rest } = norm;
     const req: JobRequest = scope.buildKey ? { ...rest, buildKey: scope.buildKey } : rest;
-    const h = await this.submit(req, PRIORITY.user);
+    const h = await this.submit(req, PRIORITY.user, { token: undefined }); // pinned: never dropped (unit 97)
     return { jobId: h.jobId };
   }
 
@@ -720,6 +883,21 @@ export class AssetService {
       return { cached: true };
     }
 
+    // unit 108: a map the build does not have fails here, in words, before any output is touched (its stamp
+    // stays); one whose package forge is in the build is indexed again by the worker (`ensureWorldIndexed`)
+    const isMap = effective.kind === 'mapScene' && !!effective.key;
+    const label = isMap ? await this.buildLabel(scope) : '';
+    if (isMap && (await this.indexInfoOf(scope)).state === 'fresh') {
+      const pre = precheckWorld(env.indexPath, effective.key as string, { buildLabel: label });
+      if (pre.state === 'absent') {
+        this.d.log(
+          `mapScene ${effective.key}${scope.buildKey ? ` (build ${scope.buildKey})` : ''}: ${pre.message}`,
+        );
+        throw new Error(pre.message);
+      }
+    }
+    live();
+
     // outputs of this job: (key, dir, main file, main file's mtime before the run)
     const keys: (string | undefined)[] = MULTI_KEY.has(effective.kind)
       ? (effective.key ?? '').split(',')
@@ -772,8 +950,21 @@ export class AssetService {
       return n;
     };
     live();
+    const runOnce = () => this.d.executor.run({ ...run, req: effective }, env, onProgress);
     try {
-      const result = await this.d.executor.run({ ...run, req: effective }, env, onProgress);
+      let result: unknown;
+      try {
+        result = await runOnce();
+      } catch (e) {
+        // the forges changed under the worker's open index (a game update while the app runs): reopen, build again
+        if (!isMap || signal.aborted || parseWorldMissing(errorText(e))?.reason !== 'unreadable') throw e;
+        this.d.log(
+          `mapScene ${effective.key}: ${errorText(e).split('\n')[0]}; reopening the game files once`,
+        );
+        await this.d.executor.reset();
+        live();
+        result = await runOnce();
+      }
       live();
       if (stampWritten() < outputs.length && !MULTI_KEY.has(effective.kind))
         throw new Error(`${effective.kind} job finished without writing its output`);
@@ -783,12 +974,33 @@ export class AssetService {
       if (MULTI_KEY.has(effective.kind) && !signal.aborted && !(e instanceof JobCancelledError))
         stampWritten();
       else relocateWritten();
-      throw partialBuildHint(e, scope);
+      throw partialBuildHint(isMap ? this.worldError(e, label, env.indexPath) : e, scope);
     }
+  }
+
+  /** Words for a build in messages: its builds-list label (`Steam install · Y11S3 · 10048442`). */
+  private async buildLabel(scope: BuildScope): Promise<string> {
+    if (scope.build?.label) return scope.build.label;
+    if (scope.buildKey) return `game build ${scope.buildKey}`;
+    const live = (await this.listBuilds()).find((b) => b.key === LIVE_BUILD_KEY);
+    return live?.label ?? 'the game install';
+  }
+
+  /**
+   * A map scene job's `WorldNotFoundError` from the worker, in words (the job error shows the first line; the
+   * technical detail stays in the log). Any other error is returned as it is.
+   */
+  private worldError(e: unknown, label: string, indexPath: string): unknown {
+    if (!(e instanceof Error) || e instanceof JobCancelledError) return e;
+    const words = worldFailureMessage(e.message, label, readIndexHeader(indexPath));
+    if (!words) return e;
+    this.d.log(`mapScene: ${e.message.split('\n').slice(0, 2).join(' ')}`);
+    return new Error(words);
   }
 
   private onJobState(job: JobRecord): void {
     if (job.state === 'done' || job.state === 'error' || job.state === 'cancelled') {
+      this.demand.forget(job.jobId);
       this.markDirty(job.buildKey);
       if (job.kind === 'index') this.forgeCache.clear();
       if (job.state === 'done') this.failures.delete(this.failureKey(job.kind, job.key, job.buildKey));
@@ -839,12 +1051,19 @@ export class AssetService {
     kind: 'ui' | 'sound' | 'mapScene',
     key: string | undefined,
     scope: BuildScope,
+    token?: string,
   ): Promise<boolean> {
     const cacheDir = scope.cacheDir;
     const b = scope.buildKey;
     const st = assetState(cacheDir, kind, key, await this.freshness(kind, scope));
-    if (st === 'fresh') return true;
+    if (st === 'fresh') {
+      // the next replay's map is built: a closed session's build of another map need not finish first (unit 97)
+      if (token && !this.demand.isReleased(token)) this.preemptAbandoned(kind);
+      return true;
+    }
     const usable = () => exists(assetMainFile(cacheDir, kind, key));
+    // a request of a closed player session (unit 97) starts no work
+    if (this.demand.isReleased(token)) return usable();
     if (!this.runner.findActive(kind, key, b)) {
       if (!this.d.settings.get().assets.autoExtract || this.inCooldown(kind, key, b)) return usable();
       const can = await this.canExtractIn(scope);
@@ -854,7 +1073,7 @@ export class AssetService {
       }
     }
     try {
-      await (await this.submit(this.req(scope, kind, key), demand(kind))).promise;
+      await (await this.submit(this.req(scope, kind, key), demand(kind), { token })).promise;
     } catch (e) {
       if (!(e instanceof JobCancelledError)) {
         this.failures.set(this.failureKey(kind, key, b), Date.now());
@@ -883,7 +1102,7 @@ export class AssetService {
       this.markDirty(scope.buildKey);
       return { worldId: MOCK_WORLD_ID, manifestUrl: url(MOCK_WORLD_ID) };
     }
-    return (await this.ensureAsset('mapScene', worldId, scope))
+    return (await this.ensureAsset('mapScene', worldId, scope, demandToken(opts)))
       ? { worldId, manifestUrl: url(worldId) }
       : null;
   }
@@ -908,8 +1127,17 @@ export class AssetService {
       manifestUrl: buildCacheUrl(b, `characters/${h}/manifest.json`),
     });
     if (this.d.mock) {
+      const mc = this.d.mockCharacters;
+      if (mc?.job && heroes.length) {
+        const h = await this.submit(
+          this.req(scope, 'characters', [...heroes].sort().join(',')),
+          demand('characters'),
+        );
+        await h.promise.catch(() => undefined);
+      }
+      const broken = new Set([...heroes].sort().slice(0, mc?.broken ?? 0));
       for (const h of heroes) {
-        writeMockCharacter(cacheDir, h);
+        writeMockCharacter(cacheDir, h, broken.has(h));
         out[h] = ref(h);
       }
       this.markDirty(b);
@@ -918,19 +1146,23 @@ export class AssetService {
     const want = await this.freshness('characters', scope);
     const missing = heroes.filter((h) => assetState(cacheDir, 'characters', h, want) !== 'fresh');
     const waits: Promise<unknown>[] = [];
-    if (missing.length) {
+    const token = demandToken(opts);
+    // every operator built: a closed session's characters job need not finish first (unit 97)
+    if (!missing.length && token && !this.demand.isReleased(token)) this.preemptAbandoned('characters');
+    // a request of a closed player session (unit 97) starts no work
+    if (missing.length && !this.demand.isReleased(token)) {
       // heroes already part of an active characters job of this build: wait for that job
       const covered = new Set<string>();
       for (const j of this.activeOf('characters', scope)) {
         const inJob = (j.key ?? '').split(',');
         if (!missing.some((h) => inJob.includes(h))) continue;
         for (const h of inJob) covered.add(h);
-        waits.push(this.runner.submit(j.req, { priority: demand('characters') }).promise);
+        waits.push(this.join(j.req, demand('characters'), token));
       }
       const todo = missing.filter((h) => !covered.has(h) && !this.inCooldown('characters', h, b));
       if (todo.length && this.d.settings.get().assets.autoExtract && (await this.canExtractIn(scope)).ok) {
         const key = todo.sort().join(',');
-        const h = await this.submit(this.req(scope, 'characters', key), demand('characters'));
+        const h = await this.submit(this.req(scope, 'characters', key), demand('characters'), { token });
         waits.push(
           h.promise.catch((e) => {
             if (e instanceof JobCancelledError) return;
@@ -981,18 +1213,22 @@ export class AssetService {
     }
     const want = await this.freshness('gadgets', scope);
     const missing = uids.filter((u) => assetState(cacheDir, 'gadgets', u, want) !== 'fresh');
-    if (missing.length) {
+    const token = demandToken(opts);
+    // a request of a closed player session (unit 97) starts no work
+    if (missing.length && !this.demand.isReleased(token)) {
       const waits: Promise<unknown>[] = [];
       const covered = new Set<string>();
       for (const j of this.activeOf('gadgets', scope)) {
         const inJob = (j.key ?? '').split(',');
         if (!missing.some((u) => inJob.includes(u))) continue;
         for (const u of inJob) covered.add(u);
-        waits.push(this.runner.submit(j.req, { priority: demand('gadgets') }).promise);
+        waits.push(this.join(j.req, demand('gadgets'), token));
       }
       const todo = missing.filter((u) => !covered.has(u) && !this.inCooldown('gadgets', u, b));
       if (todo.length && this.d.settings.get().assets.autoExtract && (await this.canExtractIn(scope)).ok) {
-        const h = await this.submit(this.req(scope, 'gadgets', todo.sort().join(',')), demand('gadgets'));
+        const h = await this.submit(this.req(scope, 'gadgets', todo.sort().join(',')), demand('gadgets'), {
+          token,
+        });
         waits.push(
           h.promise.catch((e) => {
             if (e instanceof JobCancelledError) return;
@@ -1023,10 +1259,19 @@ export class AssetService {
       for (const u of Array.isArray(uidList) ? uidList : []) if (typeof u === 'string') out[u] = null;
       return out;
     }
-    return ensureAttachmentsWith(this.attachHost(scope), uidList);
+    return ensureAttachmentsWith(this.attachHost(scope, demandToken(opts)), uidList);
   }
 
-  private attachHost(scope: BuildScope): AttachHost {
+  /** Join an active job at `priority`, held by `token` (unit 97; a closed session's request boosts nothing). */
+  private join(req: JobRequest, priority: number, token: string | undefined): Promise<unknown> {
+    const h = this.runner.submit(req, {
+      priority: this.demand.isReleased(token) ? PRIORITY.warmup : priority,
+    });
+    this.demand.hold(h.jobId, token);
+    return h.promise;
+  }
+
+  private attachHost(scope: BuildScope, token?: string): AttachHost {
     const b = scope.buildKey;
     return {
       mock: this.d.mock,
@@ -1034,11 +1279,16 @@ export class AssetService {
       url: (u) => (b ? buildCacheUrl(b, `attachments/${u}/manifest.json`) : attachmentUrl(u)),
       freshness: () => this.freshness('attachments', scope),
       active: () => this.activeOf('attachments', scope),
-      rejoin: (req) => this.runner.submit(req, { priority: demand('attachments') }).promise,
+      rejoin: (req) => this.join(req, demand('attachments'), token),
       inCooldown: (u) => this.inCooldown('attachments', u, b),
-      canSubmit: async () => this.d.settings.get().assets.autoExtract && (await this.canExtractIn(scope)).ok,
-      submit: async (key) =>
-        (await this.submit(this.req(scope, 'attachments', key), demand('attachments'))).promise,
+      canSubmit: async () =>
+        !this.demand.isReleased(token) &&
+        this.d.settings.get().assets.autoExtract &&
+        (await this.canExtractIn(scope)).ok,
+      submit: async (key) => {
+        const h = await this.submit(this.req(scope, 'attachments', key), demand('attachments'), { token });
+        return h.promise;
+      },
       fail: (u) => this.failures.set(this.failureKey('attachments', u, b), Date.now()),
       dirty: () => this.markDirty(b),
     };
@@ -1204,6 +1454,73 @@ export class AssetService {
     if (latest && (latest.state === 'error' || latest.state === 'cancelled')) return this.jobState(latest);
     if (disk === 'stale') return { state: 'idle', message: 'out of date' };
     return { state: 'idle' };
+  }
+
+  /**
+   * Facts about the game files a map is built from, for the diagnostics report (unit 108, ./diagnostics.ts):
+   * the build, its folder, the Oodle DLL, the forge index and whether the World is in it. Paths are absolute
+   * here; the report redacts them. Never throws.
+   */
+  async diagnose(q: { worldId?: string; buildKey?: string } = {}): Promise<AssetDiagnosis> {
+    let scope: BuildScope;
+    try {
+      scope = await this.scope(q.buildKey);
+    } catch (e) {
+      return { buildKey: q.buildKey, label: q.buildKey ?? LIVE_BUILD_KEY, error: errorText(e), builds: [] };
+    }
+    const builds = (await this.listBuilds()).map((b) => ({
+      key: b.key,
+      label: b.label,
+      source: b.source,
+      scopes: b.scopes,
+      complete: b.complete,
+    }));
+    const out: AssetDiagnosis = {
+      buildKey: scope.buildKey ?? LIVE_BUILD_KEY,
+      label: await this.buildLabel(scope),
+      gameDir: scope.gameDir,
+      error: scope.error,
+      scopes: scope.build?.scopes,
+      builds,
+    };
+    if (this.d.mock) return { ...out, mock: true };
+    const stats = await this.forgeStats(scope.gameDir).catch(() => undefined);
+    if (stats)
+      out.forges = { count: stats.forges.length, bytes: stats.forges.reduce((a, f) => a + f.size, 0) };
+    const oodle = await this.resolveOodle().catch(
+      (e) => ({ ok: false, error: errorText(e) }) as ResolvedOodle,
+    );
+    out.oodle = {
+      file: oodle.path ? path.basename(oodle.path) : undefined,
+      version: oodle.version,
+      source: oodle.source,
+      ok: oodle.ok,
+      error: oodle.error,
+    };
+    const info = await this.indexInfoOf(scope).catch(() => undefined);
+    const look =
+      info && q.worldId && isU64(q.worldId)
+        ? lookupIndexUid(info.path, BigInt(q.worldId))
+        : { header: info ? readIndexHeader(info.path) : undefined, has: undefined };
+    const header = look.header;
+    if (info) out.index = { ...info, forges: header?.forges.length };
+    if (q.worldId && isU64(q.worldId)) {
+      const world: NonNullable<AssetDiagnosis['world']> = {
+        worldId: q.worldId,
+        inIndex: look.has,
+        packageForges: header ? worldPackageForges(header.forges, q.worldId) : [],
+      };
+      if (info?.state === 'fresh') {
+        const pre = precheckWorld(info.path, q.worldId, { buildLabel: out.label });
+        world.precheck = pre.state === 'proceed' ? `proceed (${pre.why})` : `${pre.state}: ${pre.message}`;
+      }
+      const job = this.runner.latest('mapScene', q.worldId, scope.buildKey);
+      const want = await this.freshness('mapScene', scope);
+      world.cache = assetState(scope.cacheDir, 'mapScene', q.worldId, want);
+      if (job) world.job = { state: job.state, error: job.error, message: job.message };
+      out.world = world;
+    }
+    return out;
   }
 
   async status(): Promise<AssetStatus> {
@@ -1399,6 +1716,10 @@ export class AssetService {
     const j = this.runner.get(jobId);
     return j ? this.runner.toProgress(j) : undefined;
   }
+}
+
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }
 
 /**

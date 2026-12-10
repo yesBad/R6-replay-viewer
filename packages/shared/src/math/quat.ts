@@ -11,8 +11,15 @@ export function quatNormalize(q: Quat): Quat {
 
 /** Rotate vector v by unit quaternion q. */
 export function quatRotate(q: Readonly<Quat>, v: Readonly<Vec3>, out: Vec3 = [0, 0, 0]): Vec3 {
-  const [qx, qy, qz, qw] = q;
-  const [vx, vy, vz] = v;
+  // indexed reads: array destructuring runs the iterator protocol (an iterator and result objects per call)
+  // wherever V8 does not optimise it away, e.g. on typed arrays
+  const qx = q[0];
+  const qy = q[1];
+  const qz = q[2];
+  const qw = q[3];
+  const vx = v[0];
+  const vy = v[1];
+  const vz = v[2];
   // t = 2 * cross(q.xyz, v)
   const tx = 2 * (qy * vz - qz * vy);
   const ty = 2 * (qz * vx - qx * vz);
@@ -76,8 +83,14 @@ export function slerp(a: Readonly<Quat>, b: Readonly<Quat>, t: number, out: Quat
 }
 
 export function quatMultiply(a: Readonly<Quat>, b: Readonly<Quat>, out: Quat = [0, 0, 0, 1]): Quat {
-  const [ax, ay, az, aw] = a;
-  const [bx, by, bz, bw] = b;
+  const ax = a[0];
+  const ay = a[1];
+  const az = a[2];
+  const aw = a[3];
+  const bx = b[0];
+  const by = b[1];
+  const bz = b[2];
+  const bw = b[3];
   out[0] = aw * bx + ax * bw + ay * bz - az * by;
   out[1] = aw * by - ax * bz + ay * bw + az * bx;
   out[2] = aw * bz + ax * by - ay * bx + az * bw;

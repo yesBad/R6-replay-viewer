@@ -320,7 +320,7 @@ export function Spinner({ className, size = 16 }: { className?: string; size?: n
       role="status"
       aria-label="Loading"
       className={clsx(
-        'sx-spin inline-block shrink-0 animate-spin border-2 border-white/20 border-t-accent',
+        'sx-spin inline-block shrink-0 animate-spin rounded-full border-2 border-white/20 border-t-accent',
         className,
       )}
       style={{ width: size, height: size }}

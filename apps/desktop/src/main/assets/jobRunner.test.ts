@@ -116,6 +116,28 @@ describe('JobRunner queue', () => {
     await runner.idle();
   });
 
+  it('demote lowers an active job (unit 97); a later duplicate submit raises it again', async () => {
+    const { worker, runner } = setup();
+    const run = runner.submit(map('1'), { priority: 24 });
+    const queued = runner.submit(map('2'), { priority: 24 });
+    await flush();
+    expect(runner.demote(run.jobId, 0)).toBe(true);
+    expect(runner.demote(queued.jobId, 0)).toBe(true);
+    expect(runner.get(run.jobId)?.priority).toBe(0);
+    // never raises
+    expect(runner.demote(queued.jobId, 30)).toBe(true);
+    expect(runner.get(queued.jobId)?.priority).toBe(0);
+    runner.submit(map('1'), { priority: 24 });
+    expect(runner.get(run.jobId)?.priority).toBe(24);
+    worker.last().resolve(0);
+    await run.promise;
+    expect(runner.demote(run.jobId, 0)).toBe(false); // finished
+    expect(runner.demote('nope', 0)).toBe(false);
+    await flush();
+    worker.last().resolve(0);
+    await runner.idle();
+  });
+
   it('upgrades a queued duplicate to force', async () => {
     const { worker, runner } = setup();
     runner.submit(map('1'));

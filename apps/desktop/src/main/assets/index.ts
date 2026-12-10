@@ -7,16 +7,25 @@
  * mock executor that reports progress.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { assetCodeVersion } from '@r6/forge';
-import { ANIM_LIBRARY_DIR, type AssetBuildOptions } from '@r6/shared';
+import {
+  ANIM_LIBRARY_DIR,
+  type AssetBuildOptions,
+  type AssetDiagnostics,
+  type AssetDiagnosticsQuery,
+  LIVE_BUILD_KEY,
+} from '@r6/shared';
+import { app, clipboard } from 'electron';
 import type { MainContext } from '../context';
 import { WorkerClient } from '../workers/client';
 import { AnimLibraryService } from './anim';
 import createAnimWorker from './anim.worker?nodeWorker';
-import { buildCacheDir, perBuild } from './builds';
+import { buildCacheDir, normalizeBuildKey, perBuild } from './builds';
 import { DecalLibraryService, installFingerprint } from './decals';
 import createDecalWorker from './decals.worker?nodeWorker';
+import { type DiagnosticsInput, formatDiagnostics, redactUserPaths } from './diagnostics';
 import { mockExecutor, workerExecutor } from './executors';
 import { createFxLibrary } from './fx';
 import createFxWorker from './fx.worker?nodeWorker';
@@ -39,6 +48,9 @@ export function registerAssets(ctx: MainContext): void {
     w.unref(); // never keeps the app alive
     return w;
   });
+  // e2e under R6_MOCK (unit 92): a slow mock characters job, and operators whose model fails to load
+  const mockCharactersMs = ctx.mock ? Number(process.env.R6_MOCK_CHARACTERS_MS) || 0 : 0;
+  const mockCharacterFail = ctx.mock ? Number(process.env.R6_MOCK_CHARACTER_FAIL) || 0 : 0;
   const service = new AssetService({
     mock: ctx.mock,
     warmup: !ctx.e2e,
@@ -50,12 +62,15 @@ export function registerAssets(ctx: MainContext): void {
     detectGameDir: async () => (ctx.mock ? undefined : (await ctx.use('install').detect()).gameDir),
     // unit 76's resolver: every build the app can read (the live install, downloaded builds)
     listBuilds: () => ctx.use('builds').list(),
-    executor: ctx.mock ? mockExecutor() : workerExecutor(ctx.workers.extract),
+    executor: ctx.mock
+      ? mockExecutor(mockCharactersMs ? { jobMs: { characters: mockCharactersMs } } : {})
+      : workerExecutor(ctx.workers.extract),
     oodle: workerOodleBackend(oodleWorker),
     emit: (event, payload) => ctx.emit(event, payload),
     log: (msg, ...rest) => ctx.log('assets', msg, ...rest),
     devIndexPath: process.env.R6_FORGE_INDEX || undefined,
     codeVersion: assetCodeVersion,
+    mockCharacters: ctx.mock ? { job: mockCharactersMs > 0, broken: mockCharacterFail } : undefined,
   });
 
   // unit 41: decal library (own cache dir `decals/`, built in its own worker after a map scene is ensured)
@@ -123,8 +138,84 @@ export function registerAssets(ctx: MainContext): void {
       return null; // malformed key: the service call returns null refs and logs it
     }
   };
+  /** Unit 108: the diagnostics report (redacted), optionally copied to the clipboard. */
+  const diagnostics = async (q: AssetDiagnosticsQuery = {}): Promise<AssetDiagnostics> => {
+    const query: AssetDiagnosticsQuery = q && typeof q === 'object' ? q : {};
+    const safe = async <T>(f: () => Promise<T>): Promise<T | undefined> => {
+      try {
+        return await f();
+      } catch {
+        return undefined;
+      }
+    };
+    const install = ctx.mock ? undefined : await safe(() => ctx.use('install').detect());
+    const builds = await safe(() => ctx.use('builds').list());
+    const live = builds?.find((b) => b.key === LIVE_BUILD_KEY);
+    const need =
+      query.version !== undefined
+        ? await safe(
+            async () =>
+              (
+                await ctx.use('builds').resolve({
+                  version: query.version ?? '',
+                  ...(query.code ? { code: query.code } : {}),
+                  ...(query.worldId ? { worldId: query.worldId } : {}),
+                })
+              ).need,
+          )
+        : undefined;
+    const input: DiagnosticsInput = {
+      appVersion: app.getVersion(),
+      platform: `${process.platform} ${process.arch}`,
+      query,
+      install,
+      installIdentity: live
+        ? { code: live.codes?.[0], season: live.season, manifests: live.manifests }
+        : undefined,
+      need,
+      assets: await service.diagnose({ worldId: query.worldId, buildKey: query.buildKey }),
+      now: Date.now(),
+    };
+    let userName: string | undefined;
+    try {
+      userName = os.userInfo().username;
+    } catch {
+      userName = undefined;
+    }
+    const text = redactUserPaths(formatDiagnostics(input), os.homedir(), userName);
+    let copied: boolean | undefined;
+    if (query.copy) {
+      try {
+        clipboard.writeText(text);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    return copied === undefined ? { text } : { text, copied };
+  };
+
+  /** World + build pairs whose failure was logged with a diagnostics block this session. */
+  const reported = new Set<string>();
   const ensureMapScene = async (worldId: string, opts?: AssetBuildOptions) => {
     const ref = await service.ensureMapScene(worldId, opts);
+    // unit 108: what a support request needs when a map failed to build (the packaged app logs to its console):
+    // once per world and build, and not for a cancelled job, a cooldown or extraction turned off
+    if (!ref && !ctx.mock) {
+      let buildKey: string | undefined;
+      try {
+        buildKey = normalizeBuildKey(opts?.buildKey);
+      } catch {
+        buildKey = undefined;
+      }
+      const once = `${worldId}|${buildKey ?? ''}`;
+      if (service.runner.latest('mapScene', worldId, buildKey)?.state === 'error' && !reported.has(once)) {
+        reported.add(once);
+        void diagnostics({ worldId, buildKey: opts?.buildKey })
+          .then((d) => ctx.log('assets', `map ${worldId} unavailable\n${d.text}`))
+          .catch(() => undefined);
+      }
+    }
     const key = await buildOf(opts);
     if (key !== null) {
       const libs = libraries(key);
@@ -143,6 +234,7 @@ export function registerAssets(ctx: MainContext): void {
     'assets:setOodlePath': (p) => service.setOodlePath(p),
     'assets:startJob': (req) => service.startJob(req),
     'assets:cancelJob': (jobId) => service.cancelJob(jobId),
+    'assets:releaseDemand': (token) => service.releaseDemand(token),
     'assets:ensureMapScene': ensureMapScene,
     'assets:ensureCharacters': async (heroNames, opts) => {
       const refs = await service.ensureCharacters(heroNames, opts);
@@ -150,10 +242,18 @@ export function registerAssets(ctx: MainContext): void {
       if (key !== null) void libraries(key).anims.ensure();
       return refs;
     },
+    // unit 92: the round load waits for the library the renderer reads (animLibraryUrl: the live install's,
+    // joining the build ensureCharacters started) instead of polling its URL; an older build's own library,
+    // which ensureCharacters starts too, is not waited for here
+    'assets:ensureAnimLibrary': async () => {
+      const ready = await live.anims.ensure();
+      return ready ? { ready } : { ready, reason: live.anims.reason ?? 'not built' };
+    },
     'assets:ensureGadgets': (assetUids, opts) => service.ensureGadgets(assetUids, opts),
     'assets:ensureAttachments': (uids, opts) => service.ensureAttachments(uids, opts),
     'assets:fxMuzzles': (req) => live.fx.muzzles(req), // unit 59 (live install)
     'assets:getSoundMap': () => service.getSoundMap(),
+    'assets:diagnostics': (q) => diagnostics(q),
     'assets:clearCache': async (what, opts) => {
       const root = await service.clearCache(what, opts);
       // the animation library is character data: clearing characters rebuilds it too
@@ -174,6 +274,12 @@ export function registerAssets(ctx: MainContext): void {
     }
   });
   service.start();
+  // unit 97: a renderer reload or crash ends its player sessions without `assets:releaseDemand`
+  app.on('web-contents-created', (_e, wc) => {
+    const gone = () => service.releaseAllDemand();
+    wc.on('did-navigate', gone);
+    wc.on('render-process-gone', gone);
+  });
   const { decals, anims, fx: fxLib } = live;
   void anims.ensure(); // under R6_MOCK this writes the mock library at once
   if (!ctx.e2e) setTimeout(() => void decals.ensure(), 5000).unref();

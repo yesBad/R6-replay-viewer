@@ -57,6 +57,25 @@ export interface MatchDetail extends MatchSummary {
 }
 
 /**
+ * Options of `library:getRound` (unit 97). `handle`: a renderer-chosen id that `library:releaseRound(handle)`
+ * cancels: the request rejects at once and, when no other request (or the launch prefetch, or the stats
+ * warm-up) still waits for the same round, its parse stops.
+ */
+export interface RoundLoadOptions {
+  handle?: string;
+}
+
+/**
+ * Event `library:roundCancelled` (unit 97): the request `handle` for `ref` was cancelled by
+ * `library:releaseRound`. Sent after every `library:roundProgress` of that request, so the renderer can drop the
+ * round's load signal without a late event bringing it back.
+ */
+export interface RoundLoadCancelled {
+  ref: RoundRef | { mock: number };
+  handle: string;
+}
+
+/**
  * Progress of an interactive `library:getRound` (event `library:roundProgress`, unit 32): round cache
  * lookups, the parse worker's steps and the hand-off to the renderer. `ref` is the request's ref exactly
  * as passed to `library:getRound`, so the renderer matches it with its own key.

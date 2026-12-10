@@ -20,6 +20,10 @@ import type {
 import * as THREE from 'three';
 import { cameraPoseFlags } from './matrixUpdates';
 
+/**
+ * `ctx.raycast`'s result. The engine reuses one hit object (unit 104): it is valid until the next raycast, so
+ * read it right away and copy what must persist (the point included).
+ */
 export interface RaycastHit {
   distance: number;
   /** Hit point (replay frame). */
@@ -66,6 +70,13 @@ export interface EngineSystem {
   init?(ctx: EngineContext): void | (() => void);
   update?(ctx: EngineContext): void;
   dispose?(ctx: EngineContext): void;
+  /**
+   * Unit 99: the player closed and the engine is kept for the next open (no frames until `resume`). The
+   * `round` event with null came first; stop timers of your own, drop per-session test state.
+   */
+  suspend?(ctx: EngineContext): void;
+  /** Unit 99: the engine shows a viewport again (before the next round's `round` event). */
+  resume?(ctx: EngineContext): void;
 }
 
 export interface EngineContext {
@@ -81,6 +92,10 @@ export interface EngineContext {
   size: { width: number; height: number; dpr: number };
   round: RoundData | null;
   map: LoadedMap | null;
+  /**
+   * The replay at `time`. Valid until the next tick: the engine samples into reused objects (unit 104,
+   * `ScenePool`), so a system copies what it keeps across frames (positions, rotations, the snapshot itself).
+   */
   snapshot: SceneSnapshot | null;
   /** Playback time (s) and frame delta (wall seconds). */
   time: number;
@@ -94,10 +109,11 @@ export interface EngineContext {
   settings: Settings;
   teamColors: [string, string];
   cameraModes: CameraModeRegistry;
-  /** Raycast in the replay frame against registered targets (map by default). */
+  /** Raycast in the replay frame against registered targets (map by default). The hit is reused: see RaycastHit. */
   raycast(origin: Vec3, dir: Vec3, maxDist?: number): RaycastHit | null;
   addRaycastTarget(obj: THREE.Object3D): void;
   removeRaycastTarget(obj: THREE.Object3D): void;
+  /** The active camera as the audio listener; one reused object (unit 104), valid until the next call. */
   listenerPose(): ListenerPose;
   on<K extends keyof EngineEvents>(event: K, cb: (payload: EngineEvents[K]) => void): () => void;
   emit<K extends keyof EngineEvents>(event: K, payload: EngineEvents[K]): void;
@@ -107,13 +123,15 @@ export interface EngineContext {
    * Compile `root`'s programs before its first draw (renderer.compileAsync: main-view and clipped keys, linked
    * in parallel). `clipped: 'later'` resolves once the main-view programs are linked and compiles the clipped
    * ones (overhead view only) in the background, a few at a time while nothing on screen waits for a program.
+   * `clipped: 'load'` (unit 94) also resolves once the main-view programs are linked; under the loading screen
+   * the clipped ones compile with the scene gate's sweep, before the reveal (EngineSceneWarm.ts), else `later`.
    * Optional (test contexts).
    */
   compilePrograms?(
     root: THREE.Object3D,
     camera: THREE.Camera,
     /** `never`: the main view's key only (objects no clipped view draws: the first-person viewmodel). */
-    opts?: { clipped?: 'now' | 'later' | 'never' },
+    opts?: { clipped?: 'now' | 'later' | 'load' | 'never' },
   ): Promise<unknown>;
 }
 
