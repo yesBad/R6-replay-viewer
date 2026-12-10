@@ -16,6 +16,7 @@ import type * as THREE from 'three';
 import type { BreakableObjectInfo } from '../engine/map/batchingBreakables';
 import type { MapBreakables } from '../engine/mapLoader';
 import { landingXY, type PieceMotion, pieceMotion, pieceSeed } from './debris';
+import type { ShadowCaster } from './depthWarm';
 import {
   DestructionFold,
   type FoldSubject,
@@ -112,6 +113,8 @@ export interface RoundPlan {
   stats: RuntimeStats;
   /** Per map object: 0 = intact all round, 1 = breaks / is repaired, 2 = gets holes (procedural). */
   active: Uint8Array;
+  /** Material mode per destruction chunk (`chunkVariants(active)`), filled on first use. */
+  variants?: ChunkVariant[];
 }
 
 /** Destruction variant of one breakable chunk for a round (`null` = the plain map material). */
@@ -160,6 +163,17 @@ export class DestructionRuntime {
   private pending = new Set<number>();
   /** The last `planRound` result (reused by `bindRound` for the same round). */
   private planned: RoundPlan | null = null;
+  /**
+   * Unit 110: map objects written with a folded state since the last `bindRound` (the others are at the
+   * intact state the bind resets to). A rebind resets only these, unless `leanRebind` is off.
+   */
+  private written = new Set<number>();
+  /** A round was bound since the map loaded (the first bind resets every object). */
+  private bound = false;
+  /** Unit 110 switch (`engine.experiment({ destructionRebind })`): rebind resets only what changed. */
+  leanRebind = true;
+  /** Element visibility right after the first bind's full reset: the intact map every bind starts from. */
+  private intactVisible: Uint8Array | null = null;
 
   constructor(readonly map: MapBreakables) {
     this.fold = new DestructionFold([], []);
@@ -217,26 +231,49 @@ export class DestructionRuntime {
     this.meleeHits = plan.meleeHits;
     this.fold = new DestructionFold(plan.subjects, plan.events);
     const active = plan.active;
-    this.assignChunkMaterials(active);
+    this.assignChunkMaterials(plan);
     // holes are cut in the merged shader path only; procedural placements are always merged (batching.ts), so
     // this stays 0 unless a plan change routes one through the culler
     for (let o = 0; o < n; o++)
       if (active[o] === 2 && this.objects[o].intact.some((e) => this.map.instanced[e]))
         this.stats.instancedHoled++;
+    // unit 110: after the first bind, only what an earlier round wrote is reset (the rest is intact already)
+    const lean = this.leanRebind && this.bound;
+    // every tile an earlier round stamped is zeroed (only tiles are ever stamped), so the whole atlas is zero
+    // again without clearing and uploading all of it
+    if (lean) {
+      if (this.tiles.size) this.visChanged = true; // its holes close
+      for (const o of this.tiles.keys()) {
+        const t = this.atlas.tile(o);
+        if (t) this.atlas.clear(t);
+      }
+    }
+    this.tiles.clear();
+    this.covered.clear();
     // every hole-bearing surface of the round gets its atlas tile now (seek-path independent sizes)
     const holed: { obj: number; frame: SurfaceFrame }[] = [];
     for (let o = 0; o < n; o++) if (active[o] === 2) holed.push({ obj: o, frame: this.frameOf(o) });
-    this.atlas.plan(holed);
-    // reset the renderer to the intact state (clears hole tiles, gates piece chunks off); the next update
-    // folds to the playhead
+    this.atlas.plan(holed, lean);
+    // reset the renderer to the intact state (gates piece chunks off); the next update folds to the playhead
     this.pending.clear();
     this.motions.clear();
-    for (let o = 0; o < n; o++) this.applyObject(o, null);
-    this.tiles.clear();
-    this.covered.clear();
-    this.gateChunks(new Set(Array.from({ length: this.map.index.elemCount }, (_, e) => e)));
+    if (lean) {
+      const touched = new Set<number>();
+      for (const o of this.written) {
+        this.applyObject(o, null);
+        for (const e of this.objects[o].intact) touched.add(e);
+        for (const e of this.objects[o].pieces) if (e >= 0) touched.add(e);
+      }
+      this.gateChunks(touched);
+    } else {
+      for (let o = 0; o < n; o++) this.applyObject(o, null);
+      this.gateChunks(new Set(Array.from({ length: this.map.index.elemCount }, (_, e) => e)));
+      this.visChanged = true;
+    }
+    this.written.clear();
+    if (!this.bound) this.intactVisible = this.map.visible.slice();
+    this.bound = true;
     this.map.gpu.flush();
-    this.visChanged = true;
   }
 
   /**
@@ -423,29 +460,35 @@ export class DestructionRuntime {
    * elsewhere (those objects stay intact the whole round). Fixed per round, so playback never swaps
    * programs. Piece chunks always use `solid` (they are only drawn once something breaks).
    */
-  private assignChunkMaterials(active: Uint8Array): void {
+  private assignChunkMaterials(plan: RoundPlan): void {
     const { gpu } = this.map;
     let solid = 0;
     let holes = 0;
-    for (const { chunk, mode } of this.chunkVariants(active)) {
+    let changed = false;
+    for (const { chunk, mode } of this.variantsOf(plan)) {
       const c = this.map.chunks[chunk];
       const mesh = c.rt.mesh;
-      if (mode === null) {
-        mesh.material = c.base;
-        mesh.customDepthMaterial = undefined;
-      } else {
-        mesh.material = gpu.variant(c.base, mode, c.procedural);
-        mesh.customDepthMaterial = gpu.depthMaterial(mode);
-        if (mode === 'holes') holes++;
-        else solid++;
-      }
+      const material = mode === null ? c.base : gpu.variant(c.base, mode, c.procedural);
+      const depth = mode === null ? undefined : gpu.depthMaterial(mode);
+      if (mesh.material !== material || mesh.customDepthMaterial !== depth) changed = true;
+      mesh.material = material;
+      mesh.customDepthMaterial = depth;
+      if (mode === 'holes') holes++;
+      else if (mode === 'solid') solid++;
     }
     this.chunkModes = {
       solid,
       holes,
       plain: this.map.chunks.filter((c) => !c.pieces).length - solid - holes,
     };
-    this.visChanged = true; // shadow casters changed material
+    // shadow casters changed material (unit 110: only when one did, after the first bind)
+    if (changed || !this.leanRebind || !this.bound) this.visChanged = true;
+  }
+
+  /** `chunkVariants` of a plan, kept on the plan (the warm-up lists them before the bind assigns them). */
+  private variantsOf(plan: RoundPlan): ChunkVariant[] {
+    plan.variants ??= this.chunkVariants(plan.active);
+    return plan.variants;
   }
 
   /** Material mode of every destruction (non-piece) chunk for a round's `RoundPlan.active`. */
@@ -470,10 +513,40 @@ export class DestructionRuntime {
    */
   plannedVariants(plan: RoundPlan): { mesh: THREE.Mesh; material: THREE.Material }[] {
     const out: { mesh: THREE.Mesh; material: THREE.Material }[] = [];
-    for (const { chunk, mode } of this.chunkVariants(plan.active)) {
+    for (const { chunk, mode } of this.variantsOf(plan)) {
       if (mode === null) continue;
       const c = this.map.chunks[chunk];
       out.push({ mesh: c.rt.mesh, material: this.map.gpu.variant(c.base, mode, c.procedural) });
+    }
+    return out;
+  }
+
+  /**
+   * Unit 110: the shadow casters among a planned round's destruction chunks, each with the material and the
+   * destruction depth mode its `bindRound` assigns (./depthWarm.ts compiles their shadow-pass programs).
+   */
+  plannedCasters(plan: RoundPlan): ShadowCaster[] {
+    const out: ShadowCaster[] = [];
+    for (const { chunk, mode } of this.variantsOf(plan)) {
+      const c = this.map.chunks[chunk];
+      if (!c.rt.mesh.castShadow) continue;
+      out.push({
+        mesh: c.rt.mesh,
+        material: mode === null ? c.base : this.map.gpu.variant(c.base, mode, c.procedural),
+        mode,
+      });
+    }
+    return out;
+  }
+
+  /** The shadow casters among the bound round's destruction chunks, as drawn now. */
+  casters(): ShadowCaster[] {
+    const out: ShadowCaster[] = [];
+    for (const c of this.map.chunks) {
+      const mesh = c.rt.mesh;
+      if (c.pieces || !mesh.castShadow || Array.isArray(mesh.material)) continue;
+      const mode = (mesh.material.userData.destruction as VariantMode | undefined) ?? null;
+      out.push({ mesh, material: mesh.material, mode: mesh.customDepthMaterial ? mode : null });
     }
     return out;
   }
@@ -582,6 +655,29 @@ export class DestructionRuntime {
     return written;
   }
 
+  /**
+   * Unit 110: a map raycast as a bind leaves the map (every object intact, no holes), whatever the folded state
+   * now (the next round's barricade fits, ./barricades.ts `prefit`). Null before the first bind.
+   */
+  rayIntact(o: Vec3, d: Vec3, far: number): { distance: number; point: Vec3 } | null {
+    const vis = this.intactVisible;
+    if (!vis) return null;
+    const rc = this.map.raycaster;
+    const prev = rc.elementFilter;
+    rc.elementFilter = { hidden: (e) => vis[e] === 0, porous: () => false, open: () => false };
+    try {
+      const h = rc.raycast(o, d, far);
+      return h ? { distance: h.distance, point: h.point } : null;
+    } finally {
+      rc.elementFilter = prev;
+    }
+  }
+
+  /** Whether `rayIntact` can answer (a round was bound on this map). */
+  get intactKnown(): boolean {
+    return this.intactVisible !== null;
+  }
+
   takeVisibilityChange(): boolean {
     const v = this.visChanged;
     this.visChanged = false;
@@ -593,6 +689,8 @@ export class DestructionRuntime {
     const obj = this.objects[o];
     const gpu = this.map.gpu;
     const vis = this.map.visible;
+    if (st) this.written.add(o);
+    else this.written.delete(o);
     // holes first: full coverage hides the surface
     let tile: Tile | null = null;
     if (st && obj.procedural && st.holes.length) tile = this.syncHoles(o, st);

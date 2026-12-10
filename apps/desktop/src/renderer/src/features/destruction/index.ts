@@ -18,6 +18,8 @@
  * barricades, melee counts). Raycasts through holes: `engine.raycast` (map system).
  */
 import type { DestructionEvent, RoundData, Vec3 } from '@r6/shared';
+import type * as THREE from 'three';
+import { VSMShadowMap } from 'three';
 import { prefetchMatch, prefetchRound } from '../../data';
 import { gadgetInfo } from '../../data/gadgets';
 import { registerTestHook } from '../../test/r6test';
@@ -26,14 +28,17 @@ import { getLightingRig } from '../engine/lighting';
 import type { MapBreakables } from '../engine/mapLoader';
 import { registerSystem } from '../engine/registry';
 import { dragging, RefreshSchedule, SCRUB_UPLOAD_MS, scrubFlags } from '../engine/scrubSystems';
+import { trackWarmup } from '../engine/warmups';
 import { usePlayback } from '../playback/store';
 import { BarricadeHoles, barricadeHoleEvents } from './barricadeHoles';
 import { BarricadeLayer, type RayFn, setBarricadeModelProvider } from './barricades';
 import { ChargeDebris, chargeDetonations, chargeKindOfUid } from './chargeDebris';
+import { compileShadowDepth, isShadowDepth, ShadowDepthWarm } from './depthWarm';
 import { NextRoundWarm, nextRoundOf, warmProxies } from './nextRoundWarm';
 import { realBarricadeProvider } from './realBarricades';
+import { rebindFlags } from './rebindFlags';
 import { deviceLookup, ReinforcementHoles, reinforcementIds, reinforcementPlans } from './reinforcements';
-import { DestructionRuntime, type SubjectSummary } from './runtime';
+import { type BarricadeSubject, DestructionRuntime, type SubjectSummary } from './runtime';
 import { compileProxies, ELEM_MODE } from './shader';
 
 export {
@@ -43,6 +48,14 @@ export {
   type BarricadeModelRequest,
   setBarricadeModelProvider,
 } from './barricades';
+
+/** Longest wait (ms) of the static shadow refresh after a rebind for its shadow-pass programs (unit 110). */
+const SHADOW_WARM_WAIT_MS = 3000;
+
+const vsm = (ctx: EngineContext) => ctx.renderer.shadowMap.type === VSMShadowMap;
+
+/** Main-thread budget per frame (ms) for fitting the next round's barricades ahead (unit 110). */
+const PREFIT_MS = 2;
 
 /** Wall-clock seconds between shadow refreshes while playing. */
 const SHADOW_INTERVAL = 1;
@@ -81,7 +94,13 @@ export function register(): void {
     plan: (next) => {
       if (!runtime || !bound) return null;
       const plan = runtime.planRound(next, [], reinforcementIds(next));
-      return runtime.plannedVariants(plan);
+      const items = runtime.plannedVariants(plan);
+      // unit 110: its barricades' doorway fits, a few per frame (update)
+      if (rebindFlags.rebind) prefits = [...plan.barricades];
+      // unit 110: and the shadow pass's depth programs of its casters
+      if (depthWarm && rebindFlags.shadowWarm)
+        items.push(...depthWarm.items(runtime.plannedCasters(plan), vsm(bound)));
+      return items;
     },
     compiled: (m) =>
       !!bound &&
@@ -89,9 +108,26 @@ export function register(): void {
     compile: (items) => {
       const ctx = bound;
       if (!ctx || typeof ctx.renderer.compileAsync !== 'function') return Promise.resolve();
-      return ctx.renderer.compileAsync(warmProxies(items), ctx.activeCamera ?? ctx.camera, ctx.scene);
+      const camera = ctx.activeCamera ?? ctx.camera;
+      const lit = items.filter((it) => !isShadowDepth(it));
+      const depth = items.filter(isShadowDepth);
+      return Promise.all([
+        lit.length ? ctx.renderer.compileAsync(warmProxies(lit), camera, ctx.scene) : null,
+        compileShadowDepth(ctx.renderer, depth, camera, ctx.scene),
+      ]);
     },
   });
+  /** Unit 110: shadow-pass depth programs of the breakable chunks (./depthWarm.ts), per loaded map. */
+  let depthWarm: ShadowDepthWarm | null = null;
+  /** Unit 110: the next round's barricades still to fit against the intact map (`BarricadeLayer.prefit`). */
+  let prefits: BarricadeSubject[] = [];
+  /**
+   * Unit 110: the bind's shadow-pass programs still linking; this system's static shadow refresh waits for them
+   * (at most `SHADOW_WARM_WAIT_MS`), so it never compiles one inside the pass.
+   */
+  let shadowHold: { at: number; until: number; done: boolean } | null = null;
+  /** Unit 110 stats (`__r6test.call('destruction').shadowWarm`): rebinds that waited, and the last wait (ms). */
+  const holdStats = { holds: 0, lastMs: 0 };
   /** TEST-ONLY synthetic events (`destruction.stress`), kept across round rebinds of the same map. */
   let stressExtra: DestructionEvent[] = [];
 
@@ -178,6 +214,10 @@ export function register(): void {
         boundRound = undefined;
         const b = root?.userData.breakables as MapBreakables | undefined;
         if (b) runtime = new DestructionRuntime(b);
+        depthWarm = b ? new ShadowDepthWarm(b.gpu) : null;
+        shadowHold = null;
+        prefits = [];
+        layer?.forgetFits();
         stressExtra = [];
         warm.bind(null);
       }
@@ -185,12 +225,15 @@ export function register(): void {
       if (boundRound !== ctx.round) {
         boundRound = ctx.round;
         reinforcementSet = reinforcementIds(ctx.round);
+        runtime.leanRebind = rebindFlags.rebind;
+        if (layer) layer.useFits = rebindFlags.rebind;
+        prefits = [];
         runtime.bindRound(ctx.round, stressExtra, reinforcementSet);
         layer?.bind(runtime.barricades);
         bholes?.bind(barricadeHoleEvents(ctx.round, new Set(runtime.barricades.map((b) => b.entityId))));
         rholes?.bind(reinforcementPlans(ctx.round, reinforcementSet));
         debrisPending = true;
-        precompile(ctx, runtime);
+        shadowHold = precompile(ctx, runtime);
         warm.bind(ctx.round);
         seeked = true;
       }
@@ -212,11 +255,26 @@ export function register(): void {
         debris.update(ctx.time);
       }
       if (runtime.takeVisibilityChange()) shadows.mark();
-      if (shadows.frame(performance.now() / 1000, { seeked, playing: ctx.playing, dragging: drag })) {
-        const rig = getLightingRig(ctx.scene);
-        if (rig) rig.shadowPending = true;
+      // unit 110: the refresh after a rebind waits for its shadow-pass programs (they link meanwhile)
+      if (shadowHold && (shadowHold.done || performance.now() >= shadowHold.until)) {
+        holdStats.lastMs = Math.round(performance.now() - shadowHold.at);
+        shadowHold = null;
       }
-      seeked = false;
+      if (!shadowHold) {
+        if (shadows.frame(performance.now() / 1000, { seeked, playing: ctx.playing, dragging: drag })) {
+          const rig = getLightingRig(ctx.scene);
+          if (rig) rig.shadowPending = true;
+        }
+        seeked = false;
+      }
+      // unit 110: the next round's barricade fits, within a small budget, never during a drag
+      if (prefits.length && layer && rt.intactKnown && !drag && !usePlayback.getState().scrubbing) {
+        const t0 = performance.now();
+        while (prefits.length && performance.now() - t0 < PREFIT_MS) {
+          const b = prefits.pop() as BarricadeSubject;
+          layer.prefit(b, (o, d, far) => rt.rayIntact(o, d, far));
+        }
+      }
       warm.update({
         dt: ctx.dt,
         playing: ctx.playing,
@@ -255,12 +313,48 @@ export function register(): void {
    * The round's destruction variants are new programs: link them in parallel now (compileAsync) instead of
    * one by one, blocking, on their first draw (real Outback R02: 71 programs).
    */
-  function precompile(ctx: EngineContext, rt: DestructionRuntime) {
+  function precompile(ctx: EngineContext, rt: DestructionRuntime): typeof shadowHold {
+    if (typeof ctx.renderer.compileAsync !== 'function') return null;
     const meshes = rt.variantMeshes();
-    if (!meshes.length || typeof ctx.renderer.compileAsync !== 'function') return;
-    ctx.renderer
-      .compileAsync(compileProxies(meshes), ctx.activeCamera ?? ctx.camera, ctx.scene)
-      .catch(() => {});
+    const camera = ctx.activeCamera ?? ctx.camera;
+    if (meshes.length)
+      settle(() => ctx.renderer.compileAsync(compileProxies(meshes), camera, ctx.scene)).catch(() => {});
+    // unit 110: the shadow pass's depth programs of this round's casters. All of them go through compile (a
+    // program-cache hit when built before; it also catches a key that changed with the lights); the refresh is
+    // held only while one is still linking.
+    if (!depthWarm || !rebindFlags.shadowWarm) return null;
+    const items = depthWarm.items(rt.casters(), vsm(ctx));
+    if (!items.length) return null;
+    const p = settle(() => compileShadowDepth(ctx.renderer, items, camera, ctx.scene));
+    if (items.every((it) => linked(ctx, it.material))) {
+      p.catch(() => {});
+      return null;
+    }
+    const at = performance.now();
+    const hold = { at, until: at + SHADOW_WARM_WAIT_MS, done: false };
+    holdStats.holds++;
+    const done = () => {
+      hold.done = true;
+    };
+    void trackWarmup('destruction', p.then(done, done));
+    return hold;
+  }
+
+  /** A compile call as a promise: a synchronous throw (in three's compile) rejects it instead of escaping the tick. */
+  function settle(run: () => Promise<unknown>): Promise<unknown> {
+    try {
+      return run();
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+
+  /** The material's current program exists and has finished linking (no stall at its first use). */
+  function linked(ctx: EngineContext, m: THREE.Material): boolean {
+    const prog = (
+      ctx.renderer.properties.get(m) as { currentProgram?: { isReady?: () => boolean } } | undefined
+    )?.currentProgram;
+    return !!prog && prog.isReady?.() !== false;
   }
 
   function summary(ctx: EngineContext) {
@@ -315,6 +409,8 @@ export function register(): void {
       pending: rt.pendingCount,
       shadowRefreshes: shadows.count,
       warm: { ...warm.stats },
+      // unit 110: shadow-pass depth stand-ins compiled ahead, rebinds whose shadow refresh waited for them
+      shadowWarm: { standIns: depthWarm?.size ?? 0, waiting: !!shadowHold, ...holdStats },
       // changed subjects first, so the cap never hides what the round did
       list: [
         ...interesting.filter((s) => s.state !== 'intact'),
