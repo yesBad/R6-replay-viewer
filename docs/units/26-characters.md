@@ -115,6 +115,9 @@ would be a frame old.
 - Sway: −0.025 × view yaw rate, clamped to ±0.1 rad.
 - Lean cant: 0.1 × lean.
 - Recoil: a kick envelope that peaks 25 ms after each shot and is gone after 0.35 s.
+- Since [unit 126](126-fp-recoil.md) (`fpRecoil`, on by default) the first-person kick is per weapon class and
+  has almost no pitch when aimed, and the bob, sway and lean cant are cut to 4% when aiming down sights. The
+  values above are the behaviour with the switch off.
 - ADS: the fraction of the last 150 ms with zoom < 0.98.
 - Reload dip.
 

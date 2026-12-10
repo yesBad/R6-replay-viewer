@@ -310,6 +310,20 @@ describe('solveFp', () => {
     near(solveFp(rig, fp, store, w, frame({ t: 2.5, shots: [1] })).weapon.p, HIP);
   });
 
+  it('unit 126: a new shot cross-fades its kick in instead of snapping back to the base', () => {
+    const { fp, store, heroes, rig } = fixture();
+    const w = heroes.weapon('9', '77')!;
+    const shots = [1, 1.1];
+    // unit 54 (recoil off): the second round restarts the kick from its first key, the weapon jumps to HIP
+    near(solveFp(rig, fp, store, w, frame({ t: 1.1, shots, recoil: false })).weapon.p, HIP);
+    // on: at the round the first kick still holds (KICK at 0.1 s into its clip), then hands over
+    near(solveFp(rig, fp, store, w, frame({ t: 1.1, shots, recoil: true })).weapon.p, KICK);
+    const later = solveFp(rig, fp, store, w, frame({ t: 1.2, shots, recoil: true })).weapon.p;
+    near(later, KICK, 1e-3);
+    // a lone shot is unit 54's kick exactly
+    near(solveFp(rig, fp, store, w, frame({ t: 1.1, shots: [1], recoil: true })).weapon.p, KICK);
+  });
+
   it('plays the reload with its ammo event on the replay reload time', () => {
     const { fp, store, heroes, rig } = fixture();
     const w = heroes.weapon('9', '77')!;

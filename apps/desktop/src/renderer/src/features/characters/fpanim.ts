@@ -10,6 +10,8 @@
  *              aimed pose (FP_Stand_Base substitute) by the replay ADS ramp (view zoom)
  *   additive   (relative to the clip's first key) the fire kick per shot (hip / ADS clip by the ADS
  *              ramp), the Normal_Nav sway cycle on the gait phase while moving, the idle breathing
+ *              (unit 126, `fpRecoilFlags`: each round's kick cross-fades in from the one before; the sway
+ *              and the idle fade out aimed)
  *   override   sprint (view speed ≥ the FP machine's Sprint_Start gate), reload (the weapon's full or
  *              tactical clip, its ammo-refill event key on the replay reload time), draw (weapon switch
  *              time), melee (knife clip, impact phase on the melee event), throw (gadget throw)
@@ -41,6 +43,14 @@ import {
 import { adsPolish } from './adsPolish';
 import type { AnimLibraryStore, FetchBytes } from './anim';
 import { clipCanonDeltas, clipSkeleton, qmulInto, qrotInto, sampleClipWorld } from './anim';
+import {
+  ADS_IDLE_KEEP,
+  adsMotionScale,
+  FIRE_XFADE,
+  type FireLayer,
+  fireLayers,
+  fpRecoilFlags,
+} from './fpRecoil';
 import { clamp, type Delta, deltaApply, deltaBlend, qslerp, smoothstep, vlerp } from './math3';
 import type { RigPose } from './rig';
 import { B, type RigSkeleton } from './skeleton';
@@ -738,7 +748,12 @@ export interface FpFrame {
    * compression, `Viewmodel.nearClear`). Aimed, the rear lens is kept at least this far ahead as well.
    */
   nearClear?: number;
+  /** Unit 126: fire cross-fade and aimed nav / idle fade (undefined: `fpRecoilFlags.on`). */
+  recoil?: boolean;
 }
+
+/** Unit 126: scratch fire layers of `solveFp`. */
+const fireTmp: FireLayer[] = [];
 
 export interface FpPose {
   /** Every FP bone relative to the camera bone (view frame), 4 / 3 floats per bone. */
@@ -941,27 +956,38 @@ export function solveFp(
 
   // additives (fade under the overrides)
   const free = 1 - over;
+  // unit 126: a shot's kick cross-fades in from the one before; the nav sway and idle fade out aimed
+  const recoil = f.recoil ?? fpRecoilFlags.on;
   if (f.shots?.length && free > 0) {
     const last = lastAtOrBefore(f.shots, f.t);
     if (last !== undefined) {
       const u = f.t - last;
       const hip = w.fireHip?.data ?? generic('fireHip');
       const aim = w.fireAds?.data ?? generic('fireAds');
-      if (hip && u <= hip.duration && ads < 1) addLocal(rig, hip, u, 0, free * (1 - ads), L);
-      if (aim && u <= aim.duration && ads > 0) addLocal(rig, aim, u, 0, free * ads, L);
+      const kick = (clip: AnimClipData | undefined, weight: number) => {
+        if (!clip || weight <= 0) return;
+        if (!recoil) {
+          if (u <= clip.duration) addLocal(rig, clip, u, 0, weight, L);
+          return;
+        }
+        const n = fireLayers(f.shots!, f.t, clip.duration, FIRE_XFADE, fireTmp);
+        for (let k = 0; k < n; k++) addLocal(rig, clip, fireTmp[k].u, 0, weight * fireTmp[k].w, L);
+      };
+      if (ads < 1) kick(hip, free * (1 - ads));
+      if (ads > 0) kick(aim, free * ads);
       if (u <= 1.5) layers.fire = free;
     }
   }
   const nav = generic('nav');
   const moving = smoothstep(0.3, 2, f.speed);
-  const bob = moving * (1 - 0.7 * ads) * (1 - f.sprint.weight) * free;
+  const bob = moving * (recoil ? adsMotionScale(ads) : 1 - 0.7 * ads) * (1 - f.sprint.weight) * free;
   if (nav && bob > 0) {
     const cyc = (((f.gait / (2 * Math.PI)) % 1) + 1) % 1;
     addLocal(rig, nav, cyc * nav.duration, 0, bob, L);
     layers.nav = bob;
   }
   const idle = generic('idle');
-  const still = (1 - moving) * free;
+  const still = (1 - moving) * free * (recoil ? 1 - (1 - ADS_IDLE_KEEP) * ads : 1);
   if (idle && still > 0) {
     addLocal(rig, idle, ((f.t % idle.duration) + idle.duration) % idle.duration, 0, still, L);
     layers.idle = still;

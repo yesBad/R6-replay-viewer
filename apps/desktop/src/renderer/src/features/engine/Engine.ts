@@ -36,6 +36,7 @@ import { outlineFlags } from '../characters/character';
 import { charCullFlags } from '../characters/cull';
 import { deviceDrawFlags, deviceMergeStats, setDeviceMerge } from '../characters/deviceMerge';
 import { fpItemFlags } from '../characters/fpItems';
+import { fpRecoilFlags } from '../characters/fpRecoil';
 import { CHAR_LOD_PX, charLodFlags, charLodQuality } from '../characters/lod';
 import { charCpuState, resetCharCpuFlags, setCharCpuFlags } from '../characters/poseSkip';
 import { vmPass } from '../characters/viewmodel';
@@ -1611,7 +1612,8 @@ export class Engine {
   /**
    * e2e / profiling switches (unit 46): post preset fields, minimap interval (ms; 0 = off), near-plane
    * floor cut, ClipUse, instancing variants, aux cull, sky env map, lighting shader config, shadows,
-   * the viewmodel's own near plane (`vmNear`), first-person items (`fpItems`, unit 58) and change-only
+   * the viewmodel's own near plane (`vmNear`), first-person items (`fpItems`, unit 58), the first-person kick
+   * and aimed hold (`fpRecoil`, characters/fpRecoil.ts, unit 126) and change-only
    * matrix updates (`changeOnlyMatrices`, ./matrixUpdates.ts), character culling as one sphere (`charCull`,
    * characters/cull.ts), character LODs by projected size (`charLod`: boolean or `{ on, px }`,
    * characters/lod.ts), the character pose skip (`charPoseCull`, `charAnimRate`, `boneUploadDirty`,
@@ -1683,6 +1685,7 @@ export class Engine {
       vmPass.ownNear = true;
       vmWarmFlags.on = true;
       fpItemFlags.items = true;
+      fpRecoilFlags.on = true;
       charCullFlags.on = true;
       charLodFlags.on = true;
       charLodFlags.px = [...CHAR_LOD_PX];
@@ -1816,6 +1819,7 @@ export class Engine {
     if (typeof o.vmNear === 'boolean') vmPass.ownNear = o.vmNear;
     if (typeof o.vmWarm === 'boolean') vmWarmFlags.on = o.vmWarm;
     if (typeof o.fpItems === 'boolean') fpItemFlags.items = o.fpItems;
+    if (typeof o.fpRecoil === 'boolean') fpRecoilFlags.on = o.fpRecoil;
     const look = setLookFlags((o.look as Record<string, unknown> | undefined) ?? {});
 
     if (o.memory) setMemoryFlags(o.memory as Parameters<typeof setMemoryFlags>[0]);
@@ -1868,6 +1872,7 @@ export class Engine {
       vmNear: vmPass.ownNear,
       vmWarm: vmWarmFlags.on,
       fpItems: fpItemFlags.items,
+      fpRecoil: fpRecoilFlags.on,
       charCull: charCullFlags.on,
       charLod: { on: charLodFlags.on, px: [...charLodFlags.px] },
       ...charCpuState(),

@@ -397,7 +397,9 @@ app, and 0.03–0.09 ms for `solveFp` headless.
 - **Additives relative to frame 0.** The fire kicks, `Normal_Nav` and idle are additive: their frame 0
   equals the base on bones that are not animated. One kick is laid per shot from the last shot at or
   before t, so a burst restarts the kick at each round. This matches unit 26's recoil and replays
-  exactly on seek.
+  exactly on seek. Since [unit 126](126-fp-recoil.md) (`fpRecoil`, on by default) a new round's kick
+  cross-fades in over 0.06 s from the one before instead of restarting from the base pose, and the
+  `Normal_Nav` sway and the idle fade out when aiming (to 4% and 25%; this unit kept 30% and 100%).
 - **Reload alignment on the ammo event.** The replay's reload `t` is the first magazine refill, and the
   clip keys the same moment (`54525971`). A clip without the key uses its end − 0.4 s. The tactical or
   full clip is chosen by the replay's flag.
