@@ -14,14 +14,15 @@ import {
   type RoundData,
 } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
-import { clipSkeleton, TP_SOCKET_BONE } from './anim';
+import { clipSkeleton, TP_SOCKET_BONE, UPPER_BODY } from './anim';
 import { type FpClip, reloadLayer } from './fpanim';
-import { qmul, qrot, vdist } from './math3';
+import { deltaBlend, qmul, qrot, vadd, vdist, vsub } from './math3';
 import { defaultRigInput, type RigPose, solveRig } from './rig';
 import { B, resolveSkeleton } from './skeleton';
 import {
   barrelPitch,
   evalMirror,
+  layUpper,
   leanAt,
   MIRROR_DAMP,
   mirrorAt,
@@ -415,5 +416,35 @@ describe('reloadLayer mirror (unit 68)', () => {
     for (let k = 0; k < 3; k++) expect(mir.weapon.p[k]).toBeCloseTo(want[k] + h1.p[k], 6);
     // no mirror: unchanged from unit 54
     expect(reloadLayer(sk, base, reload, 0.5, 1, { m: 0, pair })).toEqual(plain);
+  });
+});
+
+describe('the upper-body layer without intermediates (unit 120)', () => {
+  it('equals the per-bone expression it replaces, to the bit', () => {
+    const sk = resolveSkeleton(mockBones(), 1.728);
+    const base = solveRig(sk, defaultRigInput()).deltas;
+    const other = solveRig(sk, { ...defaultRigInput(), aimPitch: 0.6, aimYaw: 0.4, lean: -0.8, crouch: 0.5 });
+    const s: Sample = { C: other.deltas, sq: [0, 0, 0, 1], sp: [0, 0, 0], socket: false };
+    const R: Quat = [0, 0, Math.sin(0.35), Math.cos(0.35)];
+    const to = base[B.Spine].p;
+    const from = s.C[B.Spine].p;
+    for (const w of [0, 0.37, 1]) {
+      const want = base.slice();
+      for (const c of UPPER_BODY) {
+        const d = s.C[c];
+        want[c] = deltaBlend(base[c], { q: qmul(R, d.q), p: vadd(qrot(R, vsub(d.p, from)), to), b: d.b }, w);
+      }
+      const got = base.slice();
+      layUpper(got, base, s, R, to, w);
+      expect(got).toEqual(want);
+      // no array of the layer's scratch is handed out twice
+      const seen = new Set<unknown>();
+      for (const c of UPPER_BODY) {
+        for (const a of [got[c].q, got[c].p]) {
+          expect(seen.has(a)).toBe(false);
+          seen.add(a);
+        }
+      }
+    }
   });
 });
