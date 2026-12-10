@@ -175,6 +175,26 @@ export function reinforcementPlans(
   return out;
 }
 
+/**
+ * Unit 114: the model uids of the round's reinforcements that get a hard-breach cut, sorted. Their holed
+ * clones (`holedClone`, metal style) are new programs: the equipment warm-up (characters/equipment.ts)
+ * compiles them before the reveal instead of in the frame of the first cut.
+ */
+export function cutReinforcementUids(round: RoundData | null): string[] {
+  const uidOf = new Map<string, string>();
+  for (const d of round?.devices ?? []) {
+    const uid = (d as { assetUid?: U64 }).assetUid;
+    if (isReinforcementUid(uid)) uidOf.set(String(d.entityId), String(uid));
+  }
+  if (!uidOf.size) return [];
+  const out = new Set<string>();
+  for (const [id, plan] of reinforcementPlans(round, new Set(uidOf.keys()))) {
+    const uid = uidOf.get(id);
+    if (uid && plan.cuts.length) out.add(uid);
+  }
+  return [...out].sort();
+}
+
 /** A cut in panel metres (u along the frame's first axis, v along the second). */
 export interface PanelCut {
   u: number;

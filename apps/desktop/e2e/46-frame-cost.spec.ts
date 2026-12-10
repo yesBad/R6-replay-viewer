@@ -787,6 +787,42 @@ interface FlowResult {
   destructionChanges: number;
   /** Missing tiles drawn (the rest re-drew stale ones) and program-gate epoch bumps. */
   tileStats: { fresh: number; gateEpochs: number; why: Record<string, number> };
+  /** R6_46_KEYS=1 (unit 114): programs new in the flow, each with the closest key its name had before. */
+  keys?: { name: string; distance: number; diff: string[]; key?: string }[];
+}
+
+/** Every program's name and cache key (`engine.programs`). */
+const programKeys = (page: Page) =>
+  hook<{ name: string; cacheKey: string }[]>(page, 'engine.programs', { max: 0 }).catch(() => []);
+
+/**
+ * Unit 114: what made a program new. Of the programs built since `before`, each one's closest earlier key of
+ * the same name (fewest differing comma fields; three keys programs on a comma list of parameters), with the
+ * fields that differ. `distance` -1: no earlier program of that name.
+ */
+function keyDiffs(before: { name: string; cacheKey: string }[], after: { name: string; cacheKey: string }[]) {
+  const had = new Set(before.map((p) => p.cacheKey));
+  return after
+    .filter((p) => !had.has(p.cacheKey))
+    .map((p) => {
+      const a = p.cacheKey.split(',');
+      let best = { distance: -1, diff: [] as string[] };
+      for (const k of before) {
+        if (k.name !== p.name) continue;
+        const b = k.cacheKey.split(',');
+        const diff: string[] = [];
+        let d = Math.abs(a.length - b.length);
+        for (let i = 0; i < Math.min(a.length, b.length); i++)
+          if (a[i] !== b[i]) {
+            d++;
+            if (diff.length < 6) diff.push(`#${i}: ${a[i].slice(0, 80)} | ${b[i].slice(0, 80)}`);
+          }
+        if (a.length !== b.length) diff.push(`fields ${a.length} | ${b.length}`);
+        if (best.distance < 0 || d < best.distance) best = { distance: d, diff };
+      }
+      // an unnamed program (shadow depth, built-in material) is told apart by its key alone: keep it whole
+      return { name: p.name, ...best, ...(p.name ? {} : { key: p.cacheKey.slice(0, 1500) }) };
+    });
 }
 
 /** Unit 115: minimap tiles rendered so far and the destruction epoch (0 without the hook). */
@@ -836,6 +872,7 @@ function pctOf(v: number[], q: number) {
 
 /** Run `fn` under the rAF / LoAF recorders, the engine trace and a sampled CPU profile. */
 async function flow(page: Page, name: string, fn: () => Promise<void>): Promise<FlowResult> {
+  const keys0 = process.env.R6_46_KEYS === '1' ? await programKeys(page) : null;
   const t0 = await page.evaluate(() => performance.now());
   const traced = await hook(page, 'engine.trace', { start: true }).then(
     () => true,
@@ -901,7 +938,9 @@ async function flow(page: Page, name: string, fn: () => Promise<void>): Promise<
         Object.entries(lastTileStats.why).map(([k, v]) => [k, v - (stats0.why[k] ?? 0)]),
       ),
     },
+    ...(keys0 ? { keys: keyDiffs(keys0, await programKeys(page)) } : {}),
   };
+  if (res.keys) console.log(`[46] hitches ${name}: new program keys`, JSON.stringify(res.keys));
   console.log(
     `[46] hitches ${name}: frames ${res.frames}, gap p50 ${res.gap.p50} p90 ${res.gap.p90} p99 ${res.gap.p99} max ${res.gap.max}, >50 ${res.over50} >100 ${res.over100} >250 ${res.over250}, tick ${JSON.stringify(res.tick)}, programs ${clog.entries.reduce((a, e) => a + e.programs.length, 0)}, tiles ${res.tileRenders} (new ${res.tileStats.fresh}, destruction epochs ${res.destructionChanges}, gate epochs ${res.tileStats.gateEpochs}, why ${JSON.stringify(res.tileStats.why)}), slow first uses ${clog.firstUses.length}${res.profile ? `, profile ${JSON.stringify(res.profile.cats)}` : ''}`,
   );
@@ -943,6 +982,8 @@ const pbState = (page: Page) =>
  * off; R6_46_DRAGSHOT=1 adds a screenshot of the settled view after each drag and after a discrete seek to the
  * same time, with their pixel differences (%TEMP% only: real rounds show player names). R6_46_HEXP='{…}' is
  * applied with `engine.experiment` before the flows (e.g. `{"nextRoundWarm": false}` for the round flow).
+ * Unit 114: R6_46_KEYS=1 adds, per flow, the programs it built with the key fields that differ from the
+ * closest program of the same name built before it (`keys` in the report): why a program was new.
  */
 test('real round: hitches', async () => {
   test.setTimeout(2_400_000);
