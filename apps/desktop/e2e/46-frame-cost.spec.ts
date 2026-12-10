@@ -1185,6 +1185,9 @@ test('real round: hitches', async () => {
             await page.waitForTimeout(5000);
           }),
         );
+      // unit 111: each system's round listener (one task) and the round work it deferred
+      results.roundCost = await hook(page, 'engine.roundCost').catch(() => undefined);
+      console.log('[46] hitches: round listeners', JSON.stringify(results.roundCost));
     }
     results.flows = out;
     results.summary = out.map((f) => ({

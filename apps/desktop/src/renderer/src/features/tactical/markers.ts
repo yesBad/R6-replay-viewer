@@ -240,6 +240,12 @@ export interface MarkerDebug {
   defuser: boolean;
 }
 
+/**
+ * Unit 111: a round change builds the markers after its frame (`engine.experiment({ markerDefer })`), not in the
+ * round listeners' task; until then the layer still holds the old round and draws nothing for the new one.
+ */
+export const markerBuildFlags = { defer: true };
+
 export class MarkerLayer {
   readonly group = new THREE.Group();
   private players: PlayerMarker[] = [];

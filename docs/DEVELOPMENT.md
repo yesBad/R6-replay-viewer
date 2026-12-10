@@ -166,6 +166,7 @@ In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<
 | `engine.trace({…})`                                   | Per-frame hitch tracer: rAF gap, tick, profiler sections and GL time by kind (shader, texture, buffer, read-back). `start`, then `stop` for the summary. |
 | `engine.compileLog`                                   | Programs created per frame, rebuilt programs, long frames and slow first uses.                                                                           |
 | `engine.warmups`                                      | Warm-ups the loading screen waits for (by name), map lighting, the last scene sweep, what was pending at the reveal ([unit 94](units/94-scene-gate.md)). |
+| `engine.roundCost`                                    | The last round change: ms per system's `round` listener, parts, round work run later ([unit 111](units/111-round-listeners.md)).                         |
 | `engine.profile`, `engine.drawStats`, `engine.lodTop` | CPU sections per pass; draws, triangles and GPU time per render target and subtree; the costliest instanced groups.                                      |
 | `engine.cullCheck({ steps, seed })`                   | The incremental map culler against the full pass on copies of the loaded map's culler, over a random camera walk; returns the differences.               |
 | `engine.pick(x, y)`                                   | Names the object that drew a pixel.                                                                                                                      |
@@ -208,6 +209,7 @@ In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<
 | `cullBins`, `cullInside`                                                                  | on          | Map culler cost ([unit 117](units/117-culler.md)): chunks outside the view leave their per-item LOD pick to other views (`prepareRender`); groups wholly in the frustum skip per-instance tests.           |
 | `meterQuery`, `bounceGpuAlbedo`                                                           | on          | Read-backs without a GPU-process round trip ([unit 113](units/113-readback-relight.md)): the exposure meter through occlusion-query bits, every frame; the sun bounce's mean albedo on the GPU.            |
 | `lightCost`, `giGammaSkip`, `skyLate`                                                     | on          | Lighting cost ([unit 119](units/119-lighting-cost.md)): the light pool and cluster lists for less CPU and upload (same lists), the GI `pow` skipped at gamma 2, the sky dome drawn last, depth-tested.     |
+| `outlineShare`, `rigShare`, `roundViewKeep`, `roundViewSlice`, `audioRoundDefer`, …       | on          | Round change ([unit 111](units/111-round-listeners.md)): outline and rig bindings per model, light bones, changed views a few per frame, cues and markers later.                                           |
 
 ¹ `mapLoad.worker` and `prepassBatch` start off on memory-tight PCs: the hardware detection's low tier (unit 107) or
 8 GB of RAM or less (unit 99's threshold). The worker raises the load's peak by 290–770 MB; the pre-pass batches hold

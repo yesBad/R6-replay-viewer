@@ -180,7 +180,17 @@ export interface AudioEngineOptions {
   maxRaysPerFrame?: number;
   /** Cue builder (default `buildSoundCues` from @r6/shared, unit 28). */
   buildCues?: typeof buildSoundCues;
+  /**
+   * Unit 111: runs a new round's cue build later (the system passes `afterNextFrame`): the round change fans
+   * out to every system in one task, and the build (20–60 ms on a real round) need not add to it. The old
+   * round's voices stop at once; until the build, the warm signal reports a window not started yet. Unset:
+   * built in `setRound`.
+   */
+  roundSchedule?: (build: () => void) => void;
 }
+
+/** Unit 111: `engine.experiment({ audioRoundDefer })`: the round's cue build after the next frame. */
+export const audioRoundFlags = { defer: true };
 
 export interface RecentCue {
   t: number;
@@ -407,6 +417,9 @@ export class AudioEngine {
   private readonly lookahead: number;
   private readonly maxRays: number;
   private readonly buildCues: typeof buildSoundCues;
+  private readonly roundSchedule: AudioEngineOptions['roundSchedule'];
+  /** Unit 111: the round's cues are still to be built (`roundSchedule`). */
+  private rebuildPending = false;
   private timeline: CueTimeline | null = null;
   private map: SoundMap | null = null;
   private round: RoundData | null = null;
@@ -485,6 +498,7 @@ export class AudioEngine {
     this.lookahead = opts.lookahead ?? LOOKAHEAD_S;
     this.maxRays = opts.maxRaysPerFrame ?? DEFAULT_RAYS_PER_FRAME;
     this.buildCues = opts.buildCues ?? buildSoundCues;
+    this.roundSchedule = opts.roundSchedule;
     const ctx = (opts.createContext ?? (() => new AudioContext({ latencyHint: 'interactive' })))();
     this.ctx = ctx;
     this.limiter = ctx.createDynamicsCompressor();
@@ -522,7 +536,16 @@ export class AudioEngine {
 
   setRound(round: RoundData | null): void {
     this.round = round;
-    this.rebuild();
+    if (!this.roundSchedule || !audioRoundFlags.defer || !round || !this.map) {
+      this.rebuild();
+      return;
+    }
+    // unit 111: the old round stops now; its cues are built after the round change's task
+    this.clearTimeline(false);
+    this.rebuildPending = true;
+    this.roundSchedule(() => {
+      if (this.rebuildPending && !this.disposed) this.rebuild();
+    });
   }
 
   /** Playback discontinuity (seek event). Rapid seeks = scrubbing (keyboard fallback, unit 95). */
@@ -567,6 +590,8 @@ export class AudioEngine {
     if (this.disposed) return;
     const perf = this.now();
     this.frame = f;
+    // unit 111: playing before the round's deferred cue build ran: build it now, before anything is scheduled
+    if (this.rebuildPending && f.playing) this.rebuild();
     // the loading overlay let go: the reveal is a resume (cues wait for the head of the window)
     const hold = !!f.hold;
     if (this.held && !hold) this.armResync();
@@ -876,9 +901,10 @@ export class AudioEngine {
   /** The current warm window (unit 95); null without a cue timeline (no sound map / no cues). */
   warmStatus(): WarmStatus | null {
     const tl = this.timeline;
-    if (!tl) return null;
+    // unit 111: a round whose cues are still to be built is a window not started yet (the loading screen waits)
+    if (!tl && !this.rebuildPending) return null;
     const j = this.warmJob;
-    if (!j || j.tl !== tl)
+    if (!tl || !j || j.tl !== tl)
       return { t: Number.NaN, total: 0, done: 0, complete: false, failed: 0, startedAt: Number.NaN };
     this.refreshWarm(j, this.now());
     return {
@@ -1740,16 +1766,8 @@ export class AudioEngine {
   }
 
   private rebuild(soft = false) {
-    if (soft) {
-      for (const inst of this.loops.values()) {
-        if (inst.voice) this.releaseVoice(inst.voice, this.ctx.currentTime, FADE_LOOP_STOP_S);
-      }
-      this.resumeAfterT = this.wasPlaying ? this.horizonT : Number.NEGATIVE_INFINITY;
-    } else {
-      this.releaseAll(FADE_SEEK_S);
-      this.resumeAfterT = Number.NEGATIVE_INFINITY;
-    }
-    this.loops.clear();
+    this.clearTimeline(soft);
+    this.rebuildPending = false;
     let cues: SoundCue[] = [];
     if (this.round && this.map) {
       try {
@@ -1764,6 +1782,22 @@ export class AudioEngine {
     }
     this.timeline = this.map && cues.length ? new CueTimeline(cues, this.map) : null;
     this.counters.cuesTotal = this.timeline?.length ?? 0;
+  }
+
+  /** Stop the current timeline's sounds and drop it (and its warm window) before a new one is built. */
+  private clearTimeline(soft: boolean) {
+    if (soft) {
+      for (const inst of this.loops.values()) {
+        if (inst.voice) this.releaseVoice(inst.voice, this.ctx.currentTime, FADE_LOOP_STOP_S);
+      }
+      this.resumeAfterT = this.wasPlaying ? this.horizonT : Number.NEGATIVE_INFINITY;
+    } else {
+      this.releaseAll(FADE_SEEK_S);
+      this.resumeAfterT = Number.NEGATIVE_INFINITY;
+    }
+    this.loops.clear();
+    this.timeline = null;
+    this.counters.cuesTotal = 0;
     // a new timeline: the old window's queued loads go (a soft rebuild while playing keeps the voices')
     this.dropWarm(!soft);
     this.wasPlaying = false;

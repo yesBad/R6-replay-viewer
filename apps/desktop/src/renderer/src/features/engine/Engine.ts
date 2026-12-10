@@ -92,6 +92,14 @@ import {
   whenLinked,
 } from './EngineProgramGate';
 import { ProgramKeep } from './EngineProgramKeep';
+import {
+  beginRoundCost,
+  labelListener,
+  recordRoundListener,
+  roundCostReport,
+  withListenerLabel,
+} from './EngineRoundCost';
+import { roundSwitches } from './EngineRoundSwitches';
 import { SceneWarm } from './EngineSceneWarm';
 import {
   installSideVariants,
@@ -763,6 +771,7 @@ export class Engine {
       registerTestHook('engine.experiment', ((o: Record<string, unknown>) =>
         this.experiment(o)) as unknown as () => unknown),
       // unit 94: the scene gate's warm-ups (./warmups.ts), the lighting it waits for and the last scene sweep
+      registerTestHook('engine.roundCost', () => roundCostReport()),
       registerTestHook('engine.warmups', () => ({
         ...warmupStats(),
         lighting: this.lighting.loadState(),
@@ -890,6 +899,7 @@ export class Engine {
   // ── events ──
   on<K extends keyof EngineEvents>(ev: K, cb: (payload: EngineEvents[K]) => void): () => void {
     const fn = cb as Listener;
+    if (ev === 'round') labelListener(fn); // unit 111: timed per system (./EngineRoundCost.ts)
     const list = this.listeners.get(ev) ?? [];
     // a set: the same callback twice is one listener, removed by either unsubscribe
     if (!list.includes(fn)) this.listeners.set(ev, [...list, fn]);
@@ -907,12 +917,16 @@ export class Engine {
     // copy-on-write lists (see `listeners`): this array never changes while it is iterated
     const list = this.listeners.get(ev);
     if (!list) return;
+    const timed = ev === 'round';
+    if (timed) beginRoundCost();
     for (let i = 0; i < list.length; i++) {
+      const t0 = timed ? performance.now() : 0;
       try {
         (list[i] as (p: EngineEvents[K]) => void)(payload);
       } catch (e) {
         console.error(`[engine] ${ev} listener`, e);
       }
+      if (timed) recordRoundListener(list[i], performance.now() - t0);
     }
   }
 
@@ -1057,7 +1071,7 @@ export class Engine {
       have.delete(sys.id);
       let cleanup: (() => void) | undefined;
       try {
-        const r = sys.init?.(this.ctx);
+        const r = withListenerLabel(sys.id, () => sys.init?.(this.ctx));
         if (typeof r === 'function') cleanup = r;
       } catch (e) {
         console.error(`[engine] init ${sys.id}`, e);
@@ -1600,6 +1614,7 @@ export class Engine {
     const cpu = cpuSwitches(o); // unit 106: lightUniformCache, cullGrid, scanEvents (./EngineCpuSwitches.ts)
     const ovh = overheadSwitches(o); // unit 118: capMerge, overheadPrepass (tactical/overheadFlags.ts)
     const lightCost = lightCostSwitches(o); // unit 119: lightCost, giGammaSkip, skyLate (./lightingCostSwitches.ts)
+    const round111 = roundSwitches(o); // unit 111: outlineShare, roundViewKeep (./EngineRoundSwitches.ts)
     if (o.reset) {
       // the steps first: they restore what they replaced (pre-pass, minimap interval) before the defaults below
       this.adaptive.simulate = null;
@@ -1840,6 +1855,7 @@ export class Engine {
       ...cpu,
       ...ovh,
       ...lightCost,
+      ...round111,
       ...scrubExperimentState(),
       ...followExperimentState(),
     };
