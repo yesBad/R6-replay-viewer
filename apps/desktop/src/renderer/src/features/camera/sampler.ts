@@ -14,7 +14,7 @@
  *   fov    vertical `settings.camera.fovDeg` × the ADS zoom factor (see fov.ts)
  *   dead   killcam-style hold: the eye drops to the floor and turns towards the killer
  *   dbno   eye eased down to DBNO_EYE while down, back up on revive
- *   device drone/camera POV from the DeviceSnapshot pose + possession look angles
+ *   device drone/camera POV from the DeviceSnapshot pose + possession look angles (deviceView.ts)
  */
 import {
   type DeviceKind,
@@ -50,6 +50,7 @@ import {
   sampleVec3Smooth,
   smoothstep,
 } from './curves';
+import { type DeviceViewKind, DRONE_EYE_LEGACY, devicePose, deviceViewFlags } from './deviceView';
 import { zoomToFov } from './fov';
 
 /**
@@ -143,8 +144,8 @@ export const CAMERA_TUNING = {
   deathRoll: 0.2,
   /** Zoom smoothing window (s). */
   zoomSmooth: 0.1,
-  /** Drone camera height above the drone origin (m). */
-  droneEye: 0.12,
+  /** Drone camera height above the drone origin in the unit 25 model (m); unit 128 uses the lens bone. */
+  droneEye: DRONE_EYE_LEGACY,
 };
 
 export interface ViewSamplerOptions {
@@ -645,10 +646,10 @@ export class ViewSampler {
   }
 
   /**
-   * Device POV (drone / camera / Black Eye) for the player viewing `device`:
-   *  - drone: drone yaw (its quaternion) × possession look pitch, eye = pos + 0.12 m
-   *  - camera: mount orientation × Rz(look yaw) × Rx(look pitch)
-   *  - blackEye: its full quaternion (look angles only when it has none)
+   * Device POV (drone / camera / Black Eye) for the player viewing `device` (unit 128, ./deviceView.ts):
+   *  - drone: drone yaw (its quaternion) × possession look pitch, eye at the drone's lens (≈ 6 cm above the floor)
+   *  - map security camera: mount orientation × Rz(look yaw) × Rx(look pitch), eye in the dome below the mount
+   *  - Black Eye / placed gadget camera: gravity-aligned gimbal around the device's +Z (out of the surface)
    */
   sampleDevice(
     index: number,
@@ -659,34 +660,11 @@ export class ViewSampler {
   ): SampledView {
     const st = life ?? this.lifeAt(index, t);
     const look = this.lookAnglesAt(index, t);
-    const dq = device.q;
-    let q: Quat;
-    let lift = 0;
-    switch (device.kind) {
-      case 'drone': {
-        lift = CAMERA_TUNING.droneEye;
-        const own = dq ? yawPitchFromQuat(dq) : undefined;
-        const fallback = this.viewQAt(index, t);
-        const yaw = own?.yaw ?? look?.yaw ?? (fallback ? yawPitchFromQuat(fallback).yaw : 0);
-        const pitch = look?.pitch ?? own?.pitch ?? 0;
-        q = quatFromYawPitch(yaw, pitch);
-        break;
-      }
-      case 'camera': {
-        const mount: Quat = dq ? [dq[0], dq[1], dq[2], dq[3]] : [0, 0, 0, 1];
-        q = look ? quatMultiply(mount, quatFromYawPitch(look.yaw, look.pitch)) : mount;
-        break;
-      }
-      case 'blackEye': {
-        q = dq ? [dq[0], dq[1], dq[2], dq[3]] : look ? quatFromYawPitch(look.yaw, look.pitch) : [0, 0, 0, 1];
-        break;
-      }
-      default: {
-        lift = 0.1;
-        q = dq ? [dq[0], dq[1], dq[2], dq[3]] : (this.viewQAt(index, t) ?? [0, 0, 0, 1]);
-      }
-    }
-    const eye: Vec3 = [device.pos[0], device.pos[1], device.pos[2] + lift];
+    const pose = deviceViewFlags.model
+      ? this.devicePoseAt(index, t, device, look)
+      : this.legacyDevicePose(index, t, device, look);
+    const { eye, q } = pose;
+    const lift = eye[2] - device.pos[2];
     const c = this.players.get(index);
     const view = c?.track.view;
     return {
@@ -709,6 +687,86 @@ export class ViewSampler {
       deadFor: st.deadFor,
       device: { entityId: device.entityId, kind: device.kind },
     };
+  }
+
+  /** How a device is looked through (unit 128): map security camera, placed gadget camera, Black Eye, drone. */
+  deviceViewKind(device: Pick<DeviceSnapshot, 'entityId' | 'kind'>): DeviceViewKind {
+    switch (device.kind) {
+      case 'drone':
+        return 'drone';
+      case 'blackEye':
+        return 'blackEye';
+      case 'camera':
+        return this.mapCameras().has(device.entityId) ? 'security' : 'gadgetCamera';
+      default:
+        return 'other';
+    }
+  }
+
+  private mapCams?: Set<U64>;
+
+  /** Entity ids of the map security cameras (the decoder's `gadget: 'security_camera'`). */
+  private mapCameras(): Set<U64> {
+    if (!this.mapCams) {
+      this.mapCams = new Set();
+      for (const d of this.round.devices ?? [])
+        if (d.kind === 'camera' && d.gadget === 'security_camera') this.mapCams.add(d.entityId);
+    }
+    return this.mapCams;
+  }
+
+  /** Device eye and view (unit 128 model, ./deviceView.ts). */
+  private devicePoseAt(
+    index: number,
+    t: number,
+    device: DeviceSnapshot,
+    look: { yaw: number; pitch: number } | undefined,
+  ): { eye: Vec3; q: Quat } {
+    const kind = this.deviceViewKind(device);
+    const dq = device.q;
+    if (kind === 'drone') {
+      const own = dq ? yawPitchFromQuat(dq) : undefined;
+      const fallback = this.viewQAt(index, t);
+      const yaw = own?.yaw ?? look?.yaw ?? (fallback ? yawPitchFromQuat(fallback).yaw : 0);
+      return devicePose(kind, device.pos, dq, look, { yaw, pitch: look?.pitch ?? own?.pitch ?? 0 });
+    }
+    const pose = devicePose(kind, device.pos, dq, look);
+    if (kind === 'other' && !dq) pose.q = this.viewQAt(index, t) ?? pose.q;
+    return pose;
+  }
+
+  /** The unit 25 device model (`engine.experiment({ deviceViews: false })`). */
+  private legacyDevicePose(
+    index: number,
+    t: number,
+    device: DeviceSnapshot,
+    look: { yaw: number; pitch: number } | undefined,
+  ): { eye: Vec3; q: Quat } {
+    const dq = device.q;
+    let q: Quat;
+    let lift = 0;
+    switch (device.kind) {
+      case 'drone': {
+        lift = DRONE_EYE_LEGACY;
+        const own = dq ? yawPitchFromQuat(dq) : undefined;
+        const fallback = this.viewQAt(index, t);
+        const yaw = own?.yaw ?? look?.yaw ?? (fallback ? yawPitchFromQuat(fallback).yaw : 0);
+        q = quatFromYawPitch(yaw, look?.pitch ?? own?.pitch ?? 0);
+        break;
+      }
+      case 'camera': {
+        const mount: Quat = dq ? [dq[0], dq[1], dq[2], dq[3]] : [0, 0, 0, 1];
+        q = look ? quatMultiply(mount, quatFromYawPitch(look.yaw, look.pitch)) : mount;
+        break;
+      }
+      case 'blackEye':
+        q = dq ? [dq[0], dq[1], dq[2], dq[3]] : look ? quatFromYawPitch(look.yaw, look.pitch) : [0, 0, 0, 1];
+        break;
+      default:
+        lift = 0.1;
+        q = dq ? [dq[0], dq[1], dq[2], dq[3]] : (this.viewQAt(index, t) ?? [0, 0, 0, 1]);
+    }
+    return { eye: [device.pos[0], device.pos[1], device.pos[2] + lift], q };
   }
 }
 

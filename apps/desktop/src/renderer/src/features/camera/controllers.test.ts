@@ -16,6 +16,7 @@ import { getSceneAt } from '../playback/scene';
 import { playback, usePlayback } from '../playback/store';
 import { castStatic } from './collide';
 import { createDevice, createFollow3p, createFpv, FOLLOW3P } from './controllers';
+import { SECURITY_LENS } from './deviceView';
 import {
   DEATH_MIN_HOLD,
   deviceFor,
@@ -207,7 +208,11 @@ describe('fpv', () => {
     const v = run(ctx, rig, createFpv(rig), 1);
     expect(v?.mode).toBe('device');
     expect(v?.alive).toBe(false);
-    for (let k = 0; k < 3; k++) expect(v?.eye[k] ?? 0).toBeCloseTo(MOCK_CAMERA.pos[k], 4);
+    // unit 128: the lens is in the camera dome, SECURITY_LENS below the mount
+    expect(Math.hypot(...[0, 1, 2].map((k) => (v?.eye[k] ?? 0) - MOCK_CAMERA.pos[k]))).toBeCloseTo(
+      -SECURITY_LENS[2],
+      4,
+    );
   });
 
   it('DBNO and dead views', () => {
