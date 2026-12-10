@@ -20,13 +20,13 @@ a map load (`rig.shadowPending`), so every destruction refresh was a full one:
 Measured on real Chalet R04 (spec 46 `real round: hitches`, `play` flow, the whole round, profiler sections in
 `engine.trace`; this unit adds the `shadow:render` section around three's shadow render):
 
-| Refresh frames in the round                                   | 60                                          |
-| ------------------------------------------------------------- | ------------------------------------------- |
-| `shadow:render` CPU (three's shadow pass)                     | 7–49 ms, typically 8–15 ms                  |
-| `scene` CPU in those frames (main view on the `all` state)    | 36–115 ms (18 ms mean over the whole round) |
-| `cull` (the `all` pass itself)                                | < 2 ms                                      |
-| refresh frames over 50 ms / 100 ms (rAF gap)                  | 15 / 1                                      |
-| the frame after a refresh                                     | 54–263 ms, mostly "outside tick" (GPU)      |
+| Refresh frames in the round                                | 60                                          |
+| ---------------------------------------------------------- | ------------------------------------------- |
+| `shadow:render` CPU (three's shadow pass)                  | 7–49 ms, typically 8–15 ms                  |
+| `scene` CPU in those frames (main view on the `all` state) | 36–115 ms (18 ms mean over the whole round) |
+| `cull` (the `all` pass itself)                             | < 2 ms                                      |
+| refresh frames over 50 ms / 100 ms (rAF gap)               | 15 / 1                                      |
+| the frame after a refresh                                  | 54–263 ms, mostly "outside tick" (GPU)      |
 
 So the cost was not the shadow pass alone: the main view drawing the whole map at LOD0, and the GPU catching up in
 the next frame, were most of it.
@@ -92,8 +92,8 @@ whichever refresh came next, often a destruction one).
 
 ## Switches and defaults
 
-| Switch        | Default | Off                                                                       |
-| ------------- | ------- | ------------------------------------------------------------------------- |
+| Switch        | Default | Off                                                                        |
+| ------------- | ------- | -------------------------------------------------------------------------- |
 | `shadowCache` | on      | Every destruction refresh is a full one (the `all` cull and every caster). |
 
 On by default: the change is exact (see "Same look").
@@ -107,24 +107,24 @@ mock e2e run of this unit on the same machine and is slower everywhere; it is li
 "Refresh frames" are the frames with a `shadow:render` section among the trace's long frames (tick or gap ≥ its
 threshold); "refresh + next" adds the frame right after each, which pays the GPU work.
 
-| `play` flow                          | base (off) | off1 (loaded) | on1     | on2     | off2    |
-| ------------------------------------ | ---------- | ------------- | ------- | ------- | ------- |
-| frames                               | 8276       | 6975          | 8965    | 8657    | 9369    |
-| gap p90 / p99 (ms)                   | 37 / 110   | 55 / 132      | 37 / 91 | 37 / 91 | 37 / 91 |
-| frames over 50 ms                    | 534 (6.5 %) | 844 (12.1 %) | 434 (4.8 %) | 449 (5.2 %) | 457 (4.9 %) |
-| frames over 100 ms                   | 103        | 169           | 49      | 49      | 58      |
-| refresh frames among long frames     | 60         | 60            | 36      | 35      | 59      |
-| — tick median (ms)                   | 100        | 114           | 73      | 79      | 71      |
-| — `scene` median (ms)                | 53         | 54            | 25      | 24      | 46      |
-| — `shadow:render` median (ms)        | 9          | 10            | 5       | 5       | 8       |
-| refresh + next frame over 50 ms      | 75         | 81            | 42      | 41      | 70      |
-| refresh + next frame over 100 ms     | 29         | 39            | 6       | 9       | 17      |
+| `play` flow                      | base (off)  | off1 (loaded) | on1         | on2         | off2        |
+| -------------------------------- | ----------- | ------------- | ----------- | ----------- | ----------- |
+| frames                           | 8276        | 6975          | 8965        | 8657        | 9369        |
+| gap p90 / p99 (ms)               | 37 / 110    | 55 / 132      | 37 / 91     | 37 / 91     | 37 / 91     |
+| frames over 50 ms                | 534 (6.5 %) | 844 (12.1 %)  | 434 (4.8 %) | 449 (5.2 %) | 457 (4.9 %) |
+| frames over 100 ms               | 103         | 169           | 49          | 49          | 58          |
+| refresh frames among long frames | 60          | 60            | 36          | 35          | 59          |
+| — tick median (ms)               | 100         | 114           | 73          | 79          | 71          |
+| — `scene` median (ms)            | 53          | 54            | 25          | 24          | 46          |
+| — `shadow:render` median (ms)    | 9           | 10            | 5           | 5           | 8           |
+| refresh + next frame over 50 ms  | 75          | 81            | 42          | 41          | 70          |
+| refresh + next frame over 100 ms | 29          | 39            | 6           | 9           | 17          |
 
-| `seek` flow                        | off1 (loaded) | on1      | on2      | off2     |
-| ---------------------------------- | ------------- | -------- | -------- | -------- |
-| frames over 50 / 100 ms            | 76 / 16       | 62 / 9   | 56 / 7   | 55 / 12  |
-| gap p99 / max (ms)                 | 164 / 292     | 109 / 309 | 109 / 307 | 128 / 327 |
-| refresh frames: `scene` median (ms) | 83           | 45       | 57       | 68       |
+| `seek` flow                         | off1 (loaded) | on1       | on2       | off2      |
+| ----------------------------------- | ------------- | --------- | --------- | --------- |
+| frames over 50 / 100 ms             | 76 / 16       | 62 / 9    | 56 / 7    | 55 / 12   |
+| gap p99 / max (ms)                  | 164 / 292     | 109 / 309 | 109 / 307 | 128 / 327 |
+| refresh frames: `scene` median (ms) | 83            | 45        | 57        | 68        |
 
 - A destruction refresh frame no longer draws the whole map from the camera: the `scene` section in those frames
   halves (46–54 → 24–25 ms median), the shadow pass itself drops from 8–10 to 5 ms, and the frames over 100 ms
@@ -140,7 +140,19 @@ table above (`shadow:render`).
 
 ## Same look
 
-LOOK
+The overlay draws the same depth as a full refresh by construction (a minimum over the same casters, an exact depth
+copy). Spec 86 is no test of it: toggling the switch does not refresh the map, so its A/B shots would share one
+shadow map. Spec 112 compares the two refreshes directly: at one pose and time, shots after an overlay refresh, a full
+refresh, an overlay and a full again (`lighting.shadowRefresh`), against the repeat noise (full vs full, overlay vs
+overlay).
+
+- Mock (the mock round's soft-wall breach seen from above): the seek past the breach ran an overlay refresh and no
+  full one; the second overlay / full pair is identical (no pixel over 8 levels apart, max 1). The first overlay shot
+  differs from both full shots by 0.0012 % of pixels, exactly as much as from the second overlay shot (repeat noise).
+  With the switch off the same seek runs a full refresh.
+- Real: spec 84 (destruction parity, Chalet R03) passes with the cache on. The real-round part of spec 112 (overhead and first person at
+  R6_112_TIMES) waited on the shared GPU lock: real-data pixel check pending coordinator run
+  (`R6_REAL=1 … playwright test 112-shadow-cache.spec.ts -g "real round"`).
 
 ## Costs
 

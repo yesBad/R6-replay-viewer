@@ -170,7 +170,7 @@ In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<
 | `engineHost`                                          | The session's one engine ([unit 99](units/99-engine-reuse.md)): opens, reuses, releases; `{ mode }`, `{ simulate }`, `{ check }`, `{ release }`.         |
 | `engine.adaptive`, `engine.dynres`                    | Target 60 fps ([unit 102](units/102-adaptive-quality.md)): state, steps and log; `simulate: { gpuMs, cpuMs }` replaces the measured ms.                  |
 | `engine.perf`, `perfPrompt`                           | The performance overlay's numbers (`simulate` replaces them); the Target 60 fps prompt's state and tuning.                                               |
-| `lighting.shadowRefresh`                              | Asks for a static sun shadow refresh (`'full'` or `'destruction'`); returns the static-layer cache's stats ([unit 112](units/112-shadow-refresh.md)).     |
+| `lighting.shadowRefresh`                              | Asks for a static sun shadow refresh (`'full'` or `'destruction'`); returns the static-layer cache's stats ([unit 112](units/112-shadow-refresh.md)).    |
 
 `engine.experiment` switches (details and measurements in [unit 46](units/46-frame-cost.md)):
 
@@ -195,7 +195,7 @@ In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<
 | `snapshotPool`, `frameScratch`                                                            | on          | Per-frame allocations ([unit 104](units/104-frame-alloc.md)): `ctx.snapshot` in reused objects (valid until the next tick), one reused raycast hit, listener pose, fx scratch.                             |
 | `snapshotPoison`                                                                          | off         | Tests: the previous tick's pooled snapshot throws on any read or write. `R6_EXPERIMENT='{"snapshotPoison":true}'` turns it on for a whole e2e run.                                                         |
 | `lightUniformCache`, `cullGrid`, `cullFastDist`, `scanEvents`                             | on          | Per-frame CPU ([unit 106](units/106-uniforms-culling.md)): array uniforms sent only when they change, incremental map culling, culler distances by `Math.sqrt`, scene scans driven by add / remove events. |
-| `shadowCache`                                                                             | on          | Destruction refreshes of the static sun shadow map redraw only the breakables over a cached static layer, without the `all` cull ([unit 112](units/112-shadow-refresh.md)). Exact.                        |
+| `shadowCache`                                                                             | on          | Destruction refreshes of the static sun shadow map redraw only the breakables over a cached static layer, without the `all` cull ([unit 112](units/112-shadow-refresh.md)). Exact.                         |
 
 ¹ `mapLoad.worker` and `prepassBatch` start off on memory-tight PCs: the hardware detection's low tier (unit 107) or
 8 GB of RAM or less (unit 99's threshold). The worker raises the load's peak by 290–770 MB; the pre-pass batches hold
