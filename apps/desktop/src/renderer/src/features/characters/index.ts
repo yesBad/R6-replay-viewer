@@ -26,7 +26,6 @@ import {
   sampleVec3,
   type Vec3,
   type WeaponTrack,
-  yawPitchFromQuat,
 } from '@r6/shared';
 import * as THREE from 'three';
 import { assetBuildKey } from '../../data/assetBuild';
@@ -142,8 +141,20 @@ import {
   poseSkipOf,
   TAG_MARGIN_PX,
 } from './poseSkip';
+import { rappelPose, rappelStats } from './rappel';
+import {
+  bodyYawOf,
+  hookAt,
+  type RappelAt,
+  rappelAt,
+  rappelEye,
+  ropeHips,
+  ropeVelocity,
+  standInOffset,
+} from './rappelState';
 import { characterLoadSignal, setCharacterLoad } from './readiness';
-import { type RigInput, type RigPose, solveRig, solveViewmodel, staticInput } from './rig';
+import { blendPose, type RigInput, type RigPose, solveRig, solveViewmodel, staticInput } from './rig';
+import { RopeMeshes } from './rope';
 import { loadRound } from './roundLoad';
 import { replaceStale, roundViewFlags, runSliced, sameView, type ViewIdentity } from './roundViews';
 import {
@@ -242,6 +253,11 @@ export interface CharactersStats {
   cpu: { posed: number; culled: number; rated: number; boneSkips: number; boneWrites: number };
   /** Unit 111: proxy-rig program warm-ups started (`proxyWarm`). */
   proxyWarms?: number;
+  /**
+   * Unit 127: players on a rope this frame: posed by the rappel clips / hung as an upright stand-in, and the
+   * ropes drawn.
+   */
+  rappel?: { posed: number; clips: number; standIn: number; ropes: number };
 }
 
 /** Unit 103: what the pose skip of a frame reads (./poseSkip.ts). */
@@ -306,6 +322,11 @@ class CharacterSystem {
   private proxyWarms = 0;
   private aim: AimIndicators | null = null;
   private readonly kills = new KillLines();
+  /** Unit 127: the rappel ropes (one instanced mesh) and per-frame scratch. */
+  private readonly ropes = new RopeMeshes(16);
+  private readonly ropeVel: Vec3 = [0, 0, 0];
+  private readonly ropeOff: Vec3 = [0, 0, 0];
+  private readonly ropeTop: Vec3 = [0, 0, 0];
   private readonly devices = new DeviceProxies();
   private readonly viewmodel = new Viewmodel();
   /** Unit 46: every player's viewmodel programs compiled ahead (./vmWarm.ts). */
@@ -401,6 +422,7 @@ class CharacterSystem {
     this.colours = ctx.teamColors.join();
     this.quality = ctx.settings.render.quality;
     this.overlay.add(this.kills.group, this.devices.group);
+    this.group.add(this.ropes.mesh);
     this.equipment = new EquipmentPrefetch(ctx, {
       optics: this.optics,
       rim: () => this.team[0].rim,
@@ -1017,6 +1039,10 @@ class CharacterSystem {
     this.animDown = 0;
     this.flinches = 0;
     this.tagCount = 0;
+    rappelStats.posed = 0;
+    rappelStats.clips = 0;
+    rappelStats.standIn = 0;
+    this.ropes.begin();
     // fetched only for a round with melee events (a missing library is a logged 404); the mock melees
     // of `characters.mockMelee` don't count (`characters.animReload` loads explicitly)
     if (this.roundMelee) animLibrary.poll();
@@ -1040,8 +1066,17 @@ class CharacterSystem {
       if (visible && view.tier === 0 && !followed) {
         // capsules only need the snapshot pose; the smoothed rig state re-snaps if the tier changes
         st.init = false;
-        const yaw = yawPitchFromQuat(p.bodyQ).yaw;
-        view.applyCapsule(stanceIndex(p.stance), p.alive, p.deadFor, p.pos, yaw);
+        const yaw = bodyYawOf(p.bodyQ);
+        // unit 127: on a rope the capsule hangs by its Hips where the body hangs
+        const rp = p.alive ? rappelAt(round.tracks[p.index], t, p.bodyQ) : null;
+        view.applyCapsule(
+          stanceIndex(p.stance),
+          p.alive,
+          p.deadFor,
+          rp ? this.hungPos(p.pos, rp) : p.pos,
+          yaw,
+        );
+        if (rp) this.rope(rp, p.pos, t);
         view.flash.visible = false;
       } else if (!visible && !(followed && p.present)) {
         // not driven while hidden: snap the smoothed stance / lean / gait when the player reappears
@@ -1064,12 +1099,39 @@ class CharacterSystem {
           tag?.place(TAG_HIDDEN, camera, ctx.size.height, 0);
           continue;
         }
+        // unit 127: the rope state (null off the rope, or with the `rappel` switch off)
+        const rp = p.alive ? rappelAt(round.tracks[p.index], t, p.bodyQ) : null;
+        if (rp) this.rope(rp, d.pos, t);
         if (view.tier === 0) {
-          view.applyCapsule(stanceIndex(p.stance), p.alive, p.deadFor, d.pos, d.yaw);
+          view.applyCapsule(
+            stanceIndex(p.stance),
+            p.alive,
+            p.deadFor,
+            rp ? this.hungPos(d.pos, rp) : d.pos,
+            d.yaw,
+          );
           view.flash.visible = false;
         } else {
+          // unit 127: the hanging pose from the rappel clips (tier 2; null: an upright stand-in hangs instead)
+          const hang =
+            rp && view.tier === 2 && !p.dbno
+              ? rappelPose(view.skeleton, animLibrary, {
+                  r: rp,
+                  pos: d.pos,
+                  vel: ropeVelocity(round.tracks[p.index], t, this.ropeVel),
+                  time: t,
+                  weapon: d.weapon.kind !== 'none',
+                  aim: p.viewing ? undefined : qrot(p.viewQ, [0, 1, 0]),
+                })
+              : null;
+          const onRope = hang !== null && rp !== null && rp.w > 0.5;
+          if (rp) {
+            rappelStats.posed++;
+            if (hang) rappelStats.clips++;
+            else rappelStats.standIn++;
+          }
           // unit 61: a held gadget / drone phone plays its 3P clips with its model on the 3P socket
-          const held3p = view.tier === 2 && p.alive && !p.dbno ? this.heldItem3p(p, t) : undefined;
+          const held3p = view.tier === 2 && p.alive && !p.dbno && !onRope ? this.heldItem3p(p, t) : undefined;
           if (held3p)
             view.setWeapon(held3p.model ? 'rifle' : 'none', undefined, held3p.model?.itemUid, held3p.model);
           // unit 83b: Clash's CCE in the hands: her secondary is put away
@@ -1082,7 +1144,7 @@ class CharacterSystem {
               this.optics.weapon(p.index, d.weapon.slot, d.weapon.kind),
             );
           // a game melee clip replaces the procedural swing (the rig solves the plain hold under it)
-          const play = view.tier === 2 ? this.meleePlay(view.skeleton, p, d, t) : null;
+          const play = view.tier === 2 && !onRope ? this.meleePlay(view.skeleton, p, d, t) : null;
           const input = play ? this.withoutMelee(d.input) : d.input;
           // unit 64: the gun's 3P aim clips replace the procedural aim, lean and hold (alive, upright or
           // prone, not swinging, not down or reviving)
@@ -1101,8 +1163,8 @@ class CharacterSystem {
           info.phase = 'feet';
           info.action = undefined;
           info.sprint = undefined;
-          const clipPose =
-            view.tier === 2
+          let clipPose =
+            view.tier === 2 && !(hang && rp && rp.w >= 1)
               ? animatePose(
                   view.skeleton,
                   aim3p ? this.withClipAim(input) : input,
@@ -1120,6 +1182,12 @@ class CharacterSystem {
           if (clipPose) this.animLoco++;
           if (clipPose && info.action === 'death') this.animDeath++;
           if (clipPose && info.action === 'down') this.animDown++;
+          if (hang && rp) {
+            // the upright pose turns into the hanging one over the attach / detach tilt
+            if (!clipPose) this.animLoco++;
+            clipPose = rp.w >= 1 ? hang : blendPose(clipPose ?? solveRig(view.skeleton, input), hang, rp.w);
+            info.action = 'rappel';
+          }
           let pose = clipPose ?? solveRig(view.skeleton, view.tier === 1 ? staticInput(input) : input);
           let aimRes: TpAimResult | null = null;
           if (clipPose && aim3p && !info.action) {
@@ -1162,7 +1230,7 @@ class CharacterSystem {
             this.animClips++;
           }
           // unit 54: the weapon's reload clip on the arms
-          if (view.tier === 2 && p.alive && !p.dbno && !play) {
+          if (view.tier === 2 && p.alive && !p.dbno && !play && !onRope) {
             const r = this.reload3p(p, d, t);
             if (r) {
               const before = pose;
@@ -1188,7 +1256,8 @@ class CharacterSystem {
           this.knife3p(view, p, play, pose, t, d);
           // unit 83: a carrier's shield on the left hand (hidden while another item is in the hands)
           this.shield3p(view, p, pose, t, d, !!held3p);
-          view.applyPose(pose, d.pos, d.yaw);
+          // unit 127: an upright stand-in (tier 1, or no rappel clips) hangs by its Hips
+          view.applyPose(pose, rp && !hang ? this.hungPos(d.pos, rp) : d.pos, d.yaw);
           // the followed player (third person) draws LOD0; the rest by projected size
           view.setLod(followed ? 0 : this.lodPicker.level(d.pos));
           const fl =
@@ -1253,6 +1322,7 @@ class CharacterSystem {
       }
     }
 
+    rappelStats.ropes = this.ropes.end();
     if (this.aim) {
       if (aimOn && aims.length)
         this.aim.update(aims, t, (o, dir, m) => ctx.raycast(o, dir, m), camera, ctx.size);
@@ -1271,6 +1341,24 @@ class CharacterSystem {
     );
   }
 
+  /** Unit 127: the root of an upright stand-in hanging by its Hips on the rope (a scratch vector). */
+  private hungPos(pos: Readonly<Vec3>, rp: RappelAt): Vec3 {
+    const o = standInOffset(rp, this.ropeOff);
+    o[0] += pos[0];
+    o[1] += pos[1];
+    o[2] += pos[2];
+    return o;
+  }
+
+  /** Unit 127: the player's rope from its hook down to the hanging Hips (none without a hook). */
+  private rope(rp: RappelAt, pos: Readonly<Vec3>, t: number): void {
+    if (rp.w < 0.3) return;
+    const top = hookAt(rp.span, t, this.ropeTop);
+    if (!top) return;
+    const h = ropeHips(rp);
+    this.ropes.add(top, [pos[0] + h[0], pos[1] + h[1], pos[2] + h[2]]);
+  }
+
   /**
    * Unit 103 (./poseSkip.ts): skip this player's pose this frame when nothing shows it: off the main view
    * (widened by the name tag) or between its animation-rate frames, and nothing else reads the pose (see
@@ -1284,7 +1372,9 @@ class CharacterSystem {
     const shots = tl.players[p.index]?.shots;
     const down =
       view.tier === 2 && p.alive && downStateAt(round, tl, p.index, t, reviveTail(animLibrary.lib)) !== null;
-    const yaw = yawPitchFromQuat(p.bodyQ).yaw;
+    // unit 127: a player on a rope is always posed (the stand-in's root and the rope move with the pose)
+    if (p.alive && rappelAt(round.tracks[p.index], t, p.bodyQ)) return false;
+    const yaw = bodyYawOf(p.bodyQ);
     const kind = poseSkipOf(
       {
         followed: false,
@@ -2164,6 +2254,7 @@ class CharacterSystem {
       assets: this.loaded.size,
       lods: this.views.map((v) => (v.root.visible && v.tier > 0 ? v.lod : -1)),
       vmWarm: { ...this.vmWarm.stats },
+      rappel: { ...rappelStats },
       cpu: {
         posed: charCpuStats.posed,
         culled: charCpuStats.culled,
@@ -2198,6 +2289,7 @@ class CharacterSystem {
     for (const c of this.loaded.values()) releaseOutlines(c);
     this.aim?.dispose();
     this.kills.dispose();
+    this.ropes.dispose();
     this.devices.dispose();
     this.equipment.dispose();
     this.viewmodel.dispose();
@@ -2215,14 +2307,20 @@ class CharacterSystem {
 
 const AMBER = new THREE.Color('#FFC113');
 
-/** Eye position of a player at time t from the round tracks (camera eye heights by stance). */
+/**
+ * Eye position of a player at time t from the round tracks (camera eye heights by stance; unit 127: the
+ * hanging body's eye on a rope).
+ */
 function eyeAt(round: RoundData, player: number, t: number): Vec3 | null {
   const tr = round.tracks[player];
   if (!tr?.t.length) return null;
   const p: Vec3 = [0, 0, 0];
   sampleVec3(tr.t, tr.pos, t, p);
+  const rp = rappelAt(tr, t);
+  const feet: Vec3 | null = rp ? [p[0], p[1], p[2]] : null;
   const stance = tr.view?.t.length ? (sampleStep(tr.view.t, tr.view.stance, t) ?? 0) : 0;
   p[2] += eyeHeight(stance);
+  if (rp && feet) rappelEye(rp, feet, p);
   return p;
 }
 

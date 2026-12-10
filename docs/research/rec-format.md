@@ -250,6 +250,53 @@ One swing's hits usually arrive within 0.05 s. A swing that cuts neighbouring ce
 
 Hit-indicator nodes (`86BA476F` children, §5.2) carry no damage type, and the one measured melee kill has none.
 
+### 2.6 Rappel (unit 127)
+
+There is no rappel flag. A pawn on a rope is told by its **body quaternion**, which is yaw-only everywhere else.
+On the rope the game turns the pawn frame onto the wall:
+
+| Stance               | Body forward (+Y)  | Body up (+Z)        | Measured `up.z` / `fwd.z` |
+| -------------------- | ------------------ | ------------------- | ------------------------- |
+| Upright (not on one) | horizontal, facing | world up            | 1 / 0                     |
+| Seated (feet first)  | world up           | out of the wall (n) | ≈ 0 / +1                  |
+| Aussie (head down)   | world down         | out of the wall (n) | ≈ 0 / −1                  |
+
+- **Attach and detach** are 0.15–0.2 s ramps of the tilt: the seated attach pitches the body back (forward
+  turns from the wall to up), the Aussie entry from an edge pitches it forward (forward turns from the drop to
+  down). The rotation is replicated on change only, so it holds while the player hangs still.
+- **Stance changes** happen on the rope without passing upright: the frame turns 180° about the wall normal
+  in ≈ 0.35 s, and the up vector stays horizontal. A seated → Aussie → seated sequence is one span.
+- **Root position**: the pawn root hangs in the wall plane, below the hook. The foot IK targets (§2.1) are
+  root-local in the tilted body frame, ≈ (−0.35, −0.9, 0): on the wall, 0.9 m below the root. While the
+  attach and detach play, the IK component's field byte changes from 06 to 04 / 05 and its entries switch
+  to hashes `0x6FA387E3` / `0xFB24C4BB` with tag `0x0b` and a target entity that has no updates of its own.
+- **Speeds on the rope** (every 0.1 s of 26,395 samples, a third of the corpus): vertical 63 % near 0,
+  climbing peaks at 2.5–3 m/s with a shoulder at 1.5–2 m/s; descent spreads to −8 m/s (fast descent);
+  sideways 1–3 m/s.
+
+**Corpus** (314 rounds decoded with the Y10S4, Y11S3 and Y11S4 profiles, Y11S1 included): 911 spans, all on attacker
+operators, 126 with an Aussie phase, 17 still tilted when the track ends (death or round end on the rope). The
+decoder (`channels/entities/rappel.ts`) calls a sample tilted when `up.z < 0.5`, takes the stance from the
+sign of `fwd.z` with a ±0.3 hysteresis, and the wall normal from the mean horizontal up vector of the fully
+tilted samples (`PlayerTrack.rappel`). Confidence: high; no false positive was seen (no defender, no
+non-rope tilt).
+
+**Rope entities** (templates the same on Y10S4, Y11S3 and Y11S4). Each attacker gets two entities at the
+end of the prep phase, pooled at z = −100 until used:
+
+- **Hook**, spawn payload holding the u64 template `0x5A23121FFD` (at ≈ +58): position updates
+  (`mask & 0x180 == 0x180`, +6) on the edge above the attach point, then rotation-only updates
+  (q ≈ (0.38, −0.02, −0.05, 0.92)); it slides along the edge with the player (x 51.6 → 52.2 on Villa R07),
+  and its x, y equal the pawn's on the rope.
+- **Rope**, template `0x5A2312A2FC`: placed once at the anchor, then component `0x40` updates
+  `40 u32 n, n × {f32 x, y, z, w}` with alternating top (w = 1, near the anchor) and bottom (w = 3, ≈ 0.65 m
+  out of the wall at the pawn's height) points: the rope's simulated end points, several per frame.
+
+The decoder matches a span to the hook with a sample (or the one held) within 2 s of the span's start closest
+to the pawn horizontally, within 1.5 m. 905 of 911 corpus spans get a hook. The other 6 are one Y10S4 player
+whose hook kept its first position while its later ropes were placed elsewhere (its rope entity still moved:
+the rope's top points would place them), and one 0.9 s span.
+
 ## 3. Possession `35C4A4AC`
 
 Y11S4 moved the bits (`index` and `view type` are gone, every higher bit is two places lower): [rec-y11s4.md](rec-y11s4.md) §1.

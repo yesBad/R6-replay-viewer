@@ -27,6 +27,7 @@ import {
   selectMeleeClips,
 } from './library';
 import { LOCO_TABLE } from './locomotion';
+import { RAPPEL_MACHINE, RAPPEL_TABLE } from './rappel';
 
 class W {
   private b: number[] = [];
@@ -590,5 +591,31 @@ describe('library build without a melee machine (unit 123)', () => {
     expect(b.library.melee).toEqual(a.library.melee);
     expect(b.library.locomotion).toEqual(a.library.locomotion);
     expect(b.bin).toEqual(a.bin);
+  });
+});
+
+describe('rappel clips (unit 127)', () => {
+  it('packs the rappel table after every other clip, by stance and role', () => {
+    const before = buildAnimLibrary(synSource()).library;
+    const src = synSource();
+    for (const e of RAPPEL_TABLE) src.records.set(e.uid, { kind: KIND_ANIM_CLIP, payload: standClip() });
+    src.records.set(RAPPEL_MACHINE, {
+      kind: KIND_STATE_MACHINE,
+      payload: machine(RAPPEL_TABLE.slice(0, 3).map((e) => [e.uid, e.state])),
+    });
+    const lib = buildAnimLibrary(src).library;
+    // the earlier clips keep their indices
+    expect(lib.clips.slice(0, before.clips.length).map((c) => c.uid)).toEqual(before.clips.map((c) => c.uid));
+    const n = before.clips.length;
+    expect(lib.rappel?.seated.idle).toBe(n);
+    expect(lib.rappel?.seated.upSlow).toBe(n + 1);
+    expect(lib.rappel?.aussie.fastDescent).toBe(n + RAPPEL_TABLE.length - 1);
+    expect(lib.clips[n].name).toBe('rappel_seated_idle');
+    expect(lib.stats?.rappel).toBe(RAPPEL_TABLE.length);
+    expect(lib.stats?.rappelInMachine).toBe(3);
+    expect(lib.warnings?.find((w) => w.startsWith('rappel:'))).toBeUndefined();
+    // a build without them says so and has no section
+    expect(before.rappel).toBeUndefined();
+    expect(before.warnings?.find((w) => w.startsWith('rappel:'))).toMatch(/^rappel: 0 of 14 clips \(clip 0x/);
   });
 });

@@ -37,6 +37,7 @@ import {
   readTransform,
   spawnViewQuat,
 } from './pawnPayload';
+import { matchHooks, RappelHookScan, rappelSpans } from './rappel';
 
 export {
   BONE,
@@ -228,9 +229,14 @@ export function decodePawns(ps: PacketStream, ctx: DecodeContext): PawnsResult {
     }
   };
 
+  const rappelC = ctx.profile?.constants?.rappel;
+  const hookScan = new RappelHookScan(rappelC);
   for (const u of entityUpdates(ps)) {
     const wins = pawnWindows.get(u.entityId);
-    if (!wins) continue;
+    if (!wins) {
+      hookScan.visit(u);
+      continue;
+    }
     flushSwitches(u.t);
     if (!firstSeen.has(u.entityId)) firstSeen.set(u.entityId, u.t);
     lastSeen.set(u.entityId, u.t);
@@ -331,6 +337,11 @@ export function decodePawns(ps: PacketStream, ctx: DecodeContext): PawnsResult {
         rFoot: Float32Array.from(a.ik.r),
         held: a.ik.held,
       };
+    const rappel = rappelSpans(tr.bodyT, tr.bodyQ, rappelC);
+    if (rappel.length) {
+      matchHooks(rappel, tr.t, tr.pos, hookScan.hooks.values());
+      tr.rappel = rappel;
+    }
     const pp = tl.players.get(p.index);
     if (pp) attachPossession(tr, pp, ctx);
     return tr;
