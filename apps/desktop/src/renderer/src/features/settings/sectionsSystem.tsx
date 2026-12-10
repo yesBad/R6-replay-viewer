@@ -348,6 +348,30 @@ export function StorageSection({ settings, update }: SectionProps) {
         </SettingRow>
       </SettingGroup>
       <SettingGroup title="About">
+        <SettingRow
+          label="Data folder"
+          description={
+            info?.dataMode === 'portable'
+              ? 'Portable: settings, caches, downloaded builds and logs stay in this folder next to the app.'
+              : (info?.dataFallback ?? 'Settings, caches, downloaded builds and logs.')
+          }
+          wide
+          testId="row-data-dir"
+        >
+          <span className="font-mono text-xs text-muted" data-testid="data-dir">
+            {info?.userData || '—'}
+            {info?.dataMode === 'portable' ? ' · portable' : ''}
+          </span>
+          {info?.userData && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => void invoke('app:openPath', info.userData).catch(() => undefined)}
+            >
+              Open
+            </Button>
+          )}
+        </SettingRow>
         <SettingRow label="Version" description="Application and runtime versions.">
           <span className="font-mono text-xs text-muted">
             {info
