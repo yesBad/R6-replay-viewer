@@ -529,6 +529,14 @@ The aimed socket is on the view axis (|x| < 2 mm) in every set. The reload clips
   switch. The switch comes at the release, not at the equip, so the weapon is still "held" through the
   wind-up.
 
+**Fire machine `0x3465067C44` (unit 126).** Each group alternates `ShootA` and `ShootB` (the same clip, a
+`NullState` between), so a re-triggered round blends in from the running kick. Groups: `Shoot_From_Hip`
+(`0x5B9464CE`); `Shoot_ADS` with `Normal` (`0xBBE535EC`), `OneHanded` (`0x62167FDA95`, `0x1F43EE15`),
+`Pistol_Scoped` (`0x1B9FA1113A`), `Shotgun_Scoped` (`0x37700EA8DB`). 69 of the 1,011 weapon sets substitute the
+hip placeholder, 48 the aimed one, none the other three. No fire clip animates the camera bone: aimed kicks move
+the socket straight back (generic 18 mm; sets 24–43 mm, pitch ≤ 1.1°), hip kicks pitch it 2.3–5.8° (pump and
+revolver secondaries 30–40° while cycling). The nav machine's `ADS` / `ADSNAV` states name no clip.
+
 **Event curve `0xFFFFFFA0`.** u64 keys. In the reload clips, id `54525971` (`ANIM_EVENT_AMMO`) is keyed
 when the magazine goes in. That is the moment the replay's reload `t` records (the first refill of the
 ammo channel), so the clip is aligned on it. The replay's tactical `start` (magazine out) is 1.1 s

@@ -748,7 +748,7 @@ export interface FpFrame {
    * compression, `Viewmodel.nearClear`). Aimed, the rear lens is kept at least this far ahead as well.
    */
   nearClear?: number;
-  /** Unit 126: fire cross-fade and aimed nav / idle fade (undefined: `fpRecoilFlags.on`). */
+  /** Unit 126: fire cross-fade, aimed nav / idle fade, reload yield (undefined: `fpRecoilFlags.on`). */
   recoil?: boolean;
 }
 
@@ -896,6 +896,8 @@ export function solveFp(
   }
   layers.ads = ads;
 
+  // unit 126: the aimed hold (fire cross-fade, nav / idle fade aimed, reload yielding to the aimed pose)
+  const recoil = f.recoil ?? fpRecoilFlags.on;
   // overrides
   let over = 0;
   const override = (name: string, clip: AnimClipData | undefined, u: number, weight: number) => {
@@ -923,7 +925,17 @@ export function solveFp(
       const info = gi !== undefined ? store.lib?.clips[gi] : undefined;
       return data && info ? { info, data } : undefined;
     });
-    if (r) override('reload', r.clip.data, r.u, overrideWeight(r.clip.data, r.u, 0.15, 0.2));
+    // unit 126: the replay still zooms while a reload clip would have started (Chalet R04, player 7: the
+    // F2's tactical clip from 165.70 s, zoom 0.42 until 166.39 s), and the game does not reload aimed, so
+    // the reload yields to the aimed pose by the ADS ramp, like the draw (unit 54: the sight left the
+    // crosshair by 16°)
+    if (r)
+      override(
+        'reload',
+        r.clip.data,
+        r.u,
+        overrideWeight(r.clip.data, r.u, 0.15, 0.2) * (recoil ? 1 - ads : 1),
+      );
   }
   // unit 56: the draw yields to the aimed pose. The replay zooms in while a draw clip would still run
   // (Ash, Outback R02: switch 46.02 s, zoom 0.98 → 0.42 over 46.23–46.75 s, while the generic fp_draw the
@@ -957,7 +969,6 @@ export function solveFp(
   // additives (fade under the overrides)
   const free = 1 - over;
   // unit 126: a shot's kick cross-fades in from the one before; the nav sway and idle fade out aimed
-  const recoil = f.recoil ?? fpRecoilFlags.on;
   if (f.shots?.length && free > 0) {
     const last = lastAtOrBefore(f.shots, f.t);
     if (last !== undefined) {

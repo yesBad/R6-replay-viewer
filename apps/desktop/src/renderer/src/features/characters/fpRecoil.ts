@@ -16,7 +16,8 @@
  *                         cut to `ADS_MOTION_KEEP` aimed (unit 26: the bob by 80 %, sway and cant not at all)
  *   clip viewmodel        a shot's fire clip cross-fades in over `FIRE_XFADE` s from the one before instead of
  *                         restarting from its first frame; the `Normal_Nav` sway and idle fade out aimed
- *                         (unit 54: the sway kept 30 % and the idle 100 % aimed)
+ *                         (unit 54: the sway kept 30 % and the idle 100 % aimed); the reload clip yields to
+ *                         the aimed pose by the ADS ramp, as the draw does (the game does not reload aimed)
  * Off: units 26 / 54 / 56 as merged. Every function is a pure function of replay time (seek-exact).
  */
 import { weaponByHash, weaponType } from '@r6/game-data';

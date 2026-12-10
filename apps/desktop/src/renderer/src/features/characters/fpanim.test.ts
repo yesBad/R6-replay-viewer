@@ -336,6 +336,25 @@ describe('solveFp', () => {
     ).toBeUndefined();
   });
 
+  it('unit 126: a reload yields to the aimed pose by the ADS ramp (unit 54: played over it)', () => {
+    const { fp, store, heroes, rig } = fixture();
+    const w = heroes.weapon('9', '77')!;
+    const reloads = [{ start: 8.9, t: 10, end: 11 }];
+    const aimed = solveFp(
+      rig,
+      fp,
+      store,
+      w,
+      frame({ t: 9.5, ads: 1, sightHeight: 0.08, reloads, recoil: true }),
+    );
+    expect(aimed.layers.reload).toBeUndefined();
+    near(aimed.weapon.p, ADS);
+    const half = solveFp(rig, fp, store, w, frame({ t: 9.5, ads: 0.5, reloads, recoil: true }));
+    expect(half.layers.reload).toBeCloseTo(0.5, 9);
+    const old = solveFp(rig, fp, store, w, frame({ t: 9.5, ads: 1, reloads, recoil: false }));
+    expect(old.layers.reload).toBe(1);
+  });
+
   it('lays sprint over the base and drops it while aimed', () => {
     const { fp, store, heroes, rig } = fixture();
     const w = heroes.weapon('9', '77')!;
