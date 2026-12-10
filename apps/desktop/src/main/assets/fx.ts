@@ -13,7 +13,6 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-// TODO(coordinator): import from '@r6/forge' / '@r6/shared' once their indexes export the fx library
 import { FX_LIBRARY_FILE, FX_LIBRARY_VERSION } from '@r6/forge';
 import type { FxLibrary, FxMuzzleAnswer, FxMuzzleRequest } from '@r6/shared';
 import { installFingerprint } from './decals';

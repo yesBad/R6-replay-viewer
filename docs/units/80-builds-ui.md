@@ -85,7 +85,8 @@ All of it is under `apps/desktop/src/renderer/src/features/builds/`.
 
 ## Findings
 
-1. **Blocker for integration: the preload refuses every `depot:*` channel.**
+1. **Blocker for integration: the preload refuses every `depot:*` channel.** Resolved on master (e226a39):
+   the preload regex includes `depot`. The text below records the state at the time.
    - `apps/desktop/src/preload/index.ts` (frozen, owned by no unit) has its own copy of the allow-list,
      `/^(app|install|library|settings|assets|sound):[A-Za-z]+$/`, without `depot`. The `phase5` scaffold added
      `depot` only to `IPC_CHANNEL_PATTERN` in `contracts/ipc.ts`.
@@ -138,8 +139,7 @@ None. All `depot:*` types are used exactly as `phase5` defines them.
 
 ## Integration needs
 
-- **Coordinator:** the preload allow-list must include `depot` (finding 1). Until then nothing here can reach
-  main.
+- ~~**Coordinator:** the preload allow-list must include `depot` (finding 1).~~ Done (e226a39).
 - **Unit 75** (`depot:*` service; coded against the stub and contract):
   - `depot:setToolPath` should also persist `settings.depot.toolPath`. The picker shows that value as the
     override.
@@ -162,8 +162,11 @@ None.
 
 ## Known gaps
 
-- The real flow is untested end to end, because the preload blocks `depot:*` and unit 75 is a stub. Every state
-  in the screenshots is injected through the e2e seam.
+- ~~The real flow is untested end to end, because the preload blocks `depot:*` and unit 75 is a stub.~~ Fixed
+  since: the preload allows `depot:*` and unit 75's service is real; `e2e/75-depot-service.spec.ts` drives it
+  through the bridge with a real DepotDownloader env, and this unit's "real (stub) depot service" test now
+  reaches it. The QR login, download and delete states in the screenshots are still injected through the e2e
+  seam, because they need a Steam login and the network.
 - No scannability check: no QR encoder or decoder is available without new dependencies. Rendering follows the
   usual rules (4-module white quiet zone, pure black on white, whole-pixel modules, no anti-aliasing).
 - The mock main reports no install, so the "Local install: found" state is covered by unit tests only, not by a

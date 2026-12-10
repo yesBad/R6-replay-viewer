@@ -247,7 +247,7 @@ export function CameraSection({ settings, update, gameFov }: SectionProps) {
         </SettingRow>
       </SettingGroup>
       <SettingGroup title="Free camera">
-        <SettingRow label="Mouse sensitivity" description="Mouse look speed for the free and follow cameras.">
+        <SettingRow label="Mouse sensitivity" description="Mouse look speed for the free camera.">
           <SliderSetting
             value={c.mouseSensitivity}
             min={0.1}

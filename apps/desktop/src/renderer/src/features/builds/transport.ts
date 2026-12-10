@@ -2,9 +2,10 @@
  * How the Game files UI talks to main: `depot:*` invokes through the bridge and `depot:*` events through the
  * shared `data/events.ts` subscription (one bridge listener per event).
  *
- * E2E seam. The depot service (unit 75) is a stub on this branch and the preload only allows its own channel
- * list, so Playwright cannot reach real depot states. When the app runs with `launch.e2e`, the test hook
- * `depot.inject` lets a spec answer chosen `depot:*` invokes and emit `depot:*` events into this module:
+ * E2E seam. The real depot service (unit 75, `main/depot`) is reachable through the preload (`depot:*` is on
+ * its allow-list), but its states depend on DepotDownloader, a Steam login and the network, so a spec cannot
+ * reach them on demand. When the app runs with `launch.e2e`, the test hook `depot.inject` lets a spec answer
+ * chosen `depot:*` invokes and emit `depot:*` events into this module:
  *
  *   window.__r6test.hooks['depot.inject']({ stub: { 'depot:getStatus': status } })
  *   window.__r6test.hooks['depot.inject']({ emit: { event: 'depot:qr', payload: prompt } })

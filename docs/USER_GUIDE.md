@@ -115,11 +115,25 @@ Keys follow the in-game Match Replay, with a few additions.
 | `R`               | Hide / show the control bar                                       |
 | `Tab` (hold)      | Scoreboard                                                        |
 | `F3`              | Performance overlay                                               |
+| `F11`             | Full screen                                                       |
 | `Esc`             | Release the mouse, or go back to the library                      |
 
 ### Free camera
 
-Click the view to capture the mouse. Use `W` `A` `S` `D` to move, `Space` or `E` to go up, `Ctrl` or `Q` to go down, `Shift` to move 4× faster and `Alt` to move at 0.25×. The mouse wheel sets the base speed.
+Press `F` (or pick Free in the camera buttons), then:
+
+| Input           | Action                                                           |
+| --------------- | ---------------------------------------------------------------- |
+| `W` `A` `S` `D` | Move along the view                                              |
+| `X`             | Up                                                               |
+| `Z` or `Ctrl`   | Down                                                             |
+| `Shift` (hold)  | 4× faster                                                        |
+| `Alt` (hold)    | 0.25× (slow)                                                     |
+| Mouse wheel     | Base speed (×0.1 to ×16; **Settings › Camera › Free cam speed**) |
+| Right-drag      | Look around; the mouse is captured while the button is held      |
+| Left-drag       | Look around without capturing the mouse                          |
+
+`Space` stays play / pause and `Q` / `E` still switch players, so they do not fly the camera. While `Ctrl` or `Alt` is held, the other keys (pause, player switch) wait until you let go. Mouse sensitivity and Invert Y are under **Settings › Camera**. The free camera works while paused.
 
 ## Diagnostics
 

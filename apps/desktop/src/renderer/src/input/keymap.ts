@@ -5,7 +5,9 @@
  *   isKeyDown(code)                                             — continuous keys (free cam)
  * One global keydown/keyup listener; ignores events from text inputs and Ctrl/Alt/Meta chords (so
  * browser / OS shortcuts keep working). Window blur releases every held key and fires the `onUp`
- * handlers of held hotkeys (e.g. a held Tab scoreboard never sticks open).
+ * handlers of held hotkeys (e.g. a held Tab scoreboard never sticks open). Held modifier codes (Ctrl, Alt,
+ * Shift, Meta: free cam down / slow / fast) are also dropped as soon as an event says that modifier is up,
+ * so one whose keyup went elsewhere (an OS shortcut, a dialog) does not stick.
  */
 import { DEFAULT_HOTKEYS, type HotkeyAction } from '@r6/shared';
 import { useEffect, useRef } from 'react';
@@ -45,7 +47,8 @@ const CODE_LABEL: Record<string, string> = {
   Equal: '=',
 };
 
-function isTextTarget(t: EventTarget | null): boolean {
+/** (additive) Whether a key event comes from a field that takes text (hotkeys and flight keys skip those). */
+export function isTextTarget(t: EventTarget | null): boolean {
   const el = t as HTMLElement | null;
   if (!el?.tagName) return false;
   if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable) return true;
@@ -66,8 +69,30 @@ function fireUp(code: string, e: KeyboardEvent) {
   }
 }
 
+/** Modifier codes per `KeyboardEvent` / `MouseEvent` flag (unit 147). */
+const MODIFIER_CODES = [
+  ['ctrlKey', 'ControlLeft', 'ControlRight'],
+  ['altKey', 'AltLeft', 'AltRight'],
+  ['shiftKey', 'ShiftLeft', 'ShiftRight'],
+  ['metaKey', 'MetaLeft', 'MetaRight'],
+] as const;
+
+/**
+ * (additive, unit 147) Drop held modifier codes the event says are up. Key and pointer events carry the
+ * live modifier state, so a Ctrl or Alt whose keyup never reached the page (window switch, OS shortcut)
+ * stops counting as held at the next event.
+ */
+export function syncModifiers(e: Pick<KeyboardEvent, 'ctrlKey' | 'altKey' | 'shiftKey' | 'metaKey'>): void {
+  for (const [flag, left, right] of MODIFIER_CODES) {
+    if (e[flag]) continue;
+    pressed.delete(left);
+    pressed.delete(right);
+  }
+}
+
 function onKeyDown(e: KeyboardEvent) {
   if (isTextTarget(e.target)) return;
+  syncModifiers(e);
   pressed.add(e.code);
   if (e.ctrlKey || e.altKey || e.metaKey) return;
   let handled = false;
@@ -89,6 +114,7 @@ function onKeyDown(e: KeyboardEvent) {
 
 function onKeyUp(e: KeyboardEvent) {
   pressed.delete(e.code);
+  syncModifiers(e);
   if (!hotDown.delete(e.code)) return;
   fireUp(e.code, e);
 }

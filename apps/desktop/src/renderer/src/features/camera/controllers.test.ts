@@ -25,7 +25,17 @@ import {
   spectateTarget,
   spectatingAt,
 } from './follow';
-import { createFree, FREE_CAM, type FreeInput, freeLook, freeWheel, readFreeKeys } from './free';
+import {
+  createFree,
+  FREE_CAM,
+  type FreeInput,
+  freeLook,
+  freeWheel,
+  newFreeCamState,
+  readFreeKeys,
+  stepFree,
+  suppressFlightDefault,
+} from './free';
 import { register, sampleView } from './index';
 import { CameraRig } from './rig';
 import { EYE_HEIGHT, getViewSampler } from './sampler';
@@ -493,6 +503,73 @@ describe('free cam', () => {
     window.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyW' }));
     window.dispatchEvent(new KeyboardEvent('keyup', { code: 'ShiftLeft' }));
     expect(readFreeKeys()).toMatchObject({ forward: 0, fast: false });
+  });
+
+  it('Ctrl flies down like Z, Alt is the 0.25× slow mode (unit 147)', () => {
+    readFreeKeys();
+    const key = (type: string, code: string, mods: KeyboardEventInit = {}) =>
+      window.dispatchEvent(new KeyboardEvent(type, { code, ...mods }));
+    key('keydown', 'ControlLeft', { ctrlKey: true });
+    expect(readFreeKeys()).toMatchObject({ up: -1, slow: false });
+    key('keydown', 'KeyX', { ctrlKey: true });
+    expect(readFreeKeys().up).toBe(0);
+    key('keyup', 'KeyX', { ctrlKey: true });
+    key('keyup', 'ControlLeft');
+    key('keydown', 'ControlRight', { ctrlKey: true });
+    expect(readFreeKeys().up).toBe(-1);
+    key('keyup', 'ControlRight');
+    key('keydown', 'AltLeft', { altKey: true });
+    key('keydown', 'KeyW', { altKey: true });
+    expect(readFreeKeys()).toMatchObject({ forward: 1, up: 0, slow: true });
+    key('keyup', 'AltLeft');
+    expect(readFreeKeys()).toMatchObject({ forward: 1, slow: false });
+    key('keyup', 'KeyW');
+
+    const a = newFreeCamState();
+    const b = newFreeCamState();
+    a.init = b.init = true;
+    for (let i = 0; i < 120; i++) {
+      stepFree(a, { forward: 1, right: 0, up: 0, fast: false, slow: false }, 4, 1 / 60);
+      stepFree(b, { forward: 1, right: 0, up: 0, fast: false, slow: true }, 4, 1 / 60);
+    }
+    const dist = (s: typeof a) => Math.hypot(s.pos[0], s.pos[1], s.pos[2] - 10);
+    expect(dist(b) / dist(a)).toBeCloseTo(FREE_CAM.slow, 2);
+  });
+
+  it('a modifier whose keyup was lost does not stick', () => {
+    readFreeKeys();
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'ControlLeft', ctrlKey: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'AltRight', altKey: true, ctrlKey: true }));
+    expect(readFreeKeys()).toMatchObject({ up: -1, slow: true });
+    // the keyups went elsewhere (Alt+Tab, an OS shortcut): the next event reports both modifiers up
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW' }));
+    expect(readFreeKeys()).toMatchObject({ forward: 1, up: 0, slow: false });
+    window.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyW' }));
+    // and window blur releases everything
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'AltLeft', altKey: true }));
+    window.dispatchEvent(new Event('blur'));
+    expect(readFreeKeys().slow).toBe(false);
+  });
+
+  it('suppresses browser defaults only for flight keys with Ctrl / Alt', () => {
+    const ev = (code: string, m: { ctrlKey?: boolean; altKey?: boolean; metaKey?: boolean } = {}) => ({
+      code,
+      ctrlKey: !!m.ctrlKey,
+      altKey: !!m.altKey,
+      metaKey: !!m.metaKey,
+    });
+    expect(suppressFlightDefault(ev('AltLeft', { altKey: true }))).toBe(true);
+    expect(suppressFlightDefault(ev('ControlLeft', { ctrlKey: true }))).toBe(true);
+    // the modifier's own keyup has its flag clear already
+    expect(suppressFlightDefault(ev('AltLeft'))).toBe(true);
+    expect(suppressFlightDefault(ev('ControlRight'))).toBe(true);
+    expect(suppressFlightDefault(ev('ShiftLeft'))).toBe(false);
+    expect(suppressFlightDefault(ev('KeyA', { ctrlKey: true }))).toBe(true);
+    expect(suppressFlightDefault(ev('KeyD', { altKey: true }))).toBe(true);
+    expect(suppressFlightDefault(ev('KeyW'))).toBe(false);
+    expect(suppressFlightDefault(ev('F4', { altKey: true }))).toBe(false);
+    expect(suppressFlightDefault(ev('KeyC', { ctrlKey: true }))).toBe(false);
+    expect(suppressFlightDefault(ev('KeyA', { ctrlKey: true, metaKey: true }))).toBe(false);
   });
 
   it('seeds behind the followed player when there is nothing to continue from', () => {
