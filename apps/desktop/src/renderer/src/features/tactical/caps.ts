@@ -22,9 +22,21 @@
  * texture: chunks merge a material across the whole map, so one twin can hold both a basement wall and
  * a hillside. Below ground (basement floors) an "exterior" sheet just under the cut also dims the
  * outdoor ground below the cut, so the basement plan is not lost in a sunlit snow field.
+ *
+ * Merged caps (unit 118, `engine.experiment({ capMerge })`). Each twin is a draw: 226 cap draws on real
+ * Chalet's overhead, 585 on Clubhouse. The caps of the map's merged chunks covered by the depth batches
+ * (../engine/map/depthBatch.ts: one position buffer with every opaque chunk, one index segment per chunk) draw
+ * through one mesh per batch instead, which shares the batch's buffers and draws, in one call
+ * (WEBGL_multi_draw), the segments of the chunks whose caps show: the same triangles (each segment holds the
+ * chunk's current index content), positions copied from the chunk's, the same matrix and material, so the same
+ * fragments. Only the order of cap triangles among themselves changes (one flat material whose colour depends
+ * on the fragment's map position alone: only exactly coincident caps could tell, and they paint the same).
+ * Instanced, breakable and other uncovered meshes keep their twins.
  */
 import * as THREE from 'three';
+import { type DepthBatches, multiDraw, type SegmentRef } from '../engine/map/depthBatch';
 import { buildingFootprint, type Footprint, inFootprint } from './footprint';
+import { overheadFlags } from './overheadFlags';
 
 /** Cap colour (tone mapped like the map, so the overhead and the minimap match). */
 export const CAP_COLOR = '#EEF2F7';
@@ -88,6 +100,15 @@ function visibleInTree(o: THREE.Object3D, stop: THREE.Object3D): boolean {
 }
 
 const _inv = new THREE.Matrix4();
+const _proj = new THREE.Matrix4();
+const _frustum = new THREE.Frustum();
+const _sphere = new THREE.Sphere();
+
+type Bounds = { min: [number, number, number]; max: [number, number, number] };
+/** The dimmer / exterior sheet's extent when the map has no bounds. */
+const NO_BOUNDS: Bounds = { min: [-500, -500, 0], max: [500, 500, 0] };
+
+const noRaycast = () => undefined;
 
 /** Replay-z extent of a twin's geometry; `v` / `n` key an instanced twin's cached range. */
 interface ZRange {
@@ -95,6 +116,38 @@ interface ZRange {
   hi: number;
   v?: number;
   n?: number;
+}
+
+/** A source mesh and its twin. */
+interface TwinRec {
+  src: Drawable;
+  twin: Drawable;
+  /** Replay-z range (null: not computed; meshes: at scan; instanced: per instanceMatrix version and count). */
+  zr: ZRange | null;
+  /** Scan generation that last saw the source. */
+  seen: number;
+}
+
+/** A covered chunk whose cap draws through a merged cap draw: its segment in the depth batch. */
+interface CapMember {
+  src: THREE.Mesh;
+  seg: number;
+  cap: number;
+}
+
+/** One merged cap draw over a depth batch's buffers. */
+interface CapBatch {
+  mesh: THREE.Mesh;
+  /** Pooled members; the first `n` are this show's. */
+  members: CapMember[];
+  n: number;
+  /** Ranges after the first (drawn in `onAfterRender`): byte offsets and counts. */
+  offsets: Int32Array;
+  counts: Int32Array;
+  extra: number;
+  extraIndices: number;
+  /** Listener on the batch geometry's `dispose`: drops the merged draws. */
+  onDispose: () => void;
 }
 
 /**
@@ -253,13 +306,27 @@ export class SectionCaps {
   private footprintTex: THREE.DataTexture | null = null;
   private groundColor = GROUND_CAP_COLOR;
   private walkedKey = '';
-  private twins = new Map<Drawable, Drawable>();
-  /** Replay-z range per twin (meshes: at scan; instanced: per instanceMatrix version and count). */
-  private zr = new Map<Drawable, ZRange>();
-  /** Twins drawn in the last `show` (stats / tests). */
+  private twins = new Map<Drawable, TwinRec>();
+  /** The twins in scan order (iterated every `show`: no per-frame Map entry arrays). */
+  private recs: TwinRec[] = [];
+  private gen = 0;
+  /** Caps shown in the last `show`, by a twin or through a merged cap draw (stats / tests). */
   shown = 0;
+  /** Of `shown`, the caps drawn through merged cap draws; draws of the last `show` (twins + merged). */
+  merged = 0;
+  draws = 0;
+  /** Twins added / removed by the rescans (cumulative; each is a scene change). */
+  added = 0;
+  removed = 0;
   private source: THREE.Object3D | null = null;
+  private world: THREE.Object3D | null = null;
   private syncs = 0;
+  /** The map's depth batches the merged caps draw over, and one merged cap draw per batch. */
+  private capSet: DepthBatches | null = null;
+  private capBatches: (CapBatch | null)[] = [];
+  private readonly ref: SegmentRef = { batch: -1, seg: 0, cap: 0 };
+  /** Chunks a merged draw could not mirror at render time: their twins draw them. */
+  private unmerged = new WeakSet<THREE.Object3D>();
 
   constructor() {
     this.group.name = 'tactical-caps';
@@ -351,6 +418,7 @@ export class SectionCaps {
       this.source = root;
       this.syncs = 0;
     }
+    this.world = world;
     if (breakables !== undefined) this.setBreakables(breakables);
     if (!root) return;
     if (!force && this.syncs++ % SCAN_EVERY !== 0) return;
@@ -361,27 +429,44 @@ export class SectionCaps {
     world.updateWorldMatrix(true, false);
     root.updateMatrixWorld(true);
     _inv.copy(world.matrixWorld).invert();
-    const seen = new Set<Drawable>();
+    const gen = ++this.gen;
     root.traverse((o) => {
       const mesh = o as Drawable;
       if (!(mesh as THREE.Mesh).isMesh || !mesh.geometry || !isCappable(mesh)) return;
-      seen.add(mesh);
-      let twin = this.twins.get(mesh);
-      if (!twin) {
-        twin = this.makeTwin(mesh);
-        this.twins.set(mesh, twin);
-        this.group.add(twin);
+      let rec = this.twins.get(mesh);
+      if (!rec) {
+        rec = { src: mesh, twin: this.makeTwin(mesh), zr: null, seen: gen };
+        this.twins.set(mesh, rec);
+        this.recs.push(rec);
+        this.group.add(rec.twin);
+        this.added++;
       }
-      twin.matrix.multiplyMatrices(_inv, mesh.matrixWorld);
-      twin.matrixWorldNeedsUpdate = true;
-      this.zr.delete(twin);
+      rec.seen = gen;
+      rec.twin.matrix.multiplyMatrices(_inv, mesh.matrixWorld);
+      rec.twin.matrixWorldNeedsUpdate = true;
+      rec.zr = null;
     });
-    for (const [src, twin] of this.twins) {
-      if (seen.has(src)) continue;
-      this.group.remove(twin);
-      this.twins.delete(src);
-      this.zr.delete(twin);
+    let gone = 0;
+    for (const rec of this.recs) {
+      if (rec.seen === gen) continue;
+      this.group.remove(rec.twin);
+      this.twins.delete(rec.src);
+      gone++;
     }
+    if (gone) {
+      this.recs = this.recs.filter((r) => r.seen === gen);
+      this.removed += gone;
+    }
+    // the merged cap draws sit at the map root's origin (the depth batches' frame)
+    for (const b of this.capBatches) if (b) this.placeBatch(b.mesh, root);
+  }
+
+  /** A merged cap draw's matrix: the map root's, relative to the world root (as the twins' matrices). */
+  private placeBatch(mesh: THREE.Mesh, root: THREE.Object3D): void {
+    if (!this.world) return;
+    _inv.copy(this.world.matrixWorld).invert();
+    mesh.matrix.multiplyMatrices(_inv, root.matrixWorld);
+    mesh.matrixWorldNeedsUpdate = true;
   }
 
   private makeTwin(mesh: Drawable): Drawable {
@@ -399,17 +484,146 @@ export class SectionCaps {
     }
     twin.matrixAutoUpdate = false;
     twin.frustumCulled = mesh.frustumCulled;
-    twin.raycast = () => undefined;
+    twin.raycast = noRaycast;
     twin.name = 'cap';
     twin.userData.source = mesh.name; // debugging (engine.pick)
     return twin;
   }
 
   private clear(): void {
-    for (const t of this.twins.values()) this.group.remove(t);
+    for (const r of this.recs) this.group.remove(r.twin);
     this.twins.clear();
-    this.zr.clear();
+    this.recs = [];
+    this.dropBatches();
     this.source = null;
+  }
+
+  /** Drop the merged cap draws (their geometry belongs to the depth batches: never disposed here). */
+  private dropBatches(): void {
+    for (const b of this.capBatches) {
+      if (!b) continue;
+      this.group.remove(b.mesh);
+      b.mesh.geometry.removeEventListener('dispose', b.onDispose);
+    }
+    this.capBatches = [];
+    this.capSet = null;
+  }
+
+  /** The map's depth batches when merged caps can draw over them now (switch on, built, map still loaded). */
+  private depthSet(root: THREE.Object3D | null): DepthBatches | null {
+    const set = root?.userData.r6DepthBatches as DepthBatches | undefined;
+    if (!overheadFlags.capMerge || !set?.live) return null;
+    if (set !== this.capSet) {
+      this.dropBatches();
+      this.capSet = set;
+    }
+    return set;
+  }
+
+  /** The merged cap draw over batch `i` of `set` (made on first use). */
+  private capBatch(set: DepthBatches, i: number, root: THREE.Object3D): CapBatch | null {
+    const have = this.capBatches[i];
+    if (have) return have;
+    const geo = set.batchGeometry(i);
+    if (!geo) return null;
+    const mesh = new THREE.Mesh(geo, this.material);
+    mesh.name = 'cap-batch';
+    mesh.matrixAutoUpdate = false;
+    mesh.frustumCulled = false; // per chunk, in onBeforeRender
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.raycast = noRaycast;
+    mesh.visible = false;
+    const b: CapBatch = {
+      mesh,
+      members: [],
+      n: 0,
+      offsets: new Int32Array(16),
+      counts: new Int32Array(16),
+      extra: 0,
+      extraIndices: 0,
+      // the map unloads (its geometries disposed, the batch's arrays long released): never drawn again
+      onDispose: () => {
+        if (this.capSet === set) this.dropBatches();
+      },
+    };
+    mesh.onBeforeRender = (_r, _s, camera) => this.prepareBatch(b, camera);
+    mesh.onAfterRender = (renderer) => drawExtra(b, renderer);
+    geo.addEventListener('dispose', b.onDispose);
+    this.placeBatch(mesh, root);
+    this.group.add(mesh);
+    while (this.capBatches.length < i) this.capBatches.push(null);
+    this.capBatches[i] = b;
+    return b;
+  }
+
+  /**
+   * onBeforeRender of a merged cap draw: the segments of this show's chunks inside the camera's frustum (the
+   * test three makes for each twin), synced to the chunks' current index, in runs of adjacent segments; the
+   * first run goes through three's own draw, the rest through `drawExtra`.
+   */
+  private prepareBatch(b: CapBatch, camera: THREE.Camera): void {
+    const geo = b.mesh.geometry;
+    const set = this.capSet;
+    b.extra = 0;
+    b.extraIndices = 0;
+    if (!set?.live) {
+      geo.setDrawRange(0, 0);
+      return;
+    }
+    _proj.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    _frustum.setFromProjectionMatrix(_proj);
+    const ref = this.ref;
+    let first = -1;
+    let firstN = 0;
+    let k = 0;
+    let runAt = -1;
+    let runN = 0;
+    let extraN = 0;
+    const flush = () => {
+      if (runN <= 0) return;
+      if (first < 0) {
+        first = runAt;
+        firstN = runN;
+        return;
+      }
+      if (k === b.offsets.length) grow(b);
+      b.offsets[k] = runAt * 4;
+      b.counts[k] = runN;
+      extraN += runN;
+      k++;
+    };
+    for (let i = 0; i < b.n; i++) {
+      const src = b.members[i].src;
+      const sphere = src.geometry.boundingSphere;
+      if (src.frustumCulled && sphere) {
+        _sphere.copy(sphere).applyMatrix4(src.matrixWorld);
+        if (!_frustum.intersectsSphere(_sphere)) continue;
+      }
+      const n = set.segmentFor(src, ref);
+      if (n <= 0) {
+        // its index changed since `show` into one the segment cannot mirror (not seen in practice: the
+        // culler keeps a chunk's index within its segment): its twin draws it from the next show on
+        this.unmerged.add(src);
+        continue;
+      }
+      if (runN > 0 && runAt + runN === ref.seg) runN += n;
+      else {
+        flush();
+        runAt = ref.seg;
+        runN = n;
+      }
+      // a segment not filled to its capacity ends the run
+      if (n !== ref.cap) {
+        flush();
+        runN = 0;
+      }
+    }
+    flush();
+    b.extra = k;
+    b.extraIndices = extraN;
+    if (first >= 0) geo.setDrawRange(first, firstN);
+    else geo.setDrawRange(0, 0);
   }
 
   /**
@@ -439,29 +653,58 @@ export class SectionCaps {
     }
     const root = this.source;
     const cut = Number.isFinite(clipZ);
+    const set = cut ? this.depthSet(root) : null;
+    for (const b of this.capBatches) if (b) b.n = 0;
+    const ref = this.ref;
     let shown = 0;
-    for (const [src, twin] of this.twins) {
-      twin.visible = cut && !!root && visibleInTree(src, root);
-      if (!twin.visible) continue;
-      if (twin.geometry !== src.geometry) {
-        twin.geometry = src.geometry;
-        this.zr.delete(twin);
+    let merged = 0;
+    for (const rec of this.recs) {
+      const src = rec.src;
+      const twin = rec.twin;
+      let vis = cut && !!root && visibleInTree(src, root);
+      if (vis && root) {
+        if (twin.geometry !== src.geometry) {
+          twin.geometry = src.geometry;
+          rec.zr = null;
+        }
+        const inst = (src as THREE.InstancedMesh).isInstancedMesh === true;
+        if (inst) {
+          const s = src as THREE.InstancedMesh;
+          const t = twin as THREE.InstancedMesh;
+          t.count = s.count;
+          if (t.instanceMatrix !== s.instanceMatrix) t.instanceMatrix = s.instanceMatrix;
+          if (t.boundingSphere !== s.boundingSphere) t.boundingSphere = s.boundingSphere;
+        }
+        vis = this.straddles(rec, clipZ);
+        if (vis) shown++;
+        // a covered chunk's cap draws through its depth batch's merged cap draw
+        if (vis && set && !inst && !this.unmerged.has(src) && set.segmentFor(src, ref) > 0) {
+          const b = this.capBatch(set, ref.batch, root);
+          if (b) {
+            addMember(b, src as THREE.Mesh, ref.seg, ref.cap);
+            merged++;
+            vis = false;
+          }
+        }
       }
-      if ((src as THREE.InstancedMesh).isInstancedMesh) {
-        const s = src as THREE.InstancedMesh;
-        const t = twin as THREE.InstancedMesh;
-        t.count = s.count;
-        if (t.instanceMatrix !== s.instanceMatrix) t.instanceMatrix = s.instanceMatrix;
-        if (t.boundingSphere !== s.boundingSphere) t.boundingSphere = s.boundingSphere;
+      twin.visible = vis;
+    }
+    let draws = shown - merged;
+    for (const b of this.capBatches) {
+      if (!b) continue;
+      b.mesh.visible = b.n > 0;
+      if (b.n > 0) {
+        sortMembers(b);
+        draws++;
       }
-      twin.visible = this.straddles(twin, clipZ);
-      if (twin.visible) shown++;
     }
     this.shown = shown;
+    this.merged = merged;
+    this.draws = draws;
     const on = Number.isFinite(dimZ);
     this.dimmer.visible = on;
     if (on) {
-      const b = bounds ?? { min: [-500, -500, 0], max: [500, 500, 0] };
+      const b = bounds ?? NO_BOUNDS;
       const w = Math.max(50, b.max[0] - b.min[0]) * 3;
       const h = Math.max(50, b.max[1] - b.min[1]) * 3;
       this.dimmer.position.set((b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2, dimZ - 0.05);
@@ -480,7 +723,7 @@ export class SectionCaps {
     const on = Number.isFinite(z) && !!fp && !!tex && this.style.exterior > 0;
     this.exterior.visible = on;
     if (!on || !fp || !tex) return;
-    const b = bounds ?? { min: [-500, -500, 0], max: [500, 500, 0] };
+    const b = bounds ?? NO_BOUNDS;
     const w = Math.max(50, b.max[0] - b.min[0]) * 3;
     const h = Math.max(50, b.max[1] - b.min[1]) * 3;
     const cx = (b.min[0] + b.max[0]) / 2;
@@ -497,22 +740,30 @@ export class SectionCaps {
   }
 
   /** True when the twin's replay-z range spans the cut (cached; instanced: per instance set). */
-  private straddles(twin: Drawable, clipZ: number): boolean {
-    let r = this.zr.get(twin);
+  private straddles(rec: TwinRec, clipZ: number): boolean {
+    const twin = rec.twin;
     const im = twin as THREE.InstancedMesh;
     const v = im.isInstancedMesh ? im.instanceMatrix.version : undefined;
     const n = im.isInstancedMesh ? im.count : undefined;
+    let r = rec.zr;
     if (!r || r.v !== v || r.n !== n) {
-      r = twinZRange(twin, r);
+      r = twinZRange(twin, r ?? undefined);
       r.v = v;
       r.n = n;
-      this.zr.set(twin, r);
+      rec.zr = r;
     }
     return r.lo <= clipZ + CUT_SLACK && r.hi >= clipZ - CUT_SLACK;
   }
 
   hide(): void {
     this.group.visible = false;
+  }
+
+  /** The merged cap draws (tests / stats). */
+  get batchMeshes(): THREE.Mesh[] {
+    const out: THREE.Mesh[] = [];
+    for (const b of this.capBatches) if (b) out.push(b.mesh);
+    return out;
   }
 
   dispose(): void {
@@ -524,4 +775,54 @@ export class SectionCaps {
     this.exterior.geometry.dispose();
     this.exteriorMaterial.dispose();
   }
+}
+
+/** Add a member to a merged cap draw (pooled). */
+function addMember(b: CapBatch, src: THREE.Mesh, seg: number, cap: number): void {
+  const m = b.members[b.n];
+  if (m) {
+    m.src = src;
+    m.seg = seg;
+    m.cap = cap;
+  } else b.members.push({ src, seg, cap });
+  b.n++;
+}
+
+/**
+ * Order a merged draw's first `n` members by segment, so adjacent segments draw as one range (insertion sort
+ * in place: the members come in the map's child order, which is nearly the segment order).
+ */
+export function sortMembers(b: { members: { seg: number }[]; n: number }): void {
+  const a = b.members;
+  for (let i = 1; i < b.n; i++) {
+    const x = a[i];
+    let j = i - 1;
+    while (j >= 0 && a[j].seg > x.seg) {
+      a[j + 1] = a[j];
+      j--;
+    }
+    a[j + 1] = x;
+  }
+}
+
+/** Double a merged draw's range arrays. */
+function grow(b: CapBatch): void {
+  const o = new Int32Array(b.offsets.length * 2);
+  o.set(b.offsets);
+  b.offsets = o;
+  const c = new Int32Array(b.counts.length * 2);
+  c.set(b.counts);
+  b.counts = c;
+}
+
+/** onAfterRender of a merged cap draw: the other ranges, with three's program, vertex array and state bound. */
+function drawExtra(b: CapBatch, renderer: THREE.WebGLRenderer): void {
+  const n = b.extra;
+  if (n <= 0) return;
+  b.extra = 0;
+  const gl = renderer.getContext() as WebGL2RenderingContext;
+  const md = multiDraw(renderer);
+  if (md) md.multiDrawElementsWEBGL(gl.TRIANGLES, b.counts, 0, gl.UNSIGNED_INT, b.offsets, 0, n);
+  else for (let i = 0; i < n; i++) gl.drawElements(gl.TRIANGLES, b.counts[i], gl.UNSIGNED_INT, b.offsets[i]);
+  renderer.info.update(b.extraIndices, gl.TRIANGLES, 1);
 }

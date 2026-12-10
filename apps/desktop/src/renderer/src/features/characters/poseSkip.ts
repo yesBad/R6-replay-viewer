@@ -37,6 +37,12 @@ export interface CharCpuFlags {
   rateEvery: number[];
   /** Write bones (and upload them) only when the pose changed. */
   boneDirty: boolean;
+  /**
+   * Unit 120 (`charSkinShare`): skinned meshes of a rig with the same binding (a GLB node's primitives) share one
+   * skeleton: one bone write, one set of skin matrices and one bone texture. Read when a rig is built; changing it
+   * rebuilds the characters' views.
+   */
+  skinShare: boolean;
 }
 
 export const CHAR_CPU_DEFAULTS: Readonly<CharCpuFlags> = Object.freeze({
@@ -45,6 +51,7 @@ export const CHAR_CPU_DEFAULTS: Readonly<CharCpuFlags> = Object.freeze({
   ratePx: [64, 32],
   rateEvery: [2, 4],
   boneDirty: true,
+  skinShare: true,
 });
 
 export const charCpuFlags: CharCpuFlags = {
@@ -86,11 +93,12 @@ export function setAnimRate(on: boolean, opts?: { px?: number[]; every?: number[
 
 /**
  * `engine.experiment` keys: `charPoseCull` (boolean), `charAnimRate` (boolean or `{ on, px, every }`),
- * `boneUploadDirty` (boolean); `charCpuState` reports them.
+ * `boneUploadDirty` (boolean), unit 120's `charSkinShare` (boolean); `charCpuState` reports them.
  */
 export function setCharCpuFlags(o: Record<string, unknown>): void {
   if (typeof o.charPoseCull === 'boolean') charCpuFlags.poseCull = o.charPoseCull;
   if (typeof o.boneUploadDirty === 'boolean') charCpuFlags.boneDirty = o.boneUploadDirty;
+  if (typeof o.charSkinShare === 'boolean') charCpuFlags.skinShare = o.charSkinShare;
   const r = o.charAnimRate;
   if (typeof r === 'boolean') setAnimRate(r);
   else if (r && typeof r === 'object') {
@@ -111,6 +119,7 @@ export function charCpuState(): Record<string, unknown> {
     // in effect: the switch or Target 60 fps's step (`ANIM_RATE_STEP`)
     charAnimRateActive: animRateOn(f),
     boneUploadDirty: f.boneDirty,
+    charSkinShare: f.skinShare,
   };
 }
 
