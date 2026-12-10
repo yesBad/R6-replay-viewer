@@ -15,6 +15,10 @@
  *    (folded at the current time, so seeking is exact); `barricades` lets the destruction system (unit 35)
  *    query them and hide / show one by entity id. Without a rotation a barricade is not drawn: its
  *    orientation in the doorway is unknown (a flat-lying panel would be wrong).
+ *  - Turret heads (unit 152, `engine.experiment({ deviceHeads })`): a model with a turret head bone (Evil Eye)
+ *    turns it with the look angles of whoever looked through the device last (`deviceLookTimeline`), by the
+ *    same rotation as the device view (camera/deviceView.ts `headDelta`). Each model's lens bone is
+ *    registered for the device views when it loads (`registerDeviceLens`).
  * The device the followed player is looking through (device camera mode) is hidden so it does not block
  * the view. Test hook: `__r6test.call('devices')`.
  */
@@ -40,6 +44,20 @@ import {
   readyGadgetModel,
 } from '../../data/gadgets';
 import { registerTestHook } from '../../test/r6test';
+import {
+  clearDeviceLenses,
+  type DeviceLens,
+  type DeviceLookTrack,
+  type DeviceViewKind,
+  deviceLens,
+  deviceLookAt,
+  deviceLookTimeline,
+  deviceViewFlags,
+  headDelta,
+  LENS_BONE,
+  registerDeviceLens,
+  TURRET_HEAD_BONE,
+} from '../camera/deviceView';
 import { recordFallback } from '../diagnostics/fallbacks';
 import { warmFlags } from '../engine/warmFlags';
 import { playbackClock, usePlayback } from '../playback/store';
@@ -142,6 +160,59 @@ interface SpinNode {
   radius: number;
 }
 
+/** A turning head bone: its bind rotation and its parent's rotation in the model frame. */
+interface HeadNode {
+  node: THREE.Object3D;
+  base: THREE.Quaternion;
+  parent: THREE.Quaternion;
+}
+
+/** Transform of `node` relative to `root` (bind pose of a loaded template). */
+function relMatrix(node: THREE.Object3D, root: THREE.Object3D): THREE.Matrix4 {
+  const m = new THREE.Matrix4();
+  for (let n: THREE.Object3D | null = node; n && n !== root; n = n.parent) {
+    n.updateMatrix();
+    m.premultiply(n.matrix);
+  }
+  return m;
+}
+
+const findNode = (root: THREE.Object3D, name: string): THREE.Object3D | undefined =>
+  root.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(name)) ?? root.getObjectByName(name);
+
+/**
+ * Unit 152: the game's lens of a gadget model (model frame): the lens bone, and the head bone's origin when the
+ * lens hangs under a turret head. Undefined when the model has no lens bone.
+ */
+export function modelLens(template: THREE.Object3D): DeviceLens | undefined {
+  const lens = findNode(template, LENS_BONE);
+  if (!lens) return undefined;
+  const at = (n: THREE.Object3D): [number, number, number] => {
+    const p = new THREE.Vector3().setFromMatrixPosition(relMatrix(n, template));
+    return [p.x, p.y, p.z];
+  };
+  const head = findNode(template, TURRET_HEAD_BONE);
+  let under = false;
+  for (let n: THREE.Object3D | null = lens.parent; n && head; n = n.parent) if (n === head) under = true;
+  return under && head ? { lens: at(lens), pivot: at(head) } : { lens: at(lens) };
+}
+
+/** Unit 152: registers a loaded model's lens for the device views (once per uid). */
+function registerLens(uid: string, template: THREE.Object3D): void {
+  if (deviceLens(uid)) return;
+  const lens = modelLens(template);
+  if (lens) registerDeviceLens(uid, lens);
+}
+
+/** Unit 152: the turret head bone of a model instance (Evil Eye), with its bind rotations. */
+function headNode(inst: THREE.Object3D): HeadNode | undefined {
+  const node = findNode(inst, TURRET_HEAD_BONE);
+  if (!node?.parent) return undefined;
+  const parent = new THREE.Quaternion();
+  relMatrix(node.parent, inst).decompose(TMP_V, parent, TMP_V2);
+  return { node, base: node.quaternion.clone(), parent };
+}
+
 /** A model instance under a posed group: spin nodes resolved, optional ownership light. */
 function attachModel(
   obj: THREE.Group,
@@ -151,7 +222,8 @@ function attachModel(
   // unit 105: a copy of the model with its static parts merged per material (a reinforcement: 110 draws → 2)
   const merged = mergedDeviceSource(model.template, {
     skinned: model.asset.model.skinned,
-    spinNodes: model.asset.model.spin?.map((s) => s.node),
+    // unit 152: a turret head turns, so its subtree stays out of the static merge
+    spinNodes: [...(model.asset.model.spin?.map((s) => s.node) ?? []), TURRET_HEAD_BONE],
   });
   const inst = merged ? merged.clone(true) : instantiateGadget(model);
   prepareDeviceInstance(inst);
@@ -189,12 +261,18 @@ interface Item {
   wheels: THREE.Mesh[];
   model?: THREE.Object3D;
   spins: SpinNode[];
+  /** Unit 152: the turret head that turns with the look angles. */
+  head?: HeadNode;
   /** Map prop already drawn by the map scene. */
   mapProp: boolean;
   last?: Vec3;
   /** Signed distance rolled (m). */
   rolled: number;
   seen: boolean;
+  /** Unit 152: how the device is looked through (which head rotation applies). */
+  view: DeviceViewKind;
+  /** Unit 152: the head's current turn from its bind pose (rad), for the test hook. */
+  headTurn?: number;
 }
 
 function newAccent(c: THREE.Color): THREE.MeshStandardMaterial {
@@ -352,6 +430,8 @@ export class DeviceProxies {
   private items = new Map<string, Item>();
   private round: RoundData | null = null;
   private tracks = new Map<string, TrackInfo>();
+  /** Unit 152: look samples per device entity (who looked through it, which way). */
+  private looks = new Map<string, DeviceLookTrack>();
   private bars: Barricade[] = [];
   private readonly barGroup = new THREE.Group();
   private gen = 0;
@@ -384,8 +464,10 @@ export class DeviceProxies {
     for (const id of [...this.items.keys()]) this.remove(id);
     this.round = round;
     this.tracks.clear();
+    this.looks.clear();
     const gen = ++this.gen;
     if (!round) return;
+    this.looks = deviceLookTimeline(round);
     for (const d of round.devices ?? []) {
       const uid = (d as DeviceTrack & { assetUid?: U64 }).assetUid;
       this.tracks.set(d.entityId, { uid: uid && uid !== '0' ? uid : undefined, gadget: d.gadget });
@@ -401,6 +483,8 @@ export class DeviceProxies {
       for (const [u, a] of Object.entries(assets)) {
         if (!a?.model) continue;
         void gadgetModel(u).then((m) => {
+          // unit 152: the game's lens for the device views, as soon as the model is in (before any instance)
+          if (m && gen === this.gen) registerLens(u, m.template);
           // unit 93: the equipment prefetch compiles the round's templates once the map's lighting is in
           if (m && gen === this.gen && warmFlags.gadgets && !warmFlags.equipment) this.warm?.(m.template);
         });
@@ -414,6 +498,7 @@ export class DeviceProxies {
     hideEntity: string | undefined,
   ): void {
     this.syncRound();
+    const now = playbackClock.getTime();
     for (const it of this.items.values()) it.seen = false;
     for (const d of devices) {
       let it = this.items.get(d.entityId);
@@ -443,6 +528,7 @@ export class DeviceProxies {
       }
       it.obj.position.set(d.pos[0], d.pos[1], d.pos[2]);
       if (d.q) it.obj.quaternion.set(d.q[0], d.q[1], d.q[2], d.q[3]);
+      if (it.head) this.turnHead(it, d, now);
       if (it.wheels.length || it.spins.length) {
         it.last = [d.pos[0], d.pos[1], d.pos[2]];
         for (const w of it.wheels) w.rotation.x = it.rolled / 0.062;
@@ -471,7 +557,18 @@ export class DeviceProxies {
       mapProp: !info?.uid && info?.gadget === 'security_camera',
       rolled: 0,
       seen: true,
+      view: 'other',
     };
+    it.view =
+      d.kind === 'drone'
+        ? 'drone'
+        : d.kind === 'blackEye'
+          ? 'blackEye'
+          : d.kind === 'camera'
+            ? info?.gadget === 'security_camera'
+              ? 'security'
+              : 'gadgetCamera'
+            : 'other';
     if (it.uid) this.upgrade(it);
     if (!it.model) {
       const p = buildProxy(d.kind, accent);
@@ -480,6 +577,26 @@ export class DeviceProxies {
       obj.add(p.obj);
     }
     return it;
+  }
+
+  /**
+   * Unit 152: the turret head at time t, turned by the device's held look angles (as the device view turns),
+   * in the model frame: bone = parent⁻¹ · delta · parent · bind.
+   */
+  private turnHead(it: Item, d: DeviceSnapshot, t: number): void {
+    const h = it.head;
+    if (!h) return;
+    const look = deviceViewFlags.heads ? deviceLookAt(this.looks.get(d.entityId), t) : undefined;
+    if (!look) {
+      h.node.quaternion.copy(h.base);
+      it.headTurn = 0;
+      return;
+    }
+    const m = it.obj.quaternion; // the drawn mount (a snapshot without a rotation keeps the last one)
+    const dq = headDelta(it.view, [m.x, m.y, m.z, m.w], look);
+    TMP_Q.set(dq[0], dq[1], dq[2], dq[3]);
+    it.headTurn = 2 * Math.acos(Math.min(1, Math.abs(TMP_Q.w)));
+    h.node.quaternion.copy(h.parent).invert().multiply(TMP_Q).multiply(h.parent).multiply(h.base);
   }
 
   /** Swap the proxy for the real model once it has loaded. */
@@ -507,6 +624,9 @@ export class DeviceProxies {
     const a = attachModel(it.obj, m, it.accent);
     it.model = a.inst;
     it.spins = a.spins;
+    if (it.uid) registerLens(it.uid, m.template);
+    // unit 152: the turret head for the world view
+    it.head = it.view === 'gadgetCamera' || it.view === 'blackEye' ? headNode(a.inst) : undefined;
   }
 
   private updateBarricades(): void {
@@ -591,6 +711,8 @@ export class DeviceProxies {
         name: it.uid ? gadgetInfo(it.uid)?.name : undefined,
         model: !!it.model,
         visible: it.obj.visible,
+        /** Unit 152: a turning head, and its turn from the bind pose (deg). */
+        head: it.head ? +(((it.headTurn ?? 0) * 180) / Math.PI).toFixed(2) : undefined,
         pos: it.obj.position.toArray(),
         center: centerOf(it.obj, this.group),
       })),
@@ -622,10 +744,13 @@ export class DeviceProxies {
       shared = null;
     }
     clearGadgetCache();
+    clearDeviceLenses();
   }
 }
 
 const TMP_Q = new THREE.Quaternion();
+const TMP_V = new THREE.Vector3();
+const TMP_V2 = new THREE.Vector3();
 
 function kinds(items: Iterable<Item>): Record<string, [number, number]> {
   const out: Record<string, [number, number]> = {};

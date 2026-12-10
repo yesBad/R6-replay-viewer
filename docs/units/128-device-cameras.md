@@ -171,14 +171,18 @@ turns it on) and are never committed.
 
 ## Still not like the game
 
-- **No camera-feed overlay.** The game's feed has a HUD, a tint and noise for cameras and drones. Here the plain
-  scene is shown, because the overlay cannot be verified from the replay or the extracted files.
-- **FOV.** Device views use the viewer's FOV setting. The replay has no device FOV, and the game's per-device
-  FOV is unknown.
-- **Evil Eye lens.** Evil Eye's lens is 0.21 m out, but the generic 0.09 m is used.
-- **Static heads.** The heads of turret and dome models stay static: they do not turn with the look angles.
-- **Drone look yaw.** The drone look yaw is not applied (see Drones).
-- **Placeholder camera.** The placeholder map camera per map is still a device track. Nothing draws a model for
+[Unit 152](152-device-cameras.md) took up this list. Status:
+
+- **Drone look yaw**: done. Look samples come only while the drone is parked, so the yaw pans the camera on the
+  body (`droneLookYaw`).
+- **Evil Eye lens**: done. Every gadget camera's eye is on the model's own lens bone, and Evil Eye's lens turns
+  with its head (`deviceLens`).
+- **Static heads**: Evil Eye's head turns in the world (`deviceHeads`). Still static:
+  - the map security camera domes, which are map scene placements;
+  - Black Eye and the Bulletproof Camera, which have no identifiable pan/tilt bone.
+- **No camera-feed overlay**: still open. The GUI catalog has no names to find the feed art by.
+- **FOV**: still the viewer's. `DEVICE_FOV_DEG` is ready for the game's values, which are not known.
+- **Placeholder camera**: the placeholder map camera per map is still a device track. Nothing draws a model for
   it, since there is none.
 
 ## Tests
