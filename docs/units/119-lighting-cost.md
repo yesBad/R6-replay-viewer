@@ -4,16 +4,18 @@ Branch `batch/119-lighting-cost`. Part of the 60 fps batch (units 110–122). Go
 per-frame CPU work (`engine.profile` section `lighting`: the light pool, the cluster binning and the light
 texture upload) and two GPU costs of the lit frame, without changing what is drawn.
 
-| Switch        | Default | What                                                                                                                          |
-| ------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Switch        | Default | What                                                                                                                           |
+| ------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `lightCost`   | on      | CPU, same lists: grid frustum test, candidate and cluster lists reused while nothing changed, fewer cells tested, upload diff. |
 | `giGammaSkip` | on      | GPU: a GI volume stored at gamma 2 (the relit sun-bounce atlas, the default) skips the per-probe `pow( rgb, 1 )`.              |
-| `skyLate`     | on      | GPU: the sky dome is drawn after the opaque world at the far plane, depth-tested, instead of first under everything.          |
+| `skyLate`     | on      | GPU: the sky dome is drawn after the opaque world at the far plane, depth-tested, instead of first under everything.           |
 
 `engine.experiment({ reset: true })` restores the defaults; the result carries the three states. The switches
 live in `engine/lightingCostFlags.ts` and are set by `engine/lightingCostSwitches.ts`.
 
-__SUMMARY__
+**Result.** The `lighting` section drops about 0.25 ms a frame (about 18 %) in a played real round, and to
+about a tenth while the camera is still. Spec 86 shows no visible change with any switch flipped. The GPU
+switches are below the noise of a shared GPU and stay on because they cannot cost anything (see Numbers).
 
 ## What changed
 
@@ -88,12 +90,68 @@ with a full walk every 2 s). It is unchanged here.
 
 ## Numbers
 
-__NUMBERS__
+**Bench (CPU, synthetic camera over the real light lists, Bun and Node, `lightCost` off → on).**
+
+| Map light list         | Camera                | Legacy  | Fast    | Cells visited    | Texels uploaded |
+| ---------------------- | --------------------- | ------- | ------- | ---------------- | --------------- |
+| 659 lights, heavy view | moving                | 2.4 ms  | 1.9 ms  | 90.8k → 42.3k    | 11.2k → 10.0k   |
+| 659 lights             | still (fades settled) | 2.08 ms | 0.12 ms | 0 (lists reused) | ~0              |
+| second map             | moving                | 1.33 ms | 1.06 ms |                  |                 |
+| second map             | still                 | 1.03 ms | 0.08 ms |                  |                 |
+
+**Spec 46, real round** (Chalet R04, played at t = 60 s, 240 frames per variant, order base → off → on →
+off2, `engine.profile` CPU and GPU ms per frame, mean). The machine was shared with other workers (about 30
+fps total), so frame totals swing by several ms between variants; the `lighting` CPU section is the
+comparable number.
+
+| View         | Variant   | `lighting` CPU | `scene` GPU | GPU total p10 / p50 |
+| ------------ | --------- | -------------- | ----------- | ------------------- |
+| first person | base (on) | 1.18           | 26.38       | 22.8 / 29.1         |
+| first person | off       | 1.43           | 25.59       | 21.6 / 28.1         |
+| first person | on        | 1.07           | 23.55       | 17.4 / 26.6         |
+| first person | off2      | 1.35           | 19.83       | 16.5 / 22.0         |
+| follow 3p    | base (on) | 1.18           | 19.04       | 16.6 / 23.5         |
+| follow 3p    | off       | 1.51           | 20.43       | 18.7 / 23.3         |
+| follow 3p    | on        | 1.20           | 18.09       | 16.0 / 20.0         |
+| follow 3p    | off2      | 1.45           | 18.17       | 16.4 / 20.8         |
+
+- `lighting` CPU: on 1.07–1.20 ms against off 1.35–1.51 ms in all eight runs, about 0.25–0.3 ms saved.
+  The master baseline from the batch brief (0.86 ms) was taken on an idle machine; the on/off gap is the
+  measure here.
+- GPU: the `scene` and total GPU numbers drift downward over the run (off2 is faster than off by 2–6 ms
+  with the same code), which hides the gamma skip and the late sky (each well under 1 ms). Both remove
+  work and add none on the GL side (a uniform branch, a depth test on one draw), so they stay on. A
+  quiet-GPU interleaved run would size them.
 
 ## Same look
 
-__LOOK__
+Spec 86 on real data (Chalet R04: two interior views and one exterior), each variant against the shipped
+look, compared with a repeat run of the same build:
+
+| View     | Variant           | Max diff | Pixels > 1/255 | Mean diff |
+| -------- | ----------------- | -------- | -------------- | --------- |
+| exterior | repeat (same)     | 1/255    | 0 %            | 0.108     |
+| exterior | `lightCost` off   | 1/255    | 0 %            | 0.017     |
+| exterior | `skyLate` off     | 1/255    | 0 %            | 0.117     |
+| exterior | `giGammaSkip` off | 1/255    | 0 %            | 0.119     |
+| interior | repeat (same)     | 1/255    | 0 %            | 0.040     |
+| interior | `lightCost` off   | 1/255    | 0 %            | 0.004     |
+
+All variants are at the repeat-run noise, so the three switches default to on. The unit tests
+(`engine/lightingCost.test.ts`) check that the fast cluster build gives the legacy headers and indices for
+four cameras (including a view offset and ortho) × caps 1, 4, 16 × three light sets, that the pool gives the
+legacy records over 60 frames of fades, and that a light at a NaN position does not drop the others.
 
 ## Known gaps
 
-__GAPS__
+- **Rank ties.** The cluster cap now ranks by intensity × fade × luminance without the exposure. Two lights
+  with exactly equal rank (co-located duplicate lamps, seen on two corpus maps) keep the list order; legacy
+  broke the tie by the rounding of the exposure-scaled value, which flipped as the exposure moved. The lights
+  are identical, so the image is the same. With exposure 0 legacy ranked everything 0; the fast path still
+  ranks by brightness.
+- **Stats in place.** `ClusterStats` is updated in place each build; a caller that keeps the object sees it
+  change. `visited` is 0 on a reused build.
+- **Shader branch.** ANGLE/FXC may flatten the `if ( r6Pow )` into a select, in which case the `pow` is still
+  computed. The image is the same either way; the saving is unmeasured on this GPU under load.
+- **Not run:** the round-change hitch flows (other units own them); `scan:lit` is unchanged.
+- Spec 63 (mock) fails intermittently on master too (the "off" luma varies); not caused by this unit.
