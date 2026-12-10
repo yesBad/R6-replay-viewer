@@ -1,6 +1,8 @@
 # Native port: should the app move to Rust?
 
-Status: research, December 2026. Nothing has been ported. Code references are to `e982cf7`.
+Status: research, December 2026. Code references are to `e982cf7`. Update, unit 122: two per-frame kernels were
+ported to Rust (built to WebAssembly) and measured. The answer is in
+[Measured answer: Rust kernels](#measured-answer-rust-kernels-unit-122).
 
 ## Recommendation
 
@@ -39,6 +41,54 @@ The reasons, in one paragraph each:
    with their readiness hooks and screenshot baselines, hot reload, and the visual tuning of
    about 70 units. Tauri (B) costs about 30–50 person-weeks and gains no frame rate, because
    WebView2 is the same Chromium with the same WebGL and ANGLE path.
+
+## Measured answer: Rust kernels (unit 122)
+
+[Unit 122](../units/122-rust-kernels.md) ported the two best pure-compute, per-frame kernels on the renderer's main
+thread to Rust (`native/kernels`). They were built to `wasm32-unknown-unknown` with SIMD128, take their inputs
+through linear memory, and sit behind `engine.experiment({ wasmKernels })`. Both ports give the same output as the
+TypeScript, bit for bit. The timings are from this test VM: a QEMU vCPU at 2.2 GHz and a Quadro P2200 shared with
+other workers.
+
+| Kernel (per frame)                                                        | TS            | Rust / WASM, boundary included | Saved per frame           | Share of 16.6 ms |
+| ------------------------------------------------------------------------- | ------------- | ------------------------------ | ------------------------- | ---------------: |
+| Locomotion blend (`sampleBlend`), per posed player, real clips            | 20.5–21.8 µs  | 5.8–6.8 µs (kernel alone 4.5)  | about 0.2 ms (10 players) |        about 1 % |
+| Light-cluster build, moving camera (62 → 256 lights), after unit 119      | 0.37–1.91 ms  | 0.28–1.33 ms                   | 0.09–0.6 ms               |        0.5–3.6 % |
+| Light-cluster build, still camera (unit 119 reuses the lists: no binning) | 0.006–0.02 ms | the same (the TS path runs)    | 0                         |                0 |
+
+- **Where WASM wins.** On code that allocates (the blend: a tuple per key lookup, a 4-argument `Math.hypot`), WASM
+  was 3.3–3.6 times faster. On a typed-array loop that does not allocate (the cluster binning), it was 1.3–1.5 times
+  faster for the whole build. V8 already compiles that kind of loop well. SIMD128 added about 6 % to the binning,
+  because the loop is branchy and scalar at heart.
+- **A better algorithm in TS beat the port.** Unit 119 rewrote the cluster build in TypeScript: it reuses the lists
+  while the inputs stay the same, skips the cells the range sphere misses per slice and row, caches each full cell's
+  weakest slot, uploads only the changed texels, and fixed the cell cache key (the projection kept in a
+  `Float32Array` never matched, so the cells were rebuilt every frame). That took the 62-light build from 0.83 ms to
+  0.37 ms, more than the WASM port of the old build saved (0.78 → 0.27 ms, half of it the cell-cache fix). Ported
+  onto 119's build, WASM saves 0.09 ms at 62 lights (it saved 0.5 ms on the old build) and 0.6 ms at 256, and nothing
+  on a still camera.
+- **What the boundary costs.** Copying 672 doubles out and the per-sample writes cost 1.5–2 µs per blend call. The
+  cluster replica writes its inputs straight into linear memory, reads the texture's header range and the index slots
+  in use before packing, and copies back only the changed spans. With the light records, the input key and the corner
+  projections that stay in TS, that is 65–190 µs of its build. Big inputs (clips, skeletons) are copied in once.
+- **Ship it on by default? No.** Both kernels are exact by construction and faster in the micro-benchmark, but the
+  saving is small: about 0.3–0.8 ms per frame on a moving camera, 0.2 ms when it is still. Each kernel is a parallel
+  copy of TS that other units keep changing (unit 119 changed the cluster build in the same batch, and the Rust port
+  had to follow). The exactness tests catch drift, but every change to `sampleBlend` or `LightClusters.buildFast` now
+  needs a Rust change too. The switch stays off unless a real-round A/B (spec 46) shows the drops are worth that.
+- **The main CPU cost is untouched.** Draw submission (three.js's per-draw JavaScript: `setProgram`, uniform
+  uploads, about 14.5 ms of CPU per frame on Chalet R04) is most of the frame, and a WASM kernel cannot reach it. It
+  is a cost of the renderer's architecture, not of the language. Cutting it needs fewer, fatter draws: multi-draw or
+  `BatchedMesh` for the merged chunks, persistent uniform buffers, fewer program switches. Units 116 and 121 attack
+  that in TypeScript. A native renderer (Stage 3b below) would win for the same reason, not because it is Rust.
+- **The round-change freeze is not a kernel.** The 1.82 s frame is GL work queued by the rebind (unit 101) and
+  object-heavy round setup (`Map`s, string ids, three.js objects). Neither moves to WASM without serialising objects,
+  and a setup 2 times faster still freezes for about 0.9 s. Units 110 and 111 spread and defer it.
+- **Where Rust still pays: load time, in workers.** A BC7 encoder for the character textures (750 → about 250 MB of
+  GPU memory) remains the best native case. These kernels show that it needs no N-API binary: a no-dependency crate
+  built to WASM SIMD128, run in the forge worker, with the committed-artifact and source-hash check from unit 122.
+  The parser's walks would gain about 2 times over tuned TS (about 30 ms per round, once, in a worker): tune the TS
+  first.
 
 ## What was measured
 

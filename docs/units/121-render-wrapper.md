@@ -5,11 +5,11 @@ draws themselves while a real round plays: program re-derivations, the opaque so
 per-item check, the clip warm-up walk, the effect-light requests, a second clear of the HDR target, and a
 multisampled canvas with depth that only ever receives full-screen quads.
 
-| Switch       | Default | What                                                                                                        |
-| ------------ | ------- | ----------------------------------------------------------------------------------------------------------- |
-| `keyFix`     | on      | Clip variants for clipped draws and shadow depth materials per caster kind: no program re-derivation.       |
-| `renderWrap` | on      | Sort reads program ids once per render, gate pass memo, clip warm-up memo, one HDR clear.                   |
-| `leanCanvas` | on      | The canvas without MSAA, depth or alpha. Read at launch only: `R6_EXPERIMENT='{"leanCanvas":false}'` (e2e). |
+| Switch       | Default | What                                                                                                       |
+| ------------ | ------- | ---------------------------------------------------------------------------------------------------------- |
+| `keyFix`     | on      | Clip variants for clipped draws and shadow depth materials per caster kind: no program re-derivation.      |
+| `renderWrap` | on      | Sort reads program ids once per render, gate pass memo, clip warm-up memo, one HDR clear.                  |
+| `leanCanvas` | off     | The canvas without MSAA, depth or alpha. Read at launch only: `R6_EXPERIMENT='{"leanCanvas":true}'` (e2e). |
 
 `engine.experiment({ reset: true })` restores `keyFix` and `renderWrap`; `engine.experiment` reports all three
 (`keyFix.clip` and `keyFix.shadowKinds` count the redirected draws and the variants).
@@ -158,7 +158,7 @@ canvas estimate follows the context's attributes.
 The direct path (`post.enabled: false`, only reachable through `engine.experiment`) needs a depth buffer on the
 canvas. With a lean canvas, `PostPipeline.configure` keeps a bare chain instead (no MSAA, bloom, SSAO or edge
 smoothing; tone mapping in the composite). It is read when the renderer is built, so the A/B needs two
-launches (`R6_EXPERIMENT='{"leanCanvas":false}'`).
+launches (`R6_EXPERIMENT='{"leanCanvas":true}'`).
 
 Look (spec 86, Chalet R04 int1, int2, ext1, three launches): every pair of launches differs in isolated pixels
 on foliage, whatever the canvas, and the pattern is the same:
@@ -172,7 +172,9 @@ on foliage, whatever the canvas, and the pattern is the same:
 Within each launch `same` vs `after` stays at max 1. Exposure is identical. The full-vs-lean pairs have about
 twice the scattered pixels of the repeat pair, in the same places (foliage edges, a few per tree); no edge,
 surface or colour differs. The canvas receives only full-screen quads, which MSAA leaves unchanged inside the
-quad, so it is on by default.
+quad. Even so, the full-vs-lean pairs show about twice the scattered pixels of a repeat run, which fails the
+rule for turning a switch on by default (no visible change against a repeat run), so it stays **off** (coordinator
+decision at merge) until a look run shows full-vs-lean within the repeat run's spread.
 
 ## Tests
 

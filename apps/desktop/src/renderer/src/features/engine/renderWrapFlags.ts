@@ -6,7 +6,7 @@
  *   (./EngineSort.ts), the program gate remembers what each render item passed (./EngineProgramGate.ts), the
  *   clip warm-up skips objects it has seen (./EngineClipWarm.ts), and the post chain clears the HDR target
  *   once.
- * - `leanCanvas` (launch only: `R6_EXPERIMENT='{"leanCanvas":false}'`): the WebGL canvas is created without
+ * - `leanCanvas` (off by default; launch only: `R6_EXPERIMENT='{"leanCanvas":true}'`): the WebGL canvas is created without
  *   multisampling, depth or alpha. With the post chain on (every quality preset) only full-screen quads are
  *   drawn into it (the composite, upscale or edge smoothing, and the minimap's corner copy); the scene's
  *   multisampling and depth live in the chain's own targets. Read when the renderer is built, so
@@ -15,7 +15,7 @@
 import { invoke } from '../../bridge';
 
 export const RENDER_WRAP_DEFAULT = true;
-export const LEAN_CANVAS_DEFAULT = true;
+export const LEAN_CANVAS_DEFAULT = false;
 
 export const renderWrapFlags = { wrap: RENDER_WRAP_DEFAULT, leanCanvas: LEAN_CANVAS_DEFAULT };
 

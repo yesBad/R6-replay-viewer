@@ -10,11 +10,34 @@
  * which the engine calls first thing in a frame, before that frame queues anything, and only once the fence
  * has passed (`clientWaitSync` with a zero timeout only checks it).
  *
+ * Unit 113: even then `getBufferSubData` is a round trip (0.7–0.8 ms per 1×1 read on the mock stress scene,
+ * up to 146 ms on a loaded GPU: spec 46's `readback` section); `stats()` times it. The exposure meter's
+ * read without any round trip is ./queryReadback.ts (`engine.experiment({ meterQuery })`).
+ *
  * Switch: `engine.experiment({ frameReadback: false })` goes back to three's async read.
  */
 import type * as THREE from 'three';
 
-export const frameReadbackFlags = { on: true };
+/** Unit 113: `meterQuery` default. */
+export const METER_QUERY_DEFAULT = true;
+
+export const frameReadbackFlags = {
+  on: true,
+  /** Unit 113 (`meterQuery`): the exposure meter reads through occlusion queries (./queryReadback.ts). */
+  query: METER_QUERY_DEFAULT as boolean,
+};
+
+/** Read-back counters and timings since the last `resetStats()` (ms). */
+export interface ReadbackStats {
+  issued: number;
+  read: number;
+  failed: number;
+  /** Inside `getBufferSubData` (the round trip), and inside the fence checks. */
+  readMs: number;
+  readMaxMs: number;
+  checkMs: number;
+  checkMaxMs: number;
+}
 
 interface Pending {
   sync: WebGLSync;
@@ -26,8 +49,15 @@ interface Pending {
 
 type Props = { get(o: object): { __webglFramebuffer?: WebGLFramebuffer } };
 
+function emptyStats(): ReadbackStats {
+  return { issued: 0, read: 0, failed: 0, readMs: 0, readMaxMs: 0, checkMs: 0, checkMaxMs: 0 };
+}
+
+const r2 = (v: number) => Math.round(v * 100) / 100;
+
 export class FrameReadback {
   private pending: Pending[] = [];
+  private st = emptyStats();
 
   constructor(private readonly renderer: THREE.WebGLRenderer) {}
 
@@ -72,6 +102,7 @@ export class FrameReadback {
     }
     gl.flush();
     this.pending.push({ sync, buffer, out, done, fail });
+    this.st.issued++;
     return true;
   }
 
@@ -79,38 +110,86 @@ export class FrameReadback {
   poll(): void {
     if (!this.pending.length) return;
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    const st = this.st;
     const left: Pending[] = [];
+    const finished: { p: Pending; ok: boolean }[] = [];
+    const t0 = performance.now();
     for (const p of this.pending) {
       const s = gl.clientWaitSync(p.sync, 0, 0);
-      if (s === gl.TIMEOUT_EXPIRED) {
-        left.push(p);
-        continue;
-      }
+      if (s === gl.TIMEOUT_EXPIRED) left.push(p);
+      else finished.push({ p, ok: s !== gl.WAIT_FAILED });
+    }
+    const dt = performance.now() - t0;
+    st.checkMs += dt;
+    st.checkMaxMs = Math.max(st.checkMaxMs, dt);
+    // the queue is settled before any callback runs, and a throwing callback does not stop the others
+    this.pending = left;
+    let thrown = false;
+    let error: unknown;
+    for (const { p, ok } of finished) {
+      // the read's own callback ran (else a GL error still owes it its `fail`)
+      let called = false;
       try {
-        if (s === gl.WAIT_FAILED) {
+        if (!ok) {
+          st.failed++;
+          called = true;
           p.fail();
           continue;
         }
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, p.buffer);
+        const t1 = performance.now();
         gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, p.out);
+        const rt = performance.now() - t1;
+        st.readMs += rt;
+        st.readMaxMs = Math.max(st.readMaxMs, rt);
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        st.read++;
+        called = true;
         p.done(p.out);
+      } catch (e) {
+        if (!thrown) error = e;
+        thrown = true;
+        if (!called) {
+          st.failed++;
+          try {
+            p.fail();
+          } catch {
+            /* the first error is rethrown */
+          }
+        }
       } finally {
         gl.deleteBuffer(p.buffer);
         gl.deleteSync(p.sync);
       }
     }
-    this.pending = left;
+    if (thrown) throw error;
   }
 
   /** Drop every read in flight (their `fail` runs). */
   clear(): void {
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    for (const p of this.pending) {
+    const pending = this.pending;
+    this.pending = [];
+    for (const p of pending) {
       gl.deleteBuffer(p.buffer);
       gl.deleteSync(p.sync);
       p.fail();
     }
-    this.pending = [];
+  }
+
+  /** Counters and timings since the last reset (ms rounded to 0.01). */
+  stats(): ReadbackStats {
+    const s = this.st;
+    return {
+      ...s,
+      readMs: r2(s.readMs),
+      readMaxMs: r2(s.readMaxMs),
+      checkMs: r2(s.checkMs),
+      checkMaxMs: r2(s.checkMaxMs),
+    };
+  }
+
+  resetStats(): void {
+    this.st = emptyStats();
   }
 }

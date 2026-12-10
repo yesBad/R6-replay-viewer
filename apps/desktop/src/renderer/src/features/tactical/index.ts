@@ -20,10 +20,12 @@ import { bindHotkey } from '../../input/keymap';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { sampleView } from '../camera';
 import { destructionEpoch } from '../destruction';
+import { RegionTiles } from '../destruction/regions';
 import type { CameraModeController, EngineContext } from '../engine/context';
 import { experimentEpoch, minimapTuning } from '../engine/EngineProfile';
 import { programGateEpoch } from '../engine/EngineProgramGate';
 import { getLightingRig } from '../engine/lighting';
+import { SLAB_PREPASS_LAYER, setDepthSlab } from '../engine/map/depthBatch';
 import { registerSystem } from '../engine/registry';
 import { dragging, HeldValue, SCRUB_MINIMAP_MS } from '../engine/scrubSystems';
 import { playback, usePlayback } from '../playback/store';
@@ -48,7 +50,8 @@ import {
   minimapHost,
   nearPlaneCut,
 } from './minimapRender';
-import { TILE_M, type TileFrame, tilePixels } from './minimapTiles';
+import { TILE_M, type TileFrame, tilePixels, tileTuning } from './minimapTiles';
+import { overheadFlags } from './overheadFlags';
 import { OverheadOverlay } from './overlay';
 import {
   clampHalfHeight,
@@ -103,8 +106,17 @@ function mirrorSign(ctx: EngineContext): number {
  * adaptation of the frame they were drawn in, so a tile re-renders once it is off by a quarter stop.
  */
 function adaptEpoch(ctx: EngineContext): number {
-  const a = minimapTuning.tileAdapt ? getLightingRig(ctx.scene)?.adapt : undefined;
+  // unit 115: with the rescale the tiles carry their adaptation instead (`tileAdaptation`)
+  const a =
+    minimapTuning.tileAdapt && !(tileTuning.rescaleStops > 0) ? getLightingRig(ctx.scene)?.adapt : undefined;
   return a && a > 0 ? Math.round(Math.log2(a) * 4) * 15_485_863 : 0;
+}
+
+/** Unit 115: the adaptation tiles are rescaled to (`tileTuning.rescaleStops`), undefined without the rescale. */
+function tileAdaptation(ctx: EngineContext): number | undefined {
+  return minimapTuning.tileAdapt && tileTuning.rescaleStops > 0
+    ? getLightingRig(ctx.scene)?.adapt
+    : undefined;
 }
 
 /** Map bounds when a MapScene is loaded. */
@@ -131,6 +143,17 @@ export function register(): void {
   const tileCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 2000);
   tileCam.name = 'tactical-minimap-tile';
   const tileClip = new THREE.Plane(new THREE.Vector3(0, -1, 0), 1e6);
+  /** Unit 115: per-tile destruction counts (changes while playing). */
+  const regionTiles = new RegionTiles();
+  /** Unit 115 (e2e / profiling): how often each part of the global tile epoch changed. */
+  const epochParts = { destruction: 0, content: 0, gate: 0, experiment: 0, adapt: 0 };
+  const PART_KEYS = ['destruction', 'content', 'gate', 'experiment', 'adapt'] as const;
+  let lastParts: number[] = [];
+  const countParts = (v: number[]) => {
+    if (lastParts.length)
+      for (let i = 0; i < v.length; i++) if (v[i] !== lastParts[i]) epochParts[PART_KEYS[i]]++;
+    lastParts = v;
+  };
   /** Identity of the round for the tile cache key (rounds are objects). */
   const roundIds = new WeakMap<object, number>();
   let nextRoundId = 1;
@@ -247,6 +270,7 @@ export function register(): void {
       unbindKeys?.();
       unbindKeys = null;
       ctx.renderer.clippingPlanes = [];
+      placeSlabPrepass(ortho, null);
       ctx.clipZ = Number.POSITIVE_INFINITY;
       overhead.clipZ = Number.POSITIVE_INFINITY;
       if (markers) markers.group.visible = false;
@@ -295,6 +319,13 @@ export function register(): void {
         ortho.updateProjectionMatrix();
         if (ctx.renderer.clippingPlanes.length) ctx.renderer.clippingPlanes = [];
       } else if (ctx.renderer.clippingPlanes[0] !== clip) ctx.renderer.clippingPlanes = [clip];
+      // the viewed floor's opaque chunks lay down depth first (unit 118, overheadFlags.overheadPrepass)
+      placeSlabPrepass(
+        ortho,
+        overheadFlags.overheadPrepass
+          ? slabOf(eyeZ, clipZ, dimZForFloor(src.floors, overhead.floor, src.surfaces))
+          : null,
+      );
       // markers, caps, overlay
       const mpp = metresPerPixel(overhead.halfHeight, ctx.size.height);
       markers?.update(ctx, markerView(ctx, src, overhead.floor, clipZ, mpp, OVERHEAD_STYLE));
@@ -423,11 +454,25 @@ export function register(): void {
       roundIds.set(round, rid);
     }
     const content = (ctx.map?.root.children.length ?? 0) * 100_003 + (caps?.twinCount ?? 0);
+    // unit 115: destruction while playing, per tile (../destruction/regions.ts); an overflow counts for all
+    const regions = regionTiles.take(TILE_M);
+    countParts([
+      destructionEpoch.value + regions.overflow,
+      content,
+      programGateEpoch.value,
+      experimentEpoch.value,
+      adaptEpoch(ctx),
+    ]);
+    const fixtures = fixtureEpochs(ctx);
+    const destr = regions.tile;
     return {
-      key: `${ctx.map?.root.uuid ?? 'none'}|${rid}|${floor ?? '-'}|${clipZ}|${px}|${mirrorSign(ctx)}`,
+      key: `${ctx.map?.root.uuid ?? 'none'}|${rid}|${mirrorSign(ctx)}`,
+      layer: `${floor ?? '-'}|${clipZ}|${px}`,
+      adapt: tileAdaptation(ctx),
+      holdAdapt: dragging(),
       // programGateEpoch: content the program gate held back while its programs linked is drawable now
       epoch: tileEpoch.get(
-        destructionEpoch.value * 1_000_003 +
+        (destructionEpoch.value + regions.overflow) * 1_000_003 +
           content +
           programGateEpoch.value * 7_919 +
           experimentEpoch.value * 104_729 +
@@ -435,7 +480,10 @@ export function register(): void {
         performance.now() / 1000,
         dragging(),
       ),
-      tileEpoch: fixtureEpochs(ctx),
+      tileEpoch:
+        fixtures && destr
+          ? (ix, iy) => fixtures(ix, iy) + destr(ix, iy) * 3
+          : (fixtures ?? (destr ? (ix, iy) => destr(ix, iy) * 3 : undefined)),
       px,
       eyeZ,
       quadZ,
@@ -670,10 +718,18 @@ export function register(): void {
           follow: overhead.follow,
           capTwins: caps?.twinCount ?? 0,
           capsShown: caps?.shown ?? 0,
+          // unit 118: caps drawn through the merged cap draws, cap draws, twins added / removed by rescans
+          caps: caps
+            ? { merged: caps.merged, draws: caps.draws, added: caps.added, removed: caps.removed }
+            : null,
           minimapFrames: minimap.frames,
           minimapTiles: {
             cached: minimap.tiles.size,
             rendered: minimap.tiles.rendered,
+            renderedNew: minimap.tiles.renderedNew,
+            staleWhy: { ...minimap.tiles.staleWhy },
+            epochParts: { ...epochParts },
+            programGateEpoch: programGateEpoch.value,
             destructionEpoch: destructionEpoch.value,
             rootChildren: ctx.map?.root.children.length ?? 0,
             capTwins: caps?.twinCount ?? 0,
@@ -795,6 +851,16 @@ function radiusOf(o: THREE.Object3D): number {
   const r = _box.isEmpty() ? 0 : _box.getBoundingSphere(_sphere).radius;
   radiusCache.set(o, { r, n: o.children.length });
   return r;
+}
+
+/**
+ * The overhead camera's depth pre-pass (unit 118): the map's chunk depth batches (`SLAB_PREPASS_LAYER`), only
+ * for the chunks reaching into the camera-depth `slab` (the viewed floor); null turns it off.
+ */
+function placeSlabPrepass(cam: THREE.Camera, slab: { near: number; far: number } | null): void {
+  if (slab) cam.layers.enable(SLAB_PREPASS_LAYER);
+  else cam.layers.disable(SLAB_PREPASS_LAYER);
+  setDepthSlab(cam, slab);
 }
 
 /** Camera depth range from an eye at `eyeZ` looking down: the clip height to 0.3 m below the floor base. */

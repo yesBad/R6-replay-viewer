@@ -29,6 +29,7 @@ import { DestructionGpu, ELEM_MODE } from '../destruction/shader';
 import { toBufferAttribute } from './map/attributes';
 import type { Category, PlanOptions } from './map/batching';
 import type { BreakableIndex } from './map/batchingBreakables';
+import { buildChunkSubmit, type ChunkSubmit } from './map/chunkSubmit';
 import {
   type CellRt,
   type ChunkRt,
@@ -373,6 +374,7 @@ export async function loadMapSceneGroup(
     plan: opts.plan,
     mergedDrawBudget: opts.mergedDrawBudget,
     chunkItemLods: mapLoadTuning.chunkItemLods,
+    chunkShare: mapLoadTuning.chunkShare,
   };
 
   // ── textures (main thread: fetch, build, upload) ──
@@ -387,6 +389,7 @@ export async function loadMapSceneGroup(
   /** Set once disposed: texture decodes still in flight dispose their result instead of keeping it. */
   let dead = false;
   let gpu: DestructionGpu | null = null;
+  let submit: ChunkSubmit | null = null;
   /** Free everything built so far (unload / abort / failure). */
   const disposeAll = () => {
     dead = true;
@@ -398,6 +401,7 @@ export async function loadMapSceneGroup(
       if ((ob as THREE.InstancedMesh).isInstancedMesh) (ob as THREE.InstancedMesh).dispose();
     });
     for (const g of geoms) g.dispose();
+    submit?.dispose();
     for (const m of materials.values()) m.dispose();
     for (const t of textures.values()) t.dispose();
     fallback.dispose();
@@ -719,14 +723,30 @@ export async function loadMapSceneGroup(
     // ── merged chunks, then piece chunks ──
     const tm = performance.now();
     const chunks: ChunkRt[] = [];
+    // unit 116: one set of vertex attributes per shared group (./map/chunkShare.ts), used by all its chunks
+    const sharedAttrs = (prep.shared ?? []).map((sv) => {
+      const a: [string, THREE.BufferAttribute][] = [
+        ['position', new THREE.BufferAttribute(sv.positions, 3)],
+        ['normal', new THREE.BufferAttribute(sv.normals, 4, true)],
+        ['uv', new THREE.BufferAttribute(sv.uvs, 2)],
+      ];
+      if (sv.colors) a.push(['color', new THREE.BufferAttribute(sv.colors, 4, true)]);
+      return a;
+    });
     for (const c of prep.chunks) {
       await step();
       const data = c.data;
       const geom = new THREE.BufferGeometry();
-      geom.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
-      geom.setAttribute('normal', new THREE.BufferAttribute(data.normals, 4, true));
-      geom.setAttribute('uv', new THREE.BufferAttribute(data.uvs, 2));
-      if (data.colors) geom.setAttribute('color', new THREE.BufferAttribute(data.colors, 4, true));
+      const shared = data.share ? sharedAttrs[data.share.group] : undefined;
+      if (shared && data.share) {
+        for (const [k, a] of shared) geom.setAttribute(k, a);
+        geom.userData.r6Share = data.share;
+      } else {
+        geom.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
+        geom.setAttribute('normal', new THREE.BufferAttribute(data.normals, 4, true));
+        geom.setAttribute('uv', new THREE.BufferAttribute(data.uvs, 2));
+        if (data.colors) geom.setAttribute('color', new THREE.BufferAttribute(data.colors, 4, true));
+      }
       if (data.elems) geom.setAttribute('r6Elem', new THREE.BufferAttribute(data.elems, 1));
       geom.setIndex(new THREE.BufferAttribute(data.index, 1));
       for (const a of Object.values(geom.attributes) as THREE.BufferAttribute[]) a.onUpload(releaseArray);
@@ -876,6 +896,9 @@ export async function loadMapSceneGroup(
     }
 
     const culler = new MapCuller(cells, groups, chunks);
+    // unit 116: a material's chunks drawn back to back go out in one multi-draw (./map/chunkSubmit.ts)
+    submit = buildChunkSubmit(root, chunks);
+    for (const sv of prep.shared ?? []) submit.stats.widenedBytes += sv.widenedBytes;
     let mergedElements = 0;
     for (let e = 0; e < elemCount; e++) if (index.elemPiece[e] < 0 && !elemInstanced[e]) mergedElements++;
     const destruction: MapBreakables = {

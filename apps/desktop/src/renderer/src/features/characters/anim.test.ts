@@ -20,6 +20,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AnimLibraryStore,
   CURVE_FADE,
+  canonChain,
   clipCanonDeltas,
   clipSkeleton,
   clipWeight,
@@ -28,6 +29,7 @@ import {
   meleePosture,
   sampleClipWorld,
   UPPER_BODY,
+  worldScratch,
 } from './anim';
 import { deltaApply, qmul, qrot, qx, qz, vdist } from './math3';
 import { defaultRigInput, solveRig } from './rig';
@@ -377,5 +379,128 @@ describe('animation library store', () => {
     expect(s.state).toBe('loading');
     const { lib: l, bin } = lib();
     expect(AnimLibraryStore.from(l, bin).melee('knife', 'stand', 'hit')).toBeDefined();
+  });
+});
+
+describe('sampling only the canonical chain (unit 120)', () => {
+  /** The rotated mock bones plus bones nothing canonical hangs off: fingers, a face bone, a second root. */
+  function extraBones(): BoneInfo[] {
+    const bones = rotatedBones();
+    const at = (name: string) => bones.findIndex((b) => b.name === name);
+    const extra = (name: string, parent: number, pos: Vec3): BoneInfo => ({
+      hash: crc32(name),
+      name,
+      parent,
+      inverseBind: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -pos[0], -pos[1], -pos[2], 1],
+      bindPos: pos,
+    });
+    bones.push(extra('LeftHandIndex1', at('LeftHand'), [0.55, 0.02, 1.4]));
+    bones.push(extra('FaceJaw', at('Head'), [0, 0.08, 1.62]));
+    bones.push(extra('PropRoot', -1, [0.3, 0.3, 0.1]));
+    bones.push(extra('LeftHandIndex2', bones.length - 3, [0.58, 0.02, 1.39]));
+    return bones;
+  }
+  const sk = resolveSkeleton(extraBones(), 1.728);
+
+  it('poses the canonical bones to the bit as the whole-skeleton sampling, reusing one pose', () => {
+    const cs = clipSkeleton(sk);
+    if (!cs) throw new Error('no clip skeleton');
+    const chain = Array.from(canonChain(cs));
+    expect(chain.length).toBeLessThan(cs.n);
+    for (const name of ['LeftHandIndex1', 'LeftHandIndex2', 'FaceJaw', 'PropRoot'])
+      expect(chain).not.toContain(sk.byName.get(name));
+    // parents first, every parent in the set
+    for (const i of chain)
+      if (cs.parent[i] >= 0) expect(chain.indexOf(cs.parent[i])).toBeLessThan(chain.indexOf(i));
+    const names = [
+      'Hips',
+      'Spine',
+      'Spine2',
+      'Neck',
+      'LeftArm',
+      'LeftHand',
+      'LeftHandIndex1',
+      'FaceJaw',
+      'PropRoot',
+    ];
+    const clipA = clipOf(
+      1,
+      names.map((n, k) =>
+        rot(n, [0, 60, 120], [bindLocal(sk, n), qmul(bindLocal(sk, n), qx(0.3 + 0.1 * k)), bindLocal(sk, n)]),
+      ),
+    );
+    const clipB = clipOf(
+      2,
+      names.slice(2).map((n, k) => rot(n, [0, 240], [qmul(bindLocal(sk, n), qz(0.2 * k)), bindLocal(sk, n)])),
+    );
+    const scratch = worldScratch(cs);
+    expect(worldScratch(cs)).toBe(scratch);
+    for (const [clip, t] of [
+      [clipA, 0.37],
+      [clipB, 1.21],
+      [clipA, 0.9],
+      [clipB, 0],
+    ] as const) {
+      const full = clipCanonDeltas(sk, cs, sampleClipWorld(cs, clip, t));
+      const only = clipCanonDeltas(sk, cs, sampleClipWorld(cs, clip, t, scratch, canonChain(cs)));
+      expect(only).toEqual(full);
+    }
+  });
+
+  // CPU per sample of a 3P aim clip on a game-sized skeleton (~120 bones, most of them fingers, face and gear):
+  // the whole skeleton into a new pose against the canonical chain into the reused one. Opt-in (`R6_120_BENCH=1`)
+  it.skipIf(process.env.R6_120_BENCH !== '1')('bench: whole skeleton against the canonical chain', () => {
+    const bones = rotatedBones();
+    const base = bones.length;
+    for (let k = 0; bones.length < 120; k++) {
+      const parent = k % 3 === 0 ? base - 1 - (k % base) : bones.length - 1;
+      const pos: Vec3 = [0.01 * k, 0.02, 1 + 0.003 * k];
+      bones.push({
+        hash: crc32(`Extra${k}`),
+        name: `Extra${k}`,
+        parent,
+        inverseBind: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -pos[0], -pos[1], -pos[2], 1],
+        bindPos: pos,
+      });
+    }
+    const big = resolveSkeleton(bones, 1.728);
+    const cs = clipSkeleton(big);
+    if (!cs) throw new Error('no clip skeleton');
+    const ticks = Array.from({ length: 31 }, (_, i) => i * 4);
+    const clip = clipOf(
+      1,
+      bones.map((b) =>
+        rot(
+          b.name as string,
+          ticks,
+          ticks.map((_, i) => qmul(bindLocal(big, b.name as string), qx(0.01 * i))),
+        ),
+      ),
+    );
+    const N = 2000;
+    const run = (chain: boolean): number => {
+      const t0 = performance.now();
+      for (let k = 0; k < N; k++) {
+        const t = (k % 97) / 97;
+        const w = chain
+          ? sampleClipWorld(cs, clip, t, worldScratch(cs), canonChain(cs))
+          : sampleClipWorld(cs, clip, t);
+        clipCanonDeltas(big, cs, w);
+      }
+      return ((performance.now() - t0) * 1000) / N;
+    };
+    const us: Record<'whole' | 'chain', number[]> = { whole: [], chain: [] };
+    for (let r = 0; r < 11; r++) for (const m of ['whole', 'chain'] as const) us[m].push(run(m === 'chain'));
+    const med = (v: number[]) => [...v].sort((a, b) => a - b)[v.length >> 1];
+    console.log(
+      '[120] bench µs per sample',
+      JSON.stringify({
+        bones: cs.n,
+        chain: canonChain(cs).length,
+        whole: med(us.whole),
+        canon: med(us.chain),
+      }),
+    );
+    expect(med(us.chain)).toBeLessThan(med(us.whole));
   });
 });

@@ -4,7 +4,9 @@
  * not. Every object under an auto-updating group (the replay-frame `world` group holds everything) was
  * therefore forced to multiply its world matrix again on every render: 14,100 objects on real Chalet R04
  * (characters' bones 8,800, the map 2,700, section-cap twins 1,700), `updateMatrixWorld` and
- * `multiplyMatrices` 16–23 % of a real frame's CPU (spec 46), and again for each minimap render.
+ * `multiplyMatrices` 16–23 % of a real frame's CPU (spec 46), and again for each minimap render. (The bones
+ * have since left the graph: the rigs write their matrices in the rig frame, characters/rigSkin.ts; unit 120
+ * has a glTF node's primitives share one skeleton.)
  *
  * With `installChangeOnlyMatrices()`:
  *  - `updateMatrix()` flags the object only when the composed matrix differs from the previous one (a flag

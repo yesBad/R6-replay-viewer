@@ -8,7 +8,8 @@
  *   first person  health / DBNO, stance-lean-ADS, ammo + weapon, "Viewing drone/camera", crosshair
  * H toggles everything (usePlayback.hudVisible); settings.hud.elements toggles each element.
  *
- * Performance: the scene snapshot is rebuilt at UI rate (usePlayback.time, ~10 Hz). Each element gets a
+ * Performance: the scene snapshot is rebuilt at UI rate (usePlayback.time, ~10 Hz), shared with the control
+ * bar and the scoreboard (`uiSceneAt`, unit 115). Each element gets a
  * plain-data model that `useStable` keeps referentially identical while unchanged, and every element is
  * `memo`, so a tick only re-renders what changed (usually just the clock once per second).
  */
@@ -16,8 +17,8 @@ import { clsx } from 'clsx';
 import { useEffect, useMemo } from 'react';
 import { useNamesVersion, useSettings } from '../../data';
 import { markReady } from '../../test/r6test';
-import { getSceneAt } from '../playback/scene';
 import { usePlayback } from '../playback/store';
+import { uiSceneAt } from '../player/uiScene';
 import { Minimap } from '../tactical/Minimap';
 import { CasterCards } from './CasterCards';
 import { Crosshair, FirstPersonHud, ViewingBanner } from './FirstPersonHud';
@@ -48,8 +49,9 @@ export function HudLayer({ className }: HudLayerProps) {
 
   // the snapshot carries player names: resample when they are shown / hidden (settings.ui.hidePlayerNames)
   const names = useNamesVersion();
+  // unit 115: the control bar's snapshot of this tick (one `getSceneAt` per published time for the whole UI)
   // biome-ignore lint/correctness/useExhaustiveDependencies: `names` is the trigger
-  const snap = useMemo(() => (round ? getSceneAt(round, time) : null), [round, time, names]);
+  const snap = useMemo(() => (round ? uiSceneAt(round, time) : null), [round, time, names]);
   const ready = !!snap;
   const live = ready && visible;
   const top = useStable(live && el.topBar && round && snap ? topBarModel(round, snap, followed) : null);

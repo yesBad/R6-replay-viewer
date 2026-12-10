@@ -33,6 +33,8 @@ import { profileMark } from '../engine/EngineProfile';
 import { LAMP_GI_PER_LUX } from '../engine/lighting';
 import { lightingUniforms } from '../engine/lightingShader';
 import { registerSystem } from '../engine/registry';
+import { warmFlags } from '../engine/warmFlags';
+import { trackWarmup } from '../engine/warmups';
 import { reportLibrary, reportMuzzles } from '../equipment/progress';
 import { roundWeaponLoadouts } from '../optics/loadout';
 import type { FxKind, Surface } from './catalog';
@@ -82,6 +84,7 @@ import {
   LightPool,
   ParticleBatch,
   type PointLightReq,
+  programProxy,
   type SceneLight,
   ScreenOverlay,
   sampleSceneLight,
@@ -427,6 +430,7 @@ class FxSystem {
       ctx.on('map', () => {
         this.clearSceneCaches();
         void this.loadLibrary();
+        this.warmPrograms();
       }),
       ctx.on('frame', () => {
         try {
@@ -763,6 +767,29 @@ class FxSystem {
     }
     this.merge();
     return this.injected.length;
+  }
+
+  /**
+   * Unit 114: compile the particle batch's and the screen overlay's programs while the map loads (main view now,
+   * the clipped key with the scene sweep: the minimap and the overhead view render the same scene), counted by
+   * the scene gate as the `fx` warm-up. Switch: `engine.experiment({ midroundWarm })`.
+   */
+  private warmPrograms(): void {
+    const compile = this.ctx.compilePrograms;
+    if (!warmFlags.midround || !compile || !this.ctx.map) return;
+    const root = new THREE.Group();
+    root.add(programProxy(this.batch.mesh), programProxy(this.overlay.mesh));
+    let p: Promise<unknown>;
+    try {
+      p = compile(root, this.ctx.activeCamera ?? this.ctx.camera, { clipped: 'load' });
+    } catch (e) {
+      console.warn('[fx] program warm-up', e);
+      return;
+    }
+    trackWarmup(
+      'fx',
+      p.catch(() => undefined),
+    );
   }
 
   private clearSceneCaches(): void {

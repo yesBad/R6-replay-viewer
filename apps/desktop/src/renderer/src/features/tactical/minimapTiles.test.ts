@@ -1,14 +1,18 @@
 import * as THREE from 'three';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   MAX_NEW_PER_FRAME,
   MAX_TILES,
   MinimapTileCache,
+  RESCALE_STOPS,
   STALE_REFRESH_MS,
   TILE_M,
+  TILE_TUNING,
   type TileFrame,
   tilePixels,
+  tileStale,
   tilesAround,
+  tileTuning,
 } from './minimapTiles';
 
 describe('tilesAround', () => {
@@ -120,6 +124,7 @@ describe('MinimapTileCache', () => {
   it('shares one material across tiles and across a key change (no shader rebuild per follow switch)', () => {
     const c = new MinimapTileCache();
     c.prepare(frame(), 10, 10, TILE_M * 1.5, 0);
+    c.prepare(frame(), 10, 10, TILE_M * 1.5, 33); // one new tile per refresh (unit 115)
     const quads = c.scene.children as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>[];
     expect(quads.length).toBeGreaterThan(1);
     const mat = quads[0].material;
@@ -162,5 +167,136 @@ describe('MinimapTileCache', () => {
     const s = new THREE.Vector3().setFromMatrixScale(q.matrixWorld);
     expect(s.x).toBeCloseTo(TILE_M);
     expect(s.y).toBeCloseTo(TILE_M);
+  });
+});
+
+describe('unit 115: layers, pacing, adaptation rescale', () => {
+  it('the rescale is off by default (look parity), layers and one new tile per refresh on', () => {
+    expect(TILE_TUNING).toEqual({ layers: true, maxNew: 1, rescaleStops: 0 });
+  });
+
+  beforeEach(() => {
+    tileTuning.rescaleStops = RESCALE_STOPS; // the switch on (`tileRescale: true`)
+  });
+  afterEach(() => {
+    Object.assign(tileTuning, TILE_TUNING);
+  });
+
+  /** Fill the view at (cx, cy) completely; returns the renders it took. */
+  const fill = (c: MinimapTileCache, f: TileFrame, cx: number, cy: number, r: number, t0: number) => {
+    let n = 0;
+    for (let i = 0; i < 20; i++) n += c.prepare(f, cx, cy, r, t0 + i * 33);
+    return n;
+  };
+
+  it('renders one missing tile per refresh (maxNew)', () => {
+    const c = new MinimapTileCache();
+    const f = frame();
+    const want = tilesAround(0, 0, TILE_M).length;
+    for (let i = 0; i < want; i++) expect(c.prepare(f, 0, 0, TILE_M, i * 33)).toBe(1);
+    expect(c.prepare(f, 0, 0, TILE_M, want * 33)).toBe(0);
+    tileTuning.maxNew = MAX_NEW_PER_FRAME;
+    const g = new MinimapTileCache();
+    expect(g.prepare(frame(), 0, 0, TILE_M, 0)).toBe(MAX_NEW_PER_FRAME);
+  });
+
+  it('keeps each layer (floor) of a key: switching floors and back renders nothing again', () => {
+    const c = new MinimapTileCache();
+    const f1 = frame({ layer: 'F1|3|128' });
+    const f2 = frame({ layer: 'F2|6|128' });
+    const n = fill(c, f1, 0, 0, TILE_M, 0);
+    expect(n).toBe(tilesAround(0, 0, TILE_M).length);
+    expect(fill(c, f2, 0, 0, TILE_M, 1000)).toBe(n); // a new floor: its own tiles
+    expect(c.size).toBe(2 * n);
+    expect(fill(c, f1, 0, 0, TILE_M, 2000)).toBe(0); // back: all kept
+    // only the shown layer's quads are visible
+    expect(c.scene.children.filter((o) => o.visible).length).toBe(n);
+    // a new key (map, round) still drops every layer
+    c.prepare(frame({ key: 'other', layer: 'F1|3|128' }), 0, 0, 1, 3000);
+    expect(c.size).toBe(1);
+  });
+
+  it('back on a layer whose map changed meanwhile, its stale tiles go at the new-tile pace, once', () => {
+    const c = new MinimapTileCache();
+    const n = fill(c, frame({ layer: 'F1' }), 0, 0, TILE_M, 0);
+    fill(c, frame({ layer: 'F2' }), 0, 0, TILE_M, 1000);
+    // destruction while on F2 (new epoch): back on F1, one stale tile per refresh, not per STALE_REFRESH_MS
+    const back = frame({ layer: 'F1', epoch: 2 });
+    for (let i = 0; i < n; i++) expect(c.prepare(back, 0, 0, TILE_M, 2000 + i)).toBe(1);
+    expect(c.prepare(back, 0, 0, TILE_M, 2000 + n)).toBe(0);
+    // caught up: the next change is paced as usual again
+    const later = frame({ layer: 'F1', epoch: 3 });
+    expect(c.prepare(later, 0, 0, TILE_M, 5000)).toBe(1);
+    expect(c.prepare(later, 0, 0, TILE_M, 5001)).toBe(0);
+  });
+
+  it('a map that keeps changing does not keep the catch-up pace past the tiles in view', () => {
+    const c = new MinimapTileCache();
+    const n = fill(c, frame({ layer: 'F1' }), 0, 0, TILE_M, 0);
+    fill(c, frame({ layer: 'F2' }), 0, 0, TILE_M, 1000);
+    let drawn = 0;
+    for (let i = 0; i < 3 * n; i++)
+      drawn += c.prepare(frame({ layer: 'F1', epoch: 10 + i }), 0, 0, TILE_M, 2000 + i);
+    // the tiles in view once, then the usual pace (one stale tile per STALE_REFRESH_MS; these 3n ms hold one)
+    expect(drawn).toBe(n + 1);
+  });
+
+  it('during a drag the adaptation makes no tile stale (rescaled instead)', () => {
+    const c = new MinimapTileCache();
+    fill(c, frame({ adapt: 1 }), 10, 10, 5, 0);
+    expect(fill(c, frame({ adapt: 64, holdAdapt: true }), 10, 10, 5, 1000)).toBe(0);
+    expect(fill(c, frame({ adapt: 64 }), 10, 10, 5, 2000)).toBe(1);
+  });
+
+  it('without layers, a new floor drops every tile (the old behaviour)', () => {
+    tileTuning.layers = false;
+    const c = new MinimapTileCache();
+    const n = fill(c, frame({ layer: 'F1' }), 10, 10, 5, 0);
+    expect(n).toBe(1);
+    expect(fill(c, frame({ layer: 'F2' }), 10, 10, 5, 1000)).toBe(1);
+    expect(c.size).toBe(1);
+    expect(fill(c, frame({ layer: 'F1' }), 10, 10, 5, 2000)).toBe(1);
+  });
+
+  it('rescales a tile to the current adaptation and draws it again only past RESCALE_STOPS', () => {
+    const c = new MinimapTileCache();
+    const f = frame({ adapt: 2 });
+    fill(c, f, 10, 10, 5, 0);
+    const quad = c.scene.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+    const bind = () => {
+      (quad.onBeforeRender as unknown as () => void)();
+      return quad.material.uniforms.uScale.value as number;
+    };
+    expect(bind()).toBe(1);
+    // the adaptation moves 1.5 stops: no new render, the quad scales by the ratio
+    const g = frame({ adapt: 2 * 2 ** 1.5 });
+    expect(fill(c, g, 10, 10, 5, 1000)).toBe(0);
+    expect(bind()).toBeCloseTo(2 ** 1.5);
+    // past the limit: drawn again (once), at scale 1
+    const h = frame({ adapt: 2 * 2 ** (RESCALE_STOPS + 0.5) });
+    expect(fill(c, h, 10, 10, 5, 2000)).toBe(1);
+    expect(bind()).toBe(1);
+  });
+
+  it('without the rescale a tile shows as drawn, and tiles drawn without an adaptation are stale under it', () => {
+    tileTuning.rescaleStops = 0;
+    const c = new MinimapTileCache();
+    fill(c, frame({ adapt: 2 }), 10, 10, 5, 0);
+    expect(fill(c, frame({ adapt: 64 }), 10, 10, 5, 1000)).toBe(0);
+    const quad = c.scene.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+    (quad.onBeforeRender as unknown as () => void)();
+    expect(quad.material.uniforms.uScale.value).toBe(1);
+    tileTuning.rescaleStops = RESCALE_STOPS;
+    expect(fill(c, frame({ adapt: 64 }), 10, 10, 5, 2000)).toBe(1);
+  });
+
+  it('tileStale: epoch first, then the adaptation', () => {
+    const t = { ix: 0, iy: 0, epoch: 1, adapt: 1 };
+    expect(tileStale(frame({ epoch: 2, adapt: 1 }), t)).toBe(true);
+    expect(tileStale(frame({ adapt: 1 }), t)).toBe(false);
+    expect(tileStale(frame({ adapt: 2 ** RESCALE_STOPS }), t)).toBe(false);
+    expect(tileStale(frame({ adapt: 2 ** -(RESCALE_STOPS + 0.1) }), t)).toBe(true);
+    expect(tileStale(frame({}), { ...t, adapt: Number.NaN })).toBe(false);
+    expect(tileStale(frame({ adapt: 1 }), { ...t, adapt: Number.NaN })).toBe(true);
   });
 });

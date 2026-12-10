@@ -4,6 +4,7 @@
  * markers show), and a tile refresh must cost a fraction of a scene render.
  *
  * Mock map by default. Real data: R6_REAL=1 R6_SHOTS_ROUND=<.rec> (and the usual R6_GAME_DIR / R6_OODLE_DLL).
+ * Unit 115: the rescale check (`rescaleCheck`); `R6_82_STOPS` sets its `tileRescale` stops (default: shipped).
  * Output: %TEMP%\r6-e2e\82\<mock|real>.json and minimap PNGs in e2e/artifacts/82-minimap-tiles/.
  */
 import fs from 'node:fs';
@@ -79,6 +80,106 @@ async function savePng(page: Page, name: string): Promise<void> {
     .catch(() => {});
 }
 
+const adaptOf = async (page: Page) =>
+  (await hook<{ lighting?: { adapt?: number } }>(page, 'engine.lighting')).lighting?.adapt ?? Number.NaN;
+const tilesRendered = async (page: Page) =>
+  (await hook<{ minimapTiles?: { rendered: number } }>(page, 'tactical')).minimapTiles?.rendered ?? 0;
+
+/**
+ * Unit 115: tiles drawn in first person, then the free camera somewhere else (another adaptation) with the
+ * rescale on: the minimap from the kept tiles (`rescaled`: none drawn again) against the same minimap after every
+ * tile is drawn again at the new adaptation (an experiment call bumps the tile epoch).
+ */
+async function rescaleCheck(page: Page) {
+  // R6_82_STOPS: the stops a tile is rescaled before it is drawn again (default: the shipped `RESCALE_STOPS`)
+  const tileRescale = process.env.R6_82_STOPS ? Number(process.env.R6_82_STOPS) : true;
+  await hook(page, 'engine.experiment', { tileRescale, tilePace: true });
+  await page.waitForTimeout(REAL ? 8000 : 3000); // the tiles re-render (epoch bump), one per 200 ms
+  const a0 = await adaptOf(page);
+  const map = (await page.evaluate(() => window.__r6test?.call('engine.map'))) as {
+    bounds?: { min: number[]; max: number[] };
+  } | null;
+  const b = map?.bounds ?? { min: [-30, -30, 0], max: [30, 30, 10] };
+  const c = [0, 1, 2].map((i) => (b.min[i] + b.max[i]) / 2);
+  await page.evaluate(() => {
+    const x = window.__r6test?.call('playbackControl') as Record<string, (...a: unknown[]) => void>;
+    x.setCameraMode('free' as never);
+  });
+  // high above the map, looking down at it: the open-air level
+  await hook(page, 'engine.setCamera', {
+    eye: [c[0] - 40, c[1] - 40, b.max[2] + 40],
+    target: c,
+    fovDeg: 70,
+  });
+  const r0 = await tilesRendered(page);
+  await page.waitForTimeout(REAL ? 5000 : 3000);
+  const a1 = await adaptOf(page);
+  const kept = await minimapPixels(page);
+  const r1 = await tilesRendered(page);
+  await savePng(page, `${REAL ? 'real' : 'mock'}-rescaled`);
+  // the same view with every tile drawn again at this adaptation
+  await hook(page, 'engine.experiment', { tileRescale });
+  await page.waitForTimeout(REAL ? 8000 : 3000);
+  const fresh = await minimapPixels(page);
+  const r2 = await tilesRendered(page);
+  await savePng(page, `${REAL ? 'real' : 'mock'}-redrawn`);
+  await hook(page, 'engine.experiment', { reset: true });
+  const stops = Math.log2(a1 / a0);
+  const out = {
+    adapt: [a0, a1],
+    stops,
+    rescaled: Number.isFinite(stops) && Math.abs(stops) > 0.05 && r1 === r0 && r2 > r1,
+    rendered: { whileRescaled: r1 - r0, redrawn: r2 - r1 },
+    diff: diff(kept.data, fresh.data),
+  };
+  console.log(`[82] rescale ${JSON.stringify(out)}`);
+  return out;
+}
+
+/**
+ * Unit 115: play a while in first person (destruction changes re-draw only the tiles they touch, `tileRegions`),
+ * pause, and compare the minimap with the same paused minimap after every tile is drawn again.
+ */
+async function regionsCheck(page: Page) {
+  const control = (f: string, ...a: unknown[]) =>
+    page.evaluate(
+      ([f, a]) => {
+        const c = window.__r6test?.call('playbackControl') as Record<string, (...x: unknown[]) => void>;
+        c[f as string](...(a as unknown[]));
+      },
+      [f, a] as const,
+    );
+  await control('setCameraMode', 'fpv');
+  await control('follow', 0);
+  await control('seek', 40);
+  await page.waitForTimeout(REAL ? 8000 : 3000); // the seek re-draws every tile
+  const t0 = await hook<{ minimapTiles?: { rendered: number; staleWhy?: { tile: number } } }>(
+    page,
+    'tactical',
+  );
+  await control('play');
+  await page.waitForTimeout(15_000);
+  await control('pause');
+  await page.waitForTimeout(REAL ? 6000 : 3000); // stale tiles in view re-drawn, one per 200 ms
+  const t1 = await hook<{ minimapTiles?: { rendered: number; staleWhy?: { tile: number } } }>(
+    page,
+    'tactical',
+  );
+  const kept = await minimapPixels(page);
+  await savePng(page, `${REAL ? 'real' : 'mock'}-regions`);
+  await hook(page, 'engine.experiment', { tileRegions: true }); // bumps the tile epoch: every tile drawn again
+  await page.waitForTimeout(REAL ? 8000 : 3000);
+  const fresh = await minimapPixels(page);
+  await savePng(page, `${REAL ? 'real' : 'mock'}-regions-redrawn`);
+  const out = {
+    rendered: (t1.minimapTiles?.rendered ?? 0) - (t0.minimapTiles?.rendered ?? 0),
+    tileStale: (t1.minimapTiles?.staleWhy?.tile ?? 0) - (t0.minimapTiles?.staleWhy?.tile ?? 0),
+    diff: diff(kept.data, fresh.data),
+  };
+  console.log(`[82] regions ${JSON.stringify(out)}`);
+  return out;
+}
+
 test('minimap tiles look like the scene render and cost less', async () => {
   test.setTimeout(REAL ? 1_800_000 : 180_000);
   fs.mkdirSync(OUT, { recursive: true });
@@ -144,6 +245,13 @@ test('minimap tiles look like the scene render and cost less', async () => {
     await savePng(page, `${REAL ? 'real' : 'mock'}-scene`);
     await hook(page, 'engine.experiment', { reset: true });
 
+    // unit 115 (`tileRescale`): tiles drawn at one adaptation and rescaled to another look like tiles drawn at
+    // the other one. The free camera moves the main view's adaptation; the minimap stays on the followed player.
+    const rescale = await rescaleCheck(page);
+    result.rescale = rescale;
+    const regions = await regionsCheck(page);
+    result.regions = regions;
+
     const d = diff(a.data, b.data);
     Object.assign(result, {
       size: a.w,
@@ -163,6 +271,10 @@ test('minimap tiles look like the scene render and cost less', async () => {
     // differences remain where they light the map (mock: 7.5 % of pixels by more than 32, mean 3.4)
     expect(d.mean).toBeLessThan(6);
     expect(d.bad).toBeLessThan(0.12);
+    // unit 115: `tileRescale` is off by default, the rescale check only reports. The per-tile destruction epochs
+    // (`tileRegions`, on) must leave the minimap as a full re-draw draws it.
+    expect(regions.diff.mean).toBeLessThan(2);
+    expect(regions.diff.bad).toBeLessThan(0.02);
     if (!REAL) expectNoConsoleErrors(app);
   } finally {
     fs.writeFileSync(path.join(OUT, `${REAL ? 'real' : 'mock'}.json`), JSON.stringify(result, null, 1));
