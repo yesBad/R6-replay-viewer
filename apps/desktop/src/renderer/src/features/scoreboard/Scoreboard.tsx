@@ -23,8 +23,8 @@ import {
 } from '../hud/model';
 import { PANEL_BG, teamMix, teamVar } from '../hud/team';
 import { useStable } from '../hud/useStable';
-import { getSceneAt } from '../playback/scene';
 import { usePlayback } from '../playback/store';
+import { uiSceneAt } from '../player/uiScene';
 import { type HistoryPip, type LiveLine, liveLines, liveLinesKey, roundHistory } from './roundStats';
 
 export interface ScoreboardProps {
@@ -226,8 +226,9 @@ export function Scoreboard({ round, className }: ScoreboardProps) {
   const followed = usePlayback((s) => s.followed);
   const { data: match } = useMatch(round.matchId);
   const names = useNamesVersion();
+  // unit 115: the HUD's and the control bar's snapshot of this tick
   // biome-ignore lint/correctness/useExhaustiveDependencies: `names` (names shown / hidden) is a trigger
-  const snap = useMemo(() => getSceneAt(round, time), [round, time, names]);
+  const snap = useMemo(() => uiSceneAt(round, time), [round, time, names]);
   // K/D/A only change when another stat event passes (or the round is decided), not every tick.
   const linesKey = liveLinesKey(round, time);
   // biome-ignore lint/correctness/useExhaustiveDependencies: recomputed on linesKey, not on every tick

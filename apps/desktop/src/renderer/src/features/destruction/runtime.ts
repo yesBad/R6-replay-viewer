@@ -124,6 +124,8 @@ export class DestructionRuntime {
   readonly atlas = new HoleAtlas();
   fold: DestructionFold;
   barricades: BarricadeSubject[] = [];
+  /** Unit 115: the subjects the last `update` wrote (./regions.ts: the minimap tiles they touch). */
+  readonly written: number[] = [];
   /** Entity id → subject. */
   private entitySubject = new Map<string, number>();
   private frames = new Map<number, SurfaceFrame>();
@@ -547,6 +549,7 @@ export class DestructionRuntime {
    * budget writes everything pending.
    */
   update(now: number, renderer?: THREE.WebGLRenderer, budgetMs = Number.POSITIVE_INFINITY): number {
+    this.written.length = 0;
     const changed = this.fold.seek(now);
     if (!changed.size && !this.pending.size) return 0;
     const n = this.objects.length;
@@ -555,6 +558,7 @@ export class DestructionRuntime {
       if (s < n) this.pending.add(s);
       else {
         this.visChanged = true; // barricade layer reads the fold directly
+        this.written.push(s);
         written++;
       }
     }
@@ -566,6 +570,7 @@ export class DestructionRuntime {
       this.applyObject(s, this.fold.states[s]);
       for (const e of this.objects[s].intact) touched.add(e);
       for (const e of this.objects[s].pieces) if (e >= 0) touched.add(e);
+      this.written.push(s);
       written++;
       if (limited && performance.now() - t0 >= budgetMs) break;
     }

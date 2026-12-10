@@ -106,6 +106,7 @@ import {
   uniformCacheStats,
 } from './EngineUniformCache';
 import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineVariants';
+import { applyFollowExperiment, followExperimentState } from './followSwitches';
 import { frameReadbackFlags, METER_QUERY_DEFAULT } from './frameReadback';
 import { LightingRig, type LightingStats, setLightingRig } from './lighting';
 import { BOUNCE_GPU_ALBEDO_DEFAULT, bounceFlags } from './lightingBounce';
@@ -1652,6 +1653,7 @@ export class Engine {
       setMemoryFlags({ reset: true });
       setAllocFlags({ reset: true });
       applyScrubExperiment({ reset: true });
+      applyFollowExperiment({ reset: true });
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
       o = { env: true };
@@ -1758,6 +1760,7 @@ export class Engine {
     if (o.memory) setMemoryFlags(o.memory as Parameters<typeof setMemoryFlags>[0]);
     const alloc = setAllocFlags(o);
     applyScrubExperiment(o);
+    applyFollowExperiment(o); // unit 115: tilePace, tileRescale, tileRegions, vmCache (./followSwitches.ts)
     if (typeof o.changeOnlyMatrices === 'boolean') {
       installChangeOnlyMatrices(o.changeOnlyMatrices);
       this.ctx.scene.updateMatrixWorld(true);
@@ -1817,6 +1820,7 @@ export class Engine {
       ...cpu,
       ...lightCost,
       ...scrubExperimentState(),
+      ...followExperimentState(),
     };
   }
 
