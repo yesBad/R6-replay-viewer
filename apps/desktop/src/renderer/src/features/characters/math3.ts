@@ -8,6 +8,98 @@ import { clamp, type Quat, quatFromYawPitch, quatMultiply, quatRotate, slerp, ty
 export { clamp };
 export const lerp = (a: number, b: number, t: number): number => a + (b - a) * t;
 
+/**
+ * Unit 120: `Math.hypot` of four numbers without its per-call array. V8's builtin (src/builtins/math.tq)
+ * allocates a FixedDoubleArray for its arguments on every call, which made it one of the posing path's
+ * allocators. This is the same algorithm in the same order (normalise by the largest magnitude, Kahan sum
+ * of the squares, √sum · max; ±∞ wins over NaN), so the result is bit-identical (math3.test.ts compares).
+ */
+export function hypot4(a: number, b: number, c: number, d: number): number {
+  const xa = Math.abs(a);
+  const xb = Math.abs(b);
+  const xc = Math.abs(c);
+  const xd = Math.abs(d);
+  let max = 0;
+  if (xa > max) max = xa;
+  if (xb > max) max = xb;
+  if (xc > max) max = xc;
+  if (xd > max) max = xd;
+  if (max === Number.POSITIVE_INFINITY) return max;
+  if (Number.isNaN(xa + xb + xc + xd)) return Number.NaN; // no ±∞ here: NaN only from a NaN
+  if (max === 0) return 0;
+  let sum = 0;
+  let comp = 0;
+  let n = xa / max;
+  let summand = n * n - comp;
+  let pre = sum + summand;
+  comp = pre - sum - summand;
+  sum = pre;
+  n = xb / max;
+  summand = n * n - comp;
+  pre = sum + summand;
+  comp = pre - sum - summand;
+  sum = pre;
+  n = xc / max;
+  summand = n * n - comp;
+  pre = sum + summand;
+  comp = pre - sum - summand;
+  sum = pre;
+  n = xd / max;
+  summand = n * n - comp;
+  pre = sum + summand;
+  sum = pre;
+  return Math.sqrt(sum) * max;
+}
+
+/** `Math.hypot(a, b)`, bit-identical, without the builtin's per-call array (see `hypot4`). */
+export function hypot2(a: number, b: number): number {
+  const xa = Math.abs(a);
+  const xb = Math.abs(b);
+  let max = 0;
+  if (xa > max) max = xa;
+  if (xb > max) max = xb;
+  if (max === Number.POSITIVE_INFINITY) return max;
+  if (Number.isNaN(xa + xb)) return Number.NaN;
+  if (max === 0) return 0;
+  let n = xa / max;
+  const s0 = n * n;
+  // first step: sum 0, compensation 0 → sum = n², compensation = (n² − 0) − n² = 0
+  n = xb / max;
+  const sum = s0 + n * n;
+  return Math.sqrt(sum) * max;
+}
+
+/** `Math.hypot(a, b, c)`, bit-identical, without the builtin's per-call array (see `hypot4`). */
+export function hypot3(a: number, b: number, c: number): number {
+  const xa = Math.abs(a);
+  const xb = Math.abs(b);
+  const xc = Math.abs(c);
+  let max = 0;
+  if (xa > max) max = xa;
+  if (xb > max) max = xb;
+  if (xc > max) max = xc;
+  if (max === Number.POSITIVE_INFINITY) return max;
+  if (Number.isNaN(xa + xb + xc)) return Number.NaN;
+  if (max === 0) return 0;
+  let sum = 0;
+  let comp = 0;
+  let n = xa / max;
+  let summand = n * n - comp;
+  let pre = sum + summand;
+  comp = pre - sum - summand;
+  sum = pre;
+  n = xb / max;
+  summand = n * n - comp;
+  pre = sum + summand;
+  comp = pre - sum - summand;
+  sum = pre;
+  n = xc / max;
+  summand = n * n - comp;
+  pre = sum + summand;
+  sum = pre;
+  return Math.sqrt(sum) * max;
+}
+
 export function smoothstep(e0: number, e1: number, x: number): number {
   const t = clamp((x - e0) / (e1 - e0 || 1e-9), 0, 1);
   return t * t * (3 - 2 * t);
@@ -166,15 +258,23 @@ export function deltaRotateAbout(d: Readonly<Delta>, r: Readonly<Quat>, f: Reado
   return { q: qmul(r, d.q), p: vadd(qrot(r, vsub(d.p, f)), f), b: [d.b[0], d.b[1], d.b[2]] };
 }
 
+const q4 = (q: Readonly<Quat>): Quat => [q[0], q[1], q[2], q[3]];
+const v3 = (v: Readonly<Vec3>): Vec3 => [v[0], v[1], v[2]];
+
+// unit 120: copies by index, not by spread (a spread allocates an iterator per call outside optimised code)
 export function deltaBlend(a: Readonly<Delta>, b: Readonly<Delta>, w: number): Delta {
-  if (w <= 0) return { q: [...a.q] as Quat, p: [...a.p] as Vec3, b: [...a.b] as Vec3 };
-  if (w >= 1) return { q: [...b.q] as Quat, p: [...b.p] as Vec3, b: [...b.b] as Vec3 };
-  return { q: qslerp(a.q, b.q, w), p: vlerp(a.p, b.p, w), b: [...a.b] as Vec3 };
+  if (w <= 0) return { q: q4(a.q), p: v3(a.p), b: v3(a.b) };
+  if (w >= 1) return { q: q4(b.q), p: v3(b.p), b: v3(b.b) };
+  return { q: qslerp(a.q, b.q, w), p: vlerp(a.p, b.p, w), b: v3(a.b) };
 }
 
 /** Column-major 4×4 (three.js `Matrix4.elements` order) of a delta, written into `out`. */
 export function deltaMatrix(d: Readonly<Delta>, out: number[] | Float32Array = new Array(16)): typeof out {
-  const [x, y, z, w] = d.q;
+  const q = d.q;
+  const x = q[0];
+  const y = q[1];
+  const z = q[2];
+  const w = q[3];
   const x2 = x + x;
   const y2 = y + y;
   const z2 = z + z;
@@ -196,7 +296,9 @@ export function deltaMatrix(d: Readonly<Delta>, out: number[] | Float32Array = n
   const r02 = xz + wy;
   const r12 = yz - wx;
   const r22 = 1 - (xx + yy);
-  const [bx, by, bz] = d.b;
+  const bx = d.b[0];
+  const by = d.b[1];
+  const bz = d.b[2];
   out[0] = r00;
   out[1] = r10;
   out[2] = r20;

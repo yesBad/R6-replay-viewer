@@ -2,9 +2,13 @@ import * as THREE from 'three';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChunkLodRt, ChunkRt } from './culling';
 import {
+  boxInSlab,
   type DepthBatches,
   lod0Content,
   prepassBatchFlags,
+  type SegmentRef,
+  SLAB_PREPASS_LAYER,
+  setDepthSlab,
   setPrepassBatch,
   writeSegment,
 } from './depthBatch';
@@ -103,13 +107,18 @@ function setup(chunks: THREE.Mesh[], lods: Map<THREE.Mesh, ChunkLodRt> = new Map
 }
 
 /** One render: the opaque list holds `drawn`; returns the batch meshes' draw ranges. */
-function render(f: Fake, set: DepthBatches, drawn: THREE.Mesh[], listed = true) {
+function render(
+  f: Fake,
+  set: DepthBatches,
+  drawn: THREE.Mesh[],
+  listed = true,
+  cam: THREE.Camera = new THREE.PerspectiveCamera(),
+) {
   f.opaque.length = 0;
   if (listed) for (const b of set.batches) f.opaque.push({ object: b.mesh });
   for (const c of drawn) f.opaque.push({ object: c });
   (f.renderer.info.render as { frame: number }).frame++;
   const scene = new THREE.Scene();
-  const cam = new THREE.PerspectiveCamera();
   return set.batches.map((b) => {
     const m = b.mesh;
     m.onBeforeRender(
@@ -169,7 +178,8 @@ describe('chunk depth batches', () => {
     expect(set.batches.length).toBe(1);
     const batch = set.batches[0];
     expect(batch.dynamic).toBe(false);
-    expect(batch.mesh.layers.mask).toBe(1 << PREPASS_LAYER);
+    // the main camera's layer, and the one the overhead camera takes them on (unit 118)
+    expect(batch.mesh.layers.mask).toBe((1 << PREPASS_LAYER) | (1 << SLAB_PREPASS_LAYER));
     expect(batch.mesh.renderOrder).toBe(-1);
     expect((batch.mesh.material as THREE.MeshBasicMaterial).colorWrite).toBe(false);
     expect(batch.mesh.material).toBe(a.children[0] && (a.children[0] as THREE.Mesh).material);
@@ -303,5 +313,75 @@ describe('chunk depth batches', () => {
     expect(Array.from(dst)).toEqual([0, 100, 101, 102, 0]);
     const c = chunk(2, 0);
     expect(Array.from(lod0Content(lodOf(c).data))).toEqual([4, 5, 6, 4, 6, 7, 0, 1, 2, 0, 2, 3]);
+  });
+});
+
+describe('unit 118: depth slab and shared segments', () => {
+  /** A one-quad chunk at height `z` (local z = camera depth −z for a camera at the origin looking down −z). */
+  function chunkAt(x0: number, z: number): THREE.Mesh {
+    const c = chunk(1, x0);
+    c.geometry.translate(0, 0, z);
+    c.geometry.computeBoundingBox();
+    c.geometry.computeBoundingSphere();
+    return c;
+  }
+
+  it('boxInSlab: the box reaches into the camera-depth range', () => {
+    const box = new THREE.Box3(new THREE.Vector3(-1, -1, -6), new THREE.Vector3(1, 1, -4));
+    // camera at the origin looking down −z: depth = −z, the box spans depths 4 … 6
+    expect(boxInSlab(box, 0, 0, 1, 0, 3, 10)).toBe(true);
+    expect(boxInSlab(box, 0, 0, 1, 0, 5.5, 10)).toBe(true);
+    expect(boxInSlab(box, 0, 0, 1, 0, 6.5, 10)).toBe(false);
+    expect(boxInSlab(box, 0, 0, 1, 0, 0, 3.9)).toBe(false);
+    // the camera 10 m further back: depths 14 … 16
+    expect(boxInSlab(box, 0, 0, 1, -10, 13, 15)).toBe(true);
+    expect(boxInSlab(box, 0, 0, 1, -10, 0, 13)).toBe(false);
+  });
+
+  it('a camera with a slab gets depth only for the chunks reaching into it; others are unaffected', () => {
+    const cs = [chunkAt(0, 0), chunkAt(2, -5), chunkAt(4, -20)];
+    const { root, set, culler } = setup(cs);
+    root.userData.culler = culler;
+    set.build();
+    const f = fakeRenderer(true);
+    const ortho = new THREE.OrthographicCamera();
+    ortho.updateMatrixWorld();
+    setDepthSlab(ortho, { near: 3, far: 10 });
+    // only the middle chunk (depth 5): segment 6 … 12
+    expect(render(f, set, cs, true, ortho)).toEqual([{ start: 6, count: 6 }]);
+    expect(set.stats.slabSkipped).toBe(2);
+    // another camera: every drawn chunk
+    expect(render(f, set, cs)).toEqual([{ start: 0, count: 18 }]);
+    expect(set.stats.slabSkipped).toBe(0);
+    // the camera moved 20 m up (along +z): depths 20, 25, 40 → the first two
+    ortho.position.set(0, 0, 20);
+    ortho.updateMatrixWorld();
+    setDepthSlab(ortho, { near: 15, far: 30 });
+    expect(render(f, set, cs, true, ortho)).toEqual([{ start: 0, count: 12 }]);
+    // cleared: all again
+    setDepthSlab(ortho, null);
+    expect(render(f, set, cs, true, ortho)).toEqual([{ start: 0, count: 18 }]);
+  });
+
+  it('segmentFor: a covered chunk’s segment and count for another draw over the batch buffers', () => {
+    const cs = [chunk(1, 0), chunk(2, 2)];
+    const other = chunk(1, 9);
+    const { root, set, culler } = setup(cs);
+    expect(set.live).toBe(false);
+    root.userData.culler = culler;
+    set.build();
+    expect(set.live).toBe(true);
+    const ref: SegmentRef = { batch: -1, seg: 0, cap: 0 };
+    expect(set.segmentFor(cs[1], ref)).toBe(12);
+    expect(ref).toEqual({ batch: 0, seg: 6, cap: 12 });
+    expect(set.batchGeometry(ref.batch)).toBe(set.batches[0].mesh.geometry);
+    // the chunk's draw range limits it
+    cs[1].geometry.setDrawRange(0, 6);
+    expect(set.segmentFor(cs[1], ref)).toBe(0); // static chunk: the segment cannot follow a new range
+    cs[1].geometry.setDrawRange(0, Number.POSITIVE_INFINITY);
+    expect(set.segmentFor(other, ref)).toBe(0);
+    // the map unloaded (its root cleared): the buffers are gone
+    root.clear();
+    expect(set.live).toBe(false);
   });
 });

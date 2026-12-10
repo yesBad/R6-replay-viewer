@@ -1,5 +1,6 @@
+import type * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { PARTICLE_VS } from './render';
+import { PARTICLE_VS, ParticleBatch, programProxy, ScreenOverlay } from './render';
 
 /**
  * The particle material culls back faces, so a quad must stay counter-clockwise on screen. The streak
@@ -40,5 +41,25 @@ describe('particle shader', () => {
         expect(area, `streak at ${deg}°`).toBeGreaterThan(0);
       }
     }
+  });
+});
+
+describe('program warm-up stand-ins (unit 114)', () => {
+  it('draw the hidden particle batch and screen overlay with their own geometry and material', () => {
+    const batch = new ParticleBatch(16);
+    const overlay = new ScreenOverlay();
+    for (const src of [batch.mesh, overlay.mesh]) {
+      const p = programProxy(src);
+      expect(p).not.toBe(src);
+      expect(p.geometry).toBe(src.geometry);
+      expect(p.material).toBe(src.material);
+      expect(p.visible).toBe(true);
+      expect(p.frustumCulled).toBe(false);
+      expect(p.renderOrder).toBe(src.renderOrder);
+      expect(p.parent).toBeNull();
+    }
+    expect(overlay.mesh.visible).toBe(false);
+    expect((overlay.mesh.material as THREE.Material).name).toBe('fx-overlay');
+    overlay.dispose();
   });
 });

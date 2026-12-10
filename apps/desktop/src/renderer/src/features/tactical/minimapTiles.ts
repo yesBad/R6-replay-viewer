@@ -18,10 +18,29 @@ import * as THREE from 'three';
 export const TILE_M = 48;
 /** Most tiles kept (LRU); at 256 px a tile is 0.5 MB (RGBA half float). */
 export const MAX_TILES = 64;
-/** Most tiles rendered for one minimap refresh (missing ones; then at most one stale one). */
+/** Most tiles rendered for one minimap refresh before unit 115 (missing ones; then at most one stale one). */
 export const MAX_NEW_PER_FRAME = 2;
 /** A stale tile is re-rendered at most this often (ms). */
 export const STALE_REFRESH_MS = 200;
+/** Unit 115: a tile drawn at another adaptation is rescaled up to this many stops before it is drawn again. */
+export const RESCALE_STOPS = 2;
+
+/**
+ * Unit 115 switches (`engine.experiment({ tilePace, tileRescale })`, docs/units/115-follow-seek-ui.md):
+ * - `layers` (`tilePace`): the floor / clip / resolution part of the frame (`TileFrame.layer`) no longer drops the
+ *   cache when it changes: each layer keeps its tiles (one LRU over all), so a follow switch to a player on
+ *   another floor, and back, finds the tiles it drew before. Off: a new layer drops every tile, as before.
+ * - `maxNew` (`tilePace`): missing tiles rendered per refresh (each is a top-down render of the whole map,
+ *   60–150 ms on the dev VM): 1 instead of `MAX_NEW_PER_FRAME`, so a follow switch spreads its tiles over more,
+ *   shorter frames.
+ * - `rescaleStops` (`tileRescale`; 0 = off, the default): a tile keeps the adaptation it was lit at and its quad
+ *   rescales it to the current one, so tiles are drawn again only when it moved more than this many stops, not at
+ *   every quarter stop (`minimapTuning.tileAdapt`). Off by default: the lit scene scales with the adaptation, but
+ *   the half-float tile saturates (an exterior drawn at an interior adaptation) and display-referred surfaces do
+ *   not scale, so a rescaled tile differs visibly from a re-drawn one (spec 82: 7 stops, mean 13 levels).
+ */
+export const TILE_TUNING = { layers: true, maxNew: 1, rescaleStops: 0 } as const;
+export const tileTuning: { layers: boolean; maxNew: number; rescaleStops: number } = { ...TILE_TUNING };
 
 export interface TileIndex {
   ix: number;
@@ -61,13 +80,32 @@ interface Tile {
   quad: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
   /** Scene epoch it was rendered at. */
   epoch: number;
+  /** Unit 115: the global part of it (`TileFrame.epoch`), to tell why a tile went stale (`staleWhy`). */
+  base: number;
+  /** Unit 115: the adaptation it was lit at (`TileFrame.adapt`; NaN: none given). */
+  adapt: number;
   used: number;
 }
 
 /** What a tile render needs from the tactical system. */
 export interface TileFrame {
-  /** Cache identity: map, round, floor, clip height, tile resolution. A change drops every tile. */
+  /** Cache identity: map, round, mirror. A change drops every tile. */
   key: string;
+  /**
+   * Unit 115: the floor, clip height and tile resolution. Tiles are kept per layer (`tileTuning.layers`; off: a
+   * new layer drops every tile, like a new key).
+   */
+  layer?: string;
+  /**
+   * Unit 115: the adaptation the scene is lit at now (`tileTuning.rescaleStops`): tiles drawn at another one are
+   * rescaled to it. Absent: no rescale (the epoch carries the adaptation, `minimapTuning.tileAdapt`).
+   */
+  adapt?: number;
+  /**
+   * Unit 115: a timeline drag is on: the adaptation makes no tile stale (they are rescaled; the drag's held epoch,
+   * unit 101, draws them again after it), as the quarter-stop epoch was held during a drag.
+   */
+  holdAdapt?: boolean;
   /** Bumped when what the tiles show changes (destruction, seek, streaming); tiles re-render lazily. */
   epoch: number;
   /**
@@ -95,9 +133,11 @@ void main() {
 }`;
 const FRAG = /* glsl */ `
 uniform sampler2D tTile;
+uniform float uScale;
 varying vec2 vUv;
 void main() {
-  gl_FragColor = texture2D(tTile, vUv);
+  vec4 c = texture2D(tTile, vUv);
+  gl_FragColor = vec4(c.rgb * uScale, c.a);
 }`;
 
 /**
@@ -107,7 +147,7 @@ void main() {
  */
 function quadMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
-    uniforms: { tTile: { value: null } },
+    uniforms: { tTile: { value: null }, uScale: { value: 1 } },
     vertexShader: VERT,
     fragmentShader: FRAG,
     depthTest: false,
@@ -118,6 +158,24 @@ function quadMaterial(): THREE.ShaderMaterial {
 
 function epochOf(f: TileFrame, ix: number, iy: number): number {
   return f.tileEpoch ? f.epoch + f.tileEpoch(ix, iy) : f.epoch;
+}
+
+/** Unit 115: the current adaptation when tiles are rescaled to it (NaN: no rescale). */
+function adaptOf(f: TileFrame): number {
+  const a = f.adapt;
+  return tileTuning.rescaleStops > 0 && a !== undefined && Number.isFinite(a) && a > 0 ? a : Number.NaN;
+}
+
+/** True when tile `t` must be drawn again for frame `f` (its content or its adaptation is out of date). */
+export function tileStale(
+  f: TileFrame,
+  t: { ix: number; iy: number; epoch: number; adapt: number },
+): boolean {
+  if (t.epoch !== epochOf(f, t.ix, t.iy)) return true;
+  const a = adaptOf(f);
+  if (Number.isNaN(a) || f.holdAdapt) return false;
+  // drawn without an adaptation (rescale switched on since), or further off than the rescale covers
+  return !(t.adapt > 0) || Math.abs(Math.log2(a / t.adapt)) > tileTuning.rescaleStops;
 }
 
 const _cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 2000);
@@ -133,8 +191,20 @@ export class MinimapTileCache {
   private material = quadMaterial();
   private lastStale = Number.NEGATIVE_INFINITY;
   private tick = 0;
+  /** Unit 115: the adaptation of the frame being composed (NaN: tiles drawn as they are). */
+  private adaptNow = Number.NaN;
+  /**
+   * Unit 115: the layer shown last, and how many of its stale tiles may still be drawn at the new-tile pace
+   * after a switch to it (at most the tiles in view then: a map that keeps changing does not keep the pace up).
+   */
+  private layer: string | undefined;
+  private catchUp = 0;
   /** Tile renders so far (e2e / profiling). */
   rendered = 0;
+  /** Unit 115: of those, missing tiles drawn (the rest re-drew stale ones). */
+  renderedNew = 0;
+  /** Unit 115: stale tiles drawn again, by cause: the global epoch, the tile's own part, the adaptation. */
+  readonly staleWhy = { global: 0, tile: 0, adapt: 0 };
 
   get size(): number {
     return this.tiles.size;
@@ -145,28 +215,57 @@ export class MinimapTileCache {
    * Returns how many tiles were rendered now.
    */
   prepare(f: TileFrame, cx: number, cy: number, radius: number, now: number): number {
-    if (f.key !== this.key) {
+    const layered = tileTuning.layers;
+    const key = layered ? f.key : `${f.key}#${f.layer ?? ''}`;
+    if (key !== this.key) {
       this.clear();
-      this.key = f.key;
+      this.key = key;
     }
-    this.tick++;
+    const layer = layered ? (f.layer ?? '') : '';
+    // back on a layer drawn before: its stale tiles (the map changed meanwhile) go at the new-tile pace, as the
+    // whole layer did when a layer change dropped the cache
     const want = tilesAround(cx, cy, radius);
+    if (this.layer !== undefined && layer !== this.layer) this.catchUp = want.length;
+    this.layer = layer;
+    this.tick++;
+    this.adaptNow = adaptOf(f);
     for (const t of this.tiles.values()) t.quad.visible = false;
-    let budget = MAX_NEW_PER_FRAME;
+    let budget = Math.max(1, Math.floor(tileTuning.maxNew));
     let renderedNow = 0;
+    let missing = 0;
     const stale: Tile[] = [];
     for (const w of want) {
-      const id = `${w.ix},${w.iy}`;
+      const id = `${layer}#${w.ix},${w.iy}`;
       let t = this.tiles.get(id);
       if (!t) {
-        if (budget <= 0) continue; // drawn on a later refresh
+        if (budget <= 0) {
+          missing++;
+          continue; // drawn on a later refresh
+        }
         budget--;
-        t = this.create(f, w.ix, w.iy);
+        t = this.create(f, id, w.ix, w.iy);
         this.draw(f, t);
+        this.renderedNew++;
         renderedNow++;
-      } else if (t.epoch !== epochOf(f, t.ix, t.iy)) stale.push(t);
+      } else if (tileStale(f, t)) stale.push(t);
       t.used = this.tick;
       t.quad.visible = true;
+    }
+    if (this.catchUp > 0) {
+      let drawn = 0;
+      for (const t of stale) {
+        if (budget <= 0 || this.catchUp <= 0) break;
+        this.draw(f, t);
+        budget--;
+        this.catchUp--;
+        drawn++;
+      }
+      renderedNow += drawn;
+      if (drawn === stale.length && !missing) this.catchUp = 0; // the view is current
+      if (renderedNow) {
+        this.evict();
+        return renderedNow;
+      }
     }
     // one stale tile per STALE_REFRESH_MS (nearest first), and only when no new tile took the time
     if (stale.length && renderedNow === 0 && now - this.lastStale >= STALE_REFRESH_MS) {
@@ -178,7 +277,7 @@ export class MinimapTileCache {
     return renderedNow;
   }
 
-  private create(f: TileFrame, ix: number, iy: number): Tile {
+  private create(f: TileFrame, id: string, ix: number, iy: number): Tile {
     const rt = new THREE.WebGLRenderTarget(f.px, f.px, {
       type: THREE.HalfFloatType,
       depthBuffer: false,
@@ -191,6 +290,12 @@ export class MinimapTileCache {
     // consecutive quads share the material, so three would skip the uniform upload: flag it per quad
     quad.onBeforeRender = () => {
       material.uniforms.tTile.value = rt.texture;
+      // unit 115: lit at t.adapt, shown at the current adaptation (1 without a rescale)
+      // (clamped to the rescale range: during a drag the adaptation makes no tile stale)
+      const a = this.adaptNow;
+      const lim = 2 ** tileTuning.rescaleStops;
+      material.uniforms.uScale.value =
+        Number.isNaN(a) || !(t.adapt > 0) ? 1 : Math.min(lim, Math.max(1 / lim, a / t.adapt));
       material.uniformsNeedUpdate = true;
     };
     quad.frustumCulled = false;
@@ -205,15 +310,32 @@ export class MinimapTileCache {
       .multiply(_off)
       .multiply(_scale.makeScale(TILE_M, TILE_M, 1));
     quad.matrixWorld.copy(quad.matrix);
-    const t: Tile = { ix, iy, rt, quad, epoch: Number.NaN, used: this.tick };
-    this.tiles.set(`${ix},${iy}`, t);
+    const t: Tile = {
+      ix,
+      iy,
+      rt,
+      quad,
+      epoch: Number.NaN,
+      base: Number.NaN,
+      adapt: Number.NaN,
+      used: this.tick,
+    };
+    this.tiles.set(id, t);
     this.scene.add(quad);
     return t;
   }
 
   private draw(f: TileFrame, t: Tile): void {
     f.renderTile(t.rt, t.ix * TILE_M, t.iy * TILE_M, TILE_M);
+    if (!Number.isNaN(t.base)) {
+      // a stale tile drawn again: why
+      if (t.base !== f.epoch) this.staleWhy.global++;
+      else if (t.epoch !== epochOf(f, t.ix, t.iy)) this.staleWhy.tile++;
+      else this.staleWhy.adapt++;
+    }
     t.epoch = epochOf(f, t.ix, t.iy);
+    t.base = f.epoch;
+    t.adapt = adaptOf(f);
     this.rendered++;
   }
 
@@ -235,6 +357,8 @@ export class MinimapTileCache {
   clear(): void {
     for (const [id, t] of [...this.tiles]) this.drop(id, t);
     this.key = '';
+    this.layer = undefined;
+    this.catchUp = 0;
   }
 
   dispose(): void {

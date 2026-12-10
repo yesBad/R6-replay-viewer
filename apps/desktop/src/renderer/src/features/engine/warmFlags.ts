@@ -14,10 +14,24 @@
  * sweeps the whole scene before the reveal (./EngineSceneWarm.ts). Switch: `engine.experiment({ sceneWarm })`,
  * or `R6_EXPERIMENT='{"sceneWarm":false}'` at launch for the first load (the master behaviour: the gate counts
  * the program gate only, no sweep, the map's clipped programs 15 s after the reveal).
+ *
+ * Unit 114 (mid-round programs): `midround` — programs that were still built in play compiled before the
+ * reveal: the holed clones of the reinforcements a hard breach cuts this round and the merged device shape of
+ * holed barricades (characters/equipment.ts), the effect particles and screen overlay (fx/index.ts), and the
+ * shadow pass's depth programs next to every main-view compile (./shadowWarm.ts). Switch:
+ * `engine.experiment({ midroundWarm })` (the first two are read when a round or map is set up, so an A/B of
+ * a first load sets it at launch: `R6_EXPERIMENT='{"midroundWarm":false}'`).
  */
 import { invoke } from '../../bridge';
 
-export const warmFlags = { decals: true, gadgets: true, equipment: true, equipmentClip: true, scene: true };
+export const warmFlags = {
+  decals: true,
+  gadgets: true,
+  equipment: true,
+  equipmentClip: true,
+  scene: true,
+  midround: true,
+};
 
 /**
  * Unit 93: how long the equipment prefetch may hold the loading screen once the map and its lighting are in
@@ -44,10 +58,15 @@ export function setEquipmentCaps(o: unknown): void {
   }
 }
 
-/** Launch options → `sceneWarm` (e2e A/B of a first load: the switch must be set before the map loads). */
+/**
+ * Launch options → `sceneWarm` and `midroundWarm` (e2e A/B of a first load: the switches must be set before the
+ * map loads).
+ */
 export function applyLaunchWarm(launch: { e2e?: boolean; experiment?: Record<string, unknown> }): void {
   const v = launch.e2e ? launch.experiment?.sceneWarm : undefined;
   if (typeof v === 'boolean') warmFlags.scene = v;
+  const m = launch.e2e ? launch.experiment?.midroundWarm : undefined;
+  if (typeof m === 'boolean') warmFlags.midround = m;
 }
 
 // the launch options arrive before the player screen (and so the first map load) exists

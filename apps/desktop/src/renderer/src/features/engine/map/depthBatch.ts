@@ -25,11 +25,73 @@
  *
  * Memory: positions (12 B a vertex) and indices (4 B each) of the covered chunks on the GPU; the index of the
  * per-item-LOD chunks also stays on the CPU (its segments are rewritten). Stats: `depthBatchStats()`.
+ *
+ * Unit 118 (the overhead view), additive:
+ *  - The batch meshes are also on `SLAB_PREPASS_LAYER`, which the orthographic overhead camera enables with
+ *    `engine.experiment({ overheadPrepass })` (the per-chunk children and the cut-out cards stay on
+ *    `PREPASS_LAYER` alone).
+ *  - `setDepthSlab(camera, { near, far })`: in that camera's renders only the chunks whose box reaches into the
+ *    view-depth slab get depth (the viewed floor; the floors under it are covered by it, not covering).
+ *  - `segmentFor` / `batchGeometry`: another draw over the same buffers (the overhead's section caps,
+ *    tactical/caps.ts). Its segment syncs count in `stats.rewrites` too.
  */
 import * as THREE from 'three';
 import type { ChunkLodRt, ChunkRt } from './culling';
 
 export const prepassBatchFlags = { on: true };
+
+/** Layer of the batch meshes the orthographic overhead camera enables (unit 118, `overheadPrepass`). */
+export const SLAB_PREPASS_LAYER = 6;
+
+/** A view-depth range (camera space, metres in front of the camera). */
+export interface DepthSlab {
+  near: number;
+  far: number;
+}
+/** Per camera: the slab outside which a chunk gets no depth in its renders (unit 118). */
+const slabs = new WeakMap<THREE.Camera, DepthSlab>();
+
+/** Restrict `camera`'s chunk depth to the chunks reaching into `slab` (null: every drawn chunk, the default). */
+export function setDepthSlab(camera: THREE.Camera, slab: DepthSlab | null): void {
+  if (slab) {
+    const s = slabs.get(camera);
+    if (s) {
+      s.near = slab.near;
+      s.far = slab.far;
+    } else slabs.set(camera, { near: slab.near, far: slab.far });
+  } else slabs.delete(camera);
+}
+
+/**
+ * Whether a box (local frame) under the transform whose camera-space z row is (r0, r1, r2, r3) reaches into
+ * the view-depth range [near, far] (depth = −z in camera space).
+ */
+export function boxInSlab(
+  box: THREE.Box3,
+  r0: number,
+  r1: number,
+  r2: number,
+  r3: number,
+  near: number,
+  far: number,
+): boolean {
+  const cx = (box.min.x + box.max.x) / 2;
+  const cy = (box.min.y + box.max.y) / 2;
+  const cz = (box.min.z + box.max.z) / 2;
+  const depth = -(r0 * cx + r1 * cy + r2 * cz + r3);
+  const e =
+    Math.abs(r0) * (box.max.x - cx) + Math.abs(r1) * (box.max.y - cy) + Math.abs(r2) * (box.max.z - cz);
+  return depth + e >= near && depth - e <= far;
+}
+
+/** A covered chunk's segment (`DepthBatches.segmentFor`). */
+export interface SegmentRef {
+  /** Batch index (`batchGeometry`). */
+  batch: number;
+  /** First index in the batch's index buffer, and the segment's capacity. */
+  seg: number;
+  cap: number;
+}
 
 type IndexArray = Uint16Array | Uint32Array;
 
@@ -61,6 +123,8 @@ interface Member {
   len: number;
   /** Render token of the last render that draws the chunk in colour. */
   stamp: number;
+  /** Index of the member's batch in `DepthBatches.batches` (unit 118). */
+  bi: number;
   /** Puts the chunk's own `onBeforeRender` back (the build trigger). */
   unhook: () => void;
 }
@@ -94,6 +158,8 @@ export interface DepthBatchStats {
   drawn: number;
   ranges: number;
   rewrites: number;
+  /** Last render: drawn chunks left out by the camera's depth slab (unit 118, `setDepthSlab`). */
+  slabSkipped: number;
 }
 
 /** Live batch sets (one per map root). */
@@ -105,7 +171,7 @@ function noRaycast(): void {}
 
 const IDENTITY = new THREE.Matrix4();
 
-type MultiDraw = {
+export type MultiDraw = {
   multiDrawElementsWEBGL(
     mode: number,
     counts: Int32Array,
@@ -118,7 +184,7 @@ type MultiDraw = {
 };
 const multiDrawExt = new WeakMap<THREE.WebGLRenderer, MultiDraw | null>();
 
-function multiDraw(r: THREE.WebGLRenderer): MultiDraw | null {
+export function multiDraw(r: THREE.WebGLRenderer): MultiDraw | null {
   let e = multiDrawExt.get(r);
   if (e === undefined) {
     e = r.extensions.has('WEBGL_multi_draw') ? (r.extensions.get('WEBGL_multi_draw') as MultiDraw) : null;
@@ -177,7 +243,11 @@ export class DepthBatches {
     drawn: 0,
     ranges: 0,
     rewrites: 0,
+    slabSkipped: 0,
   };
+  /** This render's slab (null: none) and the camera-space z row of the root's matrix (unit 118). */
+  private slab: DepthSlab | null = null;
+  private readonly slabRow = new Float64Array(4);
 
   constructor(readonly root: THREE.Object3D) {
     sets.add(new WeakRef(this));
@@ -221,6 +291,7 @@ export class DepthBatches {
       from: 0,
       len: -1,
       stamp: -1,
+      bi: -1,
       unhook: () => {},
     };
     this.pending.push(m);
@@ -339,6 +410,7 @@ export class DepthBatches {
       mesh.matrixAutoUpdate = false;
       mesh.raycast = noRaycast;
       mesh.layers.mask = members[0].kid.layers.mask;
+      mesh.layers.enable(SLAB_PREPASS_LAYER);
       mesh.userData = { prepass: members[0].kid.userData.prepass, prepassBatch: true };
       const batch: Batch = {
         mesh,
@@ -358,6 +430,7 @@ export class DepthBatches {
       this.byMesh.set(mesh, batch);
       this.root.add(mesh);
       for (const m of members) {
+        m.bi = this.batches.length - 1;
         this.byChunk.set(m.chunk, m);
         m.kid.userData.batched = true;
       }
@@ -408,7 +481,25 @@ export class DepthBatches {
     }
     this.stats.drawn = 0;
     this.stats.ranges = 0;
+    this.stats.slabSkipped = 0;
+    this.slab = slabs.get(camera) ?? null;
+    if (this.slab) {
+      // camera-space z row of the root's world matrix (the batch and its chunks sit at the root's origin)
+      const v = camera.matrixWorldInverse.elements;
+      const w = this.root.matrixWorld.elements;
+      for (let c = 0; c < 4; c++)
+        this.slabRow[c] = v[2] * w[c * 4] + v[6] * w[c * 4 + 1] + v[10] * w[c * 4 + 2] + v[14] * w[c * 4 + 3];
+    }
     return token;
+  }
+
+  /** Whether a drawn member reaches into this render's slab (no slab, or no box: yes). */
+  private inSlab(m: Member): boolean {
+    const s = this.slab;
+    const box = m.chunk.geometry.boundingBox;
+    if (!s || !box) return true;
+    const r = this.slabRow;
+    return boxInSlab(box, r[0], r[1], r[2], r[3], s.near, s.far);
   }
 
   /**
@@ -476,6 +567,10 @@ export class DepthBatches {
     };
     for (const m of b.members) {
       if (m.stamp !== token) continue;
+      if (!this.inSlab(m)) {
+        this.stats.slabSkipped++;
+        continue;
+      }
       const n = this.sync(b, m);
       if (n <= 0) continue;
       this.stats.drawn++;
@@ -498,6 +593,31 @@ export class DepthBatches {
     // nothing to draw: an empty range (three's draw of 0 indices is a no-op)
     if (first >= 0) geo.setDrawRange(first, firstN);
     else geo.setDrawRange(0, 0);
+  }
+
+  /**
+   * Unit 118: a covered chunk's segment for another draw over the batch buffers (the overhead's section caps),
+   * brought up to date with the chunk's current index. Returns the index count at `out.seg` (0: not covered,
+   * or its current index cannot be mirrored now).
+   */
+  segmentFor(chunk: THREE.Object3D, out: SegmentRef): number {
+    const m = this.byChunk.get(chunk);
+    const b = m ? this.batches[m.bi] : undefined;
+    if (!m || !b) return 0;
+    out.batch = m.bi;
+    out.seg = m.seg;
+    out.cap = m.cap;
+    return this.sync(b, m);
+  }
+
+  /** The geometry of batch `i` (its position and index buffers; the draw range is set per draw). */
+  batchGeometry(i: number): THREE.BufferGeometry | null {
+    return this.batches[i]?.mesh.geometry ?? null;
+  }
+
+  /** Whether the batches are built and still in their map (an unloaded map's buffers are gone). */
+  get live(): boolean {
+    return this.built && this.batches.length > 0 && this.batches[0].mesh.parent === this.root;
   }
 
   /** onAfterRender: the other ranges, with three's program, vertex array and state still bound. */

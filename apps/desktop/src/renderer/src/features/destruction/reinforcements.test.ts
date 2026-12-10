@@ -5,6 +5,7 @@ import { panelFrame, patchBarricadeShader } from './barricadeHoles';
 import {
   ACE_HALF,
   breachProfile,
+  cutReinforcementUids,
   HIBANA_R,
   heatAt,
   isReinforcementUid,
@@ -53,6 +54,29 @@ describe('reinforcement breaches', () => {
       ],
     } as unknown as RoundData;
     expect([...reinforcementIds(round)]).toEqual([R]);
+  });
+
+  it('lists the model uids of the reinforcements a hard breach cuts (unit 114 warm-up)', () => {
+    const round = {
+      devices: [
+        { entityId: R, kind: 'gadget', assetUid: '417911061563' },
+        { entityId: 'S', kind: 'gadget', assetUid: '417911061563' },
+        { entityId: 'H', kind: 'gadget', assetUid: '406076330074' },
+        { entityId: 'B', kind: 'gadget', assetUid: '417911062000' },
+        { entityId: 'C', kind: 'gadget', assetUid: '238373642425' },
+      ],
+      events: [
+        ev({ t: 70, damageUid: HIBANA, pos: [0, 0, 1] }),
+        ev({ t: 71, entityId: 'S', damageUid: THERMITE, pos: [0, 0, 1] }),
+        // a hatch only opened (no cut), a wall only shot (no visible effect), a charge's own hit
+        ev({ t: 80, entityId: 'H', action: 'break', damageUid: THERMITE_HATCH }),
+        ev({ t: 81, entityId: 'B', damageUid: BULLET, pos: [0, 0, 1] }),
+        ev({ t: 82, entityId: 'C', damageUid: THERMITE, pos: [0, 0, 1] }),
+      ],
+    } as unknown as RoundData;
+    expect(cutReinforcementUids(round)).toEqual(['417911061563']);
+    expect(cutReinforcementUids(null)).toEqual([]);
+    expect(cutReinforcementUids({ devices: [], events: [] } as unknown as RoundData)).toEqual([]);
   });
 
   it('plans cuts from hard-breach hits only, one per charge hit and one per pellet / torch point', () => {
