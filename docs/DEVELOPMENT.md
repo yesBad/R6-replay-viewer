@@ -101,17 +101,18 @@ Dev runs use `userData` = `%APPDATA%\@r6\desktop`. Packaged builds use `%APPDATA
 
 ### Tests and CLIs (`packages/shared/src/node/testEnv.ts`)
 
-| Variable                                    | Default                                                                                                                                               |
-| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `R6_GAME_DIR`                               | `C:\Program Files (x86)\Steam\steamapps\common\Tom Clancy's Rainbow Six Siege` (read-only)                                                            |
-| `R6_REPLAY_DIR`                             | `<game>\MatchReplay`, else the nearest `MatchReplay/` above the working directory                                                                     |
-| `R6_OODLE_DLL`                              | The first known Oodle DLL that exists. It is never bundled or committed.                                                                              |
-| `R6_FIXTURES_DIR`                           | The nearest `.fixtures/` folder (gitignored) walking up from the working directory.                                                                   |
-| `R6_FORGE_INDEX`                            | `<fixtures>\forge-index.bin`                                                                                                                          |
-| `R6_REAL=1`                                 | Enables real-data tests. They are slow and need the game install.                                                                                     |
-| `R6_WORKER=1`                               | Fewer Vitest workers, for parallel batch runs.                                                                                                        |
-| `R6_GAME_DIR_Y11S4`, `R6_FORGE_INDEX_Y11S4` | Unset. A Y11S4 build folder and an index of it: the opt-in Y11S4 cases of `animation.real.test.ts` (unit 123) and `coverage.real.test.ts` (unit 129). |
-| `R6_COVERAGE_PARTS`, `R6_COVERAGE_CODES`    | Unset. A `cli weapon-parts` file: `coverage.real.test.ts` builds every replay weapon of the listed build codes (default the Y11S3 ones; slow).        |
+| Variable                                    | Default                                                                                                                                                                                             |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `R6_GAME_DIR`                               | `C:\Program Files (x86)\Steam\steamapps\common\Tom Clancy's Rainbow Six Siege` (read-only)                                                                                                          |
+| `R6_REPLAY_DIR`                             | `<game>\MatchReplay`, else the nearest `MatchReplay/` above the working directory                                                                                                                   |
+| `R6_OODLE_DLL`                              | The first known Oodle DLL that exists. It is never bundled or committed.                                                                                                                            |
+| `R6_FIXTURES_DIR`                           | The nearest `.fixtures/` folder (gitignored) walking up from the working directory.                                                                                                                 |
+| `R6_FORGE_INDEX`                            | `<fixtures>\forge-index.bin`                                                                                                                                                                        |
+| `R6_REAL=1`                                 | Enables real-data tests. They are slow and need the game install.                                                                                                                                   |
+| `R6_WORKER=1`                               | Fewer Vitest workers, for parallel batch runs.                                                                                                                                                      |
+| `R6_GAME_DIR_Y11S4`, `R6_FORGE_INDEX_Y11S4` | Unset. A Y11S4 build folder and an index of it: the opt-in Y11S4 cases of `animation.real.test.ts` (unit 123) and `coverage.real.test.ts` (unit 129).                                               |
+| `R6_COVERAGE_PARTS`, `R6_COVERAGE_CODES`    | Unset. A `cli weapon-parts` file: `coverage.real.test.ts` builds every replay weapon of the listed build codes (default the Y11S3 ones; slow).                                                      |
+| `R6_131_SOUNDMAP`, `R6_131_ROUNDS`          | Unset. A v3 `soundmap.json` (else `<R6_SHOTS_CACHE>/sound/soundmap.json`) and comma-separated `.rec` paths: `drones.real.test.ts` counts drone motor voices with `soundRtpc` off and on (unit 131). |
 
 ### Test replays (`MatchReplay/`)
 
@@ -229,6 +230,7 @@ In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<
 | `deviceViews`                                                                             | on          | Device POVs ([unit 128](units/128-device-cameras.md)): the eye on each device's lens, Black Eyes and placed gadget cameras through a gravity-levelled gimbal. Off: the unit 25 rules.                                                                                                                                            |
 | `rappel`                                                                                  | on          | Rappelling ([unit 127](units/127-rappel.md)): players on a rope hang from the game's rappel clips in the replay's body frame, with the rope; the FP eye hangs.                                                                                                                                                                   |
 | `destructionMapDepth`, `destructionDepthDirect`, `destructionPace`, `compilePace`         | on          | Round change ([unit 130](units/130-round-shader-stall.md)): breakable depth programs at map load (`R6_EXPERIMENT` for the first load), depth stand-ins without a clipped copy, new programs one per GPU step after the reveal.                                                                                                   |
+| `soundRtpc`                                                                               | on          | Looped sounds ([unit 131](units/131-looped-sounds.md)): loop layers follow the game's parameter curves (drone velocity, RPM, slope), muted layers never start, one drone motor per driving span, 100 / 150 ms loop fades. Off: units 28 / 29.                                                                                    |
 
 ¹ `mapLoad.worker` and `prepassBatch` start off on memory-tight PCs: the hardware detection's low tier (unit 107) or
 8 GB of RAM or less (unit 99's threshold). The worker raises the load's peak by 290–770 MB; the pre-pass batches hold

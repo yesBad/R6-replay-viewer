@@ -465,6 +465,8 @@ export class BankBuilder {
       layers?: {
         layerId: number;
         rtpcId?: number;
+        /** The blend track's own RTPCs (unit 131). */
+        rtpcs?: SynthRtpc[];
         assoc: { childId: number; points: [number, number][] }[];
       }[];
     },
@@ -476,7 +478,7 @@ export class BankBuilder {
       w.u32(layers.length);
       for (const ly of layers) {
         w.u32(ly.layerId);
-        writeRtpcs(w, []);
+        writeRtpcs(w, ly.rtpcs ?? []);
         w.u32(ly.rtpcId ?? 0).u8(0);
         w.u32(ly.assoc.length);
         for (const a of ly.assoc) {

@@ -29,6 +29,15 @@ export interface CueTuning {
   /** Drone engine: movement speed that counts as driving, hold time before the loop stops. */
   droneMoveSpeed: number;
   droneHang: number;
+  /**
+   * Unit 131: a drone motor whose recipe follows the game parameters (`SoundLayer.rtpc`, velocity-driven) is one
+   * loop per driving span: moves closer than `droneMotorHang` share it, it runs `droneMotorTail` past the last
+   * move (the engine fades it with the velocity) and starts no earlier than `droneMotorGrace` after the spawn
+   * (the deployment throw is not driving).
+   */
+  droneMotorHang: number;
+  droneMotorTail: number;
+  droneMotorGrace: number;
   /** Defuser countdown length (ranked bomb = 45 s) — drives the beep acceleration. */
   defuserTimer: number;
   /** Prep-phase countdown beeps before the action phase (last N seconds). */
@@ -61,6 +70,9 @@ export const DEFAULT_CUE_TUNING: Readonly<CueTuning> = {
   landMinDrop: 1.0,
   droneMoveSpeed: 0.15,
   droneHang: 0.6,
+  droneMotorHang: 3,
+  droneMotorTail: 1.5,
+  droneMotorGrace: 1,
   defuserTimer: 45,
   countdownBeeps: 5,
   roundResultDelay: 0.5,
@@ -100,5 +112,10 @@ export interface CueOptions {
   ambience?: boolean;
   /** Impacts, destruction, melee and barricade cues (unit 40; default true). */
   destruction?: boolean;
+  /**
+   * Unit 131: loops whose recipe follows game parameters run over whole spans and are shaped by the engine
+   * (`droneMotor*` tuning; default true). False: one loop per movement segment, as before.
+   */
+  rtpc?: boolean;
   tuning?: Partial<CueTuning>;
 }

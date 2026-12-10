@@ -32,6 +32,7 @@ import * as THREE from 'three';
 import { getSettings, setAssetBuild, updateSettings, useSettingsStore } from '../../data';
 import type { EngineStats } from '../../test/r6test';
 import { markReady, registerTestHook } from '../../test/r6test';
+import { loopRtpcFlagState, setLoopRtpcFlags } from '../audio/loopRtpc';
 import { deviceViewFlags } from '../camera/deviceView';
 import { outlineFlags } from '../characters/character';
 import { charCullFlags } from '../characters/cull';
@@ -1694,7 +1695,8 @@ export class Engine {
    * `frameScratch`, `snapshotPoison`: ./allocFlags.ts, unit 104), the chunk pre-pass through a few batch meshes
    * (`prepassBatch`, map/depthBatch.ts), per-side variants of transparent double-sided materials (`sideVariants`,
    * ./EngineSideVariants.ts), device models merged per material (`deviceMerge`, characters/deviceMerge.ts), the
-   * rappel poses, ropes and first-person eye (`rappel`, characters/rappelState.ts, unit 127); `reset`
+   * rappel poses, ropes and first-person eye (`rappel`, characters/rappelState.ts, unit 127), the loops shaped by
+   * game parameters (`soundRtpc`, audio/loopRtpc.ts, unit 131); `reset`
 
    * restores all. Returns the resulting state.
    */
@@ -1823,6 +1825,7 @@ export class Engine {
     setWasmKernels(o); // unit 122: wasmKernels (./wasm/index.ts)
     setCharCpuFlags(o); // unit 103: charPoseCull, charAnimRate, boneUploadDirty (characters/poseSkip.ts)
     setRappelFlags(o); // unit 127: rappel (characters/rappelState.ts)
+    setLoopRtpcFlags(o); // unit 131: soundRtpc (audio/loopRtpc.ts)
     if (typeof o.programSort === 'boolean') programSortFlags.on = o.programSort;
     if (typeof o.occluderFirst === 'boolean') programSortFlags.occluderFirst = o.occluderFirst;
     if (typeof o.frameReadback === 'boolean') frameReadbackFlags.on = o.frameReadback;
@@ -1951,6 +1954,7 @@ export class Engine {
       charLod: { on: charLodFlags.on, px: [...charLodFlags.px] },
       ...charCpuState(),
       ...rappelFlagState(),
+      ...loopRtpcFlagState(),
       wasmKernels: wasmKernelState(),
       outlineMerge: outlineFlags.merge,
       programSort: programSortFlags.on,

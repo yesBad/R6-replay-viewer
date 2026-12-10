@@ -56,6 +56,12 @@ export const FADE_STEAL_S = 0.02;
 export const FADE_SEEK_S = 0.012;
 export const FADE_PAUSE_S = 0.03;
 export const FADE_LOOP_STOP_S = 0.05;
+/**
+ * Unit 131 (`soundRtpc`): a loop fades in over this (a loop restored mid-file no longer starts on a click) and
+ * fades out over `FADE_LOOP_END_S` at its loopStop (the game's motor winds down rather than cutting).
+ */
+export const FADE_LOOP_START_S = 0.1;
+export const FADE_LOOP_END_S = 0.15;
 /** Minimum lead before a source start (s). */
 export const MIN_LEAD_S = 0.004;
 

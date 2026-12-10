@@ -48,6 +48,34 @@ export interface SoundLayer {
   lpfHz?: number;
   channels?: number;
   durationSec?: number;
+  /**
+   * Unit 131: the game-parameter (Wwise RTPC) curves that shape this layer while it plays, collected along
+   * its container chain (the sound, its parents, the blend tracks it sits in). Only loop layers carry them.
+   */
+  rtpc?: SoundRtpc[];
+}
+
+/**
+ * Unit 131: what drives a game parameter, when the sound map knows. A curve without an input is held at the
+ * parameter's value 0 (Wwise's usual default: no obstruction, third person, no barbed wire).
+ */
+export type SoundRtpcInput = 'drone.velocity' | 'drone.rpm' | 'drone.yaxis' | 'drone.slope';
+
+/** Unit 131: one game-parameter curve on a layer. */
+export interface SoundRtpc {
+  /** Wwise game parameter id (FNV-1 of its name, e.g. `GP_S_G_GDrone_Velocity`). */
+  gp: number;
+  input?: SoundRtpcInput;
+  /**
+   * What it changes: `volume` (y = linear gain factor, 0 = silent, 1 = unchanged; volume and make-up gain),
+   * `pitch` (cents, added), `lpf` / `hpf` (Wwise 0..100, added), `blend` (a blend track's crossfade, y =
+   * linear gain factor 0..1).
+   */
+  param: 'volume' | 'pitch' | 'lpf' | 'hpf' | 'blend';
+  /** [x, y] points, x ascending; linear between points, held beyond the ends. */
+  points: [number, number][];
+  /** Constant interpolation (each point holds until the next). */
+  step?: boolean;
 }
 
 export interface SoundRecipe {

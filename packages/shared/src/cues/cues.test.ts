@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { DeviceTrack, GameEvent, PlayerTrack, RoundData, ShotEvent } from '../contracts/replay';
-import type { SoundCue, SoundCueKind, SoundMap } from '../contracts/sound';
+import type { SoundCue, SoundCueKind, SoundMap, SoundRtpc } from '../contracts/sound';
 import { MOCK_PLUG_CADENCE, MOCK_PLUG_SHOTS } from '../mock/audio';
 import { createMockRound } from '../mock/round';
 import { createMockSoundMap } from '../mock/soundmap';
@@ -564,5 +564,78 @@ describe('robustness and performance', () => {
     }
     expect(of(cues, 'shot')).toHaveLength(total);
     expect(best).toBeLessThan(30);
+  });
+});
+
+describe('drone motor spans (unit 131)', () => {
+  /** A drone moving 2 m/s in [2, 4], jittering by 1 cm at 4.5 / 5.6, moving again in [6, 7], parked to 20. */
+  function drone(): DeviceTrack {
+    const t: number[] = [];
+    const pos: number[] = [];
+    let x = 0;
+    for (let s = 0; s <= 20 + 1e-9; s += 1 / 30) {
+      const moving = (s > 2 && s <= 4) || (s > 6 && s <= 7);
+      if (moving) x += 2 / 30;
+      const jitter = Math.abs(s - 4.5) < 0.02 || Math.abs(s - 5.6) < 0.02 ? 0.01 : 0;
+      t.push(s);
+      pos.push(x + jitter, 0, 0);
+    }
+    return {
+      entityId: 'd9',
+      kind: 'drone',
+      t: new Float32Array(t),
+      pos: new Float32Array(pos),
+      spawn: 0,
+      despawn: 20,
+    };
+  }
+  function motorMap(shaped: boolean): SoundMap {
+    const map = createMockSoundMap();
+    const id = map.categories['drone.engine']?.[0] as string;
+    const r = map.recipes[id];
+    const rtpc: SoundRtpc[] = [
+      {
+        gp: 1,
+        input: 'drone.velocity',
+        param: 'volume',
+        points: [
+          [0, 0],
+          [30, 1],
+        ],
+      },
+    ];
+    map.recipes[id] = { ...r, variants: r.variants.map((v) => v.map((l) => (shaped ? { ...l, rtpc } : l))) };
+    return map;
+  }
+  const spans = (cues: SoundCue[]) =>
+    of(cues, 'loopStart', (c) => c.followEntity === 'd9').map((a) => [
+      a.t,
+      of(cues, 'loopStop', (c) => c.loopKey === a.loopKey)[0]?.t ?? Number.NaN,
+    ]);
+  const round = { ...createMockRound(1), devices: [drone()] };
+
+  it('a velocity-shaped motor runs one loop over the driving span, past the jitter, with a tail', () => {
+    const s = spans(buildSoundCues(round, motorMap(true)));
+    expect(s).toHaveLength(1);
+    expect(s[0][0]).toBeCloseTo(2 - 0.1 + 1 / 30, 1);
+    expect(s[0][1]).toBeCloseTo(7 + 1.5, 1);
+  });
+
+  it('without game-parameter curves (or with rtpc off) a loop per movement segment, as before', () => {
+    const plain = spans(buildSoundCues(round, motorMap(false)));
+    const off = spans(buildSoundCues(round, motorMap(true), { rtpc: false }));
+    expect(off).toEqual(plain);
+    // the 2–4 s drive (+ the 4.5 s twitch inside its hang), then a restart on the 1 cm twitch at 5.6 s
+    expect(plain).toHaveLength(2);
+    expect(plain[1][0]).toBeLessThan(5.7);
+    expect(plain[0][1]).toBeLessThan(4.9); // 0.25 s after the twitch
+  });
+
+  it('ignores the deployment throw (the first second after the spawn)', () => {
+    const thrown = drone();
+    for (let i = 0; i < thrown.t.length && thrown.t[i] <= 0.9; i++)
+      thrown.pos[i * 3] = -10 + 10 * thrown.t[i];
+    const s = spans(buildSoundCues({ ...round, devices: [thrown] }, motorMap(true)));
+    expect(s[0][0]).toBeGreaterThanOrEqual(1);
   });
 });

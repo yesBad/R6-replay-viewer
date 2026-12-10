@@ -96,6 +96,9 @@ The timeline → audio mapping is always exact. Only the pitch and duration of e
   - `loopStart` cues loop. If any layer has `loop: true`, only those layers loop; otherwise every layer does. Non-loop cues never loop, so there are no runaway sounds.
   - Pairing uses `loopKey`. Without it, a stop pairs with the most recent open loop of the same emitter (entity or player), even when the stop names a different recipe.
   - Loop points from the media (WAV `smpl`, Ogg comments) set `loopStart`/`loopEnd`.
+  - Unit 131 (`soundRtpc`, on): layers with game-parameter curves (`SoundLayer.rtpc`) that a parameter held at 0
+    mutes are never started. The others follow the drone's velocity, RPM and slope (gain, detune, low- and
+    high-pass, every ~30 ms). Loops fade in over 100 ms and out over 150 ms ([unit 131](131-looped-sounds.md)).
 - **PLUG:**
   - `cue.slice` k plays shot slice `k mod shots` via `start(when, start/rate, (end−start)/rate)`, with a 3 ms fade in and 4 ms fade out.
   - `burstEnd` plays the tail slice.

@@ -40,6 +40,7 @@ export { BinReader, BinWriter, HircRangeError } from './reader';
 export {
   attenuationInfo,
   banksWithObject,
+  chainRtpcs,
   curveGainToDb,
   type EventVariants,
   eventVariants,
@@ -52,5 +53,6 @@ export {
   refreshBankIndex,
   resolveEvent,
   resolveEventTree,
+  rtpcCurve,
 } from './resolve';
-export type { WwiseAttenuation } from './types';
+export type { WwiseAttenuation, WwiseRtpc } from './types';
