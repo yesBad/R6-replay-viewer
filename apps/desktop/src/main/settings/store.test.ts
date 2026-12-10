@@ -81,12 +81,25 @@ describe('settings schema', () => {
     expect(file.settings.ui?.scale).toBe(2);
   });
 
+  it('keeps an allowed move-slow key and adds the default to old files', () => {
+    const d = defaultSettings();
+    expect(
+      sanitizeSettings({ ...d, camera: { ...d.camera, freeCamSlowKey: 'KeyG' } }).camera.freeCamSlowKey,
+    ).toBe('KeyG');
+    const { freeCamSlowKey: _, ...old } = d.camera;
+    expect(sanitizeSettings({ ...d, camera: old }).camera.freeCamSlowKey).toBe('CapsLock');
+    for (const bad of ['ControlLeft', 'AltRight', 'Space', 'KeyQ', 'ShiftLeft', 42])
+      expect(
+        sanitizeSettings({ ...d, camera: { ...d.camera, freeCamSlowKey: bad } }).camera.freeCamSlowKey,
+      ).toBe('CapsLock');
+  });
+
   it('sanitises wrong types, ranges and enums back to defaults', () => {
     const d = defaultSettings();
     const s = sanitizeSettings({
       ...d,
       core: { gameDir: '', replayDirs: ['a', 'a', '', 5] },
-      camera: { ...d.camera, fovDeg: 'wide', freeCamSpeed: Number.NaN },
+      camera: { ...d.camera, fovDeg: 'wide', freeCamSpeed: Number.NaN, freeCamSlowKey: 'KeyW' },
       assets: { ...d.assets, textureTier: 9, oodlePath: 42 },
       playback: { ...d.playback, defaultView: 'cinematic' },
       render: { ...d.render, quality: 'insane' },
@@ -99,6 +112,7 @@ describe('settings schema', () => {
     expect(s.core.replayDirs).toEqual(['a']);
     expect(s.camera.fovDeg).toBe(d.camera.fovDeg);
     expect(s.camera.freeCamSpeed).toBe(d.camera.freeCamSpeed);
+    expect(s.camera.freeCamSlowKey).toBe('CapsLock');
     expect(s.assets.textureTier).toBe(4);
     expect('oodlePath' in s.assets).toBe(false);
     expect(s.playback.defaultView).toBe(d.playback.defaultView);

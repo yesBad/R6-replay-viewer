@@ -89,3 +89,30 @@ export const DEFAULT_HOTKEYS: { [A in HotkeyAction]: string } = {
   'floor.auto': 'Backslash',
   'app.back': 'Escape',
 };
+
+/** (additive) Free-cam keys read with `isKeyDown`: move W/A/S/D, up X, down Z, fast Shift. */
+export const FREE_CAM_MOVE_KEYS: readonly string[] = [
+  'KeyW',
+  'KeyA',
+  'KeyS',
+  'KeyD',
+  'KeyX',
+  'KeyZ',
+  'ShiftLeft',
+  'ShiftRight',
+];
+
+/** (additive) Default "move slow" key of the free cam (`settings.camera.freeCamSlowKey`). */
+export const DEFAULT_FREE_CAM_SLOW_KEY = 'CapsLock';
+
+/**
+ * (additive) Whether a KeyboardEvent.code can be the free cam's move-slow key: not a free-cam move key,
+ * not a hotkey (it would fire the action too), and not Ctrl / Alt / Meta (Ctrl+W, Ctrl+R and the Alt
+ * menu of Electron's default application menu would close, reload or steal focus while moving).
+ */
+export function freeCamSlowKeyAllowed(code: unknown): code is string {
+  if (typeof code !== 'string' || !code) return false;
+  if (FREE_CAM_MOVE_KEYS.includes(code)) return false;
+  if (/^(Control|Alt|Meta|OS)(Left|Right)?$/.test(code)) return false;
+  return !Object.values(DEFAULT_HOTKEYS).includes(code);
+}

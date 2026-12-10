@@ -13,7 +13,14 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { CAMERA_MODES, type DeepPartial, defaultSettings, mergeSettings, type Settings } from '@r6/shared';
+import {
+  CAMERA_MODES,
+  type DeepPartial,
+  defaultSettings,
+  freeCamSlowKeyAllowed,
+  mergeSettings,
+  type Settings,
+} from '@r6/shared';
 import { CoalescingWriter } from './atomicWrite';
 
 export const SETTINGS_SCHEMA_VERSION = 1;
@@ -148,6 +155,7 @@ export function sanitizeSettings(input: unknown): Settings {
   s.camera.fovDeg = clampN(s.camera.fovDeg, 20, 150);
   s.camera.freeCamSpeed = clampN(s.camera.freeCamSpeed, 0.1, 200);
   s.camera.eyeSmoothingMs = clampN(s.camera.eyeSmoothingMs, 0, 2000);
+  if (!freeCamSlowKeyAllowed(s.camera.freeCamSlowKey)) s.camera.freeCamSlowKey = d.camera.freeCamSlowKey;
   s.render.quality = oneOf(s.render.quality, ['low', 'medium', 'high', 'ultra'] as const, d.render.quality);
   s.render.maxDrawDistance = clampN(s.render.maxDrawDistance, 10, 100_000);
   s.audio.master = clampN(s.audio.master, 0, 1);

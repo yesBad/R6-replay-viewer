@@ -36,7 +36,7 @@ The kept exports `register`, `sampleView`, `eyeHeight`, `EYE_HEIGHT` and `LEAN_O
     restores the rules above).
 - **free**:
   - W/A/S/D move along the view; X goes up and Z down.
-  - Shift moves ×4; the mouse wheel scales the base speed from ×0.1 to ×16.
+  - Shift moves ×4; holding the move-slow key (`settings.camera.freeCamSlowKey`, default Caps Lock, rebindable in Settings › Camera; the game's Y11S1 move-slow) moves ×0.25; the mouse wheel scales the base speed from ×0.1 to ×16.
   - Right-drag gives mouse look with pointer lock; left-drag gives look without the lock.
   - `settings.camera.mouseSensitivity`, `invertY` and `freeCamSpeed` apply.
   - Movement and look are critically damped on the wall clock, so it works while paused.
@@ -163,7 +163,7 @@ None.
 
 ## Known gaps
 
-- Space, Ctrl and Alt are not bound in free cam (see above). `FreeInput.slow` exists for a future binding.
+- Space, Ctrl and Alt are not bound in free cam (see above), so Ctrl / Alt cannot be the move-slow key (`freeCamSlowKeyAllowed`). Move slow is bound to Caps Lock by default.
 - The lean mapping in real data is uncertain. `'auto'` mode disables lean for players whose values are rarely 0.
 - The DBNO eye height (0.35 m) and the death-cam timings are not calibrated against real data.
 - Prone height is low confidence (12 kills).

@@ -467,6 +467,27 @@ describe('free cam', () => {
     expect(cameraReplay(ctx).pos[2]).toBeCloseTo(free.state.pos[2], 4);
   });
 
+  it('move slow flies at a quarter speed and reads the configured key', () => {
+    const ctx = makeCtx(50, 0);
+    const rig = new CameraRig();
+    let input = { ...still, forward: 1 };
+    const keys: (string | undefined)[] = [];
+    const free = createFree(rig, (slowKey) => {
+      keys.push(slowKey);
+      return input;
+    });
+    free.activate?.(ctx, run(ctx, rig, createFpv(rig), 1));
+    const x0 = free.state.pos[0];
+    run(ctx, rig, free, 60);
+    const normal = free.state.pos[0] - x0;
+    free.state.vel = [0, 0, 0];
+    input = { ...still, forward: 1, slow: true };
+    const x1 = free.state.pos[0];
+    run(ctx, rig, free, 60);
+    expect((free.state.pos[0] - x1) / normal).toBeCloseTo(FREE_CAM.slow, 1);
+    expect(keys.at(-1)).toBe(ctx.settings.camera.freeCamSlowKey);
+  });
+
   it('mouse look honours sensitivity and invert-Y; the wheel scales speed', () => {
     const rig = new CameraRig();
     const free = createFree(rig, () => still);
@@ -493,6 +514,15 @@ describe('free cam', () => {
     window.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyW' }));
     window.dispatchEvent(new KeyboardEvent('keyup', { code: 'ShiftLeft' }));
     expect(readFreeKeys()).toMatchObject({ forward: 0, fast: false });
+    // move slow: the configured key, the default for an empty or refused one (a move key never slows)
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'CapsLock' }));
+    expect(readFreeKeys().slow).toBe(true);
+    expect(readFreeKeys('KeyW').slow).toBe(true);
+    expect(readFreeKeys('KeyG').slow).toBe(false);
+    window.dispatchEvent(new KeyboardEvent('keyup', { code: 'CapsLock' }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyG' }));
+    expect(readFreeKeys('KeyG').slow).toBe(true);
+    window.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyG' }));
   });
 
   it('seeds behind the followed player when there is nothing to continue from', () => {

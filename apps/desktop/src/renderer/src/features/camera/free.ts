@@ -1,15 +1,19 @@
 /**
  * Free cam ("smoother free cam", Y11S1):
- *   W/A/S/D move along the view, X up / Z down, Shift ×4, mouse wheel scales the base speed
- *   (`settings.camera.freeCamSpeed`, ×0.1…×16, so the wheel is also the slow mode), right-drag = mouse
- *   look with pointer lock, left-drag = mouse look without lock. Sensitivity and invert-Y come from
+ *   W/A/S/D move along the view, X up / Z down, Shift ×4, held move-slow key ×0.25 (the game's
+ *   remappable "move slow", Y11S1; `settings.camera.freeCamSlowKey`, default CapsLock), mouse wheel
+ *   scales the base speed (`settings.camera.freeCamSpeed`, ×0.1…×16), right-drag = mouse look with
+ *   pointer lock, left-drag = mouse look without lock. Sensitivity and invert-Y come from
  *   `settings.camera`. Velocity and look are critically damped (wall-clock dt), so it works while paused.
  *
  * Not bound on purpose (see the unit report): Space is the frozen `playback.toggle` hotkey; Ctrl and
  * Alt hit Electron's default application menu (Ctrl+W closes the window, Ctrl+R reloads, Alt focuses
- * the hidden menu bar and Alt+W/E/V/H open its menus). `FreeInput.slow` stays for a future binding.
+ * the hidden menu bar and Alt+W/E/V/H open its menus), so they cannot be the move-slow key either
+ * (`freeCamSlowKeyAllowed`).
  */
 import {
+  DEFAULT_FREE_CAM_SLOW_KEY,
+  freeCamSlowKeyAllowed,
   lerpAngle,
   type Quat,
   quatFromYawPitch,
@@ -102,14 +106,16 @@ export interface FreeInput {
   slow: boolean;
 }
 
-export function readFreeKeys(): FreeInput {
+/** Held free-cam keys; `slowKey` is `settings.camera.freeCamSlowKey` (invalid → the default). */
+export function readFreeKeys(slowKey?: string): FreeInput {
   const k = isKeyDown;
+  const slow = freeCamSlowKeyAllowed(slowKey) ? slowKey : DEFAULT_FREE_CAM_SLOW_KEY;
   return {
     forward: (k('KeyW') ? 1 : 0) - (k('KeyS') ? 1 : 0),
     right: (k('KeyD') ? 1 : 0) - (k('KeyA') ? 1 : 0),
     up: (k('KeyX') ? 1 : 0) - (k('KeyZ') ? 1 : 0),
     fast: k('ShiftLeft') || k('ShiftRight'),
-    slow: false,
+    slow: k(slow),
   };
 }
 
@@ -220,7 +226,7 @@ function seedBehind(ctx: EngineContext, s: FreeCamState): boolean {
 
 export function createFree(
   rig: CameraRig,
-  readKeys: () => FreeInput = readFreeKeys,
+  readKeys: (slowKey?: string) => FreeInput = readFreeKeys,
 ): ResettableController & { state: FreeCamState; attach(ctx: EngineContext): () => void } {
   const s = newFreeCamState();
   return {
@@ -242,7 +248,12 @@ export function createFree(
     },
     update(ctx): ViewState | null {
       if (!s.init) seedBehind(ctx, s);
-      const q = stepFree(s, readKeys(), ctx.settings.camera.freeCamSpeed, ctx.dt);
+      const q = stepFree(
+        s,
+        readKeys(ctx.settings.camera.freeCamSlowKey),
+        ctx.settings.camera.freeCamSpeed,
+        ctx.dt,
+      );
       const fov = zoomToFov(ctx.settings.camera.fovDeg, 1);
       const p = rig.apply(ctx, { eye: [...s.pos], q, fovDeg: fov });
       // the followed player's metadata (HUD) with the free-cam pose (audio listener)

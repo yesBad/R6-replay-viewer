@@ -119,7 +119,7 @@ Keys follow the in-game Match Replay, with a few additions.
 
 ### Free camera
 
-Click the view to capture the mouse. Use `W` `A` `S` `D` to move, `Space` or `E` to go up, `Ctrl` or `Q` to go down, `Shift` to move 4× faster and `Alt` to move at 0.25×. The mouse wheel sets the base speed.
+Drag with the right mouse button to look around (the pointer is captured until you let go; the left button looks without capturing it). Use `W` `A` `S` `D` to move, `X` to go up and `Z` to go down. Hold `Shift` to move 4× faster, or hold `Caps Lock` to move slowly (0.25×), like the game's move-slow input. To use another key for moving slowly, open **Settings › Camera › Move slow**, click the button and press the key; keys already used by a shortcut, and `Ctrl` / `Alt`, are refused. The mouse wheel sets the base speed.
 
 ## Diagnostics
 

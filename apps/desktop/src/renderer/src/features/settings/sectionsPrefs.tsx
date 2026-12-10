@@ -1,8 +1,16 @@
 /** Settings sections: team colours, camera, audio, graphics, HUD & interface, playback. */
 import { TEAM_COLOR_PRESETS } from '@r6/game-data';
-import { CAMERA_MODES, type CameraMode, type DeepPartial, type Settings } from '@r6/shared';
+import {
+  CAMERA_MODES,
+  type CameraMode,
+  DEFAULT_FREE_CAM_SLOW_KEY,
+  type DeepPartial,
+  freeCamSlowKeyAllowed,
+  type Settings,
+} from '@r6/shared';
 import { clsx } from 'clsx';
 import { useEffect, useRef, useState } from 'react';
+import { codeLabel } from '../../input/keymap';
 import { sameColor, TEAM_SWATCHES } from '../../theme';
 import { Button, ColorSwatch, Icon, playUiSound, Segmented, Select, TeamChip, Toggle } from '../../ui';
 import { autoQualityNote } from './autoQuality';
@@ -269,7 +277,7 @@ export function CameraSection({ settings, update, gameFov }: SectionProps) {
         </SettingRow>
         <SettingRow
           label="Free cam speed"
-          description="Base fly speed (Shift ×4, Alt ×0.25, mouse wheel adjusts)."
+          description="Base fly speed (Shift ×4, move slow ×0.25, mouse wheel adjusts)."
         >
           <SliderSetting
             value={c.freeCamSpeed}
@@ -281,8 +289,88 @@ export function CameraSection({ settings, update, gameFov }: SectionProps) {
             aria-label="Free cam speed"
           />
         </SettingRow>
+        <SettingRow
+          label="Move slow"
+          description="Hold to fly at a quarter speed in free cam. Click, then press a key (Esc cancels)."
+        >
+          <KeyCapture
+            value={c.freeCamSlowKey ?? DEFAULT_FREE_CAM_SLOW_KEY}
+            commit={(code) => update({ camera: { freeCamSlowKey: code } })}
+            testId="setting-camera-slow-key"
+            aria-label="Move slow key"
+          />
+        </SettingRow>
       </SettingGroup>
     </>
+  );
+}
+
+/**
+ * One-key binding: click, then press a key. Esc cancels; keys the free cam or a hotkey already uses
+ * and Ctrl / Alt / Meta are refused (`freeCamSlowKeyAllowed`). Listens in the capture phase so the key
+ * never reaches the global hotkeys.
+ */
+function KeyCapture({
+  value,
+  commit,
+  testId,
+  'aria-label': ariaLabel,
+}: {
+  value: string;
+  commit(code: string): void;
+  testId?: string;
+  'aria-label'?: string;
+}) {
+  const [listening, setListening] = useState(false);
+  const [refused, setRefused] = useState<string | undefined>();
+  const commitRef = useRef(commit);
+  commitRef.current = commit;
+  useEffect(() => {
+    if (!listening) return;
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.code === 'Escape') {
+        setListening(false);
+        return;
+      }
+      if (!freeCamSlowKeyAllowed(e.code)) {
+        setRefused(e.code);
+        return;
+      }
+      setRefused(undefined);
+      setListening(false);
+      commitRef.current(e.code);
+    };
+    const stop = () => setListening(false);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', stop);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', stop);
+    };
+  }, [listening]);
+  return (
+    <div className="flex items-center gap-3">
+      {listening && refused && (
+        <span className="text-xs text-muted" data-testid={testId && `${testId}-refused`}>
+          {codeLabel(refused)} is taken
+        </span>
+      )}
+      <Button
+        size="sm"
+        active={listening}
+        onClick={() => {
+          setRefused(undefined);
+          setListening((v) => !v);
+        }}
+        data-testid={testId}
+        aria-label={ariaLabel}
+        aria-pressed={listening}
+      >
+        {listening ? 'Press a key…' : codeLabel(value)}
+      </Button>
+    </div>
   );
 }
 

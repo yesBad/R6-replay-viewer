@@ -43,6 +43,7 @@ const CODE_LABEL: Record<string, string> = {
   Period: '.',
   Minus: '-',
   Equal: '=',
+  CapsLock: 'Caps Lock',
 };
 
 function isTextTarget(t: EventTarget | null): boolean {
@@ -123,7 +124,11 @@ export function keyFor(action: HotkeyAction): string {
 
 /** (additive) Short label of the key bound to an action, e.g. 'Space', 'K', '1', 'PgUp'. */
 export function keyLabel(action: HotkeyAction): string {
-  const code = keymap[action] ?? '';
+  return codeLabel(keymap[action] ?? '');
+}
+
+/** (additive) Short label of a KeyboardEvent.code, e.g. 'KeyG' → 'G', 'CapsLock' → 'Caps Lock'. */
+export function codeLabel(code: string): string {
   if (CODE_LABEL[code]) return CODE_LABEL[code];
   if (code.startsWith('Key')) return code.slice(3);
   if (code.startsWith('Digit')) return code.slice(5);
