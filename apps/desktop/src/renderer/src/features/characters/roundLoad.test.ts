@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { AnimLibraryStore } from './anim';
 import type { CharacterLoadReport, LoadedCharacter } from './assets';
 import { characterLoadSignal, roundToken } from './readiness';
-import { animLibraryComplete, loadRound } from './roundLoad';
+import { animLibraryComplete, animLibraryGap, loadRound } from './roundLoad';
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
@@ -152,7 +152,7 @@ describe('round operator load', () => {
       ensureAnimLibrary: async () => ({ ready: true }),
     });
     expect(await real.done).toBe('failed');
-    expect(characterLoadSignal()?.error).toMatch(/out of date/);
+    expect(characterLoadSignal()?.error).toMatch(/out of date, without locomotion \(library v4/);
     expect(animLibraryComplete(st, createMockRound(1))).toBe(true);
     const mock = loadRound({
       round: createMockRound(1),
@@ -166,6 +166,22 @@ describe('round operator load', () => {
       },
     });
     expect(await mock.done).toBe('done');
+  });
+
+  it('unit 123: says which sections are missing, the game builds and the builder warnings', () => {
+    const round = { ...realRound(), header: { ...realRound().header, code: 10050079 } } as RoundData;
+    const lib = {
+      ...FULL,
+      locomotion: [],
+      fp: undefined,
+      gameBuild: '10050079',
+      warnings: ['locomotion: 0 of 24 clips (clip 0x62D431EAEC: 5925 B in an unknown clip layout)'],
+    } as unknown as AnimLibrary;
+    expect(animLibraryGap(lib, round)).toBe(
+      'out of date, without locomotion, first person (library v4, built from game build 10050079, round game ' +
+        'build 10050079): locomotion: 0 of 24 clips (clip 0x62D431EAEC: 5925 B in an unknown clip layout)',
+    );
+    expect(animLibraryGap(null, round)).toBe('unreadable');
   });
 
   it('the safety caps end the wait failed-soft with a reason, never while files keep arriving', async () => {

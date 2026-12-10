@@ -117,6 +117,12 @@ export function registerAssets(ctx: MainContext): void {
         indexFresh,
         fingerprint: installFingerprint,
         build: (env) => animWorker.call('build', [env]),
+        // unit 123: the build code stamped into the library and named in its errors
+        gameBuild: async () => {
+          if (key && /^\d+$/.test(key)) return key;
+          const b = (await ctx.use('builds').list()).find((x) => x.key === (key ?? LIVE_BUILD_KEY));
+          return b?.codes?.[0]?.toString() ?? b?.season;
+        },
         log,
       }),
       fx: createFxLibrary({
@@ -174,6 +180,7 @@ export function registerAssets(ctx: MainContext): void {
         : undefined,
       need,
       assets: await service.diagnose({ worldId: query.worldId, buildKey: query.buildKey }),
+      animLibrary: ctx.mock ? undefined : libraries(undefined).anims.describe(),
       now: Date.now(),
     };
     let userName: string | undefined;

@@ -397,3 +397,6 @@ export function listKeys(
     return [];
   }
 }
+
+/** Unit 123: the extract worker's log line for a job whose asset reads failed (`forge reads failed: N assets …`). */
+export const READ_FAILURES = 'forge reads failed:';

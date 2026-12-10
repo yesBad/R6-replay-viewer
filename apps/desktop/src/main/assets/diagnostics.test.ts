@@ -71,6 +71,30 @@ describe('diagnostics report (unit 108)', () => {
     ]);
   });
 
+  it('unit 123: names the last job whose reads failed and the animation library state', () => {
+    const base = input();
+    const text = formatDiagnostics({
+      ...base,
+      assets: {
+        ...base.assets,
+        readFailures: {
+          job: 'attachments 123,456',
+          message: '12 assets (first since the index opened: datapc64.forge asset 7: Oodle: chunk 0 …)',
+          at: NOW - 30_000,
+        },
+      },
+      animLibrary:
+        'unavailable: build failed: library built without locomotion for game build 10030685 (0 clips)',
+    }).split('\n');
+    const at = text.indexOf(
+      'Forge index gaps: 1234 tables in 9 forges could not be read · with oo2core_5_win64.dll · Oodle: chunk 0 …',
+    );
+    expect(text.slice(at + 1, at + 3)).toEqual([
+      'Forge read errors: attachments 123,456, 30 s ago: 12 assets (first since the index opened: datapc64.forge asset 7: Oodle: chunk 0 …)',
+      'Animation library: unavailable: build failed: library built without locomotion for game build 10030685 (0 clips)',
+    ]);
+  });
+
   it('says what is missing for a replay whose build is not on the PC', () => {
     const text = formatDiagnostics(
       input({

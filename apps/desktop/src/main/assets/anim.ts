@@ -20,9 +20,11 @@ import { writeMockAnimLibrary } from './animMock';
 import type { JobEnv } from './executors';
 import type { AssetService } from './service';
 
-/** What the animation worker gets (JobEnv + the fingerprint stamped into the library). */
+/** What the animation worker gets (JobEnv + the fingerprint and game build stamped into the library). */
 export interface AnimBuildEnv extends JobEnv {
   fingerprint?: string;
+  /** Unit 123: build code of the install (`library.gameBuild`, and in the error messages). */
+  gameBuild?: string;
 }
 
 export type AnimLibraryState = 'fresh' | 'stale' | 'missing';
@@ -36,7 +38,11 @@ export function readAnimLibraryHeader(cacheDir: string): AnimLibrary | undefined
   }
 }
 
-/** Freshness of the cached library against the builder version and the install. */
+/**
+ * Freshness of the cached library against the builder version and the install. Unit 123: a game library
+ * without locomotion is stale too (Y11S4 libraries built before its clip layout was known are empty), so it is
+ * built again rather than served; the service's failure cap bounds the retries.
+ */
 export function animLibraryState(
   cacheDir: string,
   want: { mock?: boolean; fingerprint?: string },
@@ -47,6 +53,7 @@ export function animLibraryState(
   if (!!lib.mock !== !!want.mock) return 'stale';
   if (want.mock) return 'fresh';
   if (lib.version !== ANIM_LIBRARY_VERSION) return 'stale';
+  if (!lib.locomotion?.length) return 'stale';
   if (want.fingerprint !== undefined && lib.fingerprint !== want.fingerprint) return 'stale';
   return 'fresh';
 }
@@ -61,7 +68,18 @@ export interface AnimLibraryDeps {
   fingerprint(gameDir: string): string | undefined;
   /** Build in the animation worker; resolves with the library stats. */
   build(env: AnimBuildEnv): Promise<unknown>;
+  /** Unit 123: build code of the install, for the library and the error messages (undefined: unknown). */
+  gameBuild?(): Promise<string | undefined>;
   log(msg: string): void;
+}
+
+/** Unit 123: why a built library can't serve a real round (missing sections, the game build, the warnings). */
+export function incompleteMessage(lib: AnimLibrary | undefined, gameBuild?: string): string {
+  const build = gameBuild ?? lib?.gameBuild;
+  const at = build ? ` for game build ${build}` : '';
+  if (!lib) return `library unreadable after the build${at}`;
+  const w = lib.warnings?.length ? `: ${lib.warnings.join('; ')}` : '';
+  return `library built without locomotion${at} (${lib.clips.length} clips)${w}`;
 }
 
 export class AnimLibraryService {
@@ -72,6 +90,18 @@ export class AnimLibraryService {
   reason?: string;
 
   constructor(private readonly d: AnimLibraryDeps) {}
+
+  /**
+   * Unit 123: one line for the diagnostics report: why there is no library, or the cached library's game build,
+   * clip count and warnings.
+   */
+  describe(): string {
+    if (this.reason) return `unavailable: ${this.reason}`;
+    const lib = readAnimLibraryHeader(this.d.cacheDir());
+    if (!lib) return 'not built';
+    const w = lib.warnings?.length ? `; ${lib.warnings.join('; ')}` : '';
+    return `v${lib.version}${lib.gameBuild ? ` from game build ${lib.gameBuild}` : ''}, ${lib.clips.length} clips, ${lib.locomotion?.length ?? 0} locomotion cycles${w}`;
+  }
 
   /** Make sure a fresh library exists (deduped; never throws). */
   ensure(): Promise<boolean> {
@@ -106,7 +136,11 @@ export class AnimLibraryService {
         return no('forge index not built yet');
       }
       const t0 = Date.now();
-      const stats = await this.d.build({ ...can.env, fingerprint });
+      const gameBuild = await this.d.gameBuild?.().catch(() => undefined);
+      const stats = await this.d.build({ ...can.env, fingerprint, ...(gameBuild ? { gameBuild } : {}) });
+      // unit 123: a library without locomotion can't play a real round: a failure that says what is missing
+      const built = readAnimLibraryHeader(cacheDir);
+      if (!built?.locomotion?.length) throw new Error(incompleteMessage(built, gameBuild));
       this.failures = 0;
       this.lastError = undefined;
       this.d.log(`anims: library built (${st}) in ${Date.now() - t0} ms ${JSON.stringify(stats)}`);

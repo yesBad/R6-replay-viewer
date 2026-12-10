@@ -92,15 +92,16 @@ Dev runs use `userData` = `%APPDATA%\@r6\desktop`. Packaged builds use `%APPDATA
 
 ### Tests and CLIs (`packages/shared/src/node/testEnv.ts`)
 
-| Variable          | Default                                                                                    |
-| ----------------- | ------------------------------------------------------------------------------------------ |
-| `R6_GAME_DIR`     | `C:\Program Files (x86)\Steam\steamapps\common\Tom Clancy's Rainbow Six Siege` (read-only) |
-| `R6_REPLAY_DIR`   | `<game>\MatchReplay`, else the nearest `MatchReplay/` above the working directory          |
-| `R6_OODLE_DLL`    | The first known Oodle DLL that exists. It is never bundled or committed.                   |
-| `R6_FIXTURES_DIR` | The nearest `.fixtures/` folder (gitignored) walking up from the working directory.        |
-| `R6_FORGE_INDEX`  | `<fixtures>\forge-index.bin`                                                               |
-| `R6_REAL=1`       | Enables real-data tests. They are slow and need the game install.                          |
-| `R6_WORKER=1`     | Fewer Vitest workers, for parallel batch runs.                                             |
+| Variable                                    | Default                                                                                                       |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `R6_GAME_DIR`                               | `C:\Program Files (x86)\Steam\steamapps\common\Tom Clancy's Rainbow Six Siege` (read-only)                    |
+| `R6_REPLAY_DIR`                             | `<game>\MatchReplay`, else the nearest `MatchReplay/` above the working directory                             |
+| `R6_OODLE_DLL`                              | The first known Oodle DLL that exists. It is never bundled or committed.                                      |
+| `R6_FIXTURES_DIR`                           | The nearest `.fixtures/` folder (gitignored) walking up from the working directory.                           |
+| `R6_FORGE_INDEX`                            | `<fixtures>\forge-index.bin`                                                                                  |
+| `R6_REAL=1`                                 | Enables real-data tests. They are slow and need the game install.                                             |
+| `R6_WORKER=1`                               | Fewer Vitest workers, for parallel batch runs.                                                                |
+| `R6_GAME_DIR_Y11S4`, `R6_FORGE_INDEX_Y11S4` | Unset. A Y11S4 build folder and an index of it: the opt-in Y11S4 case of `animation.real.test.ts` (unit 123). |
 
 ### Test replays (`MatchReplay/`)
 

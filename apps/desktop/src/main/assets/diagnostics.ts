@@ -22,6 +22,8 @@ export interface DiagnosticsInput {
   /** How the replay's build resolves (`builds.resolve`), when the query names its version. */
   need?: ReplayBuildNeed;
   assets: AssetDiagnosis;
+  /** Unit 123: the live animation library: why it is unavailable or incomplete, or its warnings. */
+  animLibrary?: string;
   now: number;
 }
 
@@ -138,6 +140,13 @@ export function formatDiagnostics(d: DiagnosticsInput): string {
         ]),
       );
   }
+  // unit 123: asset reads that failed and were skipped, and the animation library's state
+  if (a.readFailures)
+    add(
+      'Forge read errors',
+      `${a.readFailures.job}, ${ago(d.now - a.readFailures.at)}: ${a.readFailures.message}`,
+    );
+  add('Animation library', d.animLibrary);
   if (a.world) {
     const w = a.world;
     add(

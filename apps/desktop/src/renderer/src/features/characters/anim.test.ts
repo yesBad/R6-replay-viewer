@@ -380,6 +380,17 @@ describe('animation library store', () => {
     const { lib: l, bin } = lib();
     expect(AnimLibraryStore.from(l, bin).melee('knife', 'stand', 'hit')).toBeDefined();
   });
+
+  it('unit 123: a library built without the melee machine has no melee clip (the procedural swing plays)', () => {
+    const { lib: l, bin } = lib();
+    const s = AnimLibraryStore.from(
+      { ...l, melee: [], warnings: ['melee: state machine not found (…)'] },
+      bin,
+    );
+    expect(s.ready).toBe(true);
+    for (const k of ['knife', 'punch', 'gunButt'] as const)
+      expect(s.melee(k, 'stand', 'hit')).toBeUndefined();
+  });
 });
 
 describe('sampling only the canonical chain (unit 120)', () => {

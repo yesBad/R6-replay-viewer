@@ -18,7 +18,7 @@ import { hex, toUid } from '../core/bytes';
 import { type CliContext, takeFlag, takeOpt } from '../core/cliUtil';
 import { CLIP_TICK_RATE, clipLastTick, clipPhases, KIND_ANIM_CLIP, parseClip } from './clip';
 import { namedClipRefs } from './graph';
-import { buildAnimLibrary, findMeleeMachine, forgeAnimSource, publishAnimLibrary } from './library';
+import { buildAnimLibrary, forgeAnimSource, publishAnimLibrary } from './library';
 import { poseRigFromNodes, renderPoseSheet } from './sheet';
 
 const THERMITE = '423855929';
@@ -79,21 +79,17 @@ export async function run(args: string[], ctx: CliContext): Promise<number> {
       return 0;
     }
     case 'melee': {
-      const src = forgeAnimSource(forge);
-      const sm = findMeleeMachine(src);
-      if (!sm) {
-        console.error('melee state machine not found');
-        return 1;
-      }
-      const build = buildAnimLibrary(src);
-      console.log(`melee machine ${hex(sm.uid)} ${JSON.stringify(build.library.stats)}`);
+      const build = buildAnimLibrary(forgeAnimSource(forge));
+      const sm = build.library.stats?.meleeMachine;
+      console.log(`melee machine ${sm ? hex(sm) : 'not found'} ${JSON.stringify(build.library.stats)}`);
+      for (const w of build.library.warnings ?? []) console.log(`  warning: ${w}`);
       for (const m of build.library.melee) {
         const c = build.library.clips[m.clip];
         console.log(
           `  ${m.kind.padEnd(17)} ${m.posture.padEnd(10)} ${m.outcome.padEnd(5)} ${hex(BigInt(c.uid)).padStart(12)} ${c.name.padEnd(28)} ${c.duration.toFixed(2)} s phases ${c.phases.map((p) => p.toFixed(3)).join(' ')}`,
         );
       }
-      return 0;
+      return sm ? 0 : 1;
     }
     case 'render': {
       const op = resolveOperator(forge, hero);
@@ -122,6 +118,7 @@ export async function run(args: string[], ctx: CliContext): Promise<number> {
       const build = buildAnimLibrary(forgeAnimSource(forge));
       const lib = build.library;
       console.log(`reference ${JSON.stringify(lib.reference)} ${JSON.stringify(lib.stats)}`);
+      for (const w of lib.warnings ?? []) console.log(`  warning: ${w}`);
       for (const l of lib.locomotion ?? []) {
         const c = lib.clips[l.clip];
         console.log(

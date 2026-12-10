@@ -29,6 +29,7 @@ function writeLib(cacheDir: string, over: Record<string, unknown> = {}) {
       bin: 'clips.bin',
       clips: [],
       melee: [],
+      locomotion: [{ set: 'stand', gait: 'idle', dir: 0, speed: 0, lead: 0, lift: 0, clip: 0 }],
       ...over,
     }),
   );
@@ -43,6 +44,9 @@ describe('animLibraryState', () => {
     expect(animLibraryState(c, { fingerprint: 'fp2' })).toBe('stale');
     expect(animLibraryState(c, { mock: true })).toBe('stale');
     writeLib(c, { version: ANIM_LIBRARY_VERSION + 1 });
+    expect(animLibraryState(c, { fingerprint: 'fp1' })).toBe('stale');
+    // unit 123: a library without locomotion (Y11S4 before its clip layout was known) is built again
+    writeLib(c, { locomotion: [] });
     expect(animLibraryState(c, { fingerprint: 'fp1' })).toBe('stale');
     writeLib(c, { bin: 'gone.bin' });
     expect(animLibraryState(c, { fingerprint: 'fp1' })).toBe('missing');
@@ -146,6 +150,36 @@ describe('AnimLibraryService', () => {
     expect(s.reason).toBeUndefined();
     can = false;
     expect(await s.ensure()).toBe(true);
+  });
+
+  it('unit 123: a build without locomotion fails with the game build and the builder warnings', async () => {
+    const c = tmp();
+    const envs: unknown[] = [];
+    const d = deps(c, {
+      gameBuild: async () => '10050079',
+      build: async (env) => {
+        envs.push(env);
+        writeLib(c, {
+          locomotion: [],
+          clips: [{}],
+          warnings: ['locomotion: 0 of 24 clips (clip 0x62D431EAEC: 5925 B in an unknown clip layout)'],
+        });
+        return {};
+      },
+    });
+    const s = new AnimLibraryService(d);
+    expect(await s.ensure()).toBe(false);
+    expect(envs[0]).toMatchObject({ gameBuild: '10050079', fingerprint: 'fp1' });
+    expect(s.reason).toBe(
+      'build failed: library built without locomotion for game build 10050079 (1 clips): ' +
+        'locomotion: 0 of 24 clips (clip 0x62D431EAEC: 5925 B in an unknown clip layout)',
+    );
+    expect(s.describe()).toBe(`unavailable: ${s.reason}`);
+    // stale, so built again (up to the failure cap), not served
+    for (let i = 0; i < 2; i++) expect(await s.ensure()).toBe(false);
+    expect(envs.length).toBe(3);
+    expect(await s.ensure()).toBe(false);
+    expect(envs.length).toBe(3);
   });
 
   it('writes the procedural library under R6_MOCK (decodable clips, impact phase)', async () => {

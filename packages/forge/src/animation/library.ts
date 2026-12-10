@@ -28,11 +28,13 @@ import type {
   AnimPosture,
 } from '@r6/shared';
 import { ANIM_CLIP_MAGIC, crc32 } from '@r6/shared';
-import { forEachSubOfForge, kindOf, readSub } from '../character/forgeRead';
+import { forEachSubOfForge, readSub } from '../character/forgeRead';
 import { translationOf } from '../character/math';
 import { collectModel, resolveOperator } from '../character/resolve';
 import { buildRig } from '../character/rig';
+import { hex } from '../core/bytes';
 import type { Forge } from '../core/forge';
+import type { ForgeIndex } from '../core/forgeIndex';
 import {
   classifyDbno,
   classifyDeaths,
@@ -66,7 +68,7 @@ import {
   fpSkeletonFrom,
   fpSprintSpeed,
 } from './fp';
-import { hasStateNames, KIND_STATE_MACHINE, type NamedClipRef, namedClipRefs } from './graph';
+import { KIND_STATE_MACHINE, type NamedClipRef, namedClipRefs } from './graph';
 import { ACTION_TABLE, LOCO_MACHINE, LOCO_TABLE, measureLocoClip } from './locomotion';
 import { clipPose, type PoseRig, poseRigFromNodes } from './sheet';
 
@@ -89,16 +91,41 @@ export const ANIM_LIBRARY_BIN = 'clips.bin';
 
 /** The melee state machine in the current build (datapc64.forge). */
 export const MELEE_STATE_MACHINE = 0x3465065301n;
-const MELEE_NAMES = ['Knife_Start', 'Knife_Hit', 'Knife_Missed', 'GunButt_Start', 'Punch_Missed'];
+export const MELEE_NAMES = ['Knife_Start', 'Knife_Hit', 'Knife_Missed', 'GunButt_Start', 'Punch_Missed'];
 
 const HIPS = crc32('Hips') >>> 0;
+
+/**
+ * Unit 123: what a state-machine scan covered, for the "not found" diagnosis: the forges asked for, those
+ * missing from the index, assets read and failed (with the first error), state machines seen, and TOCs the
+ * index walk left out of the scanned forges (with the first error).
+ */
+export interface StateMachineScan {
+  forges: string[];
+  notIndexed: string[];
+  assets: number;
+  failed: number;
+  firstError?: string;
+  machines: number;
+  skippedTocs?: number;
+  skipError?: string;
+}
 
 /** Everything the build reads (the default reads the install; tests inject synthetic data). */
 export interface AnimBuildSource {
   read(uid: bigint): { kind: number; payload: Uint8Array } | undefined;
   kindOf(uid: bigint): number | undefined;
   /** State-machine records of the main data forge, for finding the melee machine when its uid moved. */
-  stateMachines?(fn: (uid: bigint, payload: Uint8Array) => void): void;
+  stateMachines?(fn: (uid: bigint, payload: Uint8Array) => void): StateMachineScan | undefined | void;
+  /**
+   * Unit 123: state machines of the other core data forges (`MELEE_WIDE_FORGES`), scanned only when the main
+   * data forge read cleanly and holds no melee machine.
+   */
+  moreStateMachines?(fn: (uid: bigint, payload: Uint8Array) => void): StateMachineScan | undefined | void;
+  /** Unit 123: why `read(uid)` found nothing or the wrong kind (not indexed, read error, kind per forge). */
+  explain?(uid: bigint): string;
+  /** Unit 123: reads that threw so far (decompression, I/O), with the first error. */
+  readErrors?(): { count: number; first?: string };
   /** Reference skeleton the locomotion clips are measured on (unit 49; Thermite's body rig). */
   rig?(): PoseRig | undefined;
   gameBuild?: string;
@@ -128,32 +155,195 @@ export function rigHipsHeight(rig: PoseRig): number | undefined {
   return translationOf(bind[i])[2];
 }
 
-export function forgeAnimSource(forge: Forge): AnimBuildSource {
+/** The main data forge (operators, animation graphs). */
+export const DATA_FORGE = 'datapc64.forge';
+/**
+ * Unit 123: the other core data forges the melee machine is looked for in when `datapc64.forge` has none
+ * (the on-demand forges hold clips too); map and bank forges are never scanned.
+ */
+export const MELEE_WIDE_FORGES = /^datapc64_ondemand(_set\d+|_playgo)?\.forge$/i;
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+export interface ForgeAnimSourceOptions {
+  /** Game build code of the install, stamped into the library (`gameBuild`). */
+  gameBuild?: string;
+}
+
+export function forgeAnimSource(forge: Forge, opts: ForgeAnimSourceOptions = {}): AnimBuildSource {
+  // unit 123: reads that throw are counted and the first is kept (they were skipped silently)
+  const errors = { count: 0, first: undefined as string | undefined };
+  const onError = (e: unknown, forgeName: string, asset: number) => {
+    errors.count++;
+    errors.first ??= `${forgeName} asset ${asset}: ${errText(e)}`;
+  };
+  const kinds = new Map<bigint, number | null>();
+  const read = (uid: bigint) => {
+    const s = readSub(forge, uid, undefined, onError);
+    return s ? { kind: s.kind, payload: s.payload } : undefined;
+  };
+  const scan = (names: string[], fn: (uid: bigint, payload: Uint8Array) => void): StateMachineScan => {
+    const r: StateMachineScan = { forges: names, notIndexed: [], assets: 0, failed: 0, machines: 0 };
+    for (const name of names) {
+      const fi = forge.index.forgeIndexOf(name);
+      const info = fi >= 0 ? forge.index.forges[fi] : undefined;
+      if (info?.skipped) {
+        r.skippedTocs = (r.skippedTocs ?? 0) + info.skipped;
+        r.skipError ??= info.skipError;
+      }
+      const ok = forEachSubOfForge(
+        forge,
+        name,
+        (s) => {
+          if (s.kind === KIND_STATE_MACHINE) {
+            r.machines++;
+            fn(s.uid, s.payload);
+          }
+        },
+        (e, f, a) => {
+          r.failed++;
+          r.firstError ??= `${f} asset ${a}: ${errText(e)}`;
+          onError(e, f, a);
+        },
+      );
+      if (!ok) r.notIndexed.push(name);
+      else for (const f of forge.index.d.assetForge) if (f === fi) r.assets++;
+    }
+    return r;
+  };
   return {
-    read: (uid) => {
-      const s = readSub(forge, uid);
-      return s ? { kind: s.kind, payload: s.payload } : undefined;
+    read,
+    kindOf: (uid) => {
+      // the verified kind of `kindOf`, through `read` so that failing reads are counted
+      const hit = kinds.get(uid);
+      if (hit !== undefined) return hit ?? undefined;
+      const k = forge.index.has(uid) ? read(uid)?.kind : undefined;
+      kinds.set(uid, k ?? null);
+      return k;
     },
-    kindOf: (uid) => kindOf(forge, uid),
-    stateMachines: (fn) => {
-      forEachSubOfForge(forge, 'datapc64.forge', (s) => {
-        if (s.kind === KIND_STATE_MACHINE) fn(s.uid, s.payload);
-      });
-    },
+    stateMachines: (fn) => scan([DATA_FORGE], fn),
+    moreStateMachines: (fn) =>
+      scan(
+        forge.index.forges.map((f) => f.name).filter((n) => MELEE_WIDE_FORGES.test(n)),
+        fn,
+      ),
+    explain: (uid) => explainUid(forge, uid),
+    readErrors: () => ({ ...errors }),
     rig: () => heroPoseRig(forge),
+    gameBuild: opts.gameBuild,
   };
 }
 
-/** The melee state machine: the known uid, else the state machine holding the melee state names. */
-export function findMeleeMachine(src: AnimBuildSource): { uid: bigint; payload: Uint8Array } | undefined {
+/**
+ * Unit 123: forges to walk again before a library build: the data forge, when the melee machine's known uid is
+ * not indexed and the forge's last walk left TOCs out. With the same Oodle DLL such gaps are kept for good
+ * (`retrySkipped`), so a transient read error during indexing would otherwise fail every build.
+ */
+export function animRewalkForges(index: ForgeIndex): string[] {
+  if (index.has(MELEE_STATE_MACHINE)) return [];
+  const fi = index.forgeIndexOf(DATA_FORGE);
+  return fi >= 0 && index.forges[fi].skipped ? [index.forges[fi].name] : [];
+}
+
+/** Unit 123: where `uid` is and what reading it gives, per location (for error messages). */
+export function explainUid(forge: Forge, uid: bigint): string {
+  const locs = forge.index.locations(uid);
+  if (!locs.length) return 'not in the forge index';
+  const out: string[] = [];
+  for (const l of locs) {
+    try {
+      const s = forge.reader.readAsset(l.asset).subs.find((x) => x.uid === uid);
+      out.push(s ? `kind ${hex(s.kind)} in ${l.forgeName}` : `not in its asset in ${l.forgeName}`);
+    } catch (e) {
+      out.push(`read failed in ${l.forgeName}: ${errText(e)}`);
+    }
+  }
+  return out.join(', ');
+}
+
+/** Melee state names that must be present for a partial match (blocks start at `Knife_Start`). */
+const MELEE_REQUIRED = 'Knife_Start';
+/** Fewest of `MELEE_NAMES` a state machine must hold to be used when no machine holds them all. */
+export const MELEE_MIN_NAMES = 3;
+
+export interface MeleeMachineSearch {
+  found?: { uid: bigint; payload: Uint8Array };
+  /** The machine holds only some of `MELEE_NAMES` (`names` of them). */
+  partial?: boolean;
+  names?: number;
+  /** One line per step that came back empty (known uid, data forge scan, wider scan). */
+  why: string[];
+}
+
+/** Melee state names a payload holds (0 without `Knife_Start`). */
+function meleeNameCount(p: Uint8Array): number {
+  const text = Buffer.from(p.buffer, p.byteOffset, p.byteLength).toString('latin1');
+  if (!text.includes(MELEE_REQUIRED)) return 0;
+  return MELEE_NAMES.filter((n) => text.includes(n)).length;
+}
+
+function describeScan(label: string, r: StateMachineScan | undefined | void, seen: number): string {
+  if (!r) return `${label}: ${seen} state machines, none with the melee states`;
+  if (r.notIndexed.length === r.forges.length)
+    return `${label}: ${r.forges.length ? `${r.forges.join(', ')} not in the forge index` : 'no forge to scan'}`;
+  let s = `${label}: ${r.machines} state machines in ${r.assets} assets of ${r.forges.length - r.notIndexed.length} forge(s), none with the melee states`;
+  if (r.notIndexed.length) s += `; not in the index: ${r.notIndexed.join(', ')}`;
+  if (r.failed) s += `; ${r.failed} assets failed to read (${r.firstError})`;
+  if (r.skippedTocs)
+    s += `; the index walk skipped ${r.skippedTocs} TOCs (${r.skipError ?? 'no error recorded'})`;
+  return s;
+}
+
+/**
+ * The melee state machine: the known uid, else the first state machine of the data forge holding every melee
+ * state name, else (unit 123) of the other core forges when the data forge read cleanly, else the machine
+ * holding the most of them (`Knife_Start` and at least MELEE_MIN_NAMES). `why` says what each step found.
+ */
+export function searchMeleeMachine(src: AnimBuildSource): MeleeMachineSearch {
+  const why: string[] = [];
+  const all = MELEE_NAMES.length;
+  let best: { uid: bigint; payload: Uint8Array; n: number } | undefined;
   const known = src.read(MELEE_STATE_MACHINE);
-  if (known?.kind === KIND_STATE_MACHINE && hasStateNames(known.payload, MELEE_NAMES))
-    return { uid: MELEE_STATE_MACHINE, payload: known.payload };
+  const k = hex(MELEE_STATE_MACHINE);
+  if (known?.kind === KIND_STATE_MACHINE) {
+    const n = meleeNameCount(known.payload);
+    if (n === all) return { found: { uid: MELEE_STATE_MACHINE, payload: known.payload }, why };
+    why.push(`known uid ${k}: ${n} of ${all} melee state names`);
+    if (n >= MELEE_MIN_NAMES) best = { uid: MELEE_STATE_MACHINE, payload: known.payload, n };
+  } else if (known) why.push(`known uid ${k}: kind ${hex(known.kind)}, not a state machine`);
+  else why.push(`known uid ${k}: ${src.explain?.(MELEE_STATE_MACHINE) ?? 'not found'}`);
+
   let found: { uid: bigint; payload: Uint8Array } | undefined;
-  src.stateMachines?.((uid, payload) => {
-    if (!found && hasStateNames(payload, MELEE_NAMES)) found = { uid, payload: payload.slice() };
-  });
-  return found;
+  const visit = (uid: bigint, payload: Uint8Array) => {
+    if (found) return;
+    const n = meleeNameCount(payload);
+    if (n === all) found = { uid, payload: payload.slice() };
+    else if (n >= MELEE_MIN_NAMES && (!best || n > best.n)) best = { uid, payload: payload.slice(), n };
+  };
+  let seen = 0;
+  const counted = (uid: bigint, payload: Uint8Array) => {
+    seen++;
+    visit(uid, payload);
+  };
+  if (src.stateMachines) {
+    const r = src.stateMachines(counted);
+    if (found) return { found, why };
+    why.push(describeScan(DATA_FORGE, r, seen));
+    // a forge that fails to read fails the same way elsewhere: the wide scan would only cost time
+    if (src.moreStateMachines && !(r && (r.failed || r.notIndexed.length))) {
+      seen = 0;
+      const w = src.moreStateMachines(counted);
+      if (found) return { found, why };
+      why.push(describeScan('on-demand forges', w, seen));
+    }
+  }
+  if (best) return { found: { uid: best.uid, payload: best.payload }, partial: true, names: best.n, why };
+  return { why };
+}
+
+/** The melee state machine (see `searchMeleeMachine`), or undefined. */
+export function findMeleeMachine(src: AnimBuildSource): { uid: bigint; payload: Uint8Array } | undefined {
+  return searchMeleeMachine(src).found;
 }
 
 /** Move family, outcome and preference (lower wins) of a melee state name. */
@@ -295,13 +485,22 @@ export interface AnimLibraryBuild {
   bin: Uint8Array;
 }
 
-/** Build the library (manifest + packed clip bytes) from the install. Throws when the melee machine is missing. */
+/**
+ * Build the library (manifest + packed clip bytes) from the install. A missing section (unit 123: the melee
+ * machine too) leaves its list empty and says why in `warnings`.
+ */
 export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = {}): AnimLibraryBuild {
   opts.progress?.('graph', 0, 1);
-  const sm = findMeleeMachine(src);
-  if (!sm) throw new Error('animation: melee state machine not found');
+  const warnings: string[] = [];
+  const search = searchMeleeMachine(src);
+  const sm = search.found;
+  if (!sm) warnings.push(`melee: state machine not found (${search.why.join('; ')})`);
+  else if (search.partial)
+    warnings.push(
+      `melee: machine ${hex(sm.uid)} holds ${search.names} of ${MELEE_NAMES.length} melee state names (${search.why.join('; ')})`,
+    );
   const isClip = (uid: bigint) => src.kindOf(uid) === KIND_ANIM_CLIP;
-  const refs = namedClipRefs(sm.payload, isClip);
+  const refs = sm ? namedClipRefs(sm.payload, isClip) : [];
   const parsed = new Map<bigint, AnimClip | null>();
   const clipOf = (uid: bigint): AnimClip | undefined => {
     let c = parsed.get(uid);
@@ -311,6 +510,16 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
       parsed.set(uid, c);
     }
     return c ?? undefined;
+  };
+  /** Unit 123: why a clip did not make it into the library. */
+  const clipWhy = (uid: bigint): string => {
+    const r = src.read(uid);
+    const what = !r
+      ? (src.explain?.(uid) ?? 'not found')
+      : r.kind !== KIND_ANIM_CLIP
+        ? `kind ${hex(r.kind)}, not a clip`
+        : `${r.payload.length} B in an unknown clip layout`;
+    return `clip ${hex(uid)}: ${what}`;
   };
   const sel = selectMeleeClips(refs, (uid) => {
     const c = clipOf(uid);
@@ -357,6 +566,10 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
     melee.push({ kind: p.kind, posture: p.posture, outcome: p.outcome, clip: ci });
     opts.progress?.('clips', i + 1, sel.picks.length);
   }
+  if (sm && !melee.length)
+    warnings.push(
+      `melee: no clip (${refs.length} clip refs, ${sel.blocks} blocks${refs[0] ? `; ${clipWhy(refs[0].clip)}` : ''})`,
+    );
 
   // unit 49: locomotion cycles (measured on the reference rig when there is one) and death clips
   opts.progress?.('locomotion', 0, LOCO_TABLE.length);
@@ -400,6 +613,12 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
     });
     opts.progress?.('locomotion', i + 1, LOCO_TABLE.length);
   }
+  if (locomotion.length < LOCO_TABLE.length) {
+    const miss = LOCO_TABLE.find((e) => !index.has(e.uid));
+    warnings.push(
+      `locomotion: ${locomotion.length} of ${LOCO_TABLE.length} clips${miss ? ` (${clipWhy(miss.uid)})` : ''}`,
+    );
+  }
   const actions: AnimActionClip[] = [];
   for (const a of ACTION_TABLE) {
     const ci = add(a.uid, a.name);
@@ -441,9 +660,16 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
     dbnoActions++;
   }
   opts.progress?.('deaths', 1, 1);
+  if (!dm) warnings.push(`deaths: death machine not found (known uid ${hex(DEATH_MACHINE)})`);
+  else if (!deaths.length) warnings.push('deaths: no clip');
 
   // unit 54: first person (skeleton, generic FP clips, FP melee)
   const fp = buildFpSection(src, add, isClip);
+  if (!fp)
+    warnings.push(
+      `fp: skeleton ${hex(FP_SKELETON)} not found (${src.explain?.(FP_SKELETON) ?? 'no record'})`,
+    );
+  else if (!Object.keys(fp.clips).length) warnings.push('fp: no generic clip');
   const bin = new Uint8Array(offset);
   let o = 0;
   for (const p of parts) {
@@ -461,7 +687,7 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
     actions,
     deaths,
     stats: {
-      meleeMachine: Number(sm.uid & 0xffffffffffffn),
+      meleeMachine: sm ? Number(sm.uid & 0xffffffffffffn) : 0,
       clipRefs: refs.length,
       namedRefs: refs.filter((r) => r.name).length,
       blocks: sel.blocks,
@@ -483,6 +709,13 @@ export function buildAnimLibrary(src: AnimBuildSource, opts: AnimBuildOptions = 
     library.stats = { ...library.stats, fpClips: Object.keys(fp.clips).length, fpMelee: fp.melee.length };
   }
   if (refHips !== undefined) library.reference = { hips: round3(refHips) };
+  // unit 123: reads that threw, and the sections that came out empty (absent when everything built)
+  const errs = src.readErrors?.();
+  if (errs?.count) {
+    library.stats = { ...library.stats, readErrors: errs.count };
+    warnings.push(`reads: ${errs.count} assets failed to read (first: ${errs.first})`);
+  }
+  if (warnings.length) library.warnings = warnings;
   if (src.gameBuild) library.gameBuild = src.gameBuild;
   if (opts.fingerprint) library.fingerprint = opts.fingerprint;
   return { library, bin };
