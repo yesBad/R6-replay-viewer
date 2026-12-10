@@ -7,7 +7,7 @@
  *   build.json      cache key + stats
  *
  * Materials: the item's default skin replaces the saturated ID material (like `defaultWeaponSkin` for
- * weapons); lens glass (planar groups facing ±Y on sights) and the reticle (shader class 25) are flagged for
+ * weapons); lens glass (planar groups facing ±Y on sights) and the reticle (shader class 25 / 26) are flagged for
  * the renderer, which draws them itself (see contracts/attachments.ts).
  */
 import fs from 'node:fs';
@@ -21,7 +21,7 @@ import type {
   Vec3,
 } from '@r6/shared';
 import { attachmentUrl } from '@r6/shared';
-import { readSub } from '../character/forgeRead';
+import { kindOf, readSub } from '../character/forgeRead';
 import {
   bakeBindPose,
   buildRigidGlb,
@@ -39,12 +39,13 @@ import {
   specMap,
 } from '../character/index';
 import { type CharacterDeps, type MaterialContext, MaterialLoader } from '../character/materials';
-import type { BindingRecord } from '../character/records';
+import { type BindingRecord, scanU64Refs } from '../character/records';
 import { bindPoseMatrices, buildRig } from '../character/rig';
 import type { DecodedMesh, JobContext, MaterialDef } from '../contracts';
 import { encodePng } from '../core/png';
 import { type PreviewMesh, writePreview } from '../core/preview';
 import { decodeTextureData, mipForSize, readMaterial, readTextureMap } from '../material';
+import { KIND_TEXTURE_SPEC } from '../material/layout';
 import { decodeMesh } from '../mesh';
 import { hex8, magnificationOf, NODE } from './records';
 import {
@@ -67,13 +68,100 @@ import {
 } from './skin';
 import { type Xform, xround } from './xform';
 
-/** Bumped when the output format / logic changes (invalidates cached attachment builds). */
-export const ATTACHMENT_BUILD_VERSION = 1;
+/**
+ * Bumped when the output format / logic changes (invalidates cached attachment builds). 2 (unit 129): a part
+ * whose records could not be read is no longer cached as a final error manifest (`record not found`), and a
+ * record of an unknown kind is an error, not an empty model; successful builds are byte-identical to 1.
+ */
+export const ATTACHMENT_BUILD_VERSION = 2;
 /**
  * Unit 85: version of the equipped-skin builds (`<uid>-<skin>` keys) only, checked by the build's own cache
  * test (the asset service stamps `at<ATTACHMENT_BUILD_VERSION>` on every key).
  */
 export const ATTACHMENT_SKIN_VERSION = 1;
+
+/**
+ * Shader classes of collimated reticles: 25, and 26 (unit 129: new in Y11S4, first on Glaz's EosHolo
+ * `379128554145`, whose Y11S3 reticle was class 25), drawn by the renderer instead of the GLB.
+ */
+export const RETICLE_CLASSES: ReadonlySet<number> = new Set([25, 26]);
+/** Material component of the class-26 reticle: `u32 kind, u64 texture spec (87CE3D94), u8` (unit 129). */
+export const KIND_RETICLE_MASK = 0x610370c5;
+
+/**
+ * The reticle mask of a material whose texture slots are empty (class 26): material → its `610370C5`
+ * component → texture spec → texture map. Undefined when there is none.
+ */
+export async function reticleMask(
+  forge: JobContext['forge'],
+  material: bigint,
+  deps: Pick<CharacterDeps, 'resolveSpec'>,
+): Promise<bigint | undefined> {
+  const m = readSub(forge, material);
+  if (!m) return undefined;
+  const has = (v: bigint, kind: number) => forge.index.has(v) && kindOf(forge, v) === kind;
+  for (const c of scanU64Refs(m.payload, (v) => has(v, KIND_RETICLE_MASK), material)) {
+    const cs = readSub(forge, c);
+    if (!cs) continue;
+    for (const spec of scanU64Refs(cs.payload, (v) => has(v, KIND_TEXTURE_SPEC), c)) {
+      const map = await deps.resolveSpec?.(forge, spec);
+      if (map !== undefined) return map;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The class-26 reticle's texture is a multi-channel signed distance field (unit 129): the shape is where the
+ * median of R, G and B is above 0.5 (each channel alone has the far-field corner blocks MSDF generators
+ * leave), alpha is opaque. The renderer takes reticles as alpha masks, so the field is turned into one.
+ */
+export const RETICLE_MSDF_CLASS = 26;
+/** Upscale of an MSDF reticle when it is turned into a mask (128² → 512²: the edge stays sharp). */
+const MSDF_UPSCALE = 4;
+/** Median change over one output pixel at the edge (judgement: a 4-texel field range at 4× upscale). */
+const MSDF_EDGE = 0.5 / (4 * MSDF_UPSCALE);
+
+/**
+ * MSDF → alpha mask (white, alpha = coverage), `scale`× larger: each output pixel samples the three channels
+ * bilinearly, takes their median and maps it to coverage over about one output pixel around 0.5.
+ */
+export function msdfMask(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  scale = MSDF_UPSCALE,
+): { rgba: Uint8Array; width: number; height: number } {
+  const w = width * scale;
+  const h = height * scale;
+  const out = new Uint8Array(w * h * 4);
+  const at = (x: number, y: number, c: number) =>
+    rgba[(Math.min(height - 1, Math.max(0, y)) * width + Math.min(width - 1, Math.max(0, x))) * 4 + c];
+  const ch = [0, 0, 0];
+  for (let y = 0; y < h; y++) {
+    const sy = (y + 0.5) / scale - 0.5;
+    const y0 = Math.floor(sy);
+    const fy = sy - y0;
+    for (let x = 0; x < w; x++) {
+      const sx = (x + 0.5) / scale - 0.5;
+      const x0 = Math.floor(sx);
+      const fx = sx - x0;
+      for (let c = 0; c < 3; c++) {
+        const a = at(x0, y0, c) * (1 - fx) + at(x0 + 1, y0, c) * fx;
+        const b = at(x0, y0 + 1, c) * (1 - fx) + at(x0 + 1, y0 + 1, c) * fx;
+        ch[c] = (a * (1 - fy) + b * fy) / 255;
+      }
+      const m = Math.max(Math.min(ch[0], ch[1]), Math.min(Math.max(ch[0], ch[1]), ch[2]));
+      const cover = Math.min(1, Math.max(0, (m - 0.5) / MSDF_EDGE + 0.5));
+      const o = (y * w + x) * 4;
+      out[o] = 255;
+      out[o + 1] = 255;
+      out[o + 2] = 255;
+      out[o + 3] = Math.round(cover * 255);
+    }
+  }
+  return { rgba: out, width: w, height: h };
+}
 
 /** Largest reticle mask edge written (the 2.5x reticle is 512×1024). */
 const RETICLE_MAX_EDGE = 1024;
@@ -408,6 +496,8 @@ export async function buildAttachment(
       fs.rmSync(path.join(dir, f), { force: true });
 
   let resolved: ResolvedAttachment;
+  const reads = ctx.forge.reader.readErrors;
+  const reads0 = reads.count;
   try {
     if (!parsedKey) throw new Error(`invalid uid '${uid}'`);
     resolved = resolveAttachment(ctx.forge, BigInt(parsedKey.uid));
@@ -468,6 +558,13 @@ export async function buildAttachment(
     return asset;
   };
   if (resolved.error) {
+    // unit 129: a chain cut by forge reads that failed is not an answer: no manifest, so the asset service
+    // reports the part missing and builds it again (a cached error manifest would hide it for good)
+    const failed = reads.count - reads0;
+    if (failed > 0)
+      throw new Error(
+        `${resolved.error}: ${failed} forge read${failed === 1 ? '' : 's'} failed (first since the index opened: ${reads.first ?? '?'})`,
+      );
     asset.error = resolved.error;
     info.complete = true; // an unresolvable chain is a final answer for this install
     return finish();
@@ -621,10 +718,12 @@ export async function buildAttachment(
         const def = uidMat !== undefined ? await defOf(uidMat) : undefined;
         const shape = groupShape(p.geo, g.indices);
         const cls = (def as (MaterialDef & { shaderClass?: number }) | undefined)?.shaderClass;
-        if (cls === 25 && def) {
-          const tex = def.albedo;
+        if (cls !== undefined && RETICLE_CLASSES.has(cls) && def) {
+          // unit 129: the Y11S4 reticle shader (class 26) keeps its mask behind a component, not in a slot
+          const tex =
+            def.albedo ?? (uidMat !== undefined ? await reticleMask(ctx.forge, uidMat, deps) : undefined);
           if (tex !== undefined && !reticleFiles.has(tex))
-            reticleFiles.set(tex, await writeReticle(ctx, deps, dir, key, tex));
+            reticleFiles.set(tex, await writeReticle(ctx, deps, dir, key, tex, cls === RETICLE_MSDF_CLASS));
           const file = tex !== undefined ? reticleFiles.get(tex) : undefined;
           const uv = quadUvMap(p.geo, g.indices, shape.min);
           reticles.push({
@@ -857,12 +956,14 @@ async function writeReticle(
   dir: string,
   key: string,
   tex: bigint,
+  msdf = false,
 ): Promise<string | undefined> {
   try {
     const td = await deps.readTextureMap(ctx.forge, tex, ctx.textureTier);
     if (!td) return undefined;
-    const img = await decodeTextureData(td, mipForSize(td, RETICLE_MAX_EDGE));
-    if (!img) return undefined;
+    const raw = await decodeTextureData(td, mipForSize(td, RETICLE_MAX_EDGE));
+    if (!raw) return undefined;
+    const img = msdf ? msdfMask(raw.rgba, raw.width, raw.height) : raw;
     const file = `reticle_${tex}.png`;
     fs.writeFileSync(path.join(dir, file), encodePng(img.rgba, img.width, img.height));
     return file;

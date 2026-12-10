@@ -153,3 +153,83 @@ describe('diagnostics report (unit 108)', () => {
     expect(report).not.toMatch(/alice/i);
   });
 });
+
+describe('diagnostics report (unit 124)', () => {
+  it('adds build identity, GPU, quality, switches, fallbacks, the self-test and recent errors', () => {
+    const base = input();
+    const text = formatDiagnostics({
+      ...base,
+      query: {
+        ...base.query,
+        client: {
+          gpu: {
+            renderer: 'ANGLE (Vendor, Mock GPU Direct3D11 vs_5_0 ps_5_0, D3D11)',
+            version: 'WebGL 2.0',
+            limits: { MAX_TEXTURE_SIZE: 16384, MAX_SAMPLES: 8 },
+            extensions: { EXT_color_buffer_float: true, EXT_disjoint_timer_query_webgl2: false },
+          },
+          quality: 'high (3D 100 %)',
+          switches: ['render.shadows=false'],
+          fallbacks: [
+            {
+              area: 'weapons',
+              item: 'rifle (third person)',
+              fallback: 'proxy gun',
+              reason: 'operator export has no weapon models',
+              firstAt: NOW,
+              lastAt: NOW,
+              count: 3,
+            },
+          ],
+        },
+      },
+      identity: { status: 'newer', lines: ['content manifest 1 is not in the build catalog'] },
+      gpuDriver: 'driver 31.0.1',
+      selfTest: {
+        at: NOW - 60_000,
+        ms: 2500,
+        checks: [
+          { id: 'index', label: 'Forge index', state: 'pass', ms: 3, detail: 'fresh' },
+          {
+            id: 'oodle:datapc64.forge',
+            label: 'Oodle datapc64.forge',
+            state: 'fail',
+            ms: 12,
+            detail: 'Oodle: chunk 0',
+          },
+        ],
+      },
+      logDir: '%USERPROFILE%\\AppData\\Roaming\\R6 Replay Viewer\\logs',
+      recentErrors: ['2026-12-09T11:59:00.000Z ERROR [assets] boom\n    at x'],
+    }).split('\n');
+    const at = text.indexOf('Build identity: NEWER THAN THE APP KNOWS');
+    expect(at).toBeGreaterThan(0);
+    expect(text.slice(at)).toEqual([
+      'Build identity: NEWER THAN THE APP KNOWS',
+      '  - content manifest 1 is not in the build catalog',
+      'GPU: ANGLE (Vendor, Mock GPU Direct3D11 vs_5_0 ps_5_0, D3D11) · WebGL 2.0 · driver 31.0.1',
+      'GPU limits: MAX_TEXTURE_SIZE 16384 · MAX_SAMPLES 8',
+      'GPU extensions missing: EXT_disjoint_timer_query_webgl2',
+      'Quality: high (3D 100 %)',
+      'Changed switches: render.shadows=false',
+      'Fallbacks: 1 (3 times)',
+      '  - weapons: rifle (third person) → proxy gun ×3 (operator export has no weapon models)',
+      'Check game files: 1 pass · 1 FAIL · 2.5 s · 60 s ago',
+      '  - PASS Forge index (3 ms): fresh',
+      '  - FAIL Oodle datapc64.forge (12 ms): Oodle: chunk 0',
+      'Logs: %USERPROFILE%\\AppData\\Roaming\\R6 Replay Viewer\\logs',
+      'Recent warnings and errors: 1',
+      '  2026-12-09T11:59:00.000Z ERROR [assets] boom',
+    ]);
+  });
+
+  it('without renderer data the report reads as before; empty sections say none', () => {
+    expect(formatDiagnostics(input())).not.toMatch(/Fallbacks|GPU|Recent warnings/);
+    const text = formatDiagnostics(
+      input({ query: { client: { fallbacks: [], switches: [] } }, recentErrors: [] }),
+    );
+    expect(text).toContain('Fallbacks: none');
+    expect(text).toContain('Changed switches: none (all defaults)');
+    expect(text).toContain('Recent warnings and errors: none');
+  });
+});

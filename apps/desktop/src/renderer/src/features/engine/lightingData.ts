@@ -20,6 +20,7 @@ import type {
   Vec3,
 } from '@r6/shared';
 import * as THREE from 'three';
+import { recordFallback } from '../diagnostics/fallbacks';
 import type { LoadedMap } from './context';
 import { MAX_GI_VOLUMES } from './lightingShader';
 import { releaseAfterUpload } from './map/textures';
@@ -497,6 +498,7 @@ async function fetchLightingFiles(
         .catch((e) => {
           if (signal?.aborted) throw e;
           console.warn('[lighting] sky panorama unavailable', e);
+          recordFallback('lighting', 'sky panorama', 'estimated sky colour', e); // unit 124
           return null;
         })
     : Promise.resolve(null);

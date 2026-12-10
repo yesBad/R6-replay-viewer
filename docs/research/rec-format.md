@@ -132,6 +132,14 @@ Eye height (to calibrate, estimates): stand 1.60–1.70 (Head bone 1.641), crouc
 
 Drones: masks `1c0`/`1e0` (position), `3c0`/`3e0` (position + yaw quat), ~28 Hz. Black Eye: `3c0`/`3e0` in flight then `0x280` full-quat updates. Fixed cams (e.g. `f00cea9a`) mostly send `0x420` (no pose) — position must come from map data or spawn records. Gadget spawn counters (research note from sound agent: 142 thrown/placed, 146 deployed, 98/266 projectile), flags `0x0380/0x07C0/0x3FC0`. Same position rule is 95.6 % plausible on non-pawn entities.
 
+Device frames and views (unit 128, measured on 148 rounds of 7 built maps; [units/128-device-cameras.md](../units/128-device-cameras.md)):
+
+- **Map security cameras** (`725A7F58`, uid 0): the position is the mount point on the ceiling; on every built map the map's camera prop (meshes `22439858489` / `22439858518`, a dome reaching 0.115 / 0.215 m down) sits at exactly that position with the same rotation. The view is mount × Rz(yaw) · Rx(pitch) from possession `0x1000`: 0 % of forward rays blocked, against 32 % with the pitch flipped and 50 % in the world frame. Each map also has one camera entity with an identity rotation and no prop that nobody views (a placeholder).
+- **Black Eye** (`725A7F58+B2133B51+16F69084`): device +Z points out of the surface it sticks to (the surface is 0.05 m along −Z). The look angles are gravity-levelled, not mount-relative: rest direction = +Z, yaw adds to the heading of +Z (on floors and ceilings, of −Y), pitch adds to its elevation (walls look down with negative pitch, ceilings sit at +57..+77°, a floor at −90°). 6 % of forward rays blocked within 1 m over 3899 samples, against 86 % for the device quaternion.
+- **Placed gadget cameras** (Bulletproof Camera, Evil Eye, …): the same gimbal as Black Eye (0–9 % blocked against 7–93 % mount-relative).
+- **Drones**: the origin is 0.067 m above the floor (median); the quaternion is yaw only. Look angles exist in 10–30 % of drone viewing spans (yaw ±45°, pitch −35..+20°).
+- Viewing spans resolve to a device track in nearly every round, and switching between cameras leaves no gap (median 0 s). There is no zoom or FOV field for device views.
+
 ### 2.4 Destruction: the destructible component (unit 33)
 
 **Update framing.** The "u16 mask" of §2 is really `u8 compMask` at +4 and, when component `0x80` (transform) is set, `u8 propMask` at +5. Component bits follow the entity's spawn tag list: tag _i_ owns bit `0x80 >> (1 + i)`. Component data follows in descending bit order. Transform props: `0x01` pos (16 B: xyz + pad), `0x02` rot (16 B quat), `0x04` (1 B), `0x08` (2 B), `0x10` (1 B). `(mask & 0x180) == 0x180` is "transform with position".
@@ -242,6 +250,53 @@ One swing's hits usually arrive within 0.05 s. A swing that cuts neighbouring ce
 
 Hit-indicator nodes (`86BA476F` children, §5.2) carry no damage type, and the one measured melee kill has none.
 
+### 2.6 Rappel (unit 127)
+
+There is no rappel flag. A pawn on a rope is told by its **body quaternion**, which is yaw-only everywhere else.
+On the rope the game turns the pawn frame onto the wall:
+
+| Stance               | Body forward (+Y)  | Body up (+Z)        | Measured `up.z` / `fwd.z` |
+| -------------------- | ------------------ | ------------------- | ------------------------- |
+| Upright (not on one) | horizontal, facing | world up            | 1 / 0                     |
+| Seated (feet first)  | world up           | out of the wall (n) | ≈ 0 / +1                  |
+| Aussie (head down)   | world down         | out of the wall (n) | ≈ 0 / −1                  |
+
+- **Attach and detach** are 0.15–0.2 s ramps of the tilt: the seated attach pitches the body back (forward
+  turns from the wall to up), the Aussie entry from an edge pitches it forward (forward turns from the drop to
+  down). The rotation is replicated on change only, so it holds while the player hangs still.
+- **Stance changes** happen on the rope without passing upright: the frame turns 180° about the wall normal
+  in ≈ 0.35 s, and the up vector stays horizontal. A seated → Aussie → seated sequence is one span.
+- **Root position**: the pawn root hangs in the wall plane, below the hook. The foot IK targets (§2.1) are
+  root-local in the tilted body frame, ≈ (−0.35, −0.9, 0): on the wall, 0.9 m below the root. While the
+  attach and detach play, the IK component's field byte changes from 06 to 04 / 05 and its entries switch
+  to hashes `0x6FA387E3` / `0xFB24C4BB` with tag `0x0b` and a target entity that has no updates of its own.
+- **Speeds on the rope** (every 0.1 s of 26,395 samples, a third of the corpus): vertical 63 % near 0,
+  climbing peaks at 2.5–3 m/s with a shoulder at 1.5–2 m/s; descent spreads to −8 m/s (fast descent);
+  sideways 1–3 m/s.
+
+**Corpus** (314 rounds decoded with the Y10S4, Y11S3 and Y11S4 profiles, Y11S1 included): 911 spans, all on attacker
+operators, 126 with an Aussie phase, 17 still tilted when the track ends (death or round end on the rope). The
+decoder (`channels/entities/rappel.ts`) calls a sample tilted when `up.z < 0.5`, takes the stance from the
+sign of `fwd.z` with a ±0.3 hysteresis, and the wall normal from the mean horizontal up vector of the fully
+tilted samples (`PlayerTrack.rappel`). Confidence: high; no false positive was seen (no defender, no
+non-rope tilt).
+
+**Rope entities** (templates the same on Y10S4, Y11S3 and Y11S4). Each attacker gets two entities at the
+end of the prep phase, pooled at z = −100 until used:
+
+- **Hook**, spawn payload holding the u64 template `0x5A23121FFD` (at ≈ +58): position updates
+  (`mask & 0x180 == 0x180`, +6) on the edge above the attach point, then rotation-only updates
+  (q ≈ (0.38, −0.02, −0.05, 0.92)); it slides along the edge with the player (x 51.6 → 52.2 on Villa R07),
+  and its x, y equal the pawn's on the rope.
+- **Rope**, template `0x5A2312A2FC`: placed once at the anchor, then component `0x40` updates
+  `40 u32 n, n × {f32 x, y, z, w}` with alternating top (w = 1, near the anchor) and bottom (w = 3, ≈ 0.65 m
+  out of the wall at the pawn's height) points: the rope's simulated end points, several per frame.
+
+The decoder matches a span to the hook with a sample (or the one held) within 2 s of the span's start closest
+to the pawn horizontally, within 1.5 m. 905 of 911 corpus spans get a hook. The other 6 are one Y10S4 player
+whose hook kept its first position while its later ropes were placed elsewhere (its rope entity still moved:
+the rope's top points would place them), and one 0.9 s span.
+
 ## 3. Possession `35C4A4AC`
 
 Y11S4 moved the bits (`index` and `view type` are gone, every higher bit is two places lower): [rec-y11s4.md](rec-y11s4.md) §1.
@@ -257,7 +312,7 @@ Static = `u64 len, u8 count`; records = `u8 count; count × {u64 playerId, u16 f
 | `0x80`                                                                                                                                                              | u8                 | view type                                                                     |
 | `0x100`                                                                                                                                                             | u64                | drone/camera being viewed (0 = none)                                          |
 | `0x400`                                                                                                                                                             | u64                | the player's body (pawn) entity; 0 after death; set for attackers at prep end |
-| `0x1000`                                                                                                                                                            | f32 yaw, f32 pitch | radians; yaw ±1.57, pitch −1.44..0.49 (camera look angles)                    |
+| `0x1000`                                                                                                                                                            | f32 yaw, f32 pitch | radians; yaw ±1.57, pitch −1.44..0.49 (camera look angles, §2.3)              |
 | `0x01`, `0x02`                                                                                                                                                      | none               | —                                                                             |
 | 1592/1604 records parse exactly; failures are entries with flags `0x2001`. Dead players view entities like `66ded60957` (world cameras).                            |
 | Robust fallback for pawn↔player: find each pawn id's 8 bytes in possession records and assign to the nearest preceding header playerid (10/10 correct on 3 rounds). |

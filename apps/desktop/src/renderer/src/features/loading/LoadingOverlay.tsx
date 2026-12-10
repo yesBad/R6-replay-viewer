@@ -16,6 +16,9 @@ import { type ReactNode, useEffect, useState } from 'react';
 import { invoke } from '../../bridge';
 import { useSettings } from '../../data';
 import { Button, DateChip, Kbd, Spinner } from '../../ui';
+import { noteDiagnosticsRound } from '../diagnostics/client';
+import { FallbackBadge } from '../diagnostics/FallbackBadge';
+import { diagnosticsRequest } from '../diagnostics/request';
 import { teamVar } from '../hud/team';
 import { MapArt } from '../library/MapArt';
 import { formatEta, formatEtaShort } from './eta';
@@ -262,10 +265,15 @@ function Failure({
  */
 function CopyDiagnostics({ round, worldId }: { round?: RoundData; worldId?: string }) {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const { settings } = useSettings();
   const copy = async () => {
     holdLoading();
     try {
-      const r = await invoke('assets:diagnostics', { ...diagnosticsQuery(round, worldId), copy: true });
+      // unit 124: with the renderer's side (fallbacks, GPU, switches)
+      const r = await invoke(
+        'assets:diagnostics',
+        diagnosticsRequest(settings, { round: diagnosticsQuery(round, worldId), copy: true }),
+      );
       // main copies it; otherwise (browser preview, a failed copy) the page's clipboard, or say it failed
       if (r.copied !== true) {
         if (!navigator.clipboard) throw new Error('no clipboard');
@@ -309,6 +317,11 @@ export function LoadingOverlay({ roundKey, roundRef, round, match, onBack, onRet
     return () => clearTimeout(t);
   }, [active, reduced]);
   const now = useNow(active);
+  // unit 124: Settings › Diagnostics reports on the round last opened (its ids only, never its players)
+  const worldForDiagnostics = loadInfo(roundRef, round, match).worldId;
+  useEffect(() => {
+    if (round) noteDiagnosticsRound(diagnosticsQuery(round, worldForDiagnostics));
+  }, [round, worldForDiagnostics]);
   if (!active && !shown) return null;
 
   const current = st.key === roundKey;
@@ -456,6 +469,8 @@ export function LoadingOverlay({ roundKey, roundRef, round, match, onBack, onRet
             <StageRow key={s.id} s={s} now={now} reduced={reduced} />
           ))}
         </ul>
+        {/* unit 124: stand-ins so far this session */}
+        <FallbackBadge className="mt-2 block" testId="loading-fallbacks" />
       </div>
 
       {/* overall progress */}

@@ -8,6 +8,7 @@
  */
 import { crc32, type Vec3 } from '@r6/shared';
 import * as THREE from 'three';
+import { recordFallback } from '../diagnostics/fallbacks';
 import { applyLightingHook } from '../engine/lightingShader';
 import { warmFlags } from '../engine/warmFlags';
 import type { LoadedCharacter, LoadedPart, LoadedWeapon, SkinnedSource } from './assets';
@@ -834,6 +835,13 @@ export function disposeSharedWeaponResources(): void {
   proxyWeaponMatVm = null;
 }
 
+/** Unit 124: why a held weapon has no model (the fallback registry's reason). */
+export function proxyWeaponReason(character: LoadedCharacter | undefined): string {
+  if (!character) return 'the operator model is not loaded';
+  if (!character.weapons.length) return `the ${character.heroName} export has no weapon models`;
+  return `no model of this weapon in the ${character.heroName} export, and the replay weapon did not load`;
+}
+
 /** Choose the GLB weapon for a held weapon (item uid, then slot), if loaded. */
 export function pickWeapon(
   character: LoadedCharacter | undefined,
@@ -874,6 +882,11 @@ export class WeaponHolder {
   private kept = new Map<string, KeptWeapon>();
   /** Builds made (tests / stats). */
   builds = 0;
+  /**
+   * Unit 124: set by the holders that show a replay's weapon (character, viewmodel): why no model was found, so a
+   * proxy gun is recorded as a fallback. Warm-up holders leave it unset (their proxies are on purpose).
+   */
+  proxyWhy?: () => string;
 
   /**
    * `keep` (unit 115, the viewmodel's): how many earlier builds to keep for a switch back (0: none, every change
@@ -939,6 +952,14 @@ export class WeaponHolder {
         this.group.add(mesh);
       }
       if (glb.optic) {
+        // unit 124: the procedural rail optic stands in for the replay weapon's real sight (unit 55)
+        if (this.proxyWhy)
+          recordFallback(
+            'optics',
+            `weapon ${glb.itemUid} (${this.viewmodel ? 'first person' : 'third person'})`,
+            'procedural rail optic',
+            'the replay weapon with its attachments did not load; the operator export gun has no sight',
+          );
         // the export has no attachments: mount the optic the sight line was computed for
         const geo = buildOpticGeometry(glb.optic.railTop, glb.sightHeight, glb.optic.y);
         this.ownedGeo.push(geo);
@@ -958,6 +979,14 @@ export class WeaponHolder {
       };
       return;
     }
+    // unit 124: once per weapon change (the key check above returns early on repeats), never per frame
+    if (this.proxyWhy)
+      recordFallback(
+        'weapons',
+        `${kind} (${this.viewmodel ? 'first person' : 'third person'})`,
+        'proxy gun',
+        this.proxyWhy(),
+      );
     let geo = proxyWeaponGeo.get(kind);
     if (!geo) {
       geo = buildWeaponGeometry(kind);
@@ -1132,6 +1161,7 @@ export class CharacterView {
       return c;
     };
     this.weapon = new WeaponHolder(false, adapt, RENDER_ORDER.body);
+    this.weapon.proxyWhy = () => proxyWeaponReason(this.character); // unit 124
     this.held = new WeaponHolder(false, adapt, RENDER_ORDER.body);
     this.shield = new WeaponHolder(false, adapt, RENDER_ORDER.body);
     this.flash = createFlashSprite(RENDER_ORDER.flash - 990, false);

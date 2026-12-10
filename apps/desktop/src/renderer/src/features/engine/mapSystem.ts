@@ -12,6 +12,7 @@ import type { MapSceneManifest } from '@r6/shared';
 import * as THREE from 'three';
 import { buildTag, loadMapScene, mapLoadProgress } from '../../data';
 import { markReady, registerTestHook } from '../../test/r6test';
+import { recordFallback } from '../diagnostics/fallbacks';
 import { effectiveDrawDistance } from './AdaptiveQuality';
 import type { EngineContext } from './context';
 import { buildGhost } from './ghost';
@@ -167,6 +168,7 @@ export function register(): void {
     if (res.empty) {
       res.dispose();
       console.warn('[map] scene has no placements; showing the ghost map');
+      recordFallback('map', 'map scene', 'ghost map', 'the scene has no placements'); // unit 124
       showGhost(ctx);
       return;
     }
@@ -256,6 +258,7 @@ export function register(): void {
         if (!ac.signal.aborted) {
           mapLoadProgress.fail(e);
           console.warn('[map] load failed; showing the ghost map', e);
+          recordFallback('map', 'map scene', 'ghost map', e); // unit 124
           showGhost(ctx);
         }
       }

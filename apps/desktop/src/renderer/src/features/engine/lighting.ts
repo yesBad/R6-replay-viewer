@@ -42,6 +42,7 @@ import type { MapEnvironment, MapExposure, MapSkyEstimate, Vec3 } from '@r6/shar
 import { worldToThree } from '@r6/shared';
 import * as THREE from 'three';
 import { markReady, registerTestHook } from '../../test/r6test';
+import { recordFallback } from '../diagnostics/fallbacks';
 import type { EngineContext, LoadedMap } from './context';
 import { CutSnap } from './cutSnap';
 import { profileMark, profileResume } from './EngineProfile';
@@ -712,6 +713,15 @@ export class LightingRig {
     this.loadError = undefined;
     if (map?.root) hookTree(map.root);
     if (!map?.manifest.lighting) {
+      // unit 124: a map scene without lighting data (an older or failed extraction) is lit by the defaults
+      if (map && map.manifest.source?.stamp !== 'mock') {
+        recordFallback(
+          'lighting',
+          'map lighting (GI, sun, sky)',
+          'default sun and sky',
+          'the map scene has no lighting data',
+        );
+      }
       this.applySunSky(DEFAULT_SUNSKY);
       this.setReady(true);
       return;
@@ -737,6 +747,7 @@ export class LightingRig {
       if (ac.signal.aborted) return;
       this.loadError = (e as Error).message;
       console.warn('[lighting] map lighting unavailable', e);
+      recordFallback('lighting', 'map lighting (GI, sun, sky)', 'default sun and sky', e); // unit 124
       this.applySunSky(DEFAULT_SUNSKY);
     }
     if (!ac.signal.aborted) this.setReady(true);
@@ -822,6 +833,7 @@ export class LightingRig {
         });
       } catch (e) {
         console.warn('[lighting] sun bounce failed; the bake as stored', e);
+        recordFallback('lighting', 'sun bounce', 'the GI bake as stored', e); // unit 124
       }
     }
     const b = ok ? this.bounce : null;
@@ -1231,6 +1243,7 @@ export class LightingRig {
       this.scene.environment = rt.texture;
     } catch (e) {
       console.warn('[lighting] sky env map unavailable', e);
+      recordFallback('lighting', 'sky environment map', 'no sky reflections', e); // unit 124
     }
     mat.dispose();
   }

@@ -507,8 +507,8 @@ export interface LocoInfo {
 }
 
 export interface LocoInfoAction {
-  /** Unit 51: the pose came from a death-machine / DBNO / revive clip. */
-  action?: 'death' | 'down';
+  /** Unit 51: the pose came from a death-machine / DBNO / revive clip; unit 127: from the rappel clips. */
+  action?: 'death' | 'down' | 'rappel';
 }
 
 function rotateSubtree(D: Delta[], root: number, R: Quat, pivot: Vec3) {

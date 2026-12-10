@@ -16,6 +16,7 @@ import { type Forge, openForge } from '../core/forge';
 import { KIND_ANIM_CLIP, parseClip } from './clip';
 import { namedClipRefs } from './graph';
 import { buildAnimLibrary, findMeleeMachine, forgeAnimSource, publishAnimLibrary } from './library';
+import { RAPPEL_TABLE } from './rappel';
 import { clipPose, type PoseRig, poseRigFromNodes, renderPoseSheet } from './sheet';
 
 const env = testEnv();
@@ -119,6 +120,34 @@ describe.skipIf(!env.real || !env.hasOodle || !env.hasForgeIndex)('animation cli
     const lying = clipPose(rig, prone, 0.3);
     expect(pos(lying, 'Hips')[2]).toBeLessThan(0.4);
     expect(pos(lying, 'Head')[2]).toBeLessThan(0.7);
+  });
+  it('unit 127: packs the rappel clips; the seated base pose hangs off the wall in the pawn frame', () => {
+    const lib = buildAnimLibrary(forgeAnimSource(forge)).library;
+    expect(lib.stats?.rappel).toBe(RAPPEL_TABLE.length);
+    expect(lib.stats?.rappelInMachine).toBe(RAPPEL_TABLE.length);
+    const idle = lib.rappel?.seated.idle;
+    expect(idle).toBeDefined();
+    const c = parseClip(readSub(forge, BigInt(lib.clips[idle ?? 0].uid))?.payload ?? new Uint8Array());
+    expect(c).toBeDefined();
+    if (!c) return;
+    fs.writeFileSync(path.join(out, 'rappel_seated_idle.png'), renderPoseSheet(rig, c));
+    // +Y along the wall (up), +Z out of it: Hips ≈ 0.85 m out and ≈ 0.5 m below the rope's root, the feet
+    // on the wall below the Hips, the head above them
+    const w = clipPose(rig, c, 0);
+    const hips = pos(w, 'Hips');
+    expect(hips[2]).toBeGreaterThan(0.6);
+    expect(hips[1]).toBeLessThan(-0.3);
+    for (const f of ['LeftFoot', 'RightFoot']) {
+      expect(pos(w, f)[2]).toBeLessThan(0.35);
+      expect(pos(w, f)[1]).toBeLessThan(hips[1]);
+    }
+    expect(pos(w, 'Head')[1]).toBeGreaterThan(hips[1] + 0.3);
+    // the clip turns the pawn bone (Root → b_22E53C03 → Hips) ≈ 80° about +X, which the skinned skeletons
+    // (rooted at the Hips) lack: the renderer applies it (characters/rappel.ts `pawnTurn`)
+    const pawn = rig.name.indexOf('b_22E53C03');
+    expect(pawn).toBeGreaterThanOrEqual(0);
+    expect(c.tracks.some((t) => t.kind === 'rot' && t.bone >>> 0 === 0x22e53c03)).toBe(true);
+    expect(w[pawn][6]).toBeLessThan(-0.9);
   });
 });
 
