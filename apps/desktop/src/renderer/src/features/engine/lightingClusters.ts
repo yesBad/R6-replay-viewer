@@ -31,6 +31,7 @@
  */
 import * as THREE from 'three';
 import { lightCostFlags } from './lightingCostFlags';
+import { wasmHooks, wasmKernelFlags } from './wasm/flags';
 
 /** Screen tiles across / down and log-depth slices of the cluster grid. */
 export const CLUSTER_X = 16;
@@ -404,6 +405,8 @@ export class LightClusters {
     toView: THREE.Matrix4,
     perCluster: number,
   ): void {
+    // unit 122: the binning and packing on the Rust kernels (`engine.experiment({ wasmKernels })`)
+    if (wasmKernelFlags.clusters && wasmHooks.clusters?.(this, lights, camera, toView, perCluster)) return;
     if (lightCostFlags.on) this.buildFast(lights, camera, toView, perCluster);
     else this.buildLegacy(lights, camera, toView, perCluster);
   }

@@ -145,6 +145,7 @@ import { ShadowWarm } from './shadowWarm';
 import { registerAllSystems } from './systems';
 import { equipmentCaps, setEquipmentCaps, warmFlags } from './warmFlags';
 import { onWarmupLoading, registerWarmup, trackWarmup, warmupState, warmupStats } from './warmups';
+import { setWasmKernels, wasmKernelState } from './wasm';
 
 type Listener = (payload: never) => void;
 
@@ -1643,6 +1644,7 @@ export class Engine {
       charLodFlags.on = true;
       charLodFlags.px = [...CHAR_LOD_PX];
       resetCharCpuFlags();
+      setWasmKernels({ reset: true }); // unit 122
       outlineFlags.merge = true;
       programSortFlags.on = true;
       programSortFlags.occluderFirst = false;
@@ -1695,6 +1697,7 @@ export class Engine {
       if (Array.isArray(c.px) && c.px.every((x) => typeof x === 'number')) charLodFlags.px = [...c.px];
     }
     if (typeof o.outlineMerge === 'boolean') outlineFlags.merge = o.outlineMerge;
+    setWasmKernels(o); // unit 122: wasmKernels (./wasm/index.ts)
     setCharCpuFlags(o); // unit 103: charPoseCull, charAnimRate, boneUploadDirty (characters/poseSkip.ts)
     if (typeof o.programSort === 'boolean') programSortFlags.on = o.programSort;
     if (typeof o.occluderFirst === 'boolean') programSortFlags.occluderFirst = o.occluderFirst;
@@ -1809,6 +1812,7 @@ export class Engine {
       charCull: charCullFlags.on,
       charLod: { on: charLodFlags.on, px: [...charLodFlags.px] },
       ...charCpuState(),
+      wasmKernels: wasmKernelState(),
       outlineMerge: outlineFlags.merge,
       programSort: programSortFlags.on,
       occluderFirst: programSortFlags.occluderFirst,
