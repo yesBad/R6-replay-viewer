@@ -155,6 +155,7 @@ import { cameraPoseFlags, changeOnlyMatricesInstalled, installChangeOnlyMatrices
 import { memoryDefaults, pinMemorySwitch, unpinMemorySwitches } from './memoryDefaults';
 import { memoryFlags, setMemoryFlags } from './memoryFlags';
 import { installMemoryHooks } from './memoryStats';
+import { applyPacingExperiment, clipWarmNeeded, pacingExperimentState } from './pacingFlags';
 import { PostPipeline, type PostStats, postFlags } from './post/PostPipeline';
 import { startKeyDiag, stopKeyDiag } from './programKeyDiag';
 import { qualityOf, shadowsOn } from './quality';
@@ -485,7 +486,8 @@ export class Engine {
       try {
         render(obj, cam);
         this.gate.flush();
-        if (other && this.clipUseOn) {
+        // unit 133 (`clipUseAuto`): only while a view still draws the clipped programs (./pacingFlags.ts)
+        if (other && this.clipUseOn && clipWarmNeeded(minimapTuning.overheadNearCut)) {
           minimapTuning.clipNext = this.clipUse.track(
             renderer.renderLists.get(scene, 0),
             clipped,
@@ -1898,6 +1900,7 @@ export class Engine {
     applyScrubExperiment(o);
     applyRebindExperiment(o);
     applyFollowExperiment(o); // unit 115: tilePace, tileRescale, tileRegions, vmCache (./followSwitches.ts)
+    applyPacingExperiment(o); // unit 133: tileSettle, clipUseAuto (./pacingFlags.ts)
     // unit 128: the device POV model (lens offsets, Black Eye / gadget camera gimbal); false = unit 25's
     if (typeof o.deviceViews === 'boolean') deviceViewFlags.model = o.deviceViews;
     if (typeof o.changeOnlyMatrices === 'boolean') {
@@ -1908,6 +1911,7 @@ export class Engine {
       post: this.post.stats(),
       dynres: this.adaptive.stats(),
       minimap: { ...minimapTuning, clipUse: this.clipUseOn },
+      pacing: pacingExperimentState(),
       variants: this.variantsOn,
       programGate: this.gate.enabled,
       compilePace: compilePaceFlags.on,

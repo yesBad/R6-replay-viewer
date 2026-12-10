@@ -1159,6 +1159,7 @@ export class LightingRig {
     lightingUniforms.r6SpecRough.value = tn.specRough;
     // look switch diffuseEnergy (lightingLook.ts): the game's diffuse has no Fresnel energy loss
     lightingUniforms.r6DiffuseLoss.value = lookFlags.diffuseEnergy ? 0 : 1;
+    lightingUniforms.r6GameSpec.value = lookFlags.gameSpecular ? 1 : 0; // unit 132
 
     // units 65 / 66: the scene-referred emissive term × the exposure per game HDR unit (GI units × 2^scale)
     mapEmissiveUniforms.r6EmissiveGain.value.set(a * 2 ** -tn.expoScale * tn.emissiveScene, tn.emissive);

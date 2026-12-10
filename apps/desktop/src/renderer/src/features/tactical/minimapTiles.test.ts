@@ -4,13 +4,17 @@ import {
   MAX_NEW_PER_FRAME,
   MAX_TILES,
   MinimapTileCache,
+  quarterStop,
   RESCALE_STOPS,
+  SETTLE_RESCALE_STOPS,
+  SETTLED_REFRESH_MS,
   STALE_REFRESH_MS,
   TILE_M,
   TILE_TUNING,
   type TileFrame,
   tilePixels,
   tileStale,
+  tileStaleWhy,
   tilesAround,
   tileTuning,
 } from './minimapTiles';
@@ -172,7 +176,7 @@ describe('MinimapTileCache', () => {
 
 describe('unit 115: layers, pacing, adaptation rescale', () => {
   it('the rescale is off by default (look parity), layers and one new tile per refresh on', () => {
-    expect(TILE_TUNING).toEqual({ layers: true, maxNew: 1, rescaleStops: 0 });
+    expect(TILE_TUNING).toEqual({ layers: true, maxNew: 1, rescaleStops: 0, settleMs: 1500 });
   });
 
   beforeEach(() => {
@@ -280,6 +284,7 @@ describe('unit 115: layers, pacing, adaptation rescale', () => {
 
   it('without the rescale a tile shows as drawn, and tiles drawn without an adaptation are stale under it', () => {
     tileTuning.rescaleStops = 0;
+    tileTuning.settleMs = 0; // unit 133's settle off too: no rescale at all
     const c = new MinimapTileCache();
     fill(c, frame({ adapt: 2 }), 10, 10, 5, 0);
     expect(fill(c, frame({ adapt: 64 }), 10, 10, 5, 1000)).toBe(0);
@@ -298,5 +303,90 @@ describe('unit 115: layers, pacing, adaptation rescale', () => {
     expect(tileStale(frame({ adapt: 2 ** -(RESCALE_STOPS + 0.1) }), t)).toBe(true);
     expect(tileStale(frame({}), { ...t, adapt: Number.NaN })).toBe(false);
     expect(tileStale(frame({ adapt: 1 }), { ...t, adapt: Number.NaN })).toBe(true);
+  });
+});
+
+describe('unit 133: tiles rescaled while the adaptation moves, drawn again once it settles', () => {
+  afterEach(() => {
+    Object.assign(tileTuning, TILE_TUNING);
+  });
+
+  /** Refreshes at 100 ms (the Low preset's minimap) from t0 for `ms`; returns the renders. */
+  const run = (c: MinimapTileCache, f: TileFrame, t0: number, ms: number) => {
+    let n = 0;
+    for (let t = 0; t < ms; t += 100) n += c.prepare(f, 10, 10, 5, t0 + t);
+    return n;
+  };
+  const scaleOf = (c: MinimapTileCache) => {
+    const quad = c.scene.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+    (quad.onBeforeRender as unknown as () => void)();
+    return quad.material.uniforms.uScale.value as number;
+  };
+
+  it('is on by default, with the quarter-stop re-draw of before once settled', () => {
+    expect(tileTuning.settleMs).toBeGreaterThan(0);
+    expect(tileTuning.rescaleStops).toBe(0);
+    expect(quarterStop(1)).toBe(0);
+    expect(quarterStop(2)).toBe(4);
+    expect(quarterStop(2 ** 0.1)).toBe(0);
+    expect(quarterStop(2 ** 0.2)).toBe(1);
+  });
+
+  it('a moving adaptation draws nothing again: the quads rescale', () => {
+    const c = new MinimapTileCache();
+    expect(run(c, frame({ adapt: 1 }), 0, 1000)).toBe(1);
+    // the free camera flies out: 2.5 stops in 2 s, never settled
+    let drawn = 0;
+    for (let i = 1; i <= 20; i++)
+      drawn += c.prepare(frame({ adapt: 2 ** (i / 8), settled: false }), 10, 10, 5, 1000 + i * 100);
+    expect(drawn).toBe(0);
+    expect(scaleOf(c)).toBeCloseTo(2 ** 2.5);
+  });
+
+  it('settled at another quarter stop: drawn again, then shown at scale 1', () => {
+    const c = new MinimapTileCache();
+    run(c, frame({ adapt: 1 }), 0, 1000);
+    expect(run(c, frame({ adapt: 2, settled: false }), 1000, 1000)).toBe(0);
+    expect(run(c, frame({ adapt: 2, settled: true }), 2000, 1000)).toBe(1);
+    expect(scaleOf(c)).toBe(1);
+    // within the same quarter stop: rescaled, not drawn again
+    expect(run(c, frame({ adapt: 2 * 2 ** 0.1, settled: true }), 3000, 1000)).toBe(0);
+    expect(scaleOf(c)).toBeCloseTo(2 ** 0.1);
+  });
+
+  it('past SETTLE_RESCALE_STOPS a tile is drawn again even while the adaptation moves', () => {
+    const c = new MinimapTileCache();
+    run(c, frame({ adapt: 1 }), 0, 1000);
+    expect(run(c, frame({ adapt: 2 ** (SETTLE_RESCALE_STOPS + 0.5), settled: false }), 1000, 1000)).toBe(1);
+    expect(scaleOf(c)).toBe(1);
+  });
+
+  it('settled re-draws go at SETTLED_REFRESH_MS, content changes at STALE_REFRESH_MS', () => {
+    const c = new MinimapTileCache();
+    const want = tilesAround(0, 0, TILE_M).length;
+    const at = (f: TileFrame, t0: number, ms: number) => {
+      let n = 0;
+      for (let t = 0; t < ms; t += 100) n += c.prepare(f, 0, 0, TILE_M, t0 + t);
+      return n;
+    };
+    expect(at(frame({ adapt: 1 }), 0, want * 100 + 100)).toBe(want);
+    const t0 = 10_000;
+    expect(at(frame({ adapt: 4, settled: true }), t0, 2000)).toBe(Math.ceil(2000 / SETTLED_REFRESH_MS));
+    expect(at(frame({ adapt: 4, settled: true, epoch: 2 }), t0 + 5000, 1000)).toBe(
+      Math.ceil(1000 / STALE_REFRESH_MS),
+    );
+  });
+
+  it('tileStaleWhy: content first, then the adaptation (settled quarter stop or past the rescale)', () => {
+    const t = { ix: 0, iy: 0, epoch: 1, adapt: 1 };
+    expect(tileStaleWhy(frame({ epoch: 2, adapt: 1 }), t)).toBe('epoch');
+    expect(tileStaleWhy(frame({ adapt: 2, settled: false }), t)).toBeNull();
+    expect(tileStaleWhy(frame({ adapt: 2, settled: true }), t)).toBe('adapt');
+    expect(tileStaleWhy(frame({ adapt: 2 }), t)).toBe('adapt'); // no settle state: settled
+    expect(tileStaleWhy(frame({ adapt: 2, holdAdapt: true }), t)).toBeNull();
+    expect(tileStaleWhy(frame({ adapt: 2 ** 3.5, settled: false }), t)).toBe('adapt');
+    expect(tileStaleWhy(frame({}), t)).toBeNull();
+    tileTuning.settleMs = 0;
+    expect(tileStaleWhy(frame({ adapt: 2 ** 3.5, settled: true }), t)).toBeNull();
   });
 });
