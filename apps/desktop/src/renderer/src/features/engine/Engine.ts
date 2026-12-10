@@ -139,9 +139,10 @@ import { PostPipeline, type PostStats, postFlags } from './post/PostPipeline';
 import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
 import { applyScrubExperiment, scrubExperimentState } from './scrubSystems';
+import { ShadowWarm } from './shadowWarm';
 import { registerAllSystems } from './systems';
 import { equipmentCaps, setEquipmentCaps, warmFlags } from './warmFlags';
-import { onWarmupLoading, registerWarmup, warmupState, warmupStats } from './warmups';
+import { onWarmupLoading, registerWarmup, trackWarmup, warmupState, warmupStats } from './warmups';
 
 type Listener = (payload: never) => void;
 
@@ -340,6 +341,8 @@ export class Engine {
   private appliedShadows: boolean | null = null;
   /** 1×1 linear target: compiles programs for linear targets when the post chain is off. */
   private linearKey: THREE.WebGLRenderTarget | null = null;
+  /** Unit 114: the shadow pass's depth programs, compiled with every main-view compile (./shadowWarm.ts). */
+  private readonly shadowWarm: ShadowWarm;
   /** Running `engine.profile` (per-pass timings), else null. */
   private prof: FrameProfiler | null = null;
   /** Running `engine.trace` (per-frame hitch record, ./EngineFrameTrace.ts), else null. */
@@ -396,6 +399,7 @@ export class Engine {
       return true;
     });
     this.compileLog = new CompileLog(renderer);
+    this.shadowWarm = new ShadowWarm(renderer);
     this.programKeep = new ProgramKeep(renderer);
     // array uniforms (effect-light slots, shadow matrices) sent only when they change (unit 106, `lightUniformCache`)
     installUniformCache(renderer);
@@ -510,6 +514,13 @@ export class Engine {
           const linking = compileNow(obj, cam, target);
           if (linking) out.push(linking.then(() => this.gate.markReady(obj, bits)));
           else this.gate.markReady(obj, bits);
+          // unit 114: and the shadow pass's depth programs of the casters among them (finished as they link); the
+          // scene gate waits for them under the loading screen, nothing waits in play (the gate draws on the main key)
+          const shadow = warmFlags.midround ? this.shadowWarm.compile(obj, cam, scene) : [];
+          if (shadow.length) {
+            const linked = whenLinked(shadow);
+            if (warmupState.loading) void trackWarmup('shadow', linked);
+          }
         }
         if (which !== 'plain') {
           this.linearKey ??= new THREE.WebGLRenderTarget(1, 1);
@@ -746,6 +757,7 @@ export class Engine {
         clipQueue: this.sceneWarm.clipPending,
         programGate: { ...this.gate.stats },
         sweep: { ...this.sceneWarm.stats },
+        shadow: { ...this.shadowWarm.stats },
       })),
       registerTestHook('engine.compileLog', ((o?: { since?: number }) => ({
         created: this.compileLog.created,
@@ -1612,6 +1624,7 @@ export class Engine {
       warmFlags.equipmentClip = true;
       setEquipmentCaps(null);
       warmFlags.scene = true;
+      warmFlags.midround = true;
       if (this.savedShader) setLightingShaderConfig(this.savedShader);
       this.savedShader = null;
       vmPass.ownNear = true;
@@ -1706,6 +1719,7 @@ export class Engine {
     if (typeof o.equipmentClip === 'boolean') warmFlags.equipmentClip = o.equipmentClip;
     if (o.equipmentCaps !== undefined) setEquipmentCaps(o.equipmentCaps);
     if (typeof o.sceneWarm === 'boolean') warmFlags.scene = o.sceneWarm;
+    if (typeof o.midroundWarm === 'boolean') warmFlags.midround = o.midroundWarm;
     if (typeof o.env === 'boolean') {
       const sc = this.ctx.scene;
       if (!o.env && this.savedEnv === undefined) {
@@ -1762,6 +1776,7 @@ export class Engine {
       equipmentClip: warmFlags.equipmentClip,
       equipmentCaps: { ...equipmentCaps },
       sceneWarm: warmFlags.scene,
+      midroundWarm: warmFlags.midround,
       env: !!this.ctx.scene.environment,
       lighting: lightingShaderConfig(),
       shadows: this.ctx.renderer.shadowMap.enabled,
@@ -1970,6 +1985,7 @@ export class Engine {
     this.adaptive.dispose();
     this.programKeep.dispose();
     this.linearKey?.dispose();
+    this.shadowWarm.dispose();
     setLightingRig(this.ctx.scene, null);
     this.ctx.renderer.dispose();
     readyMarked = false;
