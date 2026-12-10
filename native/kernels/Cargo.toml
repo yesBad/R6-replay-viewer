@@ -1,0 +1,21 @@
+[package]
+name = "r6-kernels"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Per-frame compute kernels of the replay viewer's renderer, built to wasm32 (unit 122)"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+# No dependencies: raw `extern "C"` exports over linear memory, no wasm-bindgen.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true

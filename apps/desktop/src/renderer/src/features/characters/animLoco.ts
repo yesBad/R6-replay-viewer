@@ -19,6 +19,7 @@
  */
 import type { AnimClipData, AnimLibrary, AnimLocoClip, AnimLocoSet, Quat, RoundData, Vec3 } from '@r6/shared';
 import { sampleQuat, sampleVec3, yawPitchFromQuat } from '@r6/shared';
+import { wasmHooks, wasmKernelFlags } from '../engine/wasm/flags';
 import {
   type AnimLibraryStore,
   bindingOf,
@@ -346,6 +347,8 @@ export function sampleBlend(
   ratio: number,
 ): ClipWorldPose {
   const r = locoRig(cs);
+  // unit 122: the same blend on the Rust kernel (`engine.experiment({ wasmKernels })`, bit-exact)
+  if (wasmKernelFlags.pose && wasmHooks.pose?.(cs, r.need, r.hips, samples, ratio, r.pose)) return r.pose;
   const o = r.pose;
   const q = r.lq;
   const p = r.lt;

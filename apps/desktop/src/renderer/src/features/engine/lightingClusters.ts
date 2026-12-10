@@ -30,6 +30,7 @@
  *  - [INDEX_BASE, …): light indices, four per texel, each cluster's list starting on a texel.
  */
 import * as THREE from 'three';
+import { wasmHooks, wasmKernelFlags } from './wasm/flags';
 
 /** Screen tiles across / down and log-depth slices of the cluster grid. */
 export const CLUSTER_X = 16;
@@ -338,6 +339,8 @@ export class LightClusters {
     toView: THREE.Matrix4,
     perCluster: number,
   ): void {
+    // unit 122: the binning and packing on the Rust kernels (`engine.experiment({ wasmKernels })`)
+    if (wasmKernelFlags.clusters && wasmHooks.clusters?.(this, lights, camera, toView, perCluster)) return;
     const t0 = performance.now();
     const cap = Math.max(1, Math.min(32, perCluster | 0));
     const n = Math.min(lights.length, MAX_FRAME_LIGHTS);

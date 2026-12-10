@@ -1,6 +1,8 @@
 # Native port: should the app move to Rust?
 
-Status: research, December 2026. Nothing has been ported. Code references are to `e982cf7`.
+Status: research, December 2026. Code references are to `e982cf7`. Update, unit 122: two per-frame kernels were
+ported to Rust (built to WebAssembly) and measured. The answer is in
+[Measured answer: Rust kernels](#measured-answer-rust-kernels-unit-122).
 
 ## Recommendation
 
@@ -39,6 +41,42 @@ The reasons, in one paragraph each:
    with their readiness hooks and screenshot baselines, hot reload, and the visual tuning of
    about 70 units. Tauri (B) costs about 30–50 person-weeks and gains no frame rate, because
    WebView2 is the same Chromium with the same WebGL and ANGLE path.
+
+## Measured answer: Rust kernels (unit 122)
+
+[Unit 122](../units/122-rust-kernels.md) ported the two best pure-compute, per-frame kernels on the renderer's main
+thread to Rust (`native/kernels`). They were built to `wasm32-unknown-unknown` with SIMD128, take their inputs
+through linear memory, and sit behind `engine.experiment({ wasmKernels })`. Both ports give the same output as the
+TypeScript, bit for bit. The timings are from this test VM: a QEMU vCPU at 2.2 GHz and a Quadro P2200 shared with
+other workers.
+
+| Kernel (per frame)                                                 | TS          | Rust / WASM, boundary included   | Saved per frame           | Share of 16.6 ms |
+| ------------------------------------------------------------------ | ----------- | -------------------------------- | ------------------------- | ---------------: |
+| Locomotion blend (`sampleBlend`), per posed player, real clips     | 22–23 µs    | 6.1–6.8 µs (kernel alone 4.7)    | about 0.2 ms (10 players) |        about 1 % |
+| Light-cluster binning and packing (62 → 256 lights)                | 0.51–2.3 ms | 0.27–1.26 ms                     | 0.24–0.96 ms              |            1–6 % |
+| (The clusters' cell rebuild, a TS cache bug, fixed in the replica) | 0.27 ms     | 0 (rebuilt on projection change) | 0.27 ms, a TS fix         |      about 1.6 % |
+
+- **Where WASM wins.** On code that allocates (the blend: a tuple per key lookup, a 4-argument `Math.hypot`), WASM
+  was 3.3–3.6 times faster. On a typed-array loop that does not allocate (the cluster binning), it was 1.8–2.1 times
+  faster. V8 already compiles that kind of loop well. SIMD128 added about 6 % to the binning, because the loop is
+  branchy and scalar at heart.
+- **What the boundary costs.** Copying 672 doubles out and the per-sample writes cost 1.5–2 µs per blend call. The
+  cluster replica writes its inputs straight into linear memory and copies out only the headers and the index lists
+  in use, 20–40 µs per frame. Big inputs (clips, skeletons) are copied in once.
+- **Ship it on by default?** <!-- filled after the real-round run -->
+- **The main CPU cost is untouched.** Draw submission (three.js's per-draw JavaScript: `setProgram`, uniform
+  uploads, about 14.5 ms of CPU per frame on Chalet R04) is most of the frame, and a WASM kernel cannot reach it. It
+  is a cost of the renderer's architecture, not of the language. Cutting it needs fewer, fatter draws: multi-draw or
+  `BatchedMesh` for the merged chunks, persistent uniform buffers, fewer program switches. Units 116 and 121 attack
+  that in TypeScript. A native renderer (Stage 3b below) would win for the same reason, not because it is Rust.
+- **The round-change freeze is not a kernel.** The 1.82 s frame is GL work queued by the rebind (unit 101) and
+  object-heavy round setup (`Map`s, string ids, three.js objects). Neither moves to WASM without serialising objects,
+  and a setup 2 times faster still freezes for about 0.9 s. Units 110 and 111 spread and defer it.
+- **Where Rust still pays: load time, in workers.** A BC7 encoder for the character textures (750 → about 250 MB of
+  GPU memory) remains the best native case. These kernels show that it needs no N-API binary: a no-dependency crate
+  built to WASM SIMD128, run in the forge worker, with the committed-artifact and source-hash check from unit 122.
+  The parser's walks would gain about 2 times over tuned TS (about 30 ms per round, once, in a worker): tune the TS
+  first.
 
 ## What was measured
 

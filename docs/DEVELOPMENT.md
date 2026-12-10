@@ -7,6 +7,8 @@ How to build, run, test and package R6 Replay Viewer. For how the pieces fit tog
 - Windows 10/11 x64 (the app and packaging target Windows only).
 - [Bun](https://bun.sh) 1.4+ (workspaces, scripts, CLIs) and Node.js 24+ (release scripts, electron-builder).
 - Git.
+- Optional, only to change the Rust kernels in `native/kernels`: Rust with `rustup target add wasm32-unknown-unknown`.
+  The built module is committed, so nothing else needs Rust ([unit 122](units/122-rust-kernels.md)).
 - For real-data work: Rainbow Six Siege X installed, some replays in `<game>\MatchReplay`, and an Oodle DLL from another installed game. Everything also runs without the game in **mock mode** (`R6_MOCK=1`).
 
 ## Setup
@@ -20,16 +22,17 @@ Never commit `bun.lock` changes. New dependencies need the maintainers' approval
 
 ## Repository layout
 
-| Path                  | What                                                                                                                                                                                             |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `packages/shared`     | Browser-safe contracts (`src/contracts`, frozen and additive only), math (`worldToThree`, track sampling), mocks, sound cues and stats. `@r6/shared/node` holds Node-only test helpers.          |
-| `packages/rec-parser` | `.rec` replay parser: container, zstd frame stream, channel decoders → `RoundData`. Has a CLI.                                                                                                   |
-| `packages/forge`      | `.forge` archive reader (Oodle via koffi), uid index, textures, meshes, materials, map scenes, characters, UI art, fonts, sound media, codecs, Wwise, sound map. Has a CLI.                      |
-| `packages/game-data`  | Static ids → names: maps by `worldid`, operators, weapons and items.                                                                                                                             |
-| `apps/desktop`        | Electron app: `src/main` (domains, protocols, workers), `src/preload` (sandboxed bridge), `src/renderer` (React UI and the three.js engine), `e2e/` (Playwright).                                |
-| `scripts/`            | Repo tooling (`guard`, `typecheck`, `check-owned`, `fixtures-build`, `check-readme-shots`). `scripts/release/` holds the packaging helpers, `scripts/accuracy/` the first-person accuracy tools. |
-| `docs/research/`      | Ground-truth format notes with byte layouts and validation numbers. `test-corpus.json` lists the reference matches.                                                                              |
-| `docs/units/`         | Work-unit brief and per-unit reports.                                                                                                                                                            |
+| Path                  | What                                                                                                                                                                                                                                                                                                   |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `packages/shared`     | Browser-safe contracts (`src/contracts`, frozen and additive only), math (`worldToThree`, track sampling), mocks, sound cues and stats. `@r6/shared/node` holds Node-only test helpers.                                                                                                                |
+| `packages/rec-parser` | `.rec` replay parser: container, zstd frame stream, channel decoders → `RoundData`. Has a CLI.                                                                                                                                                                                                         |
+| `packages/forge`      | `.forge` archive reader (Oodle via koffi), uid index, textures, meshes, materials, map scenes, characters, UI art, fonts, sound media, codecs, Wwise, sound map. Has a CLI.                                                                                                                            |
+| `packages/game-data`  | Static ids → names: maps by `worldid`, operators, weapons and items.                                                                                                                                                                                                                                   |
+| `apps/desktop`        | Electron app: `src/main` (domains, protocols, workers), `src/preload` (sandboxed bridge), `src/renderer` (React UI and the three.js engine), `e2e/` (Playwright).                                                                                                                                      |
+| `native/kernels`      | Rust crate of per-frame renderer kernels, built to wasm32 (SIMD128) by `node native/kernels/build.mjs` into the committed `engine/wasm/kernelsWasm.gen.ts`. Run it after editing the crate: a unit test fails when the module is not the build of the sources ([unit 122](units/122-rust-kernels.md)). |
+| `scripts/`            | Repo tooling (`guard`, `typecheck`, `check-owned`, `fixtures-build`, `check-readme-shots`). `scripts/release/` holds the packaging helpers, `scripts/accuracy/` the first-person accuracy tools.                                                                                                       |
+| `docs/research/`      | Ground-truth format notes with byte layouts and validation numbers. `test-corpus.json` lists the reference matches.                                                                                                                                                                                    |
+| `docs/units/`         | Work-unit brief and per-unit reports.                                                                                                                                                                                                                                                                  |
 
 Conventions (time, coordinate frame, ids, the "plain objects and typed arrays" rule) are in [packages/shared/CONVENTIONS.md](../packages/shared/CONVENTIONS.md).
 
@@ -193,6 +196,7 @@ In e2e mode the renderer registers hooks on `window.__r6test` (`__r6test.call('<
 | `equipmentWarm`, `equipmentClip`, `equipmentCaps`                                         | on          | Hitch fix: the round's equipment (gadgets, held items, weapon parts) compiled behind the loading screen ([unit 93](units/93-equipment-prefetch.md)).                                                       |
 | `snapshotPool`, `frameScratch`                                                            | on          | Per-frame allocations ([unit 104](units/104-frame-alloc.md)): `ctx.snapshot` in reused objects (valid until the next tick), one reused raycast hit, listener pose, fx scratch.                             |
 | `snapshotPoison`                                                                          | off         | Tests: the previous tick's pooled snapshot throws on any read or write. `R6_EXPERIMENT='{"snapshotPoison":true}'` turns it on for a whole e2e run.                                                         |
+| `wasmKernels` (or `{ pose, clusters }`)                                                   | off         | The locomotion blend and the light-cluster binning on the Rust / WASM kernels, bit-exact with the TS ([unit 122](units/122-rust-kernels.md)).                                                              |
 | `lightUniformCache`, `cullGrid`, `cullFastDist`, `scanEvents`                             | on          | Per-frame CPU ([unit 106](units/106-uniforms-culling.md)): array uniforms sent only when they change, incremental map culling, culler distances by `Math.sqrt`, scene scans driven by add / remove events. |
 
 ¹ `mapLoad.worker` and `prepassBatch` start off on memory-tight PCs: the hardware detection's low tier (unit 107) or
