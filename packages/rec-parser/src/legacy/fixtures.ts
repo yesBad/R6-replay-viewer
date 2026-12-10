@@ -492,3 +492,138 @@ export function y8Round(): { header: FxHeader; entries: FxEntry[] } {
   );
   return { header, entries };
 }
+
+// ── Y9S3 property-tree records (unit 142; tree.ts) ──
+
+export const TREE_HASH = {
+  kills: 0x9db1d21c,
+  deaths: 0x725d9ccd,
+  assists: 0x9e7f734d,
+  score: 0x804fdaec,
+  teamRef: 0x50161c95,
+  statsLink: 0x389b21eb,
+  defuserLink: 0xca8dc027,
+  defuserProgress: 0xeb7fa3e9,
+};
+
+/** `0x1b [u64 parent][u32 hash][u64 child]`. */
+export function treeLink(parent: number, hash: number, child: number): Uint8Array {
+  return new Bytes().u8(0x1b).u64(parent).u32(hash).u64(child).bytes();
+}
+
+/**
+ * `0x23 [u64 entity]` then 4-byte properties (`0x22` after the first); `list` inserts a `0x26` list element
+ * after the first property, as real stats records carry.
+ */
+export function treeProps(entity: number, props: [number, number][], list = false): Uint8Array {
+  const b = new Bytes().u8(0x23).u64(entity);
+  props.forEach(([hash, v], i) => {
+    if (i > 0) b.u8(0x22);
+    b.u32(hash).u8(4).i32(v);
+    if (i === 0 && list) b.u8(0x26).u32(0x11111111).u32(1).u8(1).u8(0);
+  });
+  return b.zeros(4).bytes();
+}
+
+/** Y9S3 player record: the defuser link (player entity) and team reference just before the name marker. */
+export function playerRecordY9S3(p: FxPlayer, entity: number, team: number): Uint8Array {
+  const refs = new Bytes()
+    .raw(treeLink(entity, TREE_HASH.defuserLink, 0))
+    .u8(0x22)
+    .u32(0x8d86c8dc)
+    .u8(1, 1)
+    .u8(0x22)
+    .u32(TREE_HASH.teamRef)
+    .u8(8)
+    .u64(team);
+  return concat(refs.bytes(), playerRecord(p));
+}
+
+/** Y9S3 defuser timer: a property of the carrier's defuser entity; the old carrier id slot holds junk. */
+export function defuserRecordY9S3(entity: number, timer: string): Uint8Array {
+  return new Bytes()
+    .u8(0x23)
+    .u64(entity)
+    .u32(TREE_HASH.defuserProgress)
+    .u8(4)
+    .u32(0x3f000000)
+    .raw(M.defuser)
+    .str(timer)
+    .zeros(34)
+    .u32(0xdeadbeef)
+    .zeros(4)
+    .bytes();
+}
+
+export const Y9S3_ENT = {
+  player: (i: number) => 0xf0040100 + i,
+  stats: (i: number) => 0xf0040200 + i,
+  team: (t: number) => 0xf0040010 + t,
+  defuser: 0xf0040300,
+};
+
+/**
+ * A Y9S3 round (container v8, third round, 1–1 before, 2–1 after): attackers (team 0) plant, then eliminate
+ * the last defender before the defuser goes off. Header starting scores are missing, as in real Y9S3 files.
+ */
+export function y9s3Round(): { header: FxHeader; entries: FxEntry[] } {
+  const header: FxHeader = {
+    version: 'Y9S3',
+    code: CODES.Y9S3,
+    players: DEF.map((p) => ({ playerid: p.id, profileid: p.profileId, playername: p.name, team: 1 })),
+    teamscore: [2, 1],
+    roundnumber: 2,
+    recordingprofileid: 'profile-6',
+    recordingplayerid: DEF[0].id,
+  };
+  const all = [...ATK, ...DEF];
+  const E = Y9S3_ENT;
+  const H = TREE_HASH;
+  const entries: FxEntry[] = [];
+  all.forEach((p, i) => {
+    entries.push({ tick: 5 + i, data: playerRecordY9S3(p, E.player(i), E.team(i < 5 ? 0 : 1)) });
+  });
+  all.forEach((_, i) => {
+    entries.push({ tick: 15, data: treeLink(E.player(i), H.statsLink, E.stats(i)) });
+    // match totals at the round start: Atk1 has 4 kills, every defender 1 death from the earlier rounds
+    const k = i === 0 ? 4 : 0;
+    const d = i >= 5 ? 1 : 0;
+    entries.push({
+      tick: 15,
+      data: treeProps(
+        E.stats(i),
+        [
+          [H.kills, k],
+          [H.deaths, d],
+          [H.assists, 0],
+          [H.score, k * 100],
+        ],
+        i === 0,
+      ),
+    });
+  });
+  entries.push(
+    { tick: 16, data: treeProps(E.team(0), [[H.score, 1]]) },
+    { tick: 16, data: treeProps(E.team(1), [[H.score, 1]]) },
+    { tick: 20, data: clockRecord(45) },
+    { tick: 25, data: treeLink(E.player(1), H.defuserLink, E.defuser) },
+    { tick: 26, data: defuserRecordY9S3(E.defuser, '') }, // round-start packet: no attempt
+    { tick: 300, data: clockRecord(30) },
+    { tick: 460, data: clockRecord(180) },
+    { tick: 600, data: feedRow({ killer: 'Atk1', victim: 'Def1', headshot: true }) },
+    { tick: 650, data: feedRow({ killer: 'Atk2', victim: 'Def2', headshot: false }) },
+    { tick: 700, data: feedRow({ killer: 'Def3', victim: 'Atk3', headshot: true }) },
+    { tick: 750, data: feedRow({ killer: 'Atk1', victim: 'Def3', headshot: false }) },
+    { tick: 800, data: feedRow({ killer: 'Atk4', victim: 'Def4', headshot: false }) },
+    { tick: 820, data: defuserRecordY9S3(E.defuser, '7.00') },
+    { tick: 821, data: defuserRecordY9S3(E.defuser, '6.90') },
+    { tick: 890, data: defuserRecordY9S3(E.defuser, '0.00') },
+    { tick: 900, data: clockRecord(40) },
+    { tick: 920, data: feedRow({ killer: 'Atk1', victim: 'Def5', headshot: false }) },
+    { tick: 925, data: treeProps(E.stats(0), [[H.kills, 7]]) },
+    { tick: 926, data: treeProps(E.stats(0), [[H.score, 700]]) },
+    { tick: 927, data: treeProps(E.stats(5), [[H.deaths, 2]]) },
+    { tick: 930, data: treeProps(E.team(0), [[H.score, 2]]) },
+  );
+  return { header, entries };
+}

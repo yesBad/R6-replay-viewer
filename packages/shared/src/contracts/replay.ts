@@ -330,6 +330,8 @@ export interface ScoreboardRow {
   score: number;
   kills: number;
   assists: number;
+  /** Deaths (match total), when the replay's stats entity carries them (legacy reader, unit 142). */
+  deaths?: number;
 }
 
 export interface DecoderReport {

@@ -16,7 +16,11 @@
  * header player has fills the one empty header playername (Y11S3 rounds show such players).
  */
 import { resolveOperator } from '@r6/game-data';
+import { BufferCtor, eq, findAll } from './bytes';
 import { CODES } from './eras';
+import { ownerOf, playerRecordRefs, readLinks, TREE, type TreeLink } from './tree';
+
+export { findAll };
 
 export const MARKERS = {
   player: [0x22, 0x07, 0x94, 0x9b, 0xdc],
@@ -79,6 +83,10 @@ export interface LPlayer {
   fromHeader: boolean;
   /** Display name the header reader gives this player (headerFromKV). */
   headerName?: string;
+  /** Player entity in the property tree (hex of 8 bytes), from the record's defuser link (unit 142). */
+  entity?: string;
+  /** Team entity the record references (`0x50161C95`, unit 142). */
+  teamEntity?: string;
 }
 
 export type UpdateType =
@@ -149,31 +157,6 @@ export interface ScanResult {
 const hexOf = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
 const utf8 = new TextDecoder('utf-8');
 
-function eq(b: Uint8Array, at: number, pat: readonly number[]): boolean {
-  if (at < 0 || at + pat.length > b.length) return false;
-  for (let i = 0; i < pat.length; i++) if (b[at + i] !== pat[i]) return false;
-  return true;
-}
-
-type NodeBuffer = Uint8Array & { indexOf(v: Uint8Array, from?: number): number };
-const BufferCtor = (globalThis as { Buffer?: { from(a: ArrayBufferLike, o: number, l: number): NodeBuffer } })
-  .Buffer;
-
-/** Every start offset of `pat` in `b` (exact, overlapping starts included). */
-export function findAll(b: Uint8Array, pat: readonly number[]): number[] {
-  const out: number[] = [];
-  const needle = Uint8Array.from(pat);
-  if (BufferCtor) {
-    const buf = BufferCtor.from(b.buffer, b.byteOffset, b.byteLength);
-    for (let i = buf.indexOf(needle, 0); i >= 0; i = buf.indexOf(needle, i + 1)) out.push(i);
-    return out;
-  }
-  const first = pat[0];
-  for (let i = b.indexOf(first); i >= 0 && i + pat.length <= b.length; i = b.indexOf(first, i + 1))
-    if (eq(b, i, pat)) out.push(i);
-  return out;
-}
-
 /** Operator side by id ('attacker' | 'defender'), undefined for Recruit / unknown. */
 export function sideOfOp(op: string | undefined): 'attacker' | 'defender' | undefined {
   if (!op || op === '0' || op === RECRUIT_ID) return undefined;
@@ -205,6 +188,8 @@ export class LegacyScanner {
   private readonly dv: DataView;
   /** The one header player with an empty playername, if exactly one (its feed rows have empty names). */
   private readonly anonymous?: LPlayer;
+  /** Player → defuser entity links (read on the first defuser packet that needs them). */
+  private defuserLinks?: TreeLink[];
 
   constructor(
     private readonly b: Uint8Array,
@@ -354,6 +339,7 @@ export class LegacyScanner {
 
   private readPlayerRecord(idMarkers: number[][]) {
     const code = this.code;
+    const refs = playerRecordRefs(this.b, this.start - MARKERS.player.length);
     const username = this.str();
     if (code >= CODES.Y7S4) {
       this.seek(ROLE_MARKER_Y7S4);
@@ -434,6 +420,8 @@ export class LegacyScanner {
       x.spawn = spawn;
       x.dissectId = dissectId;
       x.uiId = uiId;
+      if (refs.entity) x.entity = refs.entity;
+      if (refs.teamEntity) x.teamEntity = refs.teamEntity;
     } else if (username) {
       this.players.push({
         id,
@@ -447,6 +435,7 @@ export class LegacyScanner {
         dissectId,
         uiId,
         fromHeader: false,
+        ...refs,
       });
     }
   }
@@ -658,10 +647,18 @@ export class LegacyScanner {
   private readDefuserTimer() {
     const at = this.off;
     const timer = this.str();
+    // Y9S3 (measured, unit 142): every player's defuser entity is created with an empty timer at round and
+    // phase start, which is no attempt; and the carrier id is no longer 34 bytes on: the timer is a property
+    // of the carrier's defuser entity, so the defuser link names the carrier (the old slot is a fallback)
+    const tree = this.code >= CODES.Y9S3 && this.code < CODES.Y10S4;
+    if (tree && timer === '') return;
     let i = -1;
     if (this.code < CODES.Y10S4) {
-      this.skip(34);
-      i = this.indexByDissectId(hexOf(this.bytes(4)));
+      if (tree) i = this.carrierOf(at);
+      if (i < 0) {
+        this.skip(34);
+        i = this.indexByDissectId(hexOf(this.bytes(4)));
+      }
     } else i = this.soleAliveOf(this.planted ? 'defender' : 'attacker');
     if (!timer.startsWith('0.00')) {
       this.attempt = true;
@@ -686,6 +683,22 @@ export class LegacyScanner {
     this.attempt = false;
     this.push({ type, username: this.players[this.lastDefuser]?.username }, at);
     this.lastDefuser = -1;
+  }
+
+  /**
+   * Player whose defuser entity owns the timer read at `at` (just after the marker): the latest
+   * `player -0xCA8DC027-> defuser` link before it (unit 142). -1 when the chain or the link is missing.
+   */
+  private carrierOf(at: number): number {
+    const owner = ownerOf(this.b, at - 4);
+    if (!owner) return -1;
+    this.defuserLinks ??= readLinks(this.b, TREE.defuserLink);
+    let parent: string | undefined;
+    for (const l of this.defuserLinks) {
+      if (l.at > at) break;
+      if (l.child === owner) parent = l.parent;
+    }
+    return parent === undefined ? -1 : this.players.findIndex((p) => p.entity === parent);
   }
 
   /** fork defuse.go playerIndexForDefuserRole: the only living player of the side's team, else -1. */
