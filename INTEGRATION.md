@@ -691,6 +691,14 @@ From phase 5 on, work landed as pull requests into `master` (merge commits, type
 | #81 | Animation library: Y11S4 clip layout, missing melee non-fatal, forge read errors counted                               | [unit 123](docs/units/123-anim-library-builds.md)                                                                              |
 | #82 | Portable builds keep all their data next to the exe                                                                    | [USER_GUIDE](docs/USER_GUIDE.md#portable-data)                                                                                 |
 | #83 | Fix of #79’s regression: clip variants removed (prototype-chained materials made three’s per-draw code megamorphic)    | [unit 121](docs/units/121-render-wrapper.md)                                                                                   |
+| #84 | Merge log for #68–#83: the round-change batch, its regression and the final A/B                                        | [round-change batch](#the-round-change-batch-68-to-83)                                                                         |
+| #85 | INTEGRATION.md table formatting (fixes #84, merged before its CI finished)                                             | [round-change batch](#the-round-change-batch-68-to-83)                                                                         |
+| #86 | Diagnostics: fallback registry, build identity, logs and a diagnostics bundle                                          | [unit 124](docs/units/124-diagnostics.md)                                                                                      |
+| #87 | First-person recoil and aimed hold close to the game (`fpRecoil`)                                                      | [unit 126](docs/units/126-fp-recoil.md)                                                                                        |
+| #88 | Device views: security cameras, Black Eye, gadget cameras and drones through their lens (`deviceViews`)                | [unit 128](docs/units/128-device-cameras.md)                                                                                   |
+| #89 | Weapon models: Y11S4 class-26 reticles, failed forge reads no longer cached, missing parts retried                     | [unit 129](docs/units/129-weapon-models.md)                                                                                    |
+| #90 | Rappelling: rope spans decoded, the game's rappel clips, rope from hook to waist (`rappel`)                            | [unit 127](docs/units/127-rappel.md)                                                                                           |
+| #91 | Round-change shader stall: destruction depth per map, gated and paced compiles                                         | [unit 130](docs/units/130-round-shader-stall.md)                                                                               |
 
 ### Per-frame CPU and GPU attribution (#30, #31)
 
@@ -746,6 +754,23 @@ Details: [unit 46 § CPU frame time and hitches](docs/units/46-frame-cost.md#cpu
 - **0.2.0-beta.4 (#40).** Version bump and regenerated README shots. #41 then retook the shots without x-ray outlines, aim indicators or name tags (the reference round's follow moment is picked by eye, `PICKS` in the spec), and added `CLAUDE.md` with the agent conventions ([RELEASING.md](docs/RELEASING.md#readme-screenshots)).
 - **0.2.0-beta.5 (#45).** Version bump and regenerated README shots. #46 then retook the library shot once the match scoreboard had filled in.
 - **0.2.0-beta.6 (#67).** Version bump and regenerated README shots after [the 60 fps batch](#the-60-fps-batch-47-to-64) (#66) and the r6-dissect patches (#65, [unit 109](docs/units/109-r6-dissect-patches.md)).
+
+### Fixes from another PC (#84 to #91)
+
+A second PC (Y11S3 install, 0.2.0-beta.6) reported a failed animation library build, absurd scope recoil, wrong
+camera and drone views, no rappelling, and only proxy guns and scopes. Units 123–130 ran as parallel worktree agents
+again; each PR merged only after green CI (a script waits for every check run on the PR head, stops on conflicts, and
+passes the head SHA to the merge call). #88, #90 and #91 conflicted with master only in the `DEVELOPMENT.md` switch
+table and were resolved by union.
+
+- #84 went in before its CI finished and broke master's Biome check; #85 fixed it, and PRs opened in between needed
+  master merged in before their CI could pass.
+- #89 could not reproduce the other PC's proxy guns on this machine: every corpus weapon part builds on both Y11S3
+  and Y11S4. The likeliest cause there is a forge read that failed once and was cached as "record not found" for
+  good; that no longer happens (`ATTACHMENT_BUILD_VERSION` 2), and unit 124's registry reports the read error.
+- #91 halves the longest round-change frame on Chalet R04 → R05 (old 910 / 946 ms, new 492 / 471 ms) but does not
+  reach 250 ms: the first glass destruction variant alone keeps the GPU process busy for about 0.5 s. The map load is
+  about 3 s longer (`compilePace`).
 
 ### The round-change batch (#68 to #83)
 
