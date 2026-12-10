@@ -7,6 +7,7 @@
  */
 import type { SoundCue, SoundMap, SoundRecipe } from '@r6/shared';
 import type { CueTimeline } from './cueTimeline';
+import { liveLayers } from './loopRtpc';
 import { mediaUrl } from './media';
 
 export interface WarmOptions {
@@ -45,7 +46,8 @@ export function selectWarm(tl: CueTimeline, map: SoundMap, t: number, o: WarmOpt
     if (cue.kind === 'loopStop') return true;
     const r = map.recipes[cue.recipe];
     if (!r?.variants.length || !o.allowed(cue, r)) return true;
-    const layers = r.variants[Math.min(tl.variants[i], r.variants.length - 1)] ?? r.variants[0] ?? [];
+    const picked = r.variants[Math.min(tl.variants[i], r.variants.length - 1)] ?? r.variants[0] ?? [];
+    const layers = liveLayers(picked, cue.kind === 'loopStart');
     let fits = true;
     for (const l of layers) {
       const u = mediaUrl(l.mediaId, l.kind);

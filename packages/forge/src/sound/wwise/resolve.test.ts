@@ -225,6 +225,154 @@ describe('resolveEvent', () => {
     expect(eventVariants(banks, 3).pick).toBe('sequence');
   });
 
+  it('unit 131: loop voices carry the game-parameter curves of their chain and blend tracks', () => {
+    const b = new BankBuilder(410)
+      .event(1, [2])
+      .action(2, { actionType: PLAY, targetId: 10 })
+      .actorMixer(9, {
+        node: {
+          rtpcs: [
+            {
+              rtpcId: 555,
+              paramId: 5,
+              scaling: 2,
+              points: [
+                [0, 0],
+                [200, 0.44],
+              ],
+            },
+          ],
+        },
+        children: [10],
+      })
+      .layer(10, {
+        node: {
+          parentId: 9,
+          rtpcs: [
+            {
+              rtpcId: 777,
+              paramId: 0,
+              scaling: 2,
+              points: [
+                [0, -1],
+                [100, 0],
+              ],
+            },
+            {
+              rtpcId: 777,
+              paramId: 42,
+              points: [
+                [0, 0],
+                [1, 100],
+              ],
+            }, // not modelled
+            {
+              rtpcId: 778,
+              rtpcType: 2,
+              paramId: 0,
+              scaling: 2,
+              points: [
+                [0, -1],
+                [1, 0],
+              ],
+            }, // a modulator
+          ],
+        },
+        children: [11, 12],
+        layers: [
+          {
+            layerId: 50,
+            rtpcId: 888,
+            rtpcs: [
+              {
+                rtpcId: 888,
+                paramId: 1,
+                points: [
+                  [0, 0],
+                  [100, 600],
+                ],
+              },
+            ],
+            assoc: [
+              {
+                childId: 11,
+                points: [
+                  [0, 1],
+                  [50, 0],
+                ],
+              },
+            ],
+          },
+        ],
+      })
+      .sound(11, {
+        source: { pluginId: PLUGIN.Vorbis, sourceId: 1 },
+        node: {
+          parentId: 10,
+          props: { [PROP.Loop]: 0 },
+          rtpcs: [
+            {
+              rtpcId: 999,
+              paramId: 2,
+              points: [
+                [0, 30, 9],
+                [1, 0, 9],
+              ],
+            },
+          ],
+        },
+      })
+      .sound(12, { source: { pluginId: PLUGIN.Vorbis, sourceId: 2 }, node: { parentId: 10 } });
+    const [loop, once] = resolveEvent(bankMap(b), 1);
+    expect(loop.mediaId).toBe(1);
+    expect(loop.rtpc).toEqual([
+      {
+        gp: 999,
+        param: 'lpf',
+        points: [
+          [0, 30],
+          [1, 0],
+        ],
+        step: true,
+      },
+      {
+        gp: 888,
+        param: 'blend',
+        points: [
+          [0, 1],
+          [50, 0],
+        ],
+      },
+      {
+        gp: 888,
+        param: 'pitch',
+        points: [
+          [0, 0],
+          [100, 600],
+        ],
+      },
+      {
+        gp: 777,
+        param: 'volume',
+        points: [
+          [0, 0],
+          [100, 1],
+        ],
+      },
+      {
+        gp: 555,
+        param: 'volume',
+        points: [
+          [0, 1],
+          [200, 1.44],
+        ],
+      },
+    ]);
+    // a one-shot keeps its old shape (no curves)
+    expect(once.mediaId).toBe(2);
+    expect(once.rtpc).toBeUndefined();
+  });
+
   it('prefers the given bank when an event id exists in several banks', () => {
     const mk = (bankId: number, media: number) =>
       new BankBuilder(bankId)

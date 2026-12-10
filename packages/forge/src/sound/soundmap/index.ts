@@ -19,9 +19,9 @@ import { type SurfaceScan, scanSurfaces } from './surfaces';
 /**
  * Version of the soundmap builder's output. The sound asset's code version (assetVersions.ts) should include
  * it so a rule change rebuilds cached sound maps. 2: unit 40 destruction categories, surface materials,
- * object sounds.
+ * object sounds. 3: unit 131 game-parameter (RTPC) curves on loop layers.
  */
-export const SOUNDMAP_BUILD_VERSION = 2;
+export const SOUNDMAP_BUILD_VERSION = 3;
 
 export { type BuildSoundMapOptions, buildSoundMapFrom, knownNames, soundMapStats } from './build';
 export {
@@ -61,6 +61,7 @@ export {
   DESTRUCTION_FALLBACKS,
   DESTRUCTION_NAMED_RULES,
   FALLBACKS,
+  GAME_PARAM_INPUTS,
   isDestructionCategory,
   NAMED_RULES,
   RULE_BANKS,

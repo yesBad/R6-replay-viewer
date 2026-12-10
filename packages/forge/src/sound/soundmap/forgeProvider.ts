@@ -5,13 +5,13 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { MediaKind, PlugInfo } from '@r6/shared';
+import type { MediaKind, PlugInfo, SoundRtpc, SoundRtpcInput } from '@r6/shared';
 import type { JobContext, MediaIndex, MediaIndexEntry, WwiseBank, WwiseVoice } from '../../contracts';
 import { plugToPlayable } from '../codecs';
 import { readMediaBytes } from '../media';
 import * as wwise from '../wwise';
 import { GUNFIRE_PLUGIN_ID } from './classify';
-import { parseNameList } from './fnv';
+import { fnv1Lower, parseNameList } from './fnv';
 import type {
   ContainerKind,
   SoundBankInfo,
@@ -21,6 +21,7 @@ import type {
   SoundTags,
   SoundVoiceInfo,
 } from './provider';
+import { GAME_PARAM_INPUTS } from './rules';
 
 /** Tag overrides written by main for `sound:saveTags` (relative to the asset cache dir). */
 export const SOUND_TAGS_FILE = path.join('sound', 'tags.json');
@@ -44,6 +45,21 @@ export function containerKind(type: number | undefined): ContainerKind {
 export function lpfToHz(v: number | undefined): number | undefined {
   if (!v || v <= 0) return undefined;
   return Math.max(20, Math.round(20000 * 2 ** (-Math.min(100, v) / 10)));
+}
+
+const GP_INPUTS = new Map<number, SoundRtpcInput>(
+  Object.entries(GAME_PARAM_INPUTS).map(([name, input]) => [fnv1Lower(name), input]),
+);
+
+/** Unit 131: a voice's game-parameter curves for the sound map, naming the ones the viewer drives. */
+export function rtpcWithInputs(curves: readonly wwise.WwiseRtpc[]): SoundRtpc[] {
+  return curves.map((c) => {
+    const out: SoundRtpc = { gp: c.gp, param: c.param, points: c.points.map((p) => [p[0], p[1]]) };
+    const input = GP_INPUTS.get(c.gp);
+    if (input) out.input = input;
+    if (c.step) out.step = true;
+    return out;
+  });
 }
 
 /** Bank blob (starting at `BKHD`) inside a bank resource payload. */
@@ -268,6 +284,7 @@ export function createForgeProvider(
       out.plugin = { id: v.pluginId ?? GUNFIRE_PLUGIN_ID, name: v.pluginName ?? gunfire.get(v.mediaId) };
     const maxDistance = attenuationMaxDistance(v.attenuation);
     if (maxDistance) out.maxDistance = maxDistance;
+    if (v.rtpc?.length) out.rtpc = rtpcWithInputs(v.rtpc);
     if (v.path?.length) {
       out.path = v.path
         .map((id) => ({ id, type: typeOf(id) }))

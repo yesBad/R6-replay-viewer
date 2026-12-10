@@ -10,10 +10,13 @@ import {
   mockMediaWav,
   mockPlugInfo,
   quatRotate,
+  type RoundData,
   type SoundBus,
   type SoundCue,
+  type SoundLayer,
   type SoundMap,
   type SoundRecipe,
+  type SoundRtpc,
   type Vec3,
 } from '@r6/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -22,7 +25,8 @@ import { getSceneAt, ScenePool } from '../playback/scene';
 import { MediaFetchError } from './bufferCache';
 import { AudioEngine, type AudioEngineOptions, type AudioFrame, audioRoundFlags } from './engine';
 import { FakeAudioContext, type FakeBufferSource, type FakeGain, type FakePanner } from './fakeAudioContext';
-import { LOOKAHEAD_S, RESYNC_CAP_MS, STALE_S, WARM_REST_MS } from './policy';
+import { setLoopRtpcFlags } from './loopRtpc';
+import { FADE_LOOP_END_S, LOOKAHEAD_S, RESYNC_CAP_MS, STALE_S, WARM_REST_MS } from './policy';
 import { dbToGain, distanceDb, distanceModelFor } from './spatial';
 import type { VoiceCaps } from './voicePool';
 
@@ -392,8 +396,8 @@ describe('AudioEngine voices', () => {
     h.pump();
     s = started(h.ctx);
     expect(s).toHaveLength(3);
-    // loopStop at t=20 is inside the lookahead: scheduled at its audio time (+ fade)
-    expect(s[2].stopAt).toBeCloseTo(c + 0.15 + 0.055, 2);
+    // loopStop at t=20 is inside the lookahead: scheduled at its audio time (+ the loop end fade, unit 131)
+    expect(s[2].stopAt).toBeCloseTo(c + 0.15 + FADE_LOOP_END_S + 0.005, 2);
     h.advance(400);
     h.seek(25);
     h.pump();
@@ -1010,5 +1014,150 @@ describe('AudioEngine · deferred round build (unit 111)', () => {
     h.eng.setRound(createMockRound(2));
     expect(h.built()).toBe(2);
     expect(h.builds).toHaveLength(1);
+  });
+});
+
+describe('AudioEngine · loops shaped by game parameters (unit 131)', () => {
+  /** A drone parked until 12 s, driving at 3 m/s until 20 s, parked again until 30 s. */
+  function droneRound(): RoundData {
+    const round = createMockRound(1);
+    const t: number[] = [];
+    const pos: number[] = [];
+    for (let s = 0; s <= 30; s += 1 / 30) {
+      t.push(s);
+      pos.push(3 * Math.min(8, Math.max(0, s - 12)), 0, 0);
+    }
+    round.devices = [
+      { entityId: 'dX', kind: 'drone', t: new Float32Array(t), pos: new Float32Array(pos), spawn: 0 },
+    ];
+    return round;
+  }
+  const vel = (points: [number, number][], param: SoundRtpc['param'] = 'volume'): SoundRtpc => ({
+    gp: 1,
+    input: 'drone.velocity',
+    param,
+    points,
+  });
+  const layer = (mediaId: number, rtpc: SoundRtpc[]): SoundLayer => ({
+    mediaId,
+    kind: 'pcm',
+    gainDb: 0,
+    pitchCents: 0,
+    delayMs: 0,
+    loop: true,
+    rtpc,
+  });
+  // drive 900009 (1 s), idle 900012 (2 s), first-person cockpit 900013 (0.9 s)
+  const motor = customMap([
+    {
+      id: 'test.motor',
+      bus: 'gadgets',
+      variants: [
+        [
+          layer(900009, [
+            vel([
+              [0, 0],
+              [30, 1],
+            ]),
+            vel(
+              [
+                [0, 0],
+                [50, 500],
+              ],
+              'pitch',
+            ),
+          ]),
+          layer(900012, [
+            vel(
+              [
+                [0, 1],
+                [30, 0],
+              ],
+              'blend',
+            ),
+          ]),
+          layer(900013, [
+            {
+              gp: 686111808,
+              param: 'volume',
+              points: [
+                [0, 0],
+                [0.5, 1],
+              ],
+            },
+          ]),
+        ],
+      ],
+    },
+  ]);
+  const cues: SoundCue[] = [
+    { t: 10, kind: 'loopStart', recipe: 'test.motor', loopKey: 'm', followEntity: 'dX' },
+    { t: 25, kind: 'loopStop', recipe: 'test.motor', loopKey: 'm', followEntity: 'dX' },
+  ];
+  const byLength = (ctx: FakeAudioContext, sec: number) =>
+    started(ctx).filter((s) => Math.abs((s.buffer?.duration ?? 0) - sec) < 0.01);
+  const gainOf = (s: FakeBufferSource) => ([...s.outputs][0] as FakeGain).gain.value;
+
+  afterEach(() => setLoopRtpcFlags({ reset: true }));
+
+  it('starts the motor once, without the muted layer, and follows the drone: idle → drive → idle', async () => {
+    const h = harness({ cues, map: motor });
+    h.eng.setRound(droneRound());
+    await h.warm();
+    h.pump({ time: 9.9 });
+    expect(byLength(h.ctx, 0.9)).toHaveLength(0); // first-person cockpit: muted in third person, never started
+    const [drive] = byLength(h.ctx, 1);
+    const [idle] = byLength(h.ctx, 2);
+    expect(drive && idle).toBeTruthy();
+    expect(gainOf(drive)).toBeCloseTo(0, 3); // parked: the drive layer is silent
+    expect(gainOf(idle)).toBeCloseTo(1, 3);
+    // the loop fades in
+    const env = [...([...drive.outputs][0] as FakeGain).outputs][0] as FakeGain;
+    expect(env.gain.events.map((e) => e.type)).toEqual(['set', 'linear']);
+    await h.run(6000, 40); // t ≈ 15.9: driving at 3 m/s → velocity 30
+    expect(gainOf(drive)).toBeCloseTo(1, 2);
+    expect(gainOf(idle)).toBeCloseTo(0, 2);
+    expect(drive.detune.value).toBeCloseTo(300, 0);
+    await h.run(6000, 40); // t ≈ 21.9: parked again
+    expect(gainOf(drive)).toBeCloseTo(0, 2);
+    expect(gainOf(idle)).toBeCloseTo(1, 2);
+    // one voice all along: no restarts while it moved
+    expect(started(h.ctx)).toHaveLength(2);
+    await h.run(3500, 40); // past the loopStop at 25
+    expect(drive.stopAt).toBeDefined();
+  });
+
+  it('soundRtpc off: every layer at its static gain, as before', async () => {
+    setLoopRtpcFlags({ soundRtpc: false });
+    const h = harness({ cues, map: motor });
+    h.eng.setRound(droneRound());
+    await h.warm();
+    h.pump({ time: 9.9 });
+    const s = started(h.ctx);
+    expect(s).toHaveLength(3);
+    for (const x of s) expect(gainOf(x)).toBeCloseTo(1, 6);
+    await h.run(6000, 40);
+    for (const x of s) expect(gainOf(x)).toBeCloseTo(1, 6);
+  });
+
+  it('rebuilds its cues when the switch changes', () => {
+    let calls = 0;
+    const opts: (boolean | undefined)[] = [];
+    const h = harness({
+      buildCues: (_r, _m, o) => {
+        calls++;
+        opts.push(o?.rtpc);
+        return cues;
+      },
+      map: motor,
+    });
+    const n = calls;
+    expect(opts.at(-1)).toBe(true);
+    h.pump({ time: 1 });
+    expect(calls).toBe(n);
+    setLoopRtpcFlags({ soundRtpc: false });
+    h.pump({ time: 1 });
+    expect(calls).toBe(n + 1);
+    expect(opts.at(-1)).toBe(false);
   });
 });

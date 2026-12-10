@@ -14,6 +14,7 @@ import {
   extractBankBlob,
   lpfToHz,
   readSoundTags,
+  rtpcWithInputs,
   SOUND_TAGS_FILE,
   scanGunfireNames,
   soundTagFiles,
@@ -150,6 +151,51 @@ describe('forge provider helpers', () => {
     expect(lpfToHz(0)).toBeUndefined();
     expect(lpfToHz(10)).toBe(10000);
     expect(lpfToHz(100)).toBe(20);
+  });
+
+  it('unit 131: names the game parameters the viewer drives', () => {
+    const vel = fnv1Lower('GP_S_G_GDrone_Velocity');
+    const out = rtpcWithInputs([
+      {
+        gp: vel,
+        param: 'blend',
+        points: [
+          [0, 1],
+          [30, 0],
+        ],
+      },
+      {
+        gp: 686111808,
+        param: 'volume',
+        points: [
+          [0, 0],
+          [1, 1],
+        ],
+        step: true,
+      },
+    ]);
+    expect(out).toEqual([
+      {
+        gp: vel,
+        input: 'drone.velocity',
+        param: 'blend',
+        points: [
+          [0, 1],
+          [30, 0],
+        ],
+      },
+      {
+        gp: 686111808,
+        param: 'volume',
+        points: [
+          [0, 0],
+          [1, 1],
+        ],
+        step: true,
+      },
+    ]);
+    const rpm = rtpcWithInputs([{ gp: fnv1Lower('GP_S_G_GDrone_RPM'), param: 'pitch', points: [[0, 0]] }]);
+    expect(rpm[0].input).toBe('drone.rpm');
   });
 });
 

@@ -22,6 +22,7 @@ import {
   HIRC,
   type HircObject,
   isNodeObject,
+  type LayerObject,
   type MusicRanSeqObject,
   type MusicSegmentObject,
   type MusicTrackObject,
@@ -34,10 +35,11 @@ import {
   RANSEQ_CONTINUOUS,
   RANSEQ_MODE,
   type RanSeqObject,
+  type RtpcCurve,
   type SoundObject,
   type SwitchObject,
 } from './hirc';
-import type { WwiseAttenuation } from './types';
+import type { WwiseAttenuation, WwiseRtpc } from './types';
 
 export interface ResolveOptions {
   /**
@@ -253,6 +255,93 @@ function accumulateChain(banks: Map<number, WwiseBank>, leaf: NodeObject, bankId
   return c;
 }
 
+// ─────────────── game-parameter curves (unit 131) ───────────────
+
+/** RTPC parameter ids (bank v154) the engine models: Volume, Pitch, LPF, HPF, MakeUpGain. */
+const RTPC_PARAM: Readonly<Record<number, WwiseRtpc['param']>> = {
+  0: 'volume',
+  1: 'pitch',
+  2: 'lpf',
+  3: 'hpf',
+  5: 'volume',
+};
+/** Curve scaling 2: dB (points store gain − 1, as the attenuation curves do). */
+const SCALING_DB = 2;
+/** Curve point shape: constant (hold until the next point). */
+const INTERP_CONSTANT = 9;
+
+/** One RTPC curve → engine units; undefined for parameters the engine does not model and non-game-parameter drivers. */
+export function rtpcCurve(c: RtpcCurve): WwiseRtpc | undefined {
+  const param = RTPC_PARAM[c.paramId];
+  if (!param || c.rtpcType !== 0 || !c.points.length) return undefined;
+  const y = (v: number): number => {
+    if (param !== 'volume') return v;
+    return c.scaling === SCALING_DB ? Math.max(0, 1 + v) : 10 ** (v / 20);
+  };
+  return withShape(
+    { gp: c.rtpcId >>> 0, param, points: c.points.map((p) => [round4(p.from), round4(y(p.to))]) },
+    c.points,
+  );
+}
+
+function withShape(r: WwiseRtpc, pts: { interp: number }[]): WwiseRtpc {
+  if (pts.length > 1 && pts.slice(0, -1).every((p) => p.interp === INTERP_CONSTANT)) r.step = true;
+  return r;
+}
+
+function round4(v: number): number {
+  return Math.round(v * 10000) / 10000;
+}
+
+/**
+ * The game-parameter curves that shape a voice: the RTPCs of its node and of every parent (any bank), plus,
+ * where a parent is a layer (blend) container, the crossfade and RTPCs of each blend track that holds the
+ * child on the voice's branch.
+ */
+export function chainRtpcs(banks: Map<number, WwiseBank>, leaf: NodeObject, bankId: number): WwiseRtpc[] {
+  const out: WwiseRtpc[] = [];
+  const add = (cs: RtpcCurve[]) => {
+    for (const c of cs) {
+      const r = rtpcCurve(c);
+      if (r) out.push(r);
+    }
+  };
+  const seen = new Set<number>();
+  let cur: HircObject | undefined = leaf;
+  let curBank = bankId;
+  while (cur && !seen.has(cur.id) && seen.size < 64) {
+    seen.add(cur.id);
+    const n = nodeOf(cur);
+    if (!n) break;
+    add(n.rtpcs);
+    if (!n.parentId) break;
+    const next = findObject(banks, n.parentId, curBank);
+    if (!next) break;
+    if (next.obj.type === HIRC.LayerCntr) {
+      const childId = cur.id;
+      for (const track of (next.obj as LayerObject).layers) {
+        const a = track.assoc.find((x) => x.childId === childId);
+        if (!a) continue;
+        if (track.rtpcId && a.points.length)
+          out.push(
+            withShape(
+              {
+                gp: track.rtpcId >>> 0,
+                param: 'blend',
+                points: a.points.map((p) => [round4(p.from), round4(Math.min(1, Math.max(0, p.to)))]),
+              },
+              a.points,
+            ),
+          );
+        add(track.rtpcs);
+      }
+    }
+    cur = next.obj;
+    curBank = next.bank.id;
+  }
+  return out;
+}
+
 /** Volume-curve point (dB scaling stores y ∈ [−1, 0] as gain − 1) → dB, clamped to −96. */
 export function curveGainToDb(y: number): number {
   const g = 1 + y;
@@ -346,7 +435,12 @@ function soundVoices(ctx: WalkCtx, s: SoundObject | MusicTrackObject, bankId: nu
   if (chain.hpf) extras.hpf = chain.hpf;
   if (chain.gainRand[0] || chain.gainRand[1]) extras.gainRandDb = chain.gainRand;
   if (chain.pitchRand[0] || chain.pitchRand[1]) extras.pitchRandCents = chain.pitchRand;
-  if (base.loop) extras.loopCount = ownLoop ? loopRaw : 0;
+  if (base.loop) {
+    extras.loopCount = ownLoop ? loopRaw : 0;
+    // unit 131: what the game's parameters (drone velocity, RPM, …) do to a loop while it plays
+    const rtpc = chainRtpcs(ctx.banks, s, bankId);
+    if (rtpc.length) extras.rtpc = rtpc;
+  }
   const att = attenuationFor(ctx, chain.attenuationId, bankId);
   if (att) extras.attenuation = att;
 
