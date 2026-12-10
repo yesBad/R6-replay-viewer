@@ -4,6 +4,7 @@ import {
   AdaptiveQuality,
   type AdaptiveState,
   baseOverrides,
+  capOf,
   classify,
   DEFAULT_LADDER,
   decide,
@@ -19,6 +20,8 @@ import {
   type QualityOverrides,
   qualityLadder,
   qualityOverrides,
+  REFRESH_TUNING,
+  RefreshEstimate,
   registerQualityStep,
   setQualityLadder,
   watchPerf,
@@ -477,5 +480,98 @@ describe('PerfWindow', () => {
     const w = new PerfWindow();
     for (let i = 1; i <= 1000; i++) w.push(i * 4, 4, 1);
     expect(w.summary(4000, 60_000).frames).toBe(256);
+  });
+});
+
+describe('display refresh rate (unit 150)', () => {
+  /** `frames` frames at `iv` ms (alternating ±jitter), each with a CPU tick and, when given, a GPU time. */
+  const feed = (r: RefreshEstimate, frames: number, iv: number, cpu: number, gpu?: number, jitter = 0) => {
+    for (let i = 0; i < frames; i++) {
+      r.push(iv + (i % 2 ? jitter : -jitter), cpu);
+      if (gpu !== undefined) r.pushGpu(gpu);
+    }
+  };
+  const W = REFRESH_TUNING.frames;
+
+  it('reads 60 Hz and faster displays from the intervals alone', () => {
+    const r = new RefreshEstimate();
+    feed(r, W - 1, 16.67, 12);
+    expect(r.periodMs).toBe(null);
+    feed(r, 1, 16.67, 12);
+    expect(r.periodMs).toBeCloseTo(16.67, 2);
+    const fast = new RefreshEstimate();
+    feed(fast, W, 6.94, 5);
+    expect(fast.hz).toBeCloseTo(144, 0);
+  });
+
+  it('takes a slower display only when the engine had headroom (GPU timings)', () => {
+    const r = new RefreshEstimate();
+    feed(r, W, 18.52, 5); // no GPU timer: could be a GPU-bound frame
+    expect(r.periodMs).toBe(null);
+    feed(r, W, 18.52, 5, 9, 0.15);
+    expect(r.periodMs).toBeCloseTo(18.37, 2); // the low percentile of the jitter
+    expect(r.hz).toBeGreaterThan(54);
+    // a GPU-bound 60 Hz display: every frame takes two refreshes, the GPU has no headroom
+    const bound = new RefreshEstimate();
+    feed(bound, W * 3, 33.33, 6, 21);
+    expect(bound.periodMs).toBe(null);
+    // known 60 Hz, then a heavy scene: stays 60 Hz
+    feed(r, W, 16.67, 5, 9);
+    feed(r, W * 2, 33.33, 6, 21);
+    expect(r.periodMs).toBeCloseTo(16.67, 2);
+    // moved to a faster display: lowered at once
+    feed(r, W, 6.94, 5);
+    expect(r.periodMs).toBeCloseTo(6.94, 2);
+    // frames held back outside the engine at a steady 30 Hz (headroom in the engine): a known 60 Hz is replaced only
+    // after REFRESH_TUNING.confirm windows in a row
+    const held = new RefreshEstimate();
+    feed(held, W, 16.67, 5, 9);
+    for (let i = 1; i < REFRESH_TUNING.confirm; i++) {
+      feed(held, W, 33.33, 5, 9);
+      expect(held.periodMs).toBeCloseTo(16.67, 2);
+    }
+    feed(held, W, 33.33, 5, 9);
+    expect(held.periodMs).toBeCloseTo(33.33, 2);
+    // an unsteady window (hitches between display-rate frames) is no display rate
+    const shaky = new RefreshEstimate();
+    feed(shaky, W, 28, 5, 9, 6); // 22 and 34 ms
+    expect(shaky.periodMs).toBe(null);
+    // implausible intervals are ignored
+    const odd = new RefreshEstimate();
+    feed(odd, W, 2, 1, 1);
+    feed(odd, W, 90, 1, 1);
+    expect(odd.periodMs).toBe(null);
+  });
+
+  it('caps the interval at a display under 54.5 Hz', () => {
+    expect(capOf({ capIv: null, displayIv: 16.67 })).toBe(null);
+    expect(capOf({ capIv: null, displayIv: 18.18 })).toBe(null); // 55 Hz: the slack covers it
+    expect(capOf({ capIv: null, displayIv: 18.52 })).toBe(18.52);
+    expect(capOf({ capIv: 30, displayIv: 18.52 })).toBe(30);
+    expect(capOf({ capIv: 17, displayIv: null })).toBe(17);
+    expect(classify(m(18.52, 5, null), T, capOf({ capIv: null, displayIv: 18.52 }))).toBe(null);
+    expect(classify(m(18.52, 5, null), T, null)).toBe('gpu');
+  });
+
+  it('a controller that knows the 54 Hz display stays at full quality at its rate, and still acts when slow', () => {
+    // before: the display's refresh reads as slow frames, and steps are engaged and released
+    const before = controller();
+    before.c.setEnabled(true);
+    before.run(600, 18.52, 5);
+    expect(before.c.stats().steps).toBeGreaterThan(0);
+    // after: the refresh is known up front
+    const { c, run } = controller();
+    c.refresh.periodMs = 18.52;
+    c.setEnabled(true);
+    run(600, 18.52, 5);
+    let s = c.stats();
+    expect(s.steps).toBe(0);
+    expect(s.bound).toBe(null);
+    expect(s.displayHz).toBeCloseTo(54, 0);
+    // a CPU-bound frame on that display is still slow: the CPU steps are tried (and released, since this
+    // simulated interval never moves)
+    run(300, 30, 25);
+    s = c.stats();
+    expect(s.log.find((l) => l.action === 'engage')).toMatchObject({ id: 'minimap', reason: 'cpu' });
   });
 });

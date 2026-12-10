@@ -2050,7 +2050,7 @@ export class Engine {
   }
 
   /** e2e: replaces the overlay's measured numbers (`engine.perf({ simulate })`). */
-  private perfSim: Partial<PerfWindowSummary> | null = null;
+  private perfSim: Partial<PerfWindowSummary & { displayHz: number | null }> | null = null;
 
   /**
    * The performance overlay's numbers (unit 102): fps and frame / CPU / GPU ms over the last 2 s, the last
@@ -2070,6 +2070,8 @@ export class Engine {
       target: a.enabled,
       bound: a.currentBound,
       steps: [...a.engaged],
+      // a simulation (e2e) gives its own display rate, or none
+      displayHz: this.perfSim ? (this.perfSim.displayHz ?? null) : a.refresh.hz,
     };
   }
 

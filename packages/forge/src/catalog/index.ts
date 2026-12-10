@@ -38,6 +38,7 @@ export * from './gui';
 export * from './known';
 export * from './pixelFont';
 export * from './sheet';
+export * from './weaponIcons';
 
 /** Forges holding the GUI image descriptors of the core UI (HUD, menus). */
 export const DEFAULT_CATALOG_FORGES = ['datapc64_ui_playgo.forge'];

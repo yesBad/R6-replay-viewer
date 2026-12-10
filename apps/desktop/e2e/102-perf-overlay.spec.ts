@@ -88,9 +88,12 @@ test('performance overlay: F3 shows fps, frame times and draws, and persists', a
     await expect(overlay).toBeVisible();
     await expect.poll(async () => (await getSettings(page)).render.perfOverlay).toBe(true);
     // measured while shown: fps over the last 2 s, frame / CPU / GPU ms, draws, the Target 60 fps state
-    await expect(overlay.locator('[data-line="fps"]')).toHaveText(/^\d+ fps · [\d.]+ ms p50 · [\d.]+ p99$/, {
-      timeout: 5_000,
-    });
+    await expect(overlay.locator('[data-line="fps"]')).toHaveText(
+      /^\d+ fps · [\d.]+ ms p50 · [\d.]+ p99( · \d+ Hz)?$/,
+      {
+        timeout: 5_000,
+      },
+    );
     await expect(overlay.locator('[data-line="cpu"]')).toHaveText(/^CPU [\d.]+ ms · GPU ([\d.]+ ms|…|n\/a)$/);
     await expect(overlay.locator('[data-line="draws"]')).toHaveText(/^[\d,]+ draws · [\d.,]+ (k|M) tris$/);
     await expect(overlay.locator('[data-line="target"]')).toHaveText('3D 100 % · Target 60 off');
@@ -201,6 +204,42 @@ test('Target 60 fps prompt: Enable turns it on', async () => {
     await page.waitForTimeout(2_000);
     await expect(banner).toHaveCount(0);
     await hook(page, 'engine.perf', { simulate: null });
+    expectNoConsoleErrors(app);
+  } finally {
+    await app.close();
+  }
+});
+
+test('Target 60 fps prompt: a display under 55 Hz is not slow playback; the refresh rate is measured (unit 150)', async () => {
+  test.setTimeout(120_000);
+  const app = await launchPlayer();
+  const { page } = app;
+  try {
+    const banner = page.getByTestId('perf-prompt');
+    await hook(page, 'perfPrompt', { tuning: FAST_PROMPT });
+    // 52 fps with a busy engine on a 54 Hz display: the display's ceiling, never offered
+    await hook(page, 'engine.perf', { simulate: { ...SLOW, fps: 52, frames: 104, displayHz: 54 } });
+    await playback(page, 'play');
+    await page.waitForTimeout(4_000);
+    const p = await hook<PromptHook>(page, 'perfPrompt');
+    expect(p.state.slowMs).toBe(0);
+    await expect(banner).toHaveCount(0);
+    // 31 fps on the same display is slow: offered
+    await hook(page, 'engine.perf', { simulate: { ...SLOW, displayHz: 54 } });
+    await expect(banner).toBeVisible({ timeout: 15_000 });
+    await hook(page, 'engine.perf', { simulate: null });
+    await playback(page, 'pause');
+    // the controller measures the display's refresh from the first frames (a test window behind others may draw
+    // about one frame a second: then there is no estimate, which is allowed)
+    await page.keyboard.press('F3');
+    await page.waitForTimeout(4_000);
+    const a = await hook<{ displayHz: number | null; displayIv: number | null }>(page, 'engine.adaptive');
+    console.log(`[150] display ${a.displayHz ?? 'unknown'} Hz (${a.displayIv ?? '-'} ms)`);
+    if (a.displayHz !== null) {
+      expect(a.displayHz).toBeGreaterThan(20);
+      expect(a.displayHz).toBeLessThan(250);
+    }
+    await page.keyboard.press('F3');
     expectNoConsoleErrors(app);
   } finally {
     await app.close();

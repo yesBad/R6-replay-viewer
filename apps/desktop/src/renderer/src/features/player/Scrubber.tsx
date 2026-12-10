@@ -10,8 +10,12 @@
  *     frame, latest pointer position wins, and the release applies the final position exactly
  *     (./seekCoalescer.ts).
  *   - A click on an event marker (the one the tooltip shows) jumps MARKER_LEAD_S before the event; moving
- *     more than DRAG_PX from there scrubs instead. Gadget dots only show their tooltip (a click on the
- *     line next to one seeks there).
+ *     more than DRAG_PX from there scrubs instead.
+ *
+ * Unit 150: gadget dots take hover and click from their own lane below the track (the lower part of the
+ * bar, GADGET_LANE_PX under its centre line): there a press on a dot jumps MARKER_LEAD_S before the deployment
+ * like any marker. On the track itself only event markers snap, so a click on the line next to a dot still
+ * seeks to the click. Previous / next event (↑ / ↓) skip gadget dots (17–31 per real round).
  */
 import type { RoundData } from '@r6/shared';
 import { clsx } from 'clsx';
@@ -27,20 +31,18 @@ import {
 import { useNamesVersion } from '../../data';
 import { playback } from '../playback/store';
 import { onDisplayTime, pokeDisplayTime } from './displayClock';
-import {
-  buildMarkers,
-  formatElapsed,
-  isNavigable,
-  markerJumpTime,
-  nearestMarker,
-  type TimelineMarker,
-} from './markers';
+import { buildMarkers, formatElapsed, markerJumpTime, nearestMarker, type TimelineMarker } from './markers';
 import { uiSeek } from './seekCoalescer';
 import { jumpToMarker } from './transport';
 
 const HOVER_PX = 7;
 /** A press on a marker that moves less than this is a click (jump), more is a drag (scrub). */
 const DRAG_PX = 4;
+/**
+ * The pointer is in the gadget lane when it is this far below the track's centre line: under the track (3 px, 4 px
+ * while hovered), where the dots sit (5–8 px under the centre line).
+ */
+export const GADGET_LANE_PX = 4;
 
 function pct(t: number, dur: number): string {
   return `${Math.max(0, Math.min(100, (t / dur) * 100))}%`;
@@ -143,6 +145,8 @@ interface Hover {
   x: number;
   t: number;
   w: number;
+  /** In the gadget lane below the track: gadget dots are in reach too. */
+  lane: boolean;
 }
 
 interface Drag {
@@ -202,13 +206,14 @@ export function Scrubber({ round }: ScrubberProps) {
     });
   };
 
-  const at = (clientX: number, rect?: DOMRect): Hover => {
+  const at = (clientX: number, clientY: number, rect?: DOMRect): Hover => {
     const r = rect ?? ref.current?.getBoundingClientRect();
-    if (!r || r.width <= 0) return { x: 0, t: 0, w: 1 };
+    if (!r || r.width <= 0) return { x: 0, t: 0, w: 1, lane: false };
     const x = Math.max(0, Math.min(r.width, clientX - r.left));
-    return { x, t: (x / r.width) * dur, w: r.width };
+    const lane = clientY - r.top >= r.height / 2 + GADGET_LANE_PX;
+    return { x, t: (x / r.width) * dur, w: r.width, lane };
   };
-  const hotAt = (h: Hover) => nearestMarker(markers, h.t, (HOVER_PX / h.w) * dur);
+  const hotAt = (h: Hover) => nearestMarker(markers, h.t, (HOVER_PX / h.w) * dur, h.lane);
 
   const startScrub = (d: Drag, t: number) => {
     d.scrubbing = true;
@@ -235,10 +240,9 @@ export function Scrubber({ round }: ScrubberProps) {
     e.preventDefault();
     e.currentTarget.setPointerCapture?.(e.pointerId);
     const rect = e.currentTarget.getBoundingClientRect();
-    const h = at(e.clientX, rect);
-    // a press on an event marker is a click on it; gadget dots are too many to steal clicks from the line
-    const hit = hotAt(h);
-    const m = hit && isNavigable(hit) ? hit : undefined;
+    const h = at(e.clientX, e.clientY, rect);
+    // a press on the marker the tooltip shows is a click on it (gadget dots only from their lane)
+    const m = hotAt(h);
     const d: Drag = { pointerId: e.pointerId, x0: e.clientX, rect, scrubbing: false };
     if (m) d.marker = m;
     drag.current = d;
@@ -246,7 +250,7 @@ export function Scrubber({ round }: ScrubberProps) {
   };
   const move = (e: ReactPointerEvent<HTMLDivElement>) => {
     const d = drag.current;
-    const h = at(e.clientX, d?.rect);
+    const h = at(e.clientX, e.clientY, d?.rect);
     queueHover(h);
     if (!d || d.pointerId !== e.pointerId) return;
     if (!d.scrubbing) {
@@ -324,7 +328,7 @@ export function Scrubber({ round }: ScrubberProps) {
           {hot?.detail && <div className="font-body text-xs text-white">{hot.detail}</div>}
           <div className="font-mono text-xs text-muted">
             {formatElapsed(tipT)}
-            {hot && isNavigable(hot) && <span> · click: from {formatElapsed(markerJumpTime(hot))}</span>}
+            {hot && <span> · click: from {formatElapsed(markerJumpTime(hot))}</span>}
           </div>
         </div>
       )}

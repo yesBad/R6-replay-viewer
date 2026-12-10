@@ -78,6 +78,7 @@ function createMockBridge(): R6Bridge {
       ],
     }),
     'assets:attachmentFailures': () => ({}),
+    'assets:weaponIcons': () => ({}), // unit 150: no game files in the browser preview
     'assets:cancelSelfTest': () => undefined,
     'assets:lastSelfTest': () => null,
     'sound:catalog': () => ({ items: [], total: 0 }),

@@ -21,3 +21,4 @@ export * from './scene';
 export * from './settings';
 export * from './sound';
 export * from './stats';
+export * from './weaponIcons';

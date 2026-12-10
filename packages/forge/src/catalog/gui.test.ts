@@ -1,6 +1,10 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { toUid } from '../core/bytes';
 import type { Forge } from '../core/forge';
+import { decodePng } from '../core/png';
 import type { TexturePayload } from '../core/texture';
 import {
   decodeGuiImage,
@@ -14,6 +18,7 @@ import {
   parseGuiImageObject,
   resolveGuiImage,
 } from './gui';
+import { extractWeaponIcons } from './weaponIcons';
 
 const RED = [0x00, 0xf8, 0x00, 0x00, 0, 0, 0, 0]; // BC1 block, colour0 = red 565, all indices 0
 const WHITE = [0xff, 0xff, 0x00, 0x00, 0, 0, 0, 0];
@@ -222,5 +227,39 @@ describe('decodeTextureSafe', () => {
     expect(Array.from(small?.rgba ?? [])).toEqual([30, 20, 10, 40]);
     expect((await decodeTextureSafe(tex, 0))?.width).toBe(1); // nothing fits → smallest
     expect(await decodeTextureSafe({ ...tex, mips: [] })).toBeUndefined();
+  });
+});
+
+describe('kill-feed weapon icons (unit 150)', () => {
+  it('writes icon-sized GUI image objects as PNGs and refuses everything else', async () => {
+    const forge = fakeForge({
+      '100': { kind: KIND_GUI_IMAGE, payload: imageObjectPayload(200n) },
+      '200': { kind: KIND_GUI_DESCRIPTOR, payload: descriptorPayload(4, 8, [301n]) },
+      '301': {
+        kind: KIND_GUI_TEX_MEDIUM,
+        payload: texturePayload(KIND_GUI_TEX_MEDIUM, 4, 8, [...RED, ...WHITE]),
+      },
+      // a big image object (not an icon) and a bare texture
+      '110': { kind: KIND_GUI_IMAGE, payload: imageObjectPayload(210n) },
+      '210': { kind: KIND_GUI_DESCRIPTOR, payload: descriptorPayload(4096, 4096, [301n]) },
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-150-icons-'));
+    try {
+      const got = await extractWeaponIcons(forge, ['100', '110', '301', '999', '0', 'x1'], dir);
+      expect(got).toEqual({
+        '100': { w: 4, h: 8 },
+        '110': null,
+        '301': null,
+        '999': null,
+        '0': null,
+        x1: null,
+      });
+      const png = decodePng(new Uint8Array(fs.readFileSync(path.join(dir, 'ui', 'weapons', '100.png'))));
+      expect([png.width, png.height]).toEqual([4, 8]);
+      expect(Array.from(png.rgba.subarray(0, 3))).toEqual([255, 255, 255]); // flipped upright: top = white
+      expect(fs.readdirSync(path.join(dir, 'ui', 'weapons'))).toEqual(['100.png']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

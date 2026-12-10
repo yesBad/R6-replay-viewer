@@ -284,4 +284,5 @@ costs 130–600 draws and 1–3 ms of CPU, and saves up to 10 ms of GPU on Chale
   machine takes minutes to walk the ladder.
 - On a display under 55 Hz the controller treats the display cap as slow frames until two flat steps teach it the
   cap: about a minute of engaging and releasing steps on Chalet, which costs fps p10 while paused. Reading the
-  refresh rate up front (an idle rAF interval) would avoid it.
+  refresh rate up front (an idle rAF interval) would avoid it. (Unit 150 does: `RefreshEstimate`, see
+  [150](150-timeline-hud.md).)

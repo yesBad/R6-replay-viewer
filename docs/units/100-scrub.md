@@ -208,7 +208,8 @@ E2E runs on this branch (mock, `--retries=0`, on the loaded VM described under M
 
 - **Other per-tick React work.** `HudLayer`, `Scoreboard` and the minimap still re-render on every 10 Hz
   publish and every seek; they are outside this unit. A drag that seeks once per frame re-renders them
-  once per frame.
+  once per frame. (Unit 150 fixed the HUD layer and the scoreboard; the minimap's own `time` subscription
+  remains, see [150](150-timeline-hud.md).)
 - **Real mouse drags were already about one seek per frame.** Chromium aligns pointer moves to
   animation frames, so on a steady frame rate the coalescer changes little for a mouse drag. It matters
   when moves arrive faster than frames: slow frames (each held a burst of moves before), high-rate or
@@ -216,7 +217,7 @@ E2E runs on this branch (mock, `--retries=0`, on the loaded VM described under M
 - **Next passes an event less than 2 s ahead** (its jump target is behind now). This is on purpose: the
   event is about to play. Previous goes back to it.
 - **Gadget dots** are not reachable with ↑ / ↓ and do not take a click. Unnamed deployments show as
-  "Gadget".
+  "Gadget". (Unit 150: they take a click from their lane under the track; ↑ / ↓ still skip them.)
 - **Frame step** is 1/60 s, not one replay tick. The replay's tick rate varies by channel, and the
   engine interpolates between ticks, so 1/60 s gives one rendered frame at 60 fps.
 - **Timings on this machine are noisy.** The runs above shared a VM with up to 70 other Electron

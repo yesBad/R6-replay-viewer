@@ -20,6 +20,14 @@ const CHECKS: Record<number, (page: Page) => Promise<void>> = {
     const rows = page.getByTestId('killfeed-row');
     await expect(rows).toHaveCount(1);
     await expect(rows.first()).toHaveAttribute('data-headshot', 'true');
+    // unit 150: the weapon as an icon (mock: an original placeholder silhouette from main), its name as alt text
+    const icon = rows.first().getByTestId('killfeed-weapon-icon');
+    await expect(icon).toBeVisible();
+    await expect(icon).toHaveAttribute('alt', /\S/);
+    await expect
+      .poll(() => icon.evaluate((img) => (img as HTMLImageElement).naturalWidth), { timeout: 10_000 })
+      .toBe(136);
+    await expect(rows.first().getByTestId('killfeed-weapon')).toHaveCount(0);
     await expect(page.locator('[data-testid="hud-slot"][data-player="1"]')).toHaveAttribute(
       'data-state',
       'dead',

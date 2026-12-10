@@ -450,6 +450,11 @@ export interface AdaptiveState {
   /** Steps in a row that did not move a slow interval (`flatShare`), and the interval cap they imply. */
   flat: number;
   capIv: number | null;
+  /**
+   * Unit 150: the display's refresh interval measured up front (`RefreshEstimate`; null: not known yet). Under
+   * 54.5 Hz it caps the interval from the start, as a learned cap would after two flat steps.
+   */
+  displayIv: number | null;
 }
 
 export function initialAdaptiveState(t: AdaptiveTuning = adaptiveTuning): AdaptiveState {
@@ -465,7 +470,21 @@ export function initialAdaptiveState(t: AdaptiveTuning = adaptiveTuning): Adapti
     memo: {},
     flat: 0,
     capIv: null,
+    displayIv: null,
   };
+}
+
+/**
+ * The interval cap in force (pure): the larger of a learned cap and the display's refresh interval when that is
+ * slower than the budget's slack (a display under 54.5 Hz); null for none.
+ */
+export function capOf(
+  s: Pick<AdaptiveState, 'capIv' | 'displayIv'>,
+  t: AdaptiveTuning = adaptiveTuning,
+): number | null {
+  const d = s.displayIv !== null && s.displayIv > t.budgetMs * t.slack ? s.displayIv : null;
+  if (d === null) return s.capIv;
+  return s.capIv === null ? d : Math.max(d, s.capIv);
 }
 
 /** The medians once enough samples are in (`gpu`: a GPU measurement is expected). */
@@ -520,7 +539,8 @@ export function decide(
   t: AdaptiveTuning = adaptiveTuning,
 ): Decision | null {
   const since = now - s.lastChange;
-  const bound = classify(m, t, s.capIv);
+  const cap = capOf(s, t);
+  const bound = classify(m, t, cap);
   if (bound) {
     if (since < t.downHoldMs) return null;
     let e: QualityEnv | null = null;
@@ -551,18 +571,136 @@ export function decide(
     const ms = st.kind === 'gpu' ? m.gpu : m.cpu;
     if (ms === null) {
       // no GPU measurement: probe while the frame is at the target rate
-      if (m.iv <= slowMs(t, s.capIv)) return { action: 'release', id, reason: 'probe' };
+      if (m.iv <= slowMs(t, cap)) return { action: 'release', id, reason: 'probe' };
       continue;
     }
     const known = mm?.ratio !== undefined && now - mm.at < t.factorMs;
     const f = known ? Math.min(1, Math.max(0.3, mm.ratio as number)) : st.factor;
-    if (ms / f < (st.kind === 'gpu' ? t.gpuUpMs : t.cpuUpMs) * capScale(t, s.capIv))
+    if (ms / f < (st.kind === 'gpu' ? t.gpuUpMs : t.cpuUpMs) * capScale(t, cap))
       return { action: 'release', id, reason: 'headroom' };
     // the timer counts CPU starvation as GPU time: a reading within starveMs of the CPU tick does not tell how
     // much GPU work there is, so probe (a step that comes straight back holds longer: `returns`)
     if (st.kind === 'gpu' && ms <= m.cpu + t.starveMs) return { action: 'release', id, reason: 'probe' };
   }
   return null;
+}
+
+// ─────────────── the display's refresh rate (unit 150) ───────────────
+
+export const REFRESH_TUNING = {
+  /** Frames per estimate. */
+  frames: 90,
+  /** The refresh interval is this percentile of the window's rAF intervals (vsync-aligned timestamps). */
+  pct: 0.1,
+  /**
+   * A slow interval is the display's only when the engine had headroom: its CPU tick and GPU ms p50 at most this
+   * share of the 60 fps budget (it could have drawn 60 fps, so something outside held the frames).
+   */
+  headroom: 0.9,
+  /** A slow window counts only when steady: its median interval within this factor of its low percentile. */
+  steady: 1.06,
+  /**
+   * Slow windows in a row (agreeing within `agree`) before a slower rate replaces a known one: a stretch of frames
+   * held back by work outside the engine (another app on the GPU, main-thread work) must not read as a new display.
+   */
+  confirm: 3,
+  agree: 0.05,
+  /** Plausible refresh intervals (ms): 250 Hz to 20 Hz. */
+  minMs: 4,
+  maxMs: 50,
+};
+
+/**
+ * The display's refresh interval from rAF intervals, measured from the first frames on (no settings, no IPC):
+ * every `frames` frames, the window's low percentile is the vsync interval when frames were not held back by the
+ * engine. A window whose percentile is at the 60 fps budget or faster proves the display is that fast; a slower
+ * one counts only at a steady cadence with GPU timings that show headroom (a GPU-bound 60 Hz display also gives
+ * 30 Hz intervals), and replaces a known rate only after `confirm` agreeing windows. A window clearly faster than the
+ * estimate lowers it at once (the window moved to a faster display). Allocation-free.
+ */
+export class RefreshEstimate {
+  private readonly iv: Float32Array;
+  private readonly cpu: Float32Array;
+  private readonly gpu: Float32Array;
+  private n = 0;
+  private gn = 0;
+  /** The refresh interval (ms); null until a window settles it. */
+  periodMs: number | null = null;
+  /** Windows evaluated (tests, stats). */
+  windows = 0;
+  /** The slower candidate and how many windows in a row agreed with it. */
+  private cand = 0;
+  private candN = 0;
+
+  constructor(
+    private readonly r = REFRESH_TUNING,
+    private readonly t: AdaptiveTuning = adaptiveTuning,
+  ) {
+    this.iv = new Float32Array(r.frames);
+    this.cpu = new Float32Array(r.frames);
+    this.gpu = new Float32Array(r.frames);
+  }
+
+  get hz(): number | null {
+    return this.periodMs === null ? null : 1000 / this.periodMs;
+  }
+
+  push(iv: number, cpuMs: number): void {
+    if (!(iv > 0)) return;
+    this.iv[this.n] = iv;
+    this.cpu[this.n] = cpuMs;
+    if (++this.n >= this.r.frames) {
+      this.evaluate();
+      this.n = 0;
+      this.gn = 0;
+    }
+  }
+
+  pushGpu(ms: number): void {
+    if (this.gn < this.r.frames) this.gpu[this.gn++] = ms;
+  }
+
+  private evaluate(): void {
+    this.windows++;
+    const n = this.n;
+    const sorted = this.iv.subarray(0, n).sort();
+    const p = sorted[Math.min(n - 1, Math.floor(n * this.r.pct))];
+    const median = sorted[n >> 1];
+    if (!(p >= this.r.minMs && p <= this.r.maxMs)) return;
+    const budget = this.t.budgetMs;
+    if (p <= budget * this.t.slack || (this.periodMs !== null && p < this.periodMs * 0.9)) {
+      this.periodMs = p;
+      this.candN = 0;
+      return;
+    }
+    // slower than the budget: the display only when the frames came at a steady cadence and the engine could have
+    // kept up (GPU timings needed); replacing a known rate also needs `confirm` agreeing windows in a row
+    const room = budget * this.r.headroom;
+    const ok =
+      median <= p * this.r.steady &&
+      this.gn >= n / 2 &&
+      this.cpu.subarray(0, n).sort()[n >> 1] <= room &&
+      this.gpu.subarray(0, this.gn).sort()[this.gn >> 1] <= room;
+    if (!ok) {
+      this.candN = 0;
+      return;
+    }
+    if (this.periodMs !== null && Math.abs(p - this.periodMs) <= this.periodMs * this.r.agree) {
+      this.periodMs = Math.min(this.periodMs, p);
+      return;
+    }
+    this.candN = this.candN > 0 && Math.abs(p - this.cand) <= this.cand * this.r.agree ? this.candN + 1 : 1;
+    this.cand = this.candN > 1 ? Math.min(this.cand, p) : p;
+    if (this.periodMs === null || this.candN >= this.r.confirm) {
+      this.periodMs = this.cand;
+      this.candN = 0;
+    }
+  }
+
+  reset(): void {
+    this.n = this.gn = this.candN = 0;
+    this.periodMs = null;
+  }
 }
 
 // ─────────────── the frame window (overlay) ───────────────
@@ -671,6 +809,8 @@ export interface PerfSummary extends PerfWindowSummary {
   bound: Bound;
   /** Engaged step ids, oldest first. */
   steps: string[];
+  /** Unit 150: the display's measured refresh rate (Hz; null until measured). */
+  displayHz: number | null;
 }
 
 /** Things that show measurements while the controller is off (the overlay, the Target 60 fps prompt). */
@@ -705,6 +845,9 @@ export interface AdaptiveStats {
   bound: Bound;
   /** The learned interval cap (ms; null: none): frames held back outside the engine. */
   capIv: number | null;
+  /** Unit 150: the display's measured refresh interval (ms) and rate (Hz); null until measured. */
+  displayIv: number | null;
+  displayHz: number | null;
   /** Engaged step ids and labels, oldest first. */
   engaged: string[];
   labels: string[];
@@ -724,6 +867,8 @@ export class AdaptiveQuality {
    */
   simulate: { gpuMs?: number; cpuMs?: number } | null = null;
   readonly window = new PerfWindow();
+  /** Unit 150: the display's refresh interval, measured on every frame (kept across resets). */
+  readonly refresh = new RefreshEstimate();
   private readonly timer: GpuFrameTimer;
   private state = initialAdaptiveState();
   private settle = 0;
@@ -816,6 +961,7 @@ export class AdaptiveQuality {
       this.settle = Math.max(this.settle, 2);
       return;
     }
+    this.refresh.push(iv, cpuMs);
     this.window.push(now, iv, cpuMs);
     if (!this.enabled) return;
     let cpu = cpuMs;
@@ -855,6 +1001,7 @@ export class AdaptiveQuality {
   private gpuSample(ms: number): void {
     if (!(ms > 0) || ms > 1000) return;
     this.window.pushGpu(this.lastNow, ms);
+    if (this.simulate?.gpuMs === undefined) this.refresh.pushGpu(ms);
     if (!this.enabled) return;
     if (this.gpuSettle > 0) {
       this.gpuSettle--;
@@ -871,6 +1018,8 @@ export class AdaptiveQuality {
 
   private step(now: number): void {
     const s = this.state;
+    // simulated frames (e2e) say nothing about the display: the test window's own refresh would cap them
+    s.displayIv = this.simulate ? null : this.refresh.periodMs;
     const m = metricsOf(s, this.gpuKnown);
     if (!m) return;
     // frames faster than a learned cap: the cap is gone (the other load ended)
@@ -878,12 +1027,12 @@ export class AdaptiveQuality {
       s.capIv = null;
       s.flat = 0;
     }
-    this.bound = classify(m, adaptiveTuning, s.capIv);
+    this.bound = classify(m, adaptiveTuning, capOf(s));
     const c = s.check;
     if (c) {
       s.check = null;
       const st = QUALITY_STEPS[c.id];
-      const g = st && s.engaged.includes(c.id) ? gainOf(st, c.before, m, c.beforeIv, s.capIv) : null;
+      const g = st && s.engaged.includes(c.id) ? gainOf(st, c.before, m, c.beforeIv, capOf(s)) : null;
       if (g) {
         if (g.checked) s.flat = g.flat ? s.flat + 1 : 0;
         if (s.flat >= 2) s.capIv = Math.max(s.capIv ?? 0, Math.min(c.beforeIv, m.iv));
@@ -971,6 +1120,8 @@ export class AdaptiveQuality {
       samples: this.measured,
       bound: this.bound,
       capIv: round2(s.capIv),
+      displayIv: round2(this.refresh.periodMs),
+      displayHz: round2(this.refresh.hz),
       engaged: [...s.engaged],
       labels: s.engaged.map((id) => QUALITY_STEPS[id]?.label ?? id),
       memo: JSON.parse(JSON.stringify(s.memo)) as Record<string, StepMemo>,

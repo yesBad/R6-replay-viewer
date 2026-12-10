@@ -22,7 +22,7 @@ import {
   teamName,
 } from '../hud/model';
 import { PANEL_BG, teamMix, teamVar } from '../hud/team';
-import { useStable } from '../hud/useStable';
+import { useStoreModel } from '../hud/useStable';
 import { usePlayback } from '../playback/store';
 import { uiSceneAt } from '../player/uiScene';
 import { type HistoryPip, type LiveLine, liveLines, liveLinesKey, roundHistory } from './roundStats';
@@ -113,7 +113,7 @@ function Cell({ v, dim, testId }: { v: number | undefined; dim?: boolean; testId
   );
 }
 
-function TeamTable({
+const TeamTable = memo(function TeamTable({
   team,
   name,
   side,
@@ -156,7 +156,7 @@ function TeamTable({
       ))}
     </div>
   );
-}
+});
 
 /** Round history pips use the game's round-outcome icons, drawn white on the winner's colour. */
 const PIP_ICON: Record<HistoryPip['reason'], IconKey | undefined> = {
@@ -166,7 +166,7 @@ const PIP_ICON: Record<HistoryPip['reason'], IconKey | undefined> = {
   other: undefined,
 };
 
-function Band({
+const Band = memo(function Band({
   scores,
   sides,
   label,
@@ -219,40 +219,56 @@ function Band({
       </div>
     </div>
   );
+});
+
+/** K/D/A lines per round, recomputed only when another stat event passes (or the round is decided). */
+const linesCache = new WeakMap<RoundData, { key: string; lines: LiveLine[] }>();
+function linesAt(round: RoundData, t: number): LiveLine[] {
+  const key = liveLinesKey(round, t);
+  const hit = linesCache.get(round);
+  if (hit?.key === key) return hit.lines;
+  const lines = liveLines(round, t);
+  linesCache.set(round, { key, lines });
+  return lines;
+}
+
+interface BoardModel {
+  rows: [RowModel[], RowModel[]];
+  scores: [number, number];
+  ended: boolean;
+}
+
+/** Everything the in-round board shows at t (plain data: `useStoreModel` keeps it identical while equal). */
+export function boardModel(round: RoundData, t: number, followed: number): BoardModel {
+  // unit 115: the HUD's and the control bar's snapshot of this tick
+  const snap = uiSceneAt(round, t);
+  const lines = linesAt(round, t);
+  const rows: [RowModel[], RowModel[]] = [[], []];
+  for (const p of snap.players)
+    rows[p.teamIndex === 1 ? 1 : 0].push({
+      ...lines[p.index],
+      index: p.index,
+      team: p.teamIndex,
+      name: p.name,
+      operator: p.operator,
+      state: lifeState(p),
+      followed: p.index === followed,
+      recording: !!round.players[p.index]?.isRecordingPlayer,
+    });
+  const end = roundIndex(round).roundEnd;
+  return { rows, scores: displayScores(round, snap), ended: !!end && t >= end.t };
 }
 
 export function Scoreboard({ round, className }: ScoreboardProps) {
-  const time = usePlayback((s) => s.time);
-  const followed = usePlayback((s) => s.followed);
   const { data: match } = useMatch(round.matchId);
   const names = useNamesVersion();
-  // unit 115: the HUD's and the control bar's snapshot of this tick
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `names` (names shown / hidden) is a trigger
-  const snap = useMemo(() => uiSceneAt(round, time), [round, time, names]);
-  // K/D/A only change when another stat event passes (or the round is decided), not every tick.
-  const linesKey = liveLinesKey(round, time);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: recomputed on linesKey, not on every tick
-  const lines = useMemo(() => liveLines(round, time), [round, linesKey]);
-  const end = roundIndex(round).roundEnd;
-  const ended = !!end && time >= end.t;
-  const rows = useStable(
-    useMemo(() => {
-      return snap.players.map(
-        (p): RowModel => ({
-          ...lines[p.index],
-          index: p.index,
-          team: p.teamIndex,
-          name: p.name,
-          operator: p.operator,
-          state: lifeState(p),
-          followed: p.index === followed,
-          recording: !!round.players[p.index]?.isRecordingPlayer,
-        }),
-      );
-    }, [round, lines, snap, followed]),
-  );
+  // unit 150: renders only when a row, the scores or the decided state change, not on every 10 Hz publish
+  const m = useStoreModel(usePlayback, (s) => boardModel(round, s.time, s.followed), [round, names]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: history only changes when the round is decided
-  const pips = useMemo(() => roundHistory(round, time, match), [round, ended, match]);
+  const pips = useMemo(
+    () => roundHistory(round, usePlayback.getState().time, match),
+    [round, m.ended, match],
+  );
   const sides = roundIndex(round).sides;
   useEffect(() => {
     markReady('scoreboard');
@@ -266,19 +282,9 @@ export function Scoreboard({ round, className }: ScoreboardProps) {
       data-ready="true"
     >
       <div className="flex w-[min(980px,calc(100%-48px))] flex-col">
-        <TeamTable
-          team={0}
-          name={teamName(round, 0)}
-          side={sides[0]}
-          rows={rows.filter((r) => r.team === 0)}
-        />
-        <Band scores={displayScores(round, snap)} sides={sides} label={roundLabel(round)} pips={pips} />
-        <TeamTable
-          team={1}
-          name={teamName(round, 1)}
-          side={sides[1]}
-          rows={rows.filter((r) => r.team === 1)}
-        />
+        <TeamTable team={0} name={teamName(round, 0)} side={sides[0]} rows={m.rows[0]} />
+        <Band scores={m.scores} sides={sides} label={roundLabel(round)} pips={pips} />
+        <TeamTable team={1} name={teamName(round, 1)} side={sides[1]} rows={m.rows[1]} />
       </div>
     </div>
   );

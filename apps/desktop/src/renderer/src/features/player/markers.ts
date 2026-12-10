@@ -29,7 +29,8 @@ export const MARKER_LEAD_S = 2;
 export const PREV_GRACE_S = 1;
 
 /** Gadget deployments are many (17–31 per real round, mostly unnamed): a low lane, skipped by
- * previous / next event and by the hover snap when another marker is in reach. */
+ * previous / next event and by the hover snap when another marker is in reach. They take a click (unit 150)
+ * only from their own lane below the track, so a click on the line next to one still seeks there. */
 export function isNavigable(m: TimelineMarker): boolean {
   return m.kind !== 'gadget';
 }
@@ -146,12 +147,14 @@ function lowerBound(markers: readonly TimelineMarker[], x: number): number {
 
 /**
  * Nearest marker within `maxDist` seconds of t (binary search; markers sorted by t). Event markers win
- * over gadget markers in reach; ties → the major one.
+ * over gadget markers in reach; ties → the major one. `gadgets` false: event markers only (the pointer is
+ * on the track, not in the gadget lane).
  */
 export function nearestMarker(
   markers: readonly TimelineMarker[],
   t: number,
   maxDist: number,
+  gadgets = true,
 ): TimelineMarker | undefined {
   let best: TimelineMarker | undefined;
   let bestD = maxDist;
@@ -162,6 +165,7 @@ export function nearestMarker(
     const d = Math.abs(m.t - t);
     if (d > maxDist) continue;
     const nav = isNavigable(m);
+    if (!nav && !gadgets) continue;
     if (best && bestNav && !nav) continue;
     const better = !best || (nav && !bestNav) || d < bestD || (d === bestD && !best.major && m.major);
     if (better) {
