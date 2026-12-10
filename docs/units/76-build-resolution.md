@@ -37,14 +37,14 @@ build (and, with `settings.depot.autoDownload`, queues the missing files as a fa
 
 **Library** (`main/library`)
 
-- `format.ts`: `identifySummary` adds `code` (first readable round header), `season` (`parseGameVersion`) and
-  `format` to every summary; a summary that already has them (unit 78) keeps them. `formatOfVersion`: Y10S1+ is
-  `full`; older is `legacy` when `isLegacyFormat` claims it (unit 79), else `unsupported` with a reason;
-  unparseable versions are `full` (as instructed).
+- `format.ts`: `identifySummary` adds `code` (first readable round header), `season` and `format` to every
+  summary; a summary that already has them (unit 78) keeps them. The format rules are the parser's
+  `formatSupport` (version, code and container version), not a desktop copy
+  ([unit 138](138-format-from-parser.md)).
 - A match whose `summarize` fails is **kept**: `fallbackSummary` reads each round header in main (header-only),
   lists unreadable rounds from their files, and sets `format: 'unsupported'` + `formatReason` (the error, e.g. the
-  `UnsupportedReplayError` message) when no header reads, else the version's format with
-  `N of M round(s) unreadable: …`. Fallbacks are not disk-cached, so the next scan retries.
+  `UnsupportedReplayError` message) when no header reads, else the parser's profile of the rounds that read
+  (`matchProfile`) with `N of M round(s) unreadable: …` in the reason. Fallbacks are not disk-cached, so the next scan retries.
 - `getRound`: an `unsupported` match fails immediately with `This replay's format is not supported: <reason>`;
   a round that fails to parse fails alone (`<file> is incomplete or damaged (read past end); the match's other
   rounds can still be opened` for truncation errors). Warm-up skips unsupported matches.
@@ -138,5 +138,5 @@ None.
 - A Ubisoft Connect install has no depot manifests. Its code comes only from its newest replay, and the
   `LastUpdated` guard doesn't apply to it.
 - Fallback (failed) summaries are not disk-cached, so every scan re-summarises those matches.
-- `formatOfVersion` treats pre-Y10S1 as unsupported until unit 79's `isLegacyFormat` claims it. That boundary is
-  from `version.ts`, not verified on real old replays (none in the corpus).
+- The library's format follows the parser's version profiles (`formatSupport`, unit 78); see
+  [unit 138](138-format-from-parser.md).
