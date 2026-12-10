@@ -214,7 +214,7 @@ export function register(): void {
       if (runtime.takeVisibilityChange()) shadows.mark();
       if (shadows.frame(performance.now() / 1000, { seeked, playing: ctx.playing, dragging: drag })) {
         const rig = getLightingRig(ctx.scene);
-        if (rig) rig.shadowPending = true;
+        if (rig) rig.shadowDestruction = true; // breakables only (unit 112: over the cached static layer)
       }
       seeked = false;
       warm.update({

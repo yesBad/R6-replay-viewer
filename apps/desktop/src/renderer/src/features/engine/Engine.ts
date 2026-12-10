@@ -138,6 +138,7 @@ import { PostPipeline, type PostStats, postFlags } from './post/PostPipeline';
 import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
 import { applyScrubExperiment, scrubExperimentState } from './scrubSystems';
+import { shadowCacheFlags } from './shadowCache';
 import { registerAllSystems } from './systems';
 import { equipmentCaps, setEquipmentCaps, warmFlags } from './warmFlags';
 import { onWarmupLoading, registerWarmup, warmupState, warmupStats } from './warmups';
@@ -1596,6 +1597,7 @@ export class Engine {
       setFoliagePrepass(FOLIAGE_PREPASS_DEFAULT);
       setPrepassBatch(memoryDefaults.current.prepassBatch);
       sideVariantFlags.on = true;
+      shadowCacheFlags.on = true; // unit 112
       setDeviceMerge(true);
       this.clipUseOn = true;
       this.auxOn = true;
@@ -1691,6 +1693,7 @@ export class Engine {
       pinMemorySwitch('prepassBatch');
     }
     if (typeof o.sideVariants === 'boolean') sideVariantFlags.on = o.sideVariants;
+    if (typeof o.shadowCache === 'boolean') shadowCacheFlags.on = o.shadowCache; // unit 112 (./shadowCache.ts)
     if (typeof o.deviceMerge === 'boolean') setDeviceMerge(o.deviceMerge);
     if (typeof o.aux === 'boolean') this.auxOn = o.aux;
     if (typeof o.auxView === 'boolean') this.auxViewOn = o.auxView;
@@ -1747,6 +1750,11 @@ export class Engine {
       foliagePrepass: { mode: foliagePrepassFlags.mode, meshes: prepassCount() },
       prepassBatch: { on: prepassBatchFlags.on, ...depthBatchStats() },
       sideVariants: sideVariantFlags.on,
+      shadowCache: {
+        on: shadowCacheFlags.on,
+        ...this.lighting.shadowCache.stats,
+        ...this.lighting.shadowStats,
+      },
       deviceMerge: { on: deviceDrawFlags.merge, ...deviceMergeStats() },
       aux: this.auxOn,
       auxView: this.auxViewOn,
