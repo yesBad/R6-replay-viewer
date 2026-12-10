@@ -137,20 +137,35 @@ export function shadowTarget(scene: THREE.Object3D): THREE.WebGLRenderTarget | n
   return target;
 }
 
+/** A program three built, as far as waiting for its link goes (EngineProgramGate `LinkingProgram`). */
+type Linking = { isReady(): boolean };
+
 /**
  * Compile depth stand-ins under the shadow pass's state: a render target bound, no global clipping planes, and
  * no fog or environment (the pass draws with no scene: three's empty scene). The lights are the scene's, as in
- * the pass. Restores the renderer and the scene. Resolves once they are linked; at once without a shadow pass.
+ * the pass. Restores the renderer and the scene. Resolves once they are linked (`waitLinked`: the engine's
+ * non-blocking poll). Without a shadow map yet, `fallback` stands in for its target (any render target gives
+ * the same program key: linear output, no tone mapping); without either, nothing is compiled.
+ *
+ * Unit 130: with `waitLinked`, the stand-ins are compiled with three's `compile` and the wait is for the exact
+ * programs it built or found. Without it they go through `renderer.compileAsync`, which the engine wraps
+ * (Engine.ts): that also queued them for its clipped key, compiled later in the program gate's queue with the
+ * scene's fog on, so every round change built two depth programs no shadow pass draws.
  */
 export function compileShadowDepth(
   renderer: THREE.WebGLRenderer,
   items: readonly WarmItem[],
   camera: THREE.Camera,
   scene: THREE.Scene,
+  opts: {
+    fallback?: THREE.WebGLRenderTarget | null;
+    waitLinked?: (programs: Linking[]) => Promise<unknown>;
+  } = {},
 ): Promise<unknown> {
-  if (!items.length || !renderer.shadowMap.enabled || typeof renderer.compileAsync !== 'function')
-    return Promise.resolve();
-  const target = shadowTarget(scene);
+  if (!items.length || !renderer.shadowMap.enabled) return Promise.resolve();
+  const direct = !!opts.waitLinked;
+  if (!direct && typeof renderer.compileAsync !== 'function') return Promise.resolve();
+  const target = shadowTarget(scene) ?? (direct ? (opts.fallback ?? null) : null);
   if (!target) return Promise.resolve();
   const prevTarget = renderer.getRenderTarget();
   const prevFace = renderer.getActiveCubeFace();
@@ -162,7 +177,17 @@ export function compileShadowDepth(
   scene.fog = null;
   scene.environment = null;
   try {
-    return renderer.compileAsync(warmProxies(items), camera, scene);
+    if (!direct) return renderer.compileAsync(warmProxies(items), camera, scene);
+    const all = renderer.info.programs as unknown as Linking[] | null;
+    const before = all?.length ?? 0;
+    renderer.compile(warmProxies(items), camera, scene);
+    const wait = new Set<Linking>(all?.slice(before) ?? []);
+    for (const it of items) {
+      const p = (renderer.properties.get(it.material) as { currentProgram?: Linking } | undefined)
+        ?.currentProgram;
+      if (p) wait.add(p);
+    }
+    return (opts.waitLinked as (p: Linking[]) => Promise<unknown>)([...wait]);
   } finally {
     scene.fog = fog;
     scene.environment = environment;

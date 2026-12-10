@@ -19,19 +19,21 @@
  */
 import type { DestructionEvent, RoundData, Vec3 } from '@r6/shared';
 import type * as THREE from 'three';
-import { VSMShadowMap } from 'three';
+import { VSMShadowMap, WebGLRenderTarget } from 'three';
 import { prefetchMatch, prefetchRound } from '../../data';
 import { gadgetInfo } from '../../data/gadgets';
 import { registerTestHook } from '../../test/r6test';
 import type { EngineContext } from '../engine/context';
+import { whenLinked } from '../engine/EngineProgramGate';
 import { getLightingRig } from '../engine/lighting';
 import type { MapBreakables } from '../engine/mapLoader';
 import { registerSystem } from '../engine/registry';
 import { dragging, RefreshSchedule, SCRUB_UPLOAD_MS, scrubFlags } from '../engine/scrubSystems';
-import { trackWarmup } from '../engine/warmups';
+import { trackWarmup, warmupState } from '../engine/warmups';
 import { usePlayback } from '../playback/store';
 import { BarricadeHoles, barricadeHoleEvents } from './barricadeHoles';
 import { BarricadeLayer, type RayFn, setBarricadeModelProvider } from './barricades';
+import { BindCompile, freshItems } from './bindWarm';
 import { ChargeDebris, chargeDetonations, chargeKindOfUid } from './chargeDebris';
 import { compileShadowDepth, isShadowDepth, ShadowDepthWarm } from './depthWarm';
 import { NextRoundWarm, nextRoundOf, warmProxies } from './nextRoundWarm';
@@ -114,12 +116,36 @@ export function register(): void {
       const depth = items.filter(isShadowDepth);
       return Promise.all([
         lit.length ? ctx.renderer.compileAsync(warmProxies(lit), camera, ctx.scene) : null,
-        compileShadowDepth(ctx.renderer, depth, camera, ctx.scene),
+        compileShadowDepth(ctx.renderer, depth, camera, ctx.scene, depthOpts()),
       ]);
     },
   });
   /** Unit 110: shadow-pass depth programs of the breakable chunks (./depthWarm.ts), per loaded map. */
   let depthWarm: ShadowDepthWarm | null = null;
+  /** Unit 130: the rebind's new variants, held in the gate and compiled through the pace queue (./bindWarm.ts). */
+  const pace = new BindCompile({
+    compile: (items, key) => {
+      const ctx = bound;
+      if (!ctx?.compilePrograms) return Promise.resolve();
+      return ctx.compilePrograms(warmProxies(items), ctx.activeCamera ?? ctx.camera, {
+        clipped: key === 'plain' ? 'never' : 'now',
+      });
+    },
+    hold: (objects) => bound?.holdPrograms?.(objects, true) ?? (() => undefined),
+  });
+  /** Unit 130: the bound map's every caster state compiled (`warmMapDepth`), once per map. */
+  let mapDepthDone = false;
+  /** Unit 130 stats: depth stand-ins of the map-load warm-up, and its wall ms to linked. */
+  const mapDepthStats = { items: 0, ms: -1 };
+  /** Unit 130: a render target standing in for the shadow map before the first shadow pass made it. */
+  let fallbackTarget: WebGLRenderTarget | null = null;
+  const depthOpts = () => {
+    fallbackTarget ??= new WebGLRenderTarget(1, 1);
+    return {
+      fallback: fallbackTarget,
+      waitLinked: rebindFlags.depthDirect ? whenLinked : undefined,
+    };
+  };
   /** Unit 110: the next round's barricades still to fit against the intact map (`BarricadeLayer.prefit`). */
   let prefits: BarricadeSubject[] = [];
   /**
@@ -202,8 +228,11 @@ export function register(): void {
         boundRoot = null;
         boundRound = undefined;
         warm.bind(null);
+        pace.cancel();
         shadows.reset();
         bound = null;
+        fallbackTarget?.dispose();
+        fallbackTarget = null;
       };
     },
     update(ctx: EngineContext) {
@@ -216,13 +245,20 @@ export function register(): void {
         const b = root?.userData.breakables as MapBreakables | undefined;
         if (b) runtime = new DestructionRuntime(b);
         depthWarm = b ? new ShadowDepthWarm(b.gpu) : null;
+        mapDepthDone = false;
         shadowHold = null;
         prefits = [];
         layer?.forgetFits();
         stressExtra = [];
         warm.bind(null);
+        pace.cancel();
       }
       if (!runtime) return;
+      // unit 130: every depth program the map's chunks can draw with, before the first bind
+      if (!mapDepthDone) {
+        mapDepthDone = true;
+        warmMapDepth(ctx, runtime);
+      }
       if (boundRound !== ctx.round) {
         boundRound = ctx.round;
         reinforcementSet = reinforcementIds(ctx.round);
@@ -317,9 +353,25 @@ export function register(): void {
    * one by one, blocking, on their first draw (real Outback R02: 71 programs).
    */
   function precompile(ctx: EngineContext, rt: DestructionRuntime): typeof shadowHold {
+    pace.cancel();
     if (typeof ctx.renderer.compileAsync !== 'function') return null;
-    const meshes = rt.variantMeshes();
+    let meshes = rt.variantMeshes();
     const camera = ctx.activeCamera ?? ctx.camera;
+    // unit 130: the variants no round compiled yet, paced, their chunks held in the gate until linked
+    if (rebindFlags.pace && meshes.length && ctx.compilePrograms && ctx.holdPrograms) {
+      const items = meshes.map((mesh) => ({ mesh, material: mesh.material as THREE.Material }));
+      const fresh = freshItems(items, (m) => compiled(ctx, m));
+      if (fresh.length) {
+        const held = new Set(fresh.map((it) => it.material));
+        const done = pace.start(
+          fresh,
+          meshes.filter((m) => held.has(m.material as THREE.Material)),
+          true,
+        );
+        if (warmupState.loading) void trackWarmup('destruction', done);
+        meshes = meshes.filter((m) => !held.has(m.material as THREE.Material));
+      }
+    }
     if (meshes.length)
       settle(() => ctx.renderer.compileAsync(compileProxies(meshes), camera, ctx.scene)).catch(() => {});
     // unit 110: the shadow pass's depth programs of this round's casters. All of them go through compile (a
@@ -328,7 +380,7 @@ export function register(): void {
     if (!depthWarm || !rebindFlags.shadowWarm) return null;
     const items = depthWarm.items(rt.casters(), vsm(ctx));
     if (!items.length) return null;
-    const p = settle(() => compileShadowDepth(ctx.renderer, items, camera, ctx.scene));
+    const p = settle(() => compileShadowDepth(ctx.renderer, items, camera, ctx.scene, depthOpts()));
     if (items.every((it) => linked(ctx, it.material))) {
       p.catch(() => {});
       return null;
@@ -343,6 +395,30 @@ export function register(): void {
     return hold;
   }
 
+  /**
+   * Unit 130: the depth programs of every caster state the map's chunks can take in any round
+   * (`DestructionRuntime.mapCasters`): a handful of stand-ins, compiled once per map under the loading screen,
+   * so no round change builds one (real Chalet R04 → R05: a holed chunk without a map made a new
+   * `destruction-depth-holes` key, and the frames around its link waited 650–780 ms for the GPU process).
+   */
+  function warmMapDepth(ctx: EngineContext, rt: DestructionRuntime): void {
+    if (!rebindFlags.mapDepth || !depthWarm || !ctx.renderer.shadowMap.enabled) return;
+    const items = depthWarm.items(rt.mapCasters(), vsm(ctx));
+    mapDepthStats.items = items.length;
+    mapDepthStats.ms = -1;
+    if (!items.length) return;
+    const t0 = performance.now();
+    const p = settle(() =>
+      compileShadowDepth(ctx.renderer, items, ctx.activeCamera ?? ctx.camera, ctx.scene, depthOpts()),
+    ).then(
+      () => {
+        mapDepthStats.ms = Math.round(performance.now() - t0);
+      },
+      () => undefined,
+    );
+    if (warmupState.loading) void trackWarmup('destruction', p);
+  }
+
   /** A compile call as a promise: a synchronous throw (in three's compile) rejects it instead of escaping the tick. */
   function settle(run: () => Promise<unknown>): Promise<unknown> {
     try {
@@ -350,6 +426,11 @@ export function register(): void {
     } catch (e) {
       return Promise.reject(e);
     }
+  }
+
+  /** three has a program for this material (built or compiled ahead; maybe still linking). */
+  function compiled(ctx: EngineContext, m: THREE.Material): boolean {
+    return !!(ctx.renderer.properties.get(m) as { currentProgram?: unknown } | undefined)?.currentProgram;
   }
 
   /** The material's current program exists and has finished linking (no stall at its first use). */
@@ -412,8 +493,15 @@ export function register(): void {
       pending: rt.pendingCount,
       shadowRefreshes: shadows.count,
       warm: { ...warm.stats },
+      // unit 130: the rebind's new variants compiled one per step
+      pace: { ...pace.stats, running: pace.running },
       // unit 110: shadow-pass depth stand-ins compiled ahead, rebinds whose shadow refresh waited for them
-      shadowWarm: { standIns: depthWarm?.size ?? 0, waiting: !!shadowHold, ...holdStats },
+      shadowWarm: {
+        standIns: depthWarm?.size ?? 0,
+        waiting: !!shadowHold,
+        ...holdStats,
+        map: { ...mapDepthStats },
+      },
       // changed subjects first, so the cap never hides what the round did
       list: [
         ...interesting.filter((s) => s.state !== 'intact'),

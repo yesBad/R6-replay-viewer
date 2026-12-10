@@ -541,6 +541,27 @@ export class DestructionRuntime {
     return out;
   }
 
+  /**
+   * Unit 130: every shadow caster state the map's destruction chunks can take in any round: each chunk in
+   * `solid` mode (an object of it breaks or is repaired), in `holes` mode when one of its objects is
+   * procedural (gets holes), and plain. The variants are created (cached) as `bindRound` would create them.
+   */
+  mapCasters(): ShadowCaster[] {
+    const { index, gpu } = this.map;
+    const objs = this.objects;
+    const out: ShadowCaster[] = [];
+    for (const c of this.map.chunks) {
+      const mesh = c.rt.mesh;
+      if (c.pieces || !mesh.castShadow) continue;
+      out.push({ mesh, material: c.base, mode: null });
+      if (!c.elems.length) continue;
+      out.push({ mesh, material: gpu.variant(c.base, 'solid', c.procedural), mode: 'solid' });
+      if (c.elems.some((e) => objs[index.elemObject[e]]?.procedural))
+        out.push({ mesh, material: gpu.variant(c.base, 'holes', c.procedural), mode: 'holes' });
+    }
+    return out;
+  }
+
   /** The shadow casters among the bound round's destruction chunks, as drawn now. */
   casters(): ShadowCaster[] {
     const out: ShadowCaster[] = [];
