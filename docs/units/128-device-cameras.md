@@ -134,17 +134,17 @@ generic offset, `GADGET_CAM_LENS` = 0.09 m along +Z, is used for both.
 
 ## In the app (spec 128)
 
-The reference round was Villa (2026-11-22 R02, the first run). It had 24 viewing spans: 6 per device kind, from 4 viewers. Each one
+The reference round was Villa (2026-11-22 R02; the second run, with the device position interpolated, gave the same numbers except the drone eye distances). It had 24 viewing spans: 6 per device kind, from 4 viewers. Each one
 was measured with `deviceViews` off (before) and on (after) in one launch. _Blocked_ means the forward ray
 (`engine.raycast`) hits within 0.5 m. _Upright_ means the view's up vector has z > 0.9. FOV was 60° throughout,
 which is the viewer setting.
 
-| Kind              | Eye to device, before → after | Upright, before → after | Blocked, before → after | Median clearance, before → after |
-| ----------------- | ----------------------------- | ----------------------- | ----------------------- | -------------------------------- |
-| Security camera   | 0 → 0.12 m                    | 5/6 → 5/6               | 6/6 → 6/6 (glass dome)  | 0.0004 → 0.095 m (dome)          |
-| Black Eye         | 0 → 0.059 m                   | 2/6 → 6/6               | 6/6 → 2/6               | 0.12 → 9.5 m                     |
-| Placed gadget cam | 0 → 0.09 m                    | 0/6 → 5/6               | 6/6 → 0/6               | 0.0014 → 5.6 m                   |
-| Drone             | 0.12–0.19 → 0.03–0.12 m       | 5/6 → 5/6               | 2/6 → 1/6               | 3.0 → 1.8 m                      |
+| Kind              | Eye to device, before → after | Upright, before → after | Blocked, before → after                          | Median clearance, before → after |
+| ----------------- | ----------------------------- | ----------------------- | ------------------------------------------------ | -------------------------------- |
+| Security camera   | 0 → 0.12 m                    | 5/6 → 5/6               | 6/6 → 6/6 (glass dome); from 0.2 m out 0/6 → 0/6 | 0.0004 → 0.095 m (dome)          |
+| Black Eye         | 0 → 0.059 m                   | 2/6 → 6/6               | 6/6 → 2/6                                        | 0.12 → 9.5 m                     |
+| Placed gadget cam | 0 → 0.09 m                    | 0/6 → 5/6               | 6/6 → 0/6                                        | 0.0014 → 5.6 m                   |
+| Drone             | 0.12 → 0.027 m (max)          | 5/6 → 5/6               | 2/6 → 1/6                                        | 3.0 → 1.8 m                      |
 
 What the numbers mean, kind by kind:
 
@@ -163,8 +163,8 @@ What the numbers mean, kind by kind:
   into the room.
 - **Drones.**
   - _Eye height_: the eye is now about 6 cm above the floor instead of about 19 cm.
-  - _Eye distance_: the larger distances in the after column come from drone motion between samples. The spec
-    now interpolates the device position.
+  - _Eye distance_: at most 0.027 m from the drone position interpolated at the view's time. The first run took
+    the previous sample instead, up to 0.17 m behind a fast drone, and failed the 0.15 m check on that.
 
 The screenshots were checked by eye. They show real names in the HUD unless "Hide player names" is on (the spec
 turns it on) and are never committed.
