@@ -109,6 +109,7 @@ import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineV
 import { frameReadbackFlags, METER_QUERY_DEFAULT } from './frameReadback';
 import { LightingRig, type LightingStats, setLightingRig } from './lighting';
 import { BOUNCE_GPU_ALBEDO_DEFAULT, bounceFlags } from './lightingBounce';
+import { lightCostSwitches } from './lightingCostSwitches';
 import { setLookFlags } from './lightingLook';
 import {
   GI_LOOP_DEFAULT,
@@ -1575,6 +1576,7 @@ export class Engine {
     const q = qualityOf(this.ctx.settings);
     experimentEpoch.value++;
     const cpu = cpuSwitches(o); // unit 106: lightUniformCache, cullGrid, scanEvents (./EngineCpuSwitches.ts)
+    const lightCost = lightCostSwitches(o); // unit 119: lightCost, giGammaSkip, skyLate (./lightingCostSwitches.ts)
     if (o.reset) {
       // the steps first: they restore what they replaced (pre-pass, minimap interval) before the defaults below
       this.adaptive.simulate = null;
@@ -1798,6 +1800,7 @@ export class Engine {
 
       memory: { ...memoryFlags },
       ...cpu,
+      ...lightCost,
       ...scrubExperimentState(),
     };
   }
