@@ -40,6 +40,7 @@ import { CHAR_LOD_PX, charLodFlags, charLodQuality } from '../characters/lod';
 import { charCpuState, resetCharCpuFlags, setCharCpuFlags } from '../characters/poseSkip';
 import { vmPass } from '../characters/viewmodel';
 import { vmWarmFlags } from '../characters/vmWarm';
+import { applyRebindExperiment, rebindExperimentState } from '../destruction/rebindFlags';
 import { getSceneAt, ScenePool } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
 import { overheadSwitches } from '../tactical/overheadFlags';
@@ -1698,6 +1699,7 @@ export class Engine {
       setMemoryFlags({ reset: true });
       setAllocFlags({ reset: true });
       applyScrubExperiment({ reset: true });
+      applyRebindExperiment({ reset: true });
       applyFollowExperiment({ reset: true });
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
@@ -1813,6 +1815,7 @@ export class Engine {
     if (o.memory) setMemoryFlags(o.memory as Parameters<typeof setMemoryFlags>[0]);
     const alloc = setAllocFlags(o);
     applyScrubExperiment(o);
+    applyRebindExperiment(o);
     applyFollowExperiment(o); // unit 115: tilePace, tileRescale, tileRegions, vmCache (./followSwitches.ts)
     if (typeof o.changeOnlyMatrices === 'boolean') {
       installChangeOnlyMatrices(o.changeOnlyMatrices);
@@ -1888,6 +1891,7 @@ export class Engine {
       ...ovh,
       ...lightCost,
       ...scrubExperimentState(),
+      ...rebindExperimentState(),
       ...followExperimentState(),
     };
   }

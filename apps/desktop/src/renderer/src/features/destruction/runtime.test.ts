@@ -366,3 +366,147 @@ describe('DestructionRuntime: upload budget and round plans (unit 101)', () => {
     expect(rt.stats.unresolved).toBe(0);
   }, 60_000);
 });
+
+describe('DestructionRuntime: lean rebind (unit 110)', () => {
+  const mock = createMockMapScene();
+  const round1 = createMockRound(1);
+  const round2 = createMockRound(2);
+  let h: MapSceneHandle;
+  let rt: DestructionRuntime;
+
+  beforeAll(async () => {
+    h = await loadMapSceneGroup(mock.manifest, {
+      baseUrl: 'mem://',
+      renderer: stubRenderer(),
+      fetchBytes: async (uri) => {
+        const f = mock.files[uri];
+        return f.buffer.slice(f.byteOffset, f.byteOffset + f.byteLength) as ArrayBuffer;
+      },
+    });
+    while (!h.raycaster.prebuild(50));
+    rt = new DestructionRuntime(h.destruction);
+  });
+
+  const hash = (a: ArrayBufferView | null) => {
+    if (!a) return 'none';
+    const u = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    let x = 0x811c9dc5;
+    for (let i = 0; i < u.length; i++) x = Math.imul(x ^ u[i], 0x01000193);
+    return `${u.length}:${(x >>> 0).toString(16)}`;
+  };
+  /** Everything the renderer reads from the runtime. */
+  const snapshot = () => {
+    const d = h.destruction;
+    const gpu = d.gpu as unknown as { elems: { data: Float32Array }; objs: { data: Float32Array } };
+    return {
+      visible: hash(d.visible),
+      elems: hash(gpu.elems.data),
+      objs: hash(gpu.objs.data),
+      atlas: hash(rt.atlas.data),
+      hidden: d.chunks.map((c) => (c.rt.stateHidden ? 1 : 0)).join(''),
+      materials: d.chunks.map((c) => (c.rt.mesh.material as { id: number }).id).join(','),
+      depth: d.chunks.map((c) => c.rt.mesh.customDepthMaterial?.id ?? 0).join(','),
+      modes: JSON.stringify(rt.chunkModes),
+      tiles: rt.atlas.tileCount,
+    };
+  };
+  type Round = ReturnType<typeof createMockRound>;
+  /** A full rebind (every object, the whole atlas) of `round`, then an update to `t`. */
+  const full = (round: Round, t: number) => {
+    rt.leanRebind = false;
+    rt.bindRound(round);
+    const bound = snapshot();
+    rt.update(t);
+    rt.leanRebind = true;
+    return { bound, at: snapshot() };
+  };
+
+  it('ends in exactly the state of a full rebind, from any earlier state, into either round', () => {
+    const cases: [Round, number, Round, number][] = [
+      [round1, 200, round1, 0],
+      [round1, 67, round2, 100],
+      [round2, 143.2, round1, 58.1],
+      [round1, 0, round2, 200],
+      [round2, 62, round2, 62],
+    ];
+    for (const [fromRound, from, toRound, to] of cases) {
+      const want = full(toRound, to);
+      rt.bindRound(fromRound);
+      rt.update(from);
+      rt.bindRound(toRound);
+      expect(snapshot(), `bound ${from} → ${to}`).toEqual(want.bound);
+      rt.update(to);
+      expect(snapshot(), `${from} → ${to}`).toEqual(want.at);
+    }
+  }, 60_000);
+
+  it('rayIntact sees the map as a bind leaves it, whatever the folded state', () => {
+    rt.bindRound(round1);
+    const from: [number, number, number] = [-2, 5.3, 1.1];
+    const atBind = h.raycaster.raycast(from, [1, 0, 0], 10);
+    expect(rt.rayIntact(from, [1, 0, 0], 10)).toEqual(
+      atBind ? { distance: atBind.distance, point: atBind.point } : null,
+    );
+    rt.update(67); // the soft wall is breached
+    const now = h.raycaster.raycast(from, [1, 0, 0], 10);
+    expect(now?.distance ?? 99).not.toBeCloseTo(atBind?.distance ?? 99, 3);
+    expect(rt.rayIntact(from, [1, 0, 0], 10)?.distance).toBeCloseTo(atBind?.distance ?? 99, 6);
+    // the live filter is back
+    expect(h.raycaster.raycast(from, [1, 0, 0], 10)?.distance).toBe(now?.distance);
+    expect(rt.intactKnown).toBe(true);
+  });
+
+  it('plannedCasters lists the shadow casters (material, depth mode) the bind of that round draws', () => {
+    rt.bindRound(round1);
+    const plan = rt.planRound(round2);
+    const planned = rt.plannedCasters(plan);
+    expect(planned.length).toBeGreaterThan(0);
+    expect(planned.some((c) => c.mode !== null)).toBe(true);
+    rt.bindRound(round2);
+    const now = rt.casters();
+    const view = (l: typeof now) => l.map((c) => [c.mesh.id, c.material.id, c.mode]);
+    expect(view(now)).toEqual(view(planned));
+    for (const c of now)
+      expect(c.mesh.customDepthMaterial ?? null).toBe(
+        c.mode ? h.destruction.gpu.depthMaterial(c.mode) : null,
+      );
+  });
+
+  it('writes only what the earlier round changed: its element records, its stamped atlas tiles', () => {
+    rt.bindRound(round1);
+    rt.update(0);
+    const gpu = h.destruction.gpu;
+    let writes = 0;
+    const setElem = gpu.setElem.bind(gpu);
+    gpu.setElem = (...a: Parameters<typeof setElem>) => {
+      writes++;
+      setElem(...a);
+    };
+    try {
+      // nothing changed yet: the rebind writes nothing, leaves the atlas alone, refreshes no shadow
+      rt.update(0);
+      rt.atlas.takeDirty();
+      rt.takeVisibilityChange();
+      writes = 0;
+      rt.bindRound(round1);
+      expect(writes).toBe(0);
+      expect(rt.atlas.takeDirty()).toEqual([]);
+      expect(rt.takeVisibilityChange()).toBe(false);
+      // after the soft wall's first holes: only its elements, only its tile
+      rt.update(56.5);
+      rt.atlas.takeDirty();
+      writes = 0;
+      rt.bindRound(round1);
+      expect(writes).toBeGreaterThan(0);
+      expect(writes).toBeLessThan(h.destruction.index.elemCount);
+      const dirty = rt.atlas.takeDirty();
+      expect(dirty.length).toBeGreaterThan(0);
+      const size = rt.atlas.size;
+      expect(dirty.some(([x, y, w, ht]) => x === 0 && y === 0 && w === size && ht === size)).toBe(false);
+      expect(rt.takeVisibilityChange()).toBe(true);
+      expect(rt.atlas.data?.every((v) => v === 0)).toBe(true);
+    } finally {
+      gpu.setElem = setElem;
+    }
+  }, 60_000);
+});

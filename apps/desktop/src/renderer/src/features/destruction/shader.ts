@@ -349,6 +349,8 @@ export class DestructionGpu {
   /** Per base material: variants by key (see `variant`). */
   private variants = new Map<THREE.Material, Map<string, THREE.Material>>();
   private depth = new Map<VariantMode, THREE.MeshDepthMaterial>();
+  /** Shadow-pass compile stand-ins (`depthStandIn`). */
+  private standIns: THREE.MeshDepthMaterial[] = [];
   /** Patch outcome of the first compiled variant (diagnostics). */
   patchResult: PatchResult | null = null;
 
@@ -523,11 +525,29 @@ export class DestructionGpu {
   depthMaterial(mode: VariantMode = 'holes'): THREE.MeshDepthMaterial {
     const have = this.depth.get(mode);
     if (have) return have;
+    const m = this.makeDepth(mode);
+    this.depth.set(mode, m);
+    return m;
+  }
+
+  private makeDepth(mode: VariantMode): THREE.MeshDepthMaterial {
     const m = new THREE.MeshDepthMaterial();
     m.defines = { ...(m.defines ?? {}), R6D_DEPTH: '', ...(mode === 'solid' ? { R6D_NO_HOLES: '' } : {}) };
     m.name = `destruction-depth-${mode}`;
     composePatch(m, null, this, `${DESTRUCTION_SHADER_VERSION}-depth${mode === 'holes' ? 'H' : 'S'}`);
-    this.depth.set(mode, m);
+    return m;
+  }
+
+  /**
+   * Unit 110: a new depth material whose programs are those of `depthMaterial(mode)` (`null`: three's own
+   * shadow-pass depth material), for compiling a shadow-pass program ahead (./depthWarm.ts). three shares
+   * programs by cache key, so the stand-in's program is the one the shadow pass later finds. Kept (and its
+   * programs with it) until the map is disposed.
+   */
+  depthStandIn(mode: VariantMode | null): THREE.MeshDepthMaterial {
+    const m = mode ? this.makeDepth(mode) : new THREE.MeshDepthMaterial();
+    m.userData.r6ShadowDepth = true;
+    this.standIns.push(m);
     return m;
   }
 
@@ -540,6 +560,8 @@ export class DestructionGpu {
     this.variants.clear();
     for (const m of this.depth.values()) m.dispose();
     this.depth.clear();
+    for (const m of this.standIns) m.dispose();
+    this.standIns = [];
   }
 }
 
