@@ -414,6 +414,27 @@ describe('computeStages', () => {
       detail: 'Extracting operator models 1 / 4',
       weight: WEIGHTS.charactersExtract,
     });
+    expect(byId(extracting).characters.queued).toBeUndefined();
+    // unit 145: a job waiting in the queue is flagged (its time left comes from its expected duration)
+    const queued = computeStages(
+      input({
+        ...base,
+        jobs: {
+          'characters:1,2': job({
+            kind: 'characters',
+            key: '1,2',
+            phase: 'characters',
+            state: 'queued',
+            total: 4,
+          }),
+        },
+      }),
+    );
+    expect(byId(queued).characters).toMatchObject({
+      detail: 'Operator models queued',
+      queued: true,
+      progress: 0,
+    });
     const done = computeStages(input({ ...base, charactersReady: true }));
     expect(byId(done).characters).toMatchObject({ state: 'done', note: '3 operators' });
     expect(done.ready).toBe(true);

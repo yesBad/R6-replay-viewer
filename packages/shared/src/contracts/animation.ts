@@ -13,7 +13,7 @@
  * game curves (ids 0xFFFFFFxx; e.g. 0xFFFFFF0C fades the clip in and out). Model frame: metres, Z up,
  * +Y forward (the CharacterAsset frame). Ids are decimal-string u64.
  */
-import { cacheUrl } from './assets';
+import { buildCacheUrl, cacheUrl } from './assets';
 import type { U64 } from './common';
 
 /** Cache-relative directory of the animation library. */
@@ -22,6 +22,11 @@ export const ANIM_LIBRARY_DIR = 'anims';
 /** r6asset URL of an animation library file (default: the library manifest). */
 export function animLibraryUrl(file = 'library.json'): string {
   return cacheUrl(`${ANIM_LIBRARY_DIR}/${file}`);
+}
+
+/** Unit 145: r6asset URL of an animation library file of game build `buildKey` (= `animLibraryUrl` for live). */
+export function buildAnimLibraryUrl(buildKey: string | undefined, file = 'library.json'): string {
+  return buildCacheUrl(buildKey, `${ANIM_LIBRARY_DIR}/${file}`);
 }
 
 /** Magic of a packed clip ('R6AC'). */

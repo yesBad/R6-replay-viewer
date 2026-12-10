@@ -1,9 +1,20 @@
 import { type AnimLibrary, createMockRound, type RoundData } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
+import { fallbacks } from '../diagnostics/fallbacks';
 import { AnimLibraryStore } from './anim';
 import type { CharacterLoadReport, LoadedCharacter } from './assets';
 import { characterLoadSignal, roundToken } from './readiness';
-import { animLibraryComplete, animLibraryGap, loadRound } from './roundLoad';
+import {
+  animBuildFlagState,
+  animBuildFlags,
+  animLibraryComplete,
+  animLibraryGap,
+  animLibraryServes,
+  ensureAnimations,
+  loadRound,
+  resetAnimBuildFlags,
+  setAnimBuildFlags,
+} from './roundLoad';
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
@@ -277,5 +288,148 @@ describe('round operator load', () => {
     built();
     expect(await load.anim).toBe(true);
     expect(await load.done).toBe('done');
+  });
+});
+
+describe('the round build animation library (unit 145)', () => {
+  /** The fallbacks this unit records (the test library's empty sections record their own, unit 124). */
+  const buildFallbacks = () => fallbacks.list().filter((f) => f.item.startsWith('library of build'));
+
+  /** A store whose fetches are served per URL; `libs` maps a URL part (the build's folder) to its library. */
+  function buildStore(libs: Record<string, AnimLibrary | null>) {
+    const urls: string[] = [];
+    const st = new AnimLibraryStore(async (url) => {
+      urls.push(url);
+      const key = Object.keys(libs).find((k) => url.includes(k === 'live' ? '/anims/' : `builds/${k}/`));
+      const lib = key ? libs[key] : null;
+      if (key === 'live' && url.includes('builds/')) return null;
+      if (!lib) return null;
+      return url.endsWith('library.json')
+        ? new TextEncoder().encode(JSON.stringify(lib)).buffer
+        : new ArrayBuffer(4);
+    });
+    return { st, urls };
+  }
+
+  it("reads the round's build library when main has it, and asks for it with the build", async () => {
+    fallbacks.clear();
+    const { st, urls } = buildStore({ Y9S3: { ...FULL, gameBuild: '9' } as AnimLibrary, live: FULL });
+    const asked: unknown[] = [];
+    const r = await ensureAnimations(
+      st,
+      realRound(),
+      async (opts) => {
+        asked.push(opts);
+        return { ready: true, buildKey: 'Y9S3' };
+      },
+      'Y9S3',
+    );
+    expect(r).toEqual({ ok: true });
+    expect(asked[0]).toMatchObject({ buildKey: 'Y9S3' });
+    expect(urls.every((u) => u.includes('builds/Y9S3/anims/'))).toBe(true);
+    expect(st.serves('Y9S3')).toBe(true);
+    expect(st.lib?.gameBuild).toBe('9');
+    expect(buildFallbacks()).toEqual([]);
+  });
+
+  it("falls back to the live install's library with the reason main gave", async () => {
+    fallbacks.clear();
+    const { st, urls } = buildStore({ live: FULL });
+    const r = await ensureAnimations(
+      st,
+      realRound(),
+      async () => ({ ready: true, fallback: 'build failed: melee state machine not found' }),
+      'Y9S3',
+    );
+    expect(r).toEqual({ ok: true });
+    expect(urls.some((u) => u.includes('builds/'))).toBe(false);
+    expect(st.serves(undefined)).toBe(true);
+    expect(buildFallbacks()).toMatchObject([
+      { item: 'library of build Y9S3', reason: 'build failed: melee state machine not found' },
+    ]);
+  });
+
+  it('an unreadable build library falls back to the live one; a live round switches back to live', async () => {
+    fallbacks.clear();
+    const { st } = buildStore({ Y9S3: null, live: FULL });
+    expect(
+      await ensureAnimations(st, realRound(), async () => ({ ready: true, buildKey: 'Y9S3' }), 'Y9S3'),
+    ).toEqual({
+      ok: true,
+    });
+    expect(st.serves(undefined)).toBe(true);
+    expect(buildFallbacks()[0]).toMatchObject({ reason: 'its library could not be read' });
+
+    const b = buildStore({ Y9S3: FULL, live: { ...FULL, gameBuild: 'live' } as AnimLibrary });
+    await ensureAnimations(b.st, realRound(), async () => ({ ready: true, buildKey: 'Y9S3' }), 'Y9S3');
+    expect(b.st.serves('Y9S3')).toBe(true);
+    // the next round is the live install's: it is asked for again and replaces the build's
+    const round = realRound();
+    expect(animLibraryServes(b.st, round, undefined)).toBe(false);
+    await ensureAnimations(b.st, round, async () => ({ ready: true }), undefined);
+    expect(b.st.serves(undefined)).toBe(true);
+    expect(b.st.lib?.gameBuild).toBe('live');
+    expect(animLibraryServes(b.st, round, undefined)).toBe(true);
+  });
+
+  it('loadRound waits for the build library when the store holds another build', async () => {
+    const { st } = buildStore({ Y9S3: FULL, live: FULL });
+    await st.refresh(); // the live library is in
+    expect(st.serves(undefined)).toBe(true);
+    const asked: unknown[] = [];
+    const load = loadRound({
+      round: realRound(),
+      missing: [],
+      carried: [],
+      buildKey: 'Y9S3',
+      store: st,
+      current: () => true,
+      onModels: () => undefined,
+      ensureAnimLibrary: async (opts) => {
+        asked.push(opts);
+        return { ready: true, buildKey: 'Y9S3' };
+      },
+    });
+    expect(load.tracker.animPending).toBe(true);
+    expect(await load.anim).toBe(true);
+    expect(asked).toHaveLength(1);
+    expect(st.serves('Y9S3')).toBe(true);
+  });
+
+  it('a build that falls back every round does not re-read the live library every round', async () => {
+    const { st, urls } = buildStore({ live: FULL });
+    const ensure = async () => ({ ready: true, fallback: 'build failed: boom' });
+    await ensureAnimations(st, realRound(), ensure, 'Y9S3');
+    const reads = urls.length;
+    expect(await ensureAnimations(st, realRound(), ensure, 'Y9S3')).toEqual({ ok: true });
+    expect(urls.length).toBe(reads);
+  });
+
+  it('switch off (`animBuildLibrary: false`): a round of another build reads the live library', async () => {
+    const { st } = buildStore({ Y9S3: FULL, live: FULL });
+    const asked: unknown[] = [];
+    setAnimBuildFlags({ animBuildLibrary: false });
+    try {
+      expect(animBuildFlagState()).toEqual({ animBuildLibrary: false });
+      const load = loadRound({
+        round: realRound(),
+        missing: [],
+        carried: [],
+        buildKey: 'Y9S3',
+        store: st,
+        current: () => true,
+        onModels: () => undefined,
+        ensureAnimLibrary: async (opts) => {
+          asked.push(opts);
+          return { ready: true };
+        },
+      });
+      expect(await load.anim).toBe(true);
+      expect((asked[0] as { buildKey?: string } | undefined)?.buildKey).toBeUndefined();
+      expect(st.serves(undefined)).toBe(true);
+    } finally {
+      resetAnimBuildFlags();
+    }
+    expect(animBuildFlags.on).toBe(true);
   });
 });

@@ -133,9 +133,10 @@ export interface IpcInvokeMap {
   'assets:ensureCharacters': { args: [U64[], AssetBuildOptions?]; result: Record<U64, CharacterRef | null> };
   /**
    * Resolves when the animation library is in the cache, building it if needed (it joins the build that
-   * `assets:ensureCharacters` starts); the loading screen waits for it (unit 92).
+   * `assets:ensureCharacters` starts); the loading screen waits for it (unit 92). Unit 145: `opts.buildKey` asks
+   * for that game build's library (the live install's when it has none, with `fallback`).
    */
-  'assets:ensureAnimLibrary': { args: []; result: AnimLibraryEnsure };
+  'assets:ensureAnimLibrary': { args: [AssetBuildOptions?]; result: AnimLibraryEnsure };
   'assets:getSoundMap': { args: []; result: SoundMap | null };
   /** Unit 108: a redacted plain-text report on the game files behind a map (optionally copied to the clipboard). */
   'assets:diagnostics': { args: [AssetDiagnosticsQuery]; result: AssetDiagnostics };
@@ -184,6 +185,25 @@ export type IpcResult<C extends IpcChannel> = IpcInvokeMap[C]['result'];
 export type IpcHandlers<D extends IpcDomain> = {
   [C in ChannelsOf<D>]: (...args: IpcArgs<C>) => Promise<IpcResult<C>> | IpcResult<C>;
 };
+
+/**
+ * Unit 145: what the main process answers in place of a rejection when a request was cancelled (an `AbortError`,
+ * e.g. a released `library:getRound`): Electron logs every rejected handler as "Error occurred in handler", and a
+ * cancellation is no error. The preload's `invoke` turns it back into the same rejection as before (and the
+ * renderer's `invoke`, bridge.ts, for a bridge that does not).
+ */
+export interface IpcCancelled {
+  r6Cancelled: string;
+}
+
+export function isIpcCancelled(v: unknown): v is IpcCancelled {
+  return (
+    typeof v === 'object' &&
+    v !== null &&
+    typeof (v as Partial<IpcCancelled>).r6Cancelled === 'string' &&
+    Object.keys(v).length === 1
+  );
+}
 
 /** Shape of `window.r6` exposed by the preload. */
 export interface R6Bridge {

@@ -37,6 +37,7 @@ import {
   estimateStage,
   expectedDuration,
   formatEta,
+  measurePace,
   type StageClock,
   type StageEstimate,
   smoothEta,
@@ -352,6 +353,12 @@ interface Clock extends StageClock {
 }
 let clocks = new Map<StageId, Clock>();
 let etaOverall: EtaTrack | undefined;
+/**
+ * Unit 145: this load's pace, as last measured (it stays once the build and the map are done), and the stage it
+ * came from: the map scene build when it was built, else the map load.
+ */
+let loadPace: number | undefined;
+let paceFrom: 'build' | 'map' | undefined;
 let etaStages = new Map<StageId, EtaTrack>();
 /** This load's timings went into the history. */
 let recorded = false;
@@ -360,6 +367,8 @@ function resetSessionState(): void {
   clocks = new Map();
   etaOverall = undefined;
   etaStages = new Map();
+  loadPace = undefined;
+  paceFrom = undefined;
   recorded = false;
 }
 
@@ -604,11 +613,21 @@ export function update(): void {
   const est: Partial<Record<StageId, StageEstimate>> = {};
   /** Progress the overall bar counts for an indeterminate running stage (eased over its expected time). */
   const eased: Partial<Record<StageId, number>> = {};
+  // unit 145: how much slower than expected the build (or the map) runs here scales the later stages' guesses
   const stages: StageView[] = timed.map((s) => {
     if (completed && s.gate) return s;
     const clock = trackClock(s, t);
     const expected = expectedDuration(s, stageVariant(s, hints), worldId, timings);
-    const e = estimateStage(s, clock, expected, t);
+    // the pace's own source is measured unscaled (no feedback); the map takes the build's pace
+    const source = s.id === 'build' || (s.id === 'map' && paceFrom !== 'build');
+    const e = estimateStage(s, clock, expected, t, source ? undefined : loadPace);
+    if (source) {
+      const pace = measurePace({ estimate: e, expectedMs: expected.ms, progress: s.progress });
+      if (pace !== undefined) {
+        loadPace = pace;
+        paceFrom = s.id === 'build' ? 'build' : 'map';
+      }
+    }
     if (s.gate) est[s.id] = e;
     const progress = shownProgress(s, prev.get(s.id), clock, e, t);
     if (
@@ -721,6 +740,12 @@ function trackClock(s: StageView, t: number): Clock {
   c.startedAt = s.startedAt;
   const p = s.state === 'running' ? s.progress : undefined;
   if (p === undefined) return c;
+  if (s.queued) {
+    // unit 145: a queued extraction job: the rate counts from when the job runs
+    c.movedAt = undefined;
+    c.movedFrom = undefined;
+    c.steps = 0;
+  }
   if (c.lastP === undefined) {
     c.lastP = p;
     c.lastPAt = t;
@@ -730,7 +755,8 @@ function trackClock(s: StageView, t: number): Clock {
       const sat = t - (c.lastPAt ?? t) > 1000;
       c.movedAt = sat ? t : (c.lastPAt ?? t);
       c.movedFrom = sat ? p : c.lastP;
-    }
+      c.steps = sat ? 0 : 1;
+    } else c.steps = (c.steps ?? 0) + 1;
     c.lastP = p;
     c.lastPAt = t;
     c.stepAt = t;

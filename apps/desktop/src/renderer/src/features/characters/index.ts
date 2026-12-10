@@ -116,6 +116,7 @@ import {
   resetHeldStats,
   socketModel,
 } from './heldModels';
+import { HeroRetry } from './heroRetry';
 import { CharacterLodPicker } from './lod';
 import {
   createTeamMaterials,
@@ -316,6 +317,10 @@ class CharacterSystem {
   private animMissing: string | undefined;
   /** Game build `loaded` came from: a round on another build (older season) reloads its characters. */
   private loadedBuild: string | undefined;
+  /** Unit 145: failed operator loads, retried by a later round after a backoff (bounded). */
+  private readonly retry = new HeroRetry();
+  /** Unit 145: characters a retry replaced; released once the next round's views no longer show them. */
+  private retired: LoadedCharacter[] = [];
   private readonly team: [TeamMaterials, TeamMaterials];
   private colours: string;
   /** Unit 120: the team colours `colours` was last checked against. */
@@ -637,6 +642,7 @@ class CharacterSystem {
       this.viewmodel.forget(); // unit 115: the kept arms rigs were built from them
       this.unavailable.clear();
       this.failed.clear();
+      this.retry.forget();
       this.animMissing = undefined;
       this.loadedBuild = build;
     }
@@ -675,12 +681,16 @@ class CharacterSystem {
     const tv = performance.now();
     this.rebuildViews();
     roundPart('characters:views', performance.now() - tv);
+    // unit 145: the views above no longer show what a retry replaced
+    for (const c of this.retired) releaseCharacter(c);
+    this.retired = [];
     const heroes = round
       ? [...new Set(round.players.map((p) => p.operator.heroName).filter((h): h is string => !!h))]
       : [];
     // memory unit: free the GLBs of operators neither this round nor the previous one uses
     for (const h of evictStaleCharacters(this.loaded, heroes)) {
       this.failed.delete(h);
+      this.retry.forget(h);
       this.viewmodel.forgetHero(h); // unit 115: a kept arms rig of a released operator
     }
     if (!round) {
@@ -689,8 +699,16 @@ class CharacterSystem {
       markReady('characters');
       return;
     }
-    // only heroes not loaded (or known missing) yet; the views above already use the cached ones
-    const missing = heroes.filter((h) => !this.loaded.has(h) && !this.unavailable.has(h));
+    // only heroes not loaded (or known missing) yet; the views above already use the cached ones. Unit 145: and
+    // the ones whose load failed (wholly or in part) once their retry is due; a partly loaded one stays meanwhile
+    const now = performance.now();
+    const retried = heroes.filter((h) => this.retry.due(h, now));
+    for (const h of retried) this.unavailable.delete(h);
+    const missing = heroes.filter(
+      (h) => (!this.loaded.has(h) && !this.unavailable.has(h)) || retried.includes(h),
+    );
+    if (retried.length)
+      console.info(`[characters] retrying ${retried.length} operator(s) whose models failed`);
     this.heroesSettled = !missing.length;
     // unit 92: ready once every operator's models and the animation library are in, or failed with a
     // reason the loading screen shows (./roundLoad.ts); never a silent stand-in after a timeout
@@ -700,6 +718,7 @@ class CharacterSystem {
       missing,
       carried: heroes.filter((h) => !missing.includes(h)).flatMap((h) => this.failed.get(h) ?? []),
       animKnownUnavailable: this.animMissing,
+      buildKey: build,
       store: animLibrary,
       current: () => gen === this.gen,
       onModels: (map, failed) => {
@@ -708,11 +727,31 @@ class CharacterSystem {
           for (const c of map.values()) releaseCharacter(c);
           return;
         }
-        for (const h of missing) if (!map.has(h)) this.unavailable.add(h);
-        for (const [h, c] of map) this.loaded.set(h, c);
+        const at = performance.now();
+        // unit 145: a load the round left (a switch, Back: its extraction may have been cancelled) is no failure;
+        // the next round loads what it did not
+        const current = gen === this.gen;
+        for (const h of missing)
+          if (!map.has(h) && current) {
+            // a retried operator that loaded in part before keeps that
+            if (!this.loaded.has(h)) this.unavailable.add(h);
+            this.retry.failed(h, at);
+          }
+        for (const [h, c] of map) {
+          const old = this.loaded.get(h);
+          if (old && old !== c) {
+            this.retired.push(old);
+            this.viewmodel.forgetHero(h); // unit 115: its kept arms rig was built from the old one
+          }
+          this.loaded.set(h, c);
+        }
         for (const [h, f] of failed) {
           if (f.length) this.failed.set(h, f);
           else this.failed.delete(h);
+          // (an operator that did not load at all counted its failure above)
+          if (!map.has(h) || !current) continue;
+          if (f.length) this.retry.failed(h, at);
+          else this.retry.succeeded(h);
         }
         if (gen === this.gen) {
           this.heroesSettled = true;
@@ -2326,6 +2365,7 @@ class CharacterSystem {
    */
   retryUnavailable() {
     this.unavailable.clear();
+    this.retry.forget(); // unit 145: a new open starts the bounded retries over
     this.animMissing = undefined;
   }
 
@@ -2342,6 +2382,8 @@ class CharacterSystem {
     this.tags = [];
     // unit 111: the views' shared outline geometry goes with the characters (their GLBs go below)
     for (const c of this.loaded.values()) releaseOutlines(c);
+    for (const c of this.retired) releaseCharacter(c); // unit 145
+    this.retired = [];
     this.aim?.dispose();
     this.kills.dispose();
     this.ropes.dispose();

@@ -14,9 +14,10 @@
  * MODELS_CAP_MS in all (the library build included). Whatever arrives later still replaces the stand-ins.
  * Progress and failures go to `setCharacterLoad` (./readiness.ts) while the load is the current one.
  */
-import type { AnimLibrary, RoundData } from '@r6/shared';
+import type { AnimLibrary, AnimLibraryEnsure, AssetBuildOptions, RoundData } from '@r6/shared';
 import { invoke } from '../../bridge';
 import { ipcErrorMessage } from '../../data';
+import { assetBuildOptions, liveAssetOptions } from '../../data/assetBuild';
 import { recordFallback } from '../diagnostics/fallbacks';
 import type { AnimLibraryStore } from './anim';
 import { locoLibraryComplete } from './animLoco';
@@ -42,6 +43,11 @@ export interface RoundLoadInput {
   carried: string[];
   /** An earlier round found the animation library unavailable, for this reason. */
   animKnownUnavailable?: string;
+  /**
+   * Unit 145: the game build the round's assets come from (undefined = the live install). Its own animation
+   * library is read when it has one, else the live install's.
+   */
+  buildKey?: string;
   store: AnimLibraryStore;
   /** The load is still the characters system's current one (the round did not change). */
   current(): boolean;
@@ -51,7 +57,7 @@ export interface RoundLoadInput {
    */
   onModels(loaded: Map<string, LoadedCharacter>, failures: Map<string, string[]>): void;
   /** Test seams. */
-  ensureAnimLibrary?: () => Promise<{ ready: boolean; reason?: string }>;
+  ensureAnimLibrary?: (opts?: AssetBuildOptions) => Promise<AnimLibraryEnsure>;
   loadCharacters?: typeof loadRoundCharacters;
   caps?: { ensureMs: number; stallMs: number; modelsMs: number };
 }
@@ -73,6 +79,15 @@ export function animLibraryComplete(store: AnimLibraryStore, round: RoundData): 
 }
 
 /**
+ * Unit 145: the library in the store is the one a round of game build `buildKey` should play with: its build's
+ * own, complete. Anything else (the live install's, or another build's) is asked for again, so a build whose
+ * library is built later is picked up on its next round; main answers at once when nothing changed.
+ */
+export function animLibraryServes(store: AnimLibraryStore, round: RoundData, buildKey?: string): boolean {
+  return animLibraryComplete(store, round) && store.serves(buildKey);
+}
+
+/**
  * Unit 123: why the library in the store can't serve a real round: the sections it lacks, its builder
  * version, the game build it was made from and the round's, and the builder's warnings (which machine or
  * clip was missing, read errors).
@@ -90,16 +105,52 @@ export function animLibraryGap(lib: AnimLibrary | null | undefined, round: Round
   return `out of date, without ${missing.join(', ') || 'nothing'} (${from.join(', ')})${w}`;
 }
 
-/** Ensure and read the animation library; never throws. */
-async function ensureAnimations(
+/**
+ * Unit 145: a round of another game build reads that build's own animation library (its clips, melee and death
+ * sets). Switch: `engine.experiment({ animBuildLibrary })`; off, every round reads the live install's (as before).
+ */
+export const ANIM_BUILD_DEFAULTS = { on: true };
+export const animBuildFlags: { on: boolean } = { ...ANIM_BUILD_DEFAULTS };
+
+export function setAnimBuildFlags(o: Record<string, unknown>): void {
+  if (typeof o.animBuildLibrary === 'boolean') animBuildFlags.on = o.animBuildLibrary;
+}
+
+export function resetAnimBuildFlags(): void {
+  animBuildFlags.on = ANIM_BUILD_DEFAULTS.on;
+}
+
+/** The switch as `engine.experiment` reports it. */
+export function animBuildFlagState(): Record<string, unknown> {
+  return { animBuildLibrary: animBuildFlags.on };
+}
+
+/** Unit 145: the live install's library stands in for game build `buildKey`'s, for `why` (logged, diagnostics). */
+function noteLiveFallback(buildKey: string, why: string): void {
+  console.info(
+    `[characters] animation library of build ${buildKey} unavailable (${why}): using the live install's`,
+  );
+  recordFallback('animation', `library of build ${buildKey}`, "the live install's library", why);
+}
+
+/**
+ * Ensure and read the animation library; never throws. Unit 145: a round of another game build (`buildKey`)
+ * reads that build's library; when main has none for it, or it can't be read, the live install's. A library the
+ * store already holds for the build main answered with is not read again.
+ */
+export async function ensureAnimations(
   store: AnimLibraryStore,
   round: RoundData,
-  ensure: () => Promise<{ ready: boolean; reason?: string }>,
+  ensure: (opts?: AssetBuildOptions) => Promise<AnimLibraryEnsure>,
+  buildKey?: string,
 ): Promise<{ ok: boolean; reason?: string }> {
   let reason: string | undefined;
+  let served: string | undefined;
   try {
-    const r = await ensure();
+    const r = await ensure(buildKey ? assetBuildOptions(buildKey) : liveAssetOptions());
     if (!r.ready) reason = r.reason ?? 'not built';
+    served = r.buildKey;
+    if (buildKey && r.fallback) noteLiveFallback(buildKey, r.fallback);
   } catch (e) {
     reason = ipcErrorMessage(e instanceof Error ? e.message : String(e));
   }
@@ -108,7 +159,23 @@ async function ensureAnimations(
     recordFallback('animation', 'library', 'procedural motion', reason); // unit 124
     return { ok: false, reason };
   }
-  await store.refresh();
+  store.use(served);
+  // unit 145: a build that falls back to the live library each round does not re-read it each round
+  if (reason || !store.serves(served) || !animLibraryComplete(store, round)) await store.refresh();
+  if (served && !store.serves(served)) {
+    // main has the build's library but it can't be read: the live install's
+    noteLiveFallback(served, 'its library could not be read');
+    store.use(undefined);
+    await store.refresh();
+  } else if (!served && store.ready && store.libBuild !== undefined) {
+    // the live library could not be read: the build's read last stays in use (better than procedural motion)
+    recordFallback(
+      'animation',
+      'library',
+      `the library of build ${store.libBuild}`,
+      "the live install's library could not be read",
+    );
+  }
   if (animLibraryComplete(store, round)) return { ok: true };
   return { ok: false, reason: reason ?? animLibraryGap(store.ready ? store.lib : undefined, round) };
 }
@@ -118,6 +185,7 @@ const duration = (ms: number) =>
 
 export function loadRound(o: RoundLoadInput): RoundLoad {
   const caps = o.caps ?? { ensureMs: ENSURE_CAP_MS, stallMs: STALL_MS, modelsMs: MODELS_CAP_MS };
+  const animBuild = animBuildFlags.on ? o.buildKey : undefined; // unit 145
   // the stall cap restarts with every event once the main process answered, until the models settled
   // (the library build then has MODELS_CAP_MS: it reports no progress)
   let stall: ReturnType<typeof setTimeout> | undefined;
@@ -134,7 +202,7 @@ export function loadRound(o: RoundLoadInput): RoundLoad {
     heroes: o.missing,
     name: heroNames(o.round),
     carried: o.carried,
-    animReady: animLibraryComplete(o.store, o.round),
+    animReady: animLibraryServes(o.store, o.round, animBuild),
     animKnownUnavailable: o.animKnownUnavailable,
     onChange: (s) => {
       watchStall();
@@ -205,7 +273,12 @@ export function loadRound(o: RoundLoadInput): RoundLoad {
   else {
     void ensuredP
       .then(() =>
-        ensureAnimations(o.store, o.round, o.ensureAnimLibrary ?? (() => invoke('assets:ensureAnimLibrary'))),
+        ensureAnimations(
+          o.store,
+          o.round,
+          o.ensureAnimLibrary ?? ((opts) => invoke('assets:ensureAnimLibrary', opts)),
+          animBuild,
+        ),
       )
       .then((r) => {
         tracker.animDone(r.ok, r.reason);

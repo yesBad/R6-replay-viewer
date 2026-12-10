@@ -8,10 +8,17 @@
  *    load does counts as known; a guess (a prior, or any record while the kind of work is not known yet)
  *    does not.
  *  - Running stage with real progress: remaining = (1 - p) / rate, the rate measured since the stage's
- *    progress first moved, blended in as more progress is seen; before that, expected × (1 - p).
+ *    progress first moved, blended in as more progress is seen; before that, expected × (1 - p). Unit 145: the
+ *    rate runs to the progress's last change (a stage that moves in steps, like operator extraction per hero,
+ *    is not slower between two steps), unless the pause grew past STALL_STEPS of its usual step time. A stage
+ *    whose extraction job is queued has no rate: expected × (1 - p).
+ *  - Pace (unit 145): how much slower than expected this machine runs the map scene build or the map load,
+ *    measured from their rate; guessed durations (priors) of the other stages are scaled by it, and a scaled
+ *    guess counts as known.
  *  - Overall: replay data, then the map scene build + map load alongside the operators (whichever takes
- *    longer), then the equipment warm-up (unit 93: it compiles once the map is in), then the renderer gate.
- *    Background stages (sound) never count.
+ *    longer; unit 145: operators whose extraction is queued behind the build come after it), then the
+ *    equipment warm-up (unit 93: it compiles once the map is in), then the renderer gate. Background stages
+ *    (sound) never count.
  *  - Confidence: at least CONFIDENT_SHARE of the time left comes from measured rates or history. The time
  *    is shown after CONFIDENT_FOR_MS of confidence and hidden after HIDE_AFTER_MS without.
  *  - Smoothing: once shown, the value counts down in real time and eases toward the estimate (quickly when
@@ -21,7 +28,7 @@
 import type { TimingEntry, TimingRecord } from './history';
 import { type Stage, type StageId, WEIGHTS } from './stages';
 
-export type EtaSource = 'done' | 'rate' | 'history' | 'prior';
+export type EtaSource = 'done' | 'rate' | 'history' | 'paced' | 'prior';
 
 /** Built-in durations (ms) when there is no history, from the unit 32 / 96 measurements (warm loads). */
 export const PRIOR_MS: Partial<Record<StageId, number>> & { other: number } = {
@@ -34,6 +41,20 @@ export const PRIOR_MS: Partial<Record<StageId, number>> & { other: number } = {
   scene: 1_500,
   other: 3_000,
 };
+/**
+ * Unit 145: a stage that extracts its models first, without history (the stage in all: extraction, then the
+ * files). Measured on a cold Chalet R04 (docs/units/145-load-robustness.md): operators 75 s, equipment after
+ * them 21 s, with the build at 1.7× its prior; the priors are those at pace 1.
+ */
+export const PRIOR_EXTRACT_MS: Partial<Record<StageId, number>> = {
+  characters: 40_000,
+  equipment: 15_000,
+};
+/** Unit 145: a measured pace is kept within these bounds (a noisy early rate must not run away). */
+export const PACE_MIN = 0.75;
+export const PACE_MAX = 3;
+/** Unit 145: a pause of this many usual step times means the stage really slowed down. */
+export const STALL_STEPS = 3;
 /** A stage with nothing to do (the map is already loaded). */
 const SHORT_MS = 300;
 /** A cold map scene build without history (27-56 s measured, docs/units/96-loading-eta.md). */
@@ -89,7 +110,9 @@ export function stageVariant(st: Stage, hints: VariantHints = {}): string | unde
     case 'equipment':
       // a same-map switch reuses the compiled groups (characters/equipment.ts), known before the stage starts
       if (hints.sameMap) return 'switch';
-      return st.state === 'pending' ? undefined : 'load';
+      if (st.state === 'pending') return undefined;
+      // unit 145: gadget models or attachments extract first
+      return st.weight === WEIGHTS.equipmentExtract ? 'extract' : 'load';
     case 'scene':
       return 'settle';
     default:
@@ -132,6 +155,7 @@ export function expectedDuration(
     if (id === 'equipment' && variant === 'switch') return { ms: PRIOR_EQUIPMENT_SWITCH_MS, source: 'prior' };
     if (variant === 'cached') return { ms: PRIOR_MS.build ?? prior, source: 'history' };
     if (id === 'build' && variant === 'built') return { ms: PRIOR_BUILT_MS, source: 'prior' };
+    if (variant === 'extract') return { ms: PRIOR_EXTRACT_MS[id] ?? prior, source: 'prior' };
     return { ms: prior, source: 'prior' };
   }
   const seen = perMap
@@ -152,6 +176,9 @@ export interface StageClock {
   /** When the stage's real progress first moved, and from which value. */
   movedAt?: number;
   movedFrom?: number;
+  /** Unit 145: when the real progress last changed, and how often it changed since `movedAt`. */
+  lastPAt?: number;
+  steps?: number;
 }
 
 export interface StageEstimate {
@@ -161,35 +188,97 @@ export interface StageEstimate {
   totalMs: number;
 }
 
-/** Time left of one stage at `now`. `progress` is the stage's real progress (no easing). */
-export function estimateStage(st: Stage, clock: StageClock, expected: Expected, now: number): StageEstimate {
+/**
+ * Time left of one stage at `now`. `progress` is the stage's real progress (no easing). `pace` (unit 145): this
+ * load's measured pace (`measurePace`); a guessed duration is scaled by it and then counts as known (`paced`).
+ */
+export function estimateStage(
+  st: Stage,
+  clock: StageClock,
+  expected: Expected,
+  now: number,
+  pace?: number,
+): StageEstimate {
   if (TERMINAL.has(st.state)) return { remainingMs: 0, source: 'done', totalMs: 0 };
-  const E = Math.max(1, expected.ms);
+  const paced = expected.source === 'prior' && pace !== undefined;
+  const E = Math.max(1, paced ? expected.ms * pace : expected.ms);
+  const src: EtaSource = paced ? 'paced' : expected.source;
   if (st.state === 'pending' || clock.startedAt === undefined)
-    return { remainingMs: E, source: expected.source, totalMs: E };
+    return { remainingMs: E, source: src, totalMs: E };
   const elapsed = Math.max(0, now - clock.startedAt);
   const p = st.progress;
   if (p === undefined) {
     // indeterminate: what is left of the expected time (past it, a quarter of it again: less sure)
     const left = E - elapsed;
     const remainingMs = left > 0 ? left : Math.max(500, 0.25 * E);
-    return { remainingMs, source: left > 0 ? expected.source : 'prior', totalMs: elapsed + remainingMs };
+    return { remainingMs, source: left > 0 ? src : 'prior', totalMs: elapsed + remainingMs };
   }
   const q = Math.min(1, Math.max(0, p));
   const histRem = E * (1 - q);
+  // unit 145: a queued extraction can't move: no rate (its wait would read as a slow stage)
+  if (st.queued) return { remainingMs: histRem, source: src, totalMs: elapsed + histRem };
   let w = 0;
   let rateRem = histRem;
   if (clock.movedAt !== undefined && clock.movedFrom !== undefined) {
     const moved = q - clock.movedFrom;
     const dt = now - clock.movedAt;
     if (moved > 0.005 && dt >= 300) {
-      rateRem = ((1 - q) * dt) / moved;
+      rateRem = steppedRemaining(q, moved, dt, clock, now);
       w = Math.min(1, moved / 0.2) * Math.min(1, dt / 1500);
     }
   }
   const remainingMs = Math.max(0, w * rateRem + (1 - w) * histRem);
-  const source: EtaSource = w >= 0.5 ? 'rate' : expected.source;
+  const source: EtaSource = w >= 0.5 ? 'rate' : src;
   return { remainingMs, source, totalMs: elapsed + remainingMs };
+}
+
+/**
+ * Unit 145: time left at the measured rate. A stage that moves in steps (one per operator, per gadget batch)
+ * pauses between them: up to the last change the rate is the progress over that time, and the pause since
+ * counts down from it, until it grew past STALL_STEPS usual step times (then the pause counts in the rate:
+ * the stage really slowed down). Without step bookkeeping: progress over the whole time since it first moved.
+ */
+export function steppedRemaining(
+  q: number,
+  moved: number,
+  dt: number,
+  clock: StageClock,
+  now: number,
+): number {
+  const slow = ((1 - q) * dt) / moved;
+  const last = clock.lastPAt;
+  const steps = clock.steps ?? 0;
+  if (last === undefined || clock.movedAt === undefined || steps < 1 || last <= clock.movedAt) return slow;
+  const span = last - clock.movedAt;
+  const since = Math.max(0, now - last);
+  if (since > STALL_STEPS * (span / steps)) return slow;
+  const atLast = ((1 - q) * span) / moved;
+  // never below the remaining share of one usual step: the next change is still to come
+  return Math.max(atLast - since, Math.min(atLast, span / steps) * 0.5);
+}
+
+/**
+ * Unit 145: progress from which a stage's measured pace counts at all (PACE_FROM) and in full (PACE_FULL_AT; in
+ * between it is eased in from 1).
+ */
+export const PACE_FROM = 0.3;
+export const PACE_FULL_AT = 0.6;
+
+/**
+ * Unit 145: how much slower than expected this load runs (1 = as expected), from a stage whose rate is measured
+ * (the map scene build; the map load when nothing was built): its measured total over its expected duration,
+ * eased in from 1 until the stage is PACE_FULL_AT through (an early rate is noisy), within PACE_MIN…PACE_MAX.
+ * Undefined while the stage has no measured rate or is less than PACE_FROM through.
+ */
+export function measurePace(m: {
+  estimate: StageEstimate;
+  expectedMs: number;
+  progress?: number;
+}): number | undefined {
+  if (m.estimate.source !== 'rate' || m.expectedMs <= 0 || (m.progress ?? 0) < PACE_FROM) return undefined;
+  const r = m.estimate.totalMs / m.expectedMs;
+  const w = Math.min(1, Math.max(0, m.progress ?? 0) / PACE_FULL_AT);
+  return Math.min(PACE_MAX, Math.max(PACE_MIN, 1 + (r - 1) * w));
 }
 
 export interface OverallEstimate {
@@ -217,10 +306,12 @@ export function estimateOverall(
     known: a.known + b.known,
   });
   let branch = add(part('build'), part('map'));
+  const building = stages.some((s) => s.id === 'build' && s.state === 'running');
   for (const st of stages) {
     if (!st.gate || st.background || ['round', 'build', 'map', 'equipment', 'scene'].includes(st.id))
       continue;
-    const p = part(st.id);
+    // unit 145: an extraction queued while the map scene builds runs after the build (its job waits behind it)
+    const p = st.queued && building ? add(part('build'), part(st.id)) : part(st.id);
     if (p.ms > branch.ms) branch = p;
   }
   const total = add(add(add(part('round'), branch), part('equipment')), part('scene'));

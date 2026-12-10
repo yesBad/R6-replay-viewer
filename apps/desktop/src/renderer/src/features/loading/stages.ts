@@ -54,6 +54,11 @@ export interface Stage {
   /** Must finish before the round is shown. */
   gate: boolean;
   background?: boolean;
+  /**
+   * Unit 145: the stage's own extraction job waits in the main process's queue (behind the map scene build or
+   * another job): its progress can't move, so its time left comes from its expected duration, not a rate.
+   */
+  queued?: boolean;
 }
 
 export interface StageInput {
@@ -547,7 +552,8 @@ function charactersStage(i: StageInput): Stage {
       progress: (load ? ext : 0.8) * (job.done / job.total),
       detail: `Extracting operator models ${job.done} / ${job.total}`,
     };
-  if (job) return { ...s, state: 'running', weight, progress: 0, detail: 'Operator models queued' };
+  if (job)
+    return { ...s, state: 'running', weight, progress: 0, detail: 'Operator models queued', queued: true };
   if (load) return { ...s, state: 'running', weight, progress: ext, detail: 'Checking operator models' };
   // no report from the characters system: indeterminate
   return {
@@ -603,7 +609,14 @@ function equipmentStage(i: StageInput): Stage {
       : job
         ? `${what(job).replace(/^./, (c) => c.toUpperCase())} queued`
         : (e.detail ?? 'Loading equipment');
-  return { ...s, state: 'running', weight, progress, detail };
+  return {
+    ...s,
+    state: 'running',
+    weight,
+    progress,
+    detail,
+    ...(job?.state === 'queued' ? { queued: true } : {}),
+  };
 }
 /** Weight of the sound stage while it gates the reveal (warm window, unit 95). */
 const SOUND_WARM_WEIGHT = 1;
