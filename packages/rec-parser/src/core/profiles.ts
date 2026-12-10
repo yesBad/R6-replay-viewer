@@ -7,7 +7,11 @@
  * container version; round assembly puts it on the decode context (`ctx.profile`) and records its id in
  * `RoundData.diagnostics.profile`.
  *
- * Three layouts are known (`FULL_LAYOUTS`, oldest first):
+ * Four layouts are known (`FULL_LAYOUTS`, oldest first):
+ *  - Y9S3, verified on builds 8583286 and 8605680 (docs/units/137-y9s3-full.md): the Y10S4 constants. The
+ *    possession channel is absent (pawns map to players by their trailer), and the header lists one team
+ *    only, so the profile sets `bodyPlayers`: round assembly adds the players the legacy reader finds in the
+ *    body (and its starting scores, which the header lacks before Y9S4).
  *  - Y10S4, verified on build 9429324 and measured on Y11S1 (docs/research/rec-y10s4.md): the Y11S3
  *    constants with the possession entry layout (no view-type byte, `POSS_Y10S4`) and the pawn camera-block
  *    layout (two more fields, `CAM_Y10S4`) replaced.
@@ -69,13 +73,17 @@ export {
   FULL_SINCE,
   type FullLayout,
   formatSupport,
+  fullSeasonsText,
   identityFromKV,
   KNOWN_CONTAINER_VERSIONS,
+  layoutForSeason,
   NEWEST_LAYOUT,
   type ReplayIdentity,
   SIEGE_X_SINCE,
   unsupportedError,
   VERIFIED_CODES,
+  Y9S3_SEASON,
+  Y9S3_VERIFIED_CODES,
   Y10S4_LAYOUT_SEASONS,
   Y10S4_SEASON,
   Y10S4_VERIFIED_CODES,
@@ -173,6 +181,11 @@ export interface VersionProfile {
   /** Build codes verified on real replays. */
   verifiedCodes: readonly number[];
   constants: ProfileConstants;
+  /**
+   * The header lists only some players (Y9S3: one team): round assembly adds the players the legacy reader
+   * finds in the body records, so the kill feed, tracks and health resolve for all of them.
+   */
+  bodyPlayers?: boolean;
 }
 
 export const Y11S3: VersionProfile = Object.freeze({
@@ -191,7 +204,7 @@ function y10s4Constants(base: ProfileConstants): ProfileConstants {
   return { ...base, possession: POSS_Y10S4, pawn: { ...base.pawn, camFlags: CAM_Y10S4 } };
 }
 
-const [Y10S4_LAYOUT, , Y11S4_LAYOUT] = FULL_LAYOUTS;
+const [Y9S3_LAYOUT, Y10S4_LAYOUT, , Y11S4_LAYOUT] = FULL_LAYOUTS;
 
 export const Y10S4: VersionProfile = Object.freeze({
   id: Y10S4_LAYOUT.since.id,
@@ -199,6 +212,19 @@ export const Y10S4: VersionProfile = Object.freeze({
   since: Y10S4_LAYOUT.since.id,
   verifiedCodes: Y10S4_LAYOUT.verifiedCodes,
   constants: Object.freeze(y10s4Constants(Y11S3.constants)),
+});
+
+/**
+ * Y9S3: the Y10S4 constants (camera blocks and everything else measured the same; the possession channel
+ * is absent, so its layout is unused) and the body players (docs/units/137-y9s3-full.md).
+ */
+export const Y9S3: VersionProfile = Object.freeze({
+  id: Y9S3_LAYOUT.since.id,
+  containerVersions: KNOWN_CONTAINER_VERSIONS,
+  since: Y9S3_LAYOUT.since.id,
+  verifiedCodes: Y9S3_LAYOUT.verifiedCodes,
+  constants: Y10S4.constants,
+  bodyPlayers: true,
 });
 
 export const Y11S4: VersionProfile = Object.freeze({
@@ -210,7 +236,7 @@ export const Y11S4: VersionProfile = Object.freeze({
 });
 
 /** Every full profile, oldest first (one per `FULL_LAYOUTS` entry). */
-export const PROFILES: readonly VersionProfile[] = [Y10S4, Y11S3, Y11S4];
+export const PROFILES: readonly VersionProfile[] = [Y9S3, Y10S4, Y11S3, Y11S4];
 
 /** The profile chosen for a replay: support level, reason, and (for `full`) the constants to decode with. */
 export interface ProfileResolution extends FormatSupport {

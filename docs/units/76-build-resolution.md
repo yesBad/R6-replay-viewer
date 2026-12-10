@@ -139,4 +139,5 @@ None.
   `LastUpdated` guard doesn't apply to it.
 - Fallback (failed) summaries are not disk-cached, so every scan re-summarises those matches.
 - `formatOfVersion` treats pre-Y10S1 as unsupported until unit 79's `isLegacyFormat` claims it. That boundary is
-  from `version.ts`, not verified on real old replays (none in the corpus).
+  from `version.ts`. The corpus now has Y9S3 replays (4 matches), which the parser decodes in full with its
+  `Y9S3` profile ([unit 137](137-y9s3-full.md)); the desktop's copy of the rules is not checked against them.

@@ -126,9 +126,9 @@ What the suite and the real e2e specs expect, by season:
 | Y11S4 (`Y11S4_Alpha05`)   | 10050079           | The live season: full decoding with its own profile (10/10 tracks); see `docs/research/rec-y11s4.md`. | The live Steam build 4626296325385318099              |
 | Y11S1 (`Y11S1_Alpha03`)   | 9636829            | Full decoding with the `Y10S4` profile (measured, not a verified build); see `rec-y10s4.md` §5.       | Steam build 1467679724586919633 (inferred from dates) |
 | Y10S4 (`Y10S4_01`)        | 9429324            | Full decoding with its own `Y10S4` profile; see `docs/research/rec-y10s4.md`.                         | Steam build 8940650768731128085 (inferred from dates) |
-| Y9S3 (`Y9S3`)             | 8583286, 8605680   | The legacy reader (header, players, kill feed, outcome).                                              | Unknown (SteamDB has no manifests for late 2024)      |
+| Y9S3 (`Y9S3`)             | 8583286, 8605680   | Full decoding with its own `Y9S3` profile; players from the body records (unit 137).                  | Unknown (SteamDB has no manifests for late 2024)      |
 
-Which parser reads a header is decided in `packages/rec-parser/src/core/formatSupport.ts`: full layouts for Y10S4 (and Y11S1), Y11S3 and Y11S4 (newer seasons decode with the newest layout, unverified), the legacy reader for Y7S1–Y11S2 otherwise, and `unsupported` for the rest.
+Which parser reads a header is decided in `packages/rec-parser/src/core/formatSupport.ts`: full layouts for Y9S3, Y10S4 (and Y11S1), Y11S3 and Y11S4 (newer seasons decode with the newest layout, unverified), the legacy reader for Y7S1–Y11S2 otherwise, and `unsupported` for the rest.
 
 Reference rounds used in the docs and specs: Chalet `Match-2026-11-25_20-06-26-22976` R04 (the 628-shot round; frame cost, minimap), Villa R04 (views and sound), Oregon R03 / Clubhouse R03 / Outback R02 (lighting and effects). Look parity (spec 86, `R6_86_ROUNDS` / `R6_86_NAMES`): Chalet R04, Clubhouse `Match-2026-11-22_17-54-36-21624` R02, Outback `Match-2026-11-22_15-47-23-21624` R02. Keep at least one match per season above; more maps make the real-data checks broader.
 

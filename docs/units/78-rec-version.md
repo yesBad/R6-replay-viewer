@@ -305,5 +305,6 @@ None.
   frame data either way.
 - **A file with the magic but no readable KV header on container 8** still throws (a plain Error with the
   file name). `summarizeMatch` fails for that match, as before.
-- **The legacy routing is tested against a mocked unit 79 only.** There are no pre-Y11S3 replays in
-  `MatchReplay/`.
+- **The legacy routing is tested against a mocked unit 79 only.** (Since then `MatchReplay/` has Y9S3, Y10S4
+  and Y11S1 replays; they decode with full layouts, see [unit 137](137-y9s3-full.md) and
+  [rec-y10s4.md](../research/rec-y10s4.md).)

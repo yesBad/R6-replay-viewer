@@ -141,7 +141,8 @@ What a replay shows depends on its season (the match details in the library list
 | ------------------------------------- | --------------------------------------------------------------------------------------------- |
 | Y11S3, Y11S4 (and newer)              | Everything. A season newer than Y11S4 is decoded with the Y11S4 layout until it is verified.  |
 | Y10S4, Y11S1                          | Everything (Y10S4 is verified; Y11S1 was measured with the same layout).                      |
-| Y7S1 to Y11S2, except the two above   | Scoreboard, kill feed and outcome only (the legacy reader). Their 3D playback is in progress. |
+| Y9S3                                  | Everything (verified on two builds). One player in a few rounds may have no 3D track.         |
+| Y7S1 to Y11S2, except the three above | Scoreboard, kill feed and outcome only (the legacy reader). Their 3D playback is in progress. |
 | Older, or a file that is not a replay | Listed in the library, but the round does not open; the error says why.                       |
 
 A replay is drawn with the game files of its own build: the map, operators, gadgets and weapon attachments come from that build. Your installed game covers its own season. For any other season, **Settings › Game files** downloads the core files and the map that replay needs from Steam with DepotDownloader (sign in once with the Steam app's QR code; there is no password field). With **Download automatically** on, opening such a replay starts the download by itself. Until the files are there, the round still plays, drawn with your installed game's models and, when it has the same map, its map. A full build is about 53 GB; one map and the core files are a few GB.

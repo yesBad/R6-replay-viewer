@@ -1,7 +1,8 @@
 /**
  * Real-data checks for the legacy parser (unit 79), gated:
  *  - R6_REAL=1 + the MatchReplay folder: `isLegacyFormat` claims the pre-Y11S3 rounds (Y9S3, Y10S4, Y11S1) and
- *    no Y11S3+ round; `formatSupport` still sends the seasons measured with the Y10S4 layout to the full parser.
+ *    no Y11S3+ round; `formatSupport` still sends the seasons measured with an older full layout (Y9S3, Y10S4,
+ *    Y11S1) to the full parser.
  *  - R6_REAL=1 + r6-dissect's test replays (R6_LEGACY_REPLAYS, default %TEMP%/r6-e2e/79/replays/valid, each
  *    `x.rec` next to r6-dissect's golden `x.rec.json`): players, kills, headshots and the winner match.
  * The replays are never committed (docs/units/79-rec-legacy.md says where to get them).
@@ -13,7 +14,7 @@ import type { KillEvent } from '@r6/shared';
 import { testEnv } from '@r6/shared/node';
 import { describe, expect, it } from 'vitest';
 import { readHeader } from '../core/container';
-import { FULL_SINCE, formatSupport, Y10S4_LAYOUT_SEASONS } from '../core/formatSupport';
+import { FULL_SINCE, formatSupport, layoutForSeason } from '../core/formatSupport';
 import { compareGameVersions, parseGameVersion } from '../core/version';
 import { isLegacyFormat, parseLegacyRound, readLegacyHeader } from './index';
 
@@ -57,11 +58,12 @@ describe.skipIf(!env.realReplays)('legacy: claims follow the season', () => {
         const lh = readLegacyHeader(bytes);
         expect(lh.form, f).toBe('chunked');
         expect(lh.era.legacy, `${f}: ${lh.era.reason}`).toBe(!current);
-        // the dispatch: Y11S3+ and the seasons measured with the Y10S4 layout are full, the rest legacy
+        // the dispatch: Y11S3+ and the seasons measured with an older full layout (Y9S3, Y10S4, Y11S1) are
+        // full, the rest legacy
         const s = formatSupport(identity);
+        const layout = layoutForSeason(v);
         if (current) expect(s.support, f).toBe('full');
-        else if (Y10S4_LAYOUT_SEASONS.includes(v.id))
-          expect(s, f).toMatchObject({ id: 'Y10S4', support: 'full' });
+        else if (layout) expect(s, f).toMatchObject({ id: layout.since.id, support: 'full' });
         else expect(s, f).toMatchObject({ id: `legacy:${v.id}`, support: 'legacy' });
         rounds++;
       }

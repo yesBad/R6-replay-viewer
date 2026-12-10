@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { CAM, CAM_Y10S4 } from '../channels/entities/pawnPayload';
 import { POSS, POSS_Y10S4 } from '../channels/possession/parse';
 import { parseRound } from '../match';
-import { formatSupport, PROFILES, profileFor, Y10S4, Y11S3, Y11S4 } from './profiles';
+import { formatSupport, PROFILES, profileFor, Y9S3, Y10S4, Y11S3, Y11S4 } from './profiles';
 import { buildRec, fixtureRecords } from './recFixture';
 
 describe('Y10S4 profile', () => {
@@ -60,7 +60,7 @@ describe('Y10S4 profile', () => {
     expect(a.destruction).toEqual(b.destruction);
     expect(Object.isFrozen(Y10S4)).toBe(true);
     // oldest first; the newest (Y11S4) stays the fallback for unknown full ids
-    expect(PROFILES).toEqual([Y10S4, Y11S3, Y11S4]);
+    expect(PROFILES).toEqual([Y9S3, Y10S4, Y11S3, Y11S4]);
   });
 
   it('parseRound decodes a Y10S4 file with the full decoders and records the profile', async () => {
