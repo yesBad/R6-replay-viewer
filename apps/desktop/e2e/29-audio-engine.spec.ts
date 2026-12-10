@@ -3,11 +3,16 @@
  * cues in sync with the playback clock (lookahead window), starts voices within the caps with buffers
  * loaded, drops everything on a seek back (no stale burst), and stops all voices on pause. Mock media
  * decode in Chromium. Evidence: e2e/artifacts/29-audio-engine/*.png and %TEMP%/r6-e2e/29/stats.json.
+ *
+ * Unit 148 (real round, R6_REAL=1 + R6_SHOTS_ROUND [+ R6_SHOTS_CACHE, an asset cache copy]): playing over the
+ * round's first revive (else its first weapon switch) schedules `weaponSwitch` and `revive` cues
+ * (`scheduledByKind`). Evidence: %TEMP%/r6-e2e/29/real-148.json.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, type Page, test } from '@playwright/test';
+import { parseRound } from '@r6/rec-parser';
 import {
   type AudioGraphStats,
   audioGraphStats,
@@ -40,6 +45,7 @@ interface EngineAudioStats extends AudioGraphStats {
   caps: { global: number };
   buffers: { loaded: number; bytes: number; budgetBytes: number; failed: number };
   recent: RecentCue[];
+  scheduledByKind?: Record<string, number>;
 }
 
 const OUT = path.join(tmpdir(), 'r6-e2e', '29');
@@ -161,5 +167,62 @@ test('audio engine schedules in sync, caps voices, handles seek and pause', asyn
   } finally {
     writeFileSync(path.join(OUT, 'stats.json'), JSON.stringify(log, null, 2));
     await app.close();
+  }
+});
+
+test('unit 148: a real round plays its weapon switch and revive cues (R6_REAL)', async () => {
+  const ROUND = process.env.R6_SHOTS_ROUND ?? '';
+  const CACHE = process.env.R6_SHOTS_CACHE;
+  test.skip(process.env.R6_REAL !== '1' || !ROUND, 'set R6_REAL=1 and R6_SHOTS_ROUND (and R6_SHOTS_CACHE)');
+  test.setTimeout(1_200_000);
+  mkdirSync(OUT, { recursive: true });
+  const round = await parseRound(ROUND);
+  const death = new Map<number, number>();
+  for (const e of round.events)
+    if ((e.kind === 'kill' || e.kind === 'death') && !death.has(e.victim)) death.set(e.victim, e.t);
+  const switches = round.events.filter(
+    (e) =>
+      e.kind === 'weaponSwitch' &&
+      !(e as { initial?: boolean }).initial &&
+      e.t > (round.phases.actionStart ?? 0) &&
+      e.t < (death.get(e.player) ?? Number.POSITIVE_INFINITY),
+  );
+  const revive = round.events.find((e) => e.kind === 'revive');
+  expect(switches.length, 'the round has weapon switches').toBeGreaterThan(0);
+  // the window: from 2 s before the revive (else the first switch) to the first switch after it
+  const from = (revive?.t ?? switches[0].t) - 2;
+  const sw = switches.find((e) => e.t >= from + 0.5) ?? switches[0];
+  const until = Math.max(revive?.t ?? 0, sw.t) + 1;
+  const log: Record<string, unknown> = { from, until, switchAt: sw.t, reviveAt: revive?.t };
+  const ud = mkdtempSync(path.join(tmpdir(), 'r6-29-'));
+  const settings = {
+    ui: { firstRunCompleted: true, showIntroVideo: false },
+    assets: { textureTier: 2, autoExtract: true, ...(CACHE ? { cacheDir: CACHE } : {}) },
+  };
+  writeFileSync(path.join(ud, 'settings.json'), JSON.stringify({ schemaVersion: 1, settings }));
+  const app = await launchApp({
+    mock: false,
+    seek: Math.max(0, from),
+    view: 'free',
+    env: { R6_OPEN_REPLAY: ROUND, R6_USER_DATA_DIR: ud },
+    timeoutMs: 180_000,
+  });
+  const { page } = app;
+  try {
+    await waitForFeature(page, 'audio');
+    await page.waitForFunction(
+      (end) => ((window.__r6test?.call('audio') as { time: number } | undefined)?.time ?? 0) > end,
+      until,
+      { timeout: 900_000, polling: 250 },
+    );
+    const s = await stats(page);
+    log.scheduledByKind = s.scheduledByKind;
+    log.recent = s.recent;
+    expect(s.scheduledByKind?.weaponSwitch ?? 0, 'weapon switch cues').toBeGreaterThan(0);
+    if (revive) expect(s.scheduledByKind?.revive ?? 0, 'revive cues').toBeGreaterThan(0);
+  } finally {
+    writeFileSync(path.join(OUT, 'real-148.json'), JSON.stringify(log, null, 2));
+    await app.close();
+    rmSync(ud, { recursive: true, force: true });
   }
 });

@@ -37,6 +37,7 @@ import {
   type SoundLayer,
   type SoundMap,
   type SoundRecipe,
+  type U64,
   type Vec3,
 } from '@r6/shared';
 import type { AudioGraphStats } from '../../test/r6test';
@@ -62,6 +63,11 @@ import {
   lpfValue,
   type RtpcInputs,
   shapeLayer,
+  VARIATION_GAIN,
+  VARIATION_PITCH,
+  variation,
+  viewInputs,
+  viewLayers,
 } from './loopRtpc';
 import { mediaUrl, plugUrl } from './media';
 import { parseMediaMeta } from './mediaMeta';
@@ -141,6 +147,11 @@ export interface AudioFrame {
   followed: number;
   /** Active-camera listener (replay frame); required by updateSpatial. */
   listener?: ListenerPose;
+  /**
+   * Unit 148: the device (drone, camera) the camera looks through in the device view, else undefined. Loops that
+   * follow it play their first-person (cockpit) layers.
+   */
+  viewDevice?: U64;
   floors?: FloorInfo[];
   raycast?: (origin: Vec3, dir: Vec3, maxDist: number) => { distance: number } | null;
   /**
@@ -263,6 +274,8 @@ export interface AudioEngineStats extends AudioGraphStats {
   warm?: WarmStats;
   listener?: ListenerPose;
   recent: RecentCue[];
+  /** Unit 148: cues scheduled per kind since the engine started (weapon switches, revives, …). */
+  scheduledByKind?: Partial<Record<SoundCueKind, number>>;
 }
 
 /** The decode job of one warm window (unit 95). */
@@ -299,6 +312,8 @@ interface Layer {
   baseGain?: number;
   /** High-pass for the shape's HPF (created only when a curve drives it). */
   hp?: BiquadFilterNode;
+  /** Unit 148: this play's randomizer pitch offset (cents). */
+  randCents: number;
 }
 
 interface Voice extends PoolVoice {
@@ -335,6 +350,9 @@ interface Voice extends PoolVoice {
   done: boolean;
   /** Unit 131: the loop's game parameters, from its followed device's track. */
   rtpc?: { track?: DeviceTrack; inputs: RtpcInputs; lastT: number };
+  /** Unit 148: a loop started in its device's first-person view (cockpit layers), and whether its layers care. */
+  firstPerson: boolean;
+  viewShaped: boolean;
 }
 
 interface LoopInst {
@@ -384,6 +402,11 @@ function setParam(p: AudioParam, v: number, now: number, tau: number, snap: bool
     p.cancelScheduledValues(now);
     p.setValueAtTime(v, now);
   } else p.setTargetAtTime(v, now, tau);
+}
+
+/** Unit 148: the device whose loops play first person (the device view with `soundRtpc` on), else undefined. */
+function viewDeviceOf(f: AudioFrame): U64 | undefined {
+  return loopRtpcFlags.on && f.cameraMode === 'device' ? f.viewDevice : undefined;
 }
 
 /** Fade of a loop at its loopStop (unit 131: longer with `soundRtpc`). */
@@ -505,9 +528,12 @@ export class AudioEngine {
   private deviceIdxSerial = -1;
   /** Unit 131: device tracks of the round by entity (the loops' game parameters), and the switch epoch the cues were built at. */
   private deviceTracks = new Map<string, DeviceTrack>();
+  /** Unit 148: the device the camera looked through at the last pump (first-person loop layers). */
+  private viewDevice: U64 | undefined;
   private rtpcEpoch = loopRtpcFlags.epoch;
   private warnedResume = false;
   private recent: RecentCue[] = [];
+  private readonly scheduledByKind: Partial<Record<SoundCueKind, number>> = {};
   lastCueT: number | undefined;
   private counters = {
     started: 0,
@@ -712,6 +738,7 @@ export class AudioEngine {
       if (perf - this.lastSeekPerf >= WARM_REST_MS) this.warmAt(t, f, perf, policy);
       return;
     }
+    this.updateView(f);
     this.retryLoops(perf, policy, f);
     this.updateRtpc(t);
     const horizon = t + this.lookahead * f.speed;
@@ -770,6 +797,7 @@ export class AudioEngine {
       leadMs: (when - this.ctx.currentTime) * 1000,
     });
     if (this.recent.length > RECENT_MAX) this.recent.shift();
+    this.scheduledByKind[cue.kind] = (this.scheduledByKind[cue.kind] ?? 0) + 1;
   }
 
   private prefetch(tEnd: number) {
@@ -1102,6 +1130,27 @@ export class AudioEngine {
     }
   }
 
+  /**
+   * Unit 148: the camera entered or left a device's view. The loops following that device whose layers have a
+   * first-person curve restart (100 ms fade in, at the loop's offset) with the cockpit or the third-person
+   * layers; nothing else is touched.
+   */
+  private updateView(f: AudioFrame) {
+    const want = viewDeviceOf(f);
+    if (want === this.viewDevice) return;
+    const prev = this.viewDevice;
+    this.viewDevice = want;
+    for (const inst of this.loops.values()) {
+      const v = inst.voice;
+      const id = inst.cue.followEntity;
+      if (!v || !v.viewShaped || id === undefined || (id !== prev && id !== want)) continue;
+      if (v.firstPerson === (id === want)) continue;
+      inst.voice = undefined;
+      inst.retryAt = 0;
+      this.releaseVoice(v, this.ctx.currentTime, FADE_LOOP_STOP_S);
+    }
+  }
+
   /** Re-create loop voices (rate / policy changed). */
   private restartLoops() {
     for (const inst of this.loops.values()) {
@@ -1130,7 +1179,8 @@ export class AudioEngine {
         if (!s || !curves || L.baseGain === undefined) continue;
         shapeLayer(curves, r.inputs, s);
         setParam(L.gain.gain, L.baseGain * s.gain, now, RTPC_TAU_S, false);
-        if (L.src) setParam(L.src.detune, (L.spec.pitchCents ?? 0) + s.cents, now, RTPC_TAU_S, false);
+        if (L.src)
+          setParam(L.src.detune, (L.spec.pitchCents ?? 0) + L.randCents + s.cents, now, RTPC_TAU_S, false);
         if (L.hp) setParam(L.hp.frequency, Math.max(10, hpfHz(s.hpf)), now, RTPC_TAU_S, false);
         if (L.filter)
           setParam(L.filter.frequency, lpfHz(lpfValue(L.spec.lpfHz) + s.lpf), now, RTPC_TAU_S, false);
@@ -1154,7 +1204,10 @@ export class AudioEngine {
     const picked = variants[Math.min(tl?.variants[i] ?? 0, variants.length - 1)] ?? variants[0];
     // unit 131: a loop's layers muted by a game parameter held at 0 (first person, barbed wire) never start
     const shaped = !!loop && loopRtpcFlags.on;
-    const layers = picked && liveLayers(picked, !!loop);
+    // unit 148: a loop on the device the camera looks through plays its cockpit layers (not the 3P ones)
+    const view = shaped ? viewDeviceOf(f) : undefined;
+    const firstPerson = cue.followEntity !== undefined && view !== undefined && cue.followEntity === view;
+    const layers = picked && liveLayers(picked, !!loop, firstPerson);
     if (!layers?.length) {
       this.counters.missing++;
       return null;
@@ -1235,6 +1288,8 @@ export class AudioEngine {
       hrtf: false,
       releasing: false,
       done: false,
+      firstPerson,
+      viewShaped: shaped && viewLayers(picked),
     };
     if (em) {
       const lpf = ctx.createBiquadFilter();
@@ -1290,15 +1345,26 @@ export class AudioEngine {
     if (shaped && layers.some((l) => drivenLayer(l.rtpc))) {
       const track = cue.followEntity !== undefined ? this.deviceTracks.get(cue.followEntity) : undefined;
       const t0 = this.clock.toTimeline(Math.max(when, ctx.currentTime));
-      v.rtpc = { track, inputs: track ? droneInputs(track, t0) : {}, lastT: t0 };
+      const inputs = track ? droneInputs(track, t0) : {};
+      inputs['view.firstPerson'] = viewInputs(firstPerson)['view.firstPerson'];
+      v.rtpc = { track, inputs, lastT: t0 };
     }
     const anyLoopLayer = layers.some((l) => l.loop);
-    for (const spec of layers) {
+    for (let li = 0; li < layers.length; li++) {
+      const spec = layers[li];
       const url = mediaUrl(spec.mediaId, spec.kind);
       const gain = ctx.createGain();
-      const baseGain = dbToGain((spec.gainDb ?? 0) + cueDb);
+      // unit 148: this play's Wwise randomizer draw (seeded by the cue, so a seek replays the same values)
+      const randDb = variation(spec.gainRandDb, i, li, VARIATION_GAIN);
+      const randCents = variation(spec.pitchRandCents, i, li, VARIATION_PITCH);
+      const baseGain = dbToGain((spec.gainDb ?? 0) + cueDb + randDb);
       gain.gain.value = baseGain;
-      const shape = v.rtpc && spec.rtpc?.length ? shapeLayer(spec.rtpc, v.rtpc.inputs) : undefined;
+      // unit 148: a shaped loop's curves apply from its start, the ones without a driven input at the game's
+      // defaults and the voice's view (fixed for its life); driven voices then follow their inputs
+      const shape =
+        shaped && spec.rtpc?.length
+          ? shapeLayer(spec.rtpc, v.rtpc?.inputs ?? viewInputs(firstPerson))
+          : undefined;
       let filter: BiquadFilterNode | undefined;
       let hp: BiquadFilterNode | undefined;
       let out: AudioNode = gain;
@@ -1333,6 +1399,7 @@ export class AudioEngine {
         state: 'pending',
         loops: !!loop && (anyLoopLayer ? spec.loop : true),
         pinned: false,
+        randCents,
       };
       if (shape) {
         L.shape = shape;
@@ -1383,7 +1450,7 @@ export class AudioEngine {
     const src = ctx.createBufferSource();
     src.buffer = buf;
     src.playbackRate.value = v.rate;
-    const cents = (L.spec.pitchCents ?? 0) + (L.shape?.cents ?? 0);
+    const cents = (L.spec.pitchCents ?? 0) + L.randCents + (L.shape?.cents ?? 0);
     if (cents) src.detune.value = cents;
     const delay = (L.spec.delayMs ?? 0) / 1000;
     const at = Math.max(v.when + delay / v.rate, ctx.currentTime + MIN_LEAD_S);
@@ -1996,6 +2063,7 @@ export class AudioEngine {
       },
       listener: this.listener.pose,
       recent: [...this.recent],
+      scheduledByKind: { ...this.scheduledByKind },
     };
   }
 

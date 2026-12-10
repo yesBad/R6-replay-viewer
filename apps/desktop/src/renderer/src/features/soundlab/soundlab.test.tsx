@@ -52,13 +52,13 @@ describe('Sound Lab model', () => {
     expect(click).toMatchObject({ family: 'ui', category: 'ui.click' });
     expect(rows.find((r) => r.id === 'mock.weapon.auto')?.family).toBe('weapon');
     expect(rows.find((r) => r.id === 'mock.weapon.reload')?.family).toBe('reload');
-    expect(coverage(map)).toEqual({ covered: 39, total: 39, missing: [] });
+    expect(coverage(map)).toEqual({ covered: 41, total: 41, missing: [] });
   });
 
   it('puts every category in exactly one family', () => {
     const inFamilies = FAMILIES.flatMap((f) => f.categories);
     expect([...inFamilies].sort()).toEqual([...CATEGORIES].sort());
-    expect(CATEGORIES).toHaveLength(39);
+    expect(CATEGORIES).toHaveLength(41);
   });
 
   it('searches by terms, family and category', () => {
