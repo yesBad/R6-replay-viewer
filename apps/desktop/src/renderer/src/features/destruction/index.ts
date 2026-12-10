@@ -37,6 +37,7 @@ import { compileShadowDepth, isShadowDepth, ShadowDepthWarm } from './depthWarm'
 import { NextRoundWarm, nextRoundOf, warmProxies } from './nextRoundWarm';
 import { realBarricadeProvider } from './realBarricades';
 import { rebindFlags } from './rebindFlags';
+import { noteRegions, regionFlags } from './regions';
 import { deviceLookup, ReinforcementHoles, reinforcementIds, reinforcementPlans } from './reinforcements';
 import { type BarricadeSubject, DestructionRuntime, type SubjectSummary } from './runtime';
 import { compileProxies, ELEM_MODE } from './shader';
@@ -239,8 +240,10 @@ export function register(): void {
       }
       // a drag writes its state changes within a per-frame budget; the first frame after it writes the rest
       const drag = dragging();
-      if (runtime.update(ctx.time, ctx.renderer, drag ? SCRUB_UPLOAD_MS : Number.POSITIVE_INFINITY) > 0)
-        destructionEpoch.value++;
+      if (runtime.update(ctx.time, ctx.renderer, drag ? SCRUB_UPLOAD_MS : Number.POSITIVE_INFINITY) > 0) {
+        // unit 115: small holes made while playing re-draw only the minimap tiles they touch (./regions.ts)
+        if (!(regionFlags.on && !drag && !seeked && noteRegions(runtime))) destructionEpoch.value++;
+      }
       runtime.map.gpu.setTime(ctx.time);
       const rt = runtime;
       if (layer) {
@@ -263,7 +266,7 @@ export function register(): void {
       if (!shadowHold) {
         if (shadows.frame(performance.now() / 1000, { seeked, playing: ctx.playing, dragging: drag })) {
           const rig = getLightingRig(ctx.scene);
-          if (rig) rig.shadowPending = true;
+          if (rig) rig.shadowDestruction = true; // breakables only (unit 112: over the cached static layer)
         }
         seeked = false;
       }

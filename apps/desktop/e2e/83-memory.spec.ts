@@ -39,6 +39,8 @@ const VARIANTS: Record<string, Record<string, unknown>> = {
   mem: { trackGl: true },
   // opt-in: BC1 normal / ORM maps as well
   memData: { trackGl: true, memory: { compressCharacterDataMaps: true } },
+  // unit 116: map chunks with their own vertex buffers and one draw each (as before the unit)
+  chunkOld: { trackGl: true, mapLoad: { chunkShare: false }, chunkMultiDraw: false },
 };
 
 async function hook<T = unknown>(page: Page, name: string, ...args: unknown[]): Promise<T> {

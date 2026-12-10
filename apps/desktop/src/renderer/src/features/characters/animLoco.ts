@@ -19,11 +19,14 @@
  */
 import type { AnimClipData, AnimLibrary, AnimLocoClip, AnimLocoSet, Quat, RoundData, Vec3 } from '@r6/shared';
 import { sampleQuat, sampleVec3, yawPitchFromQuat } from '@r6/shared';
+import { wasmHooks, wasmKernelFlags } from '../engine/wasm/flags';
 import {
   type AnimLibraryStore,
+  type Binding,
   bindingOf,
   type ClipSkeleton,
   type ClipWorldPose,
+  canonChain,
   clipCanonDeltas,
   clipSkeleton,
   clipSocketLocal,
@@ -40,6 +43,8 @@ import {
   type Delta,
   deltaApply,
   deltaRotateAbout,
+  hypot2,
+  hypot4,
   qconj,
   qmul,
   qrot,
@@ -303,6 +308,10 @@ interface LocoRig {
   pose: ClipWorldPose;
   lq: Float64Array;
   lt: Float64Array;
+  /** Unit 120: `sampleBlend`'s scratch (one clip's local rotation / translation, the clips' bindings). */
+  tmp: Float64Array;
+  tp: Float64Array;
+  binds: Binding[];
 }
 
 const rigCache = new WeakMap<ClipSkeleton, LocoRig>();
@@ -310,17 +319,16 @@ const rigCache = new WeakMap<ClipSkeleton, LocoRig>();
 function locoRig(cs: ClipSkeleton): LocoRig {
   let r = rigCache.get(cs);
   if (r) return r;
-  const mark = new Uint8Array(cs.n);
-  for (const b of cs.canonBone) for (let i = b; i >= 0 && !mark[i]; i = cs.parent[i]) mark[i] = 1;
-  const need: number[] = [];
-  for (let i = 0; i < cs.n; i++) if (mark[i]) need.push(i);
   r = {
     cs,
-    need: Int16Array.from(need),
+    need: canonChain(cs),
     hips: cs.canonBone[B.Hips],
     pose: { q: new Float64Array(4 * cs.n), p: new Float64Array(3 * cs.n) },
     lq: new Float64Array(4),
     lt: new Float64Array(3),
+    tmp: new Float64Array(4),
+    tp: new Float64Array(3),
+    binds: [],
   };
   rigCache.set(cs, r);
   return r;
@@ -346,20 +354,30 @@ export function sampleBlend(
   ratio: number,
 ): ClipWorldPose {
   const r = locoRig(cs);
+  // unit 122: the same blend on the Rust kernel (`engine.experiment({ wasmKernels })`, bit-exact)
+  if (wasmKernelFlags.pose && wasmHooks.pose?.(cs, r.need, r.hips, samples, ratio, r.pose)) return r.pose;
   const o = r.pose;
   const q = r.lq;
   const p = r.lt;
-  const tmp = new Float64Array(4);
-  const tp = new Float64Array(3);
-  const binds = samples.map((s) => bindingOf(cs, s.data));
+  // unit 120: scratch (the rig's), index copies instead of `subarray` views, no per-call binding list
+  const tmp = r.tmp;
+  const tp = r.tp;
+  const binds = r.binds;
+  binds.length = samples.length;
+  for (let k = 0; k < samples.length; k++) binds[k] = bindingOf(cs, samples[k].data);
+  const lQ = cs.localQ;
+  const lT = cs.localT;
   let wsum = 0;
   let lift = 0;
-  for (const s of samples) {
+  for (let k = 0; k < samples.length; k++) {
+    const s = samples[k];
     wsum += s.w;
     lift += s.w * s.lift;
   }
   if (wsum > 0) lift /= wsum;
-  for (const i of r.need) {
+  const need = r.need;
+  for (let n = 0; n < need.length; n++) {
+    const i = need[n];
     q.fill(0);
     p.fill(0);
     let wq = 0;
@@ -369,21 +387,35 @@ export function sampleBlend(
       const b = binds[k];
       const rt = b.rot[i];
       if (rt >= 0) sampleRotInto(tmp, 0, s.data.tracks[rt], s.t);
-      else tmp.set(cs.localQ.subarray(4 * i, 4 * i + 4));
+      else {
+        tmp[0] = lQ[4 * i];
+        tmp[1] = lQ[4 * i + 1];
+        tmp[2] = lQ[4 * i + 2];
+        tmp[3] = lQ[4 * i + 3];
+      }
       const sgn = q[0] * tmp[0] + q[1] * tmp[1] + q[2] * tmp[2] + q[3] * tmp[3] < 0 ? -s.w : s.w;
       for (let c = 0; c < 4; c++) q[c] += sgn * tmp[c];
       wq += s.w;
       const pt = b.pos[i];
       if (pt >= 0) samplePosInto(tp, 0, s.data.tracks[pt], s.t);
-      else tp.set(cs.localT.subarray(3 * i, 3 * i + 3));
+      else {
+        tp[0] = lT[3 * i];
+        tp[1] = lT[3 * i + 1];
+        tp[2] = lT[3 * i + 2];
+      }
       for (let c = 0; c < 3; c++) p[c] += s.w * tp[c];
       wp += s.w;
     }
     if (wq <= 0) {
-      q.set(cs.localQ.subarray(4 * i, 4 * i + 4));
-      p.set(cs.localT.subarray(3 * i, 3 * i + 3));
+      q[0] = lQ[4 * i];
+      q[1] = lQ[4 * i + 1];
+      q[2] = lQ[4 * i + 2];
+      q[3] = lQ[4 * i + 3];
+      p[0] = lT[3 * i];
+      p[1] = lT[3 * i + 1];
+      p[2] = lT[3 * i + 2];
     } else {
-      const l = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+      const l = hypot4(q[0], q[1], q[2], q[3]) || 1;
       for (let c = 0; c < 4; c++) q[c] /= l;
       for (let c = 0; c < 3; c++) p[c] /= wp;
     }
@@ -609,6 +641,11 @@ export function sprintShare(samples: readonly ClipSampleRef[]): number {
   return w > 0 ? s / w : 0;
 }
 
+const lsQ = new Float64Array(4);
+const lsP = new Float64Array(3);
+const lsLq = new Float64Array(4);
+const lsLp = new Float64Array(3);
+
 /**
  * Unit 64: the blend's own 3P weapon socket (body frame): the clips' socket locals (weighted, sign-aligned
  * rotation sum) on the blended Spine2. Null when no clip carries the socket.
@@ -620,10 +657,11 @@ export function locoSocket(
 ): { q: Quat; p: Vec3 } | null {
   const sp2 = cs.canonBone[B.Spine2];
   if (sp2 < 0) return null;
-  const q = new Float64Array(4);
-  const p = new Float64Array(3);
-  const lq = new Float64Array(4);
-  const lp = new Float64Array(3);
+  // unit 120: module scratch (socketWorld copies its result out)
+  const q = lsQ.fill(0);
+  const p = lsP.fill(0);
+  const lq = lsLq;
+  const lp = lsLp;
   let w = 0;
   for (const s of samples) {
     if (s.w <= 0 || !clipSocketLocal(s.data, s.t, lq, lp)) continue;
@@ -633,7 +671,7 @@ export function locoSocket(
     w += s.w;
   }
   if (w <= 0) return null;
-  const l = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+  const l = hypot4(q[0], q[1], q[2], q[3]) || 1;
   for (let c = 0; c < 4; c++) q[c] /= l;
   for (let c = 0; c < 3; c++) p[c] /= w;
   return socketWorld(world.q, 4 * sp2, world.p, 3 * sp2, q, p);
@@ -768,7 +806,7 @@ function legsOnto(sk: RigSkeleton, D: Delta[], feet: { l: Vec3; r: Vec3 } | null
     const len = (vdist(C[b.up], C[b.knee]) + vdist(C[b.knee], C[b.foot])) * 0.995;
     const hip = D[b.up].p;
     const t = targets[L ? 0 : 1];
-    const dxy = Math.hypot(t[0] - hip[0], t[1] - hip[1]);
+    const dxy = hypot2(t[0] - hip[0], t[1] - hip[1]);
     if (dxy < len) {
       const dz = hip[2] - t[2] - Math.sqrt(len * len - dxy * dxy);
       drop = Math.max(drop, dz);

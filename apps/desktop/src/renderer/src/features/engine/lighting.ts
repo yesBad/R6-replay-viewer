@@ -29,7 +29,8 @@
  * auto-exposure (no game camera to match).
  *
  * The shadow map is static (`shadowMap.autoUpdate = false`): the map system re-renders it with every
- * instance visible after a load / quality change (`shadowPending`).
+ * instance visible after a load / quality change (`shadowPending`). Destruction changes (`shadowDestruction`)
+ * redraw only the breakables over the cached static layer (unit 112, ./shadowCache.ts).
  *
  * Sun bounce (unit 60, lightingBounce.ts): the GI bake holds no sunlight, the game's probe update adds it.
  * In the frame the map system renders the shadow map (every instance visible) after a GI load or a sun /
@@ -42,8 +43,11 @@ import { worldToThree } from '@r6/shared';
 import * as THREE from 'three';
 import { markReady, registerTestHook } from '../../test/r6test';
 import type { EngineContext, LoadedMap } from './context';
+import { CutSnap } from './cutSnap';
 import { profileMark, profileResume } from './EngineProfile';
+import { frameReadbackFlags } from './frameReadback';
 import { type BounceFill, roomFills, SunBounce, type SunBounceStats } from './lightingBounce';
+import { lightCostFlags } from './lightingCostFlags';
 import { loadMapLighting, type MapLightingState, type ProbeSummary } from './lightingData';
 import {
   GAME_EXPO_KEY_LOG2,
@@ -70,6 +74,7 @@ import type { MeterReading } from './post/PostPipeline';
 import type { QualityPreset } from './quality';
 import { AddedRoots } from './sceneScans';
 import { DragDeferred, dragging } from './scrubSystems';
+import { StaticShadowCache } from './shadowCache';
 
 /** Fallback palette (maps without lighting data, the ghost map): the pre-unit-38 look. */
 export const SKY = {
@@ -366,6 +371,15 @@ export const DEFAULT_TUNE: LightingTune = {
   specRough: 0.6,
 };
 
+/**
+ * Unit 119 (`skyLate`): the sky dome's render order when it is drawn after the opaque world (at the far plane,
+ * depth-tested: only pixels nothing covers run its shader). Below the first-person viewmodel's hooks (1000+),
+ * above every other opaque draw; transparent draws come after the opaque list anyway.
+ */
+export const SKY_LATE_ORDER = 999;
+/** The sky dome's render order when drawn first, under everything (unit 38). */
+const SKY_FIRST_ORDER = -1000;
+
 /** Height of the casters whose shadows the sun shadow map must hold around the core (trees, two storeys). */
 export const SHADOW_CASTER_HEIGHT = 12;
 /** Margin added around the core box before the shadow map grows (m): high suns keep the core fit. */
@@ -450,6 +464,20 @@ export class LightingRig {
   readonly fog: THREE.FogExp2;
   /** Set when the static shadow map must be re-rendered (map system consumes it). */
   shadowPending = true;
+  /**
+   * Unit 112: the breakables changed (destruction): refresh the shadow map's breakables over its cached static
+   * layer (./shadowCache.ts; a full refresh while the cache cannot). The map system consumes it.
+   */
+  shadowDestruction = false;
+  /**
+   * The refresh the map system set `shadowMap.needsUpdate` for this frame: `full` (after an `all` cull) or
+   * `partial` (the cache's overlay); null: someone else's (a plain render). Consumed by the shadow render.
+   */
+  shadowPass: 'full' | 'partial' | null = null;
+  /** Static shadow map: the static layer cache (unit 112). */
+  readonly shadowCache: StaticShadowCache;
+  /** Static shadow map renders so far and the CPU ms of the last one (unit 112). */
+  readonly shadowStats = { renders: 0, lastMs: 0 };
   /** The probes need relighting with the sun (done in the next shadow-map frame; unit 60). */
   private bounceDirty = false;
   /** The key (log2) the room fills were last made with: a `hubKey` switch relights them (§ Level). */
@@ -494,12 +522,12 @@ export class LightingRig {
   private logAdapt = 0;
   private adaptInit = false;
   /**
-   * Frames left in which the adaptation snaps to its target instead of easing: set on a camera cut
-   * (seek, new round, camera mode, followed player, a teleport) so the new view does not open at the
-   * previous view's exposure. Several frames, because the meter reads back ~2 frames late: the first
-   * snaps land on the GI estimate (or the last view's reading), the later ones on the new view's own.
+   * The adaptation snaps to its target instead of easing after a camera cut (seek, new round, camera
+   * mode, followed player, a teleport) so the new view does not open at the previous view's exposure.
+   * Several frames, because the meter reads back late: the first snaps land on the GI estimate (or the
+   * last view's reading), the later ones on the new view's own (./cutSnap.ts; unit 113 counts readings).
    */
-  private snapFrames = 0;
+  private readonly snap = new CutSnap();
   /** Cuts a timeline drag deferred to its end (unit 101). */
   private readonly dragCut = new DragDeferred();
   private ctx: EngineContext | null = null;
@@ -544,6 +572,7 @@ export class LightingRig {
     private renderer: THREE.WebGLRenderer,
   ) {
     this.group.name = 'lighting';
+    this.shadowCache = new StaticShadowCache(renderer);
     this.hemi = new THREE.HemisphereLight(0xffffff, 0xffffff, 1);
     this.sun = new THREE.DirectionalLight(0xffffff, 1);
     this.sun.name = 'sun';
@@ -571,7 +600,8 @@ export class LightingRig {
     this.sky = new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), this.skyMat);
     this.sky.name = 'sky';
     this.sky.frustumCulled = false;
-    this.sky.renderOrder = -1000;
+    this.sky.renderOrder = SKY_FIRST_ORDER;
+    this.applySkyOrder();
     this.sky.raycast = () => {};
     this.group.add(this.sky);
     this.fog = new THREE.FogExp2(SKY.horizon.getHex(), this.fogDensity);
@@ -580,6 +610,7 @@ export class LightingRig {
     scene.add(this.group);
     this.applySunSky(DEFAULT_SUNSKY);
     this.fitShadow(this.lastBox);
+    this.wrapShadowRender();
     this.unsubs.push(
       registerTestHook('lighting.near', ((near: number) => {
         this.nearOverride = Math.max(0, Number(near) || 0);
@@ -593,7 +624,24 @@ export class LightingRig {
         this.bounceOn && this.bounce
           ? this.bounce.readProbe(this.renderer, vol, i, j, k)
           : null) as unknown as () => unknown),
+      // unit 112: ask for a static shadow refresh (`full`, or `destruction`: over the cached static layer when it
+      // can); no argument: the cache's stats
+      registerTestHook('lighting.shadowRefresh', ((kind?: 'full' | 'destruction') => {
+        if (kind === 'full') this.shadowPending = true;
+        else if (kind === 'destruction') this.shadowDestruction = true;
+        return { ...this.shadowCache.stats, ...this.shadowStats };
+      }) as unknown as () => unknown),
     );
+  }
+
+  /** Unit 119 (`skyLate`): draw the dome first, under everything, or last among the opaque draws, depth-tested. */
+  private applySkyOrder() {
+    const late = lightCostFlags.skyLate;
+    if (this.skyMat.depthTest === late) return;
+    // GL state only: the program is the same either way
+    this.skyMat.depthTest = late;
+    this.skyMat.depthFunc = THREE.LessEqualDepth;
+    this.sky.renderOrder = late ? SKY_LATE_ORDER : SKY_FIRST_ORDER;
   }
 
   private applyNear(camera: THREE.Camera) {
@@ -648,6 +696,7 @@ export class LightingRig {
     const prev = this.quality;
     this.quality = q;
     this.bounceDirty = true; // the post chain may have gone (unit 60)
+    this.shadowPending = true; // the relight runs in a full refresh (destruction refreshes skip it, unit 112)
     const giOn = !!this.state?.gpu || !this.state;
     setLightingShaderConfig({ gi: giOn ? q.gi : 0, lights: q.lights });
     const reload =
@@ -867,14 +916,57 @@ export class LightingRig {
     if (sm.enabled !== on) sm.enabled = on;
     sm.type = THREE.PCFShadowMap;
     sm.autoUpdate = false;
+    // unit 113: the relight reads the sun's camera, not its map, so only turning the shadow on or off
+    // relights (a Target 60 fps `shadowMax` step or a preset's map size alone does not)
+    if (this.sun.castShadow !== on) this.bounceDirty = true;
     this.sun.castShadow = on;
-    this.bounceDirty = true;
     if (on && this.sun.shadow.mapSize.x !== mapSize) {
       this.sun.shadow.mapSize.set(mapSize, mapSize);
       this.sun.shadow.map?.dispose();
       this.sun.shadow.map = null as never;
     }
     this.shadowPending = true;
+  }
+
+  /** Unit 113: relight the probes in the next shadow-map frame (context restored, `bounceGpuAlbedo` switched). */
+  requestRelight(): void {
+    this.bounceDirty = true;
+    this.shadowPending = true;
+  }
+
+  /**
+   * Static shadow map refreshes (three's `shadowMap.render` with `needsUpdate`) go through the static-layer cache
+   * (unit 112, ./shadowCache.ts) as the map system asked (`shadowPass`), counted, timed on the CPU and profiled as
+   * `shadow:render` (`engine.profile` / `engine.trace` sections).
+   */
+  private wrapShadowRender() {
+    const sm = this.renderer.shadowMap;
+    const render = sm.render;
+    const stats = this.shadowStats;
+    const plain = (lights: THREE.Light[], scene: THREE.Object3D, camera: THREE.Camera) =>
+      render.call(sm, lights, scene as THREE.Scene, camera);
+    sm.render = (lights: THREE.Light[], scene: THREE.Scene, camera: THREE.Camera) => {
+      if (!sm.enabled || (!sm.autoUpdate && !sm.needsUpdate) || !lights.length) return;
+      const pass = this.shadowPass;
+      this.shadowPass = null;
+      const tok = profileMark('shadow:render');
+      const t0 = performance.now();
+      try {
+        if (scene === this.scene)
+          this.shadowCache.render(plain, lights, scene, camera, this.sun.shadow, pass);
+        else {
+          // another scene or light set: drawn as three would; the map system's refresh is redone
+          this.shadowCache.invalidate();
+          plain(lights, scene, camera);
+          if (pass) this.shadowPending = true;
+        }
+        if (this.shadowCache.takeFailed()) this.shadowPending = true;
+      } finally {
+        stats.renders++;
+        stats.lastMs = performance.now() - t0;
+        profileResume(tok);
+      }
+    };
   }
 
   /**
@@ -960,6 +1052,7 @@ export class LightingRig {
       }
     }
     this.sky.visible = !ortho;
+    this.applySkyOrder();
     if (this.nearOverride > 0 || this.nearSaved) this.applyNear(camera);
     camera.updateMatrixWorld();
     camera.getWorldPosition(this.sky.position);
@@ -980,9 +1073,12 @@ export class LightingRig {
       this.bounceDirty = true;
       this.shadowPending = true; // the relight runs in the map system's next full shadow-map frame
     }
+    // (unit 112: not in a destruction refresh, which leaves the map culled for the camera)
     if (
       this.bounceDirty &&
-      (this.renderer.shadowMap.needsUpdate || !this.sun.castShadow || !(this.quality?.post.enabled ?? true))
+      ((this.renderer.shadowMap.needsUpdate && this.shadowPass !== 'partial') ||
+        !this.sun.castShadow ||
+        !(this.quality?.post.enabled ?? true))
     )
       this.relight();
     // adaptation
@@ -1009,12 +1105,12 @@ export class LightingRig {
     this.metered = !!fresh && !ortho;
     const lt = Math.log(target);
     this.detectCut(camera);
-    if (!this.adaptInit || this.snapFrames > 0) {
+    const snapping = this.snap.step(fresh);
+    if (!this.adaptInit || snapping) {
       this.logAdapt = lt;
       this.spring.x = lt / Math.LN2;
       this.spring.v = 0;
       this.adaptInit = true;
-      if (this.snapFrames > 0) this.snapFrames--;
     } else if (spring && this.expoData) {
       // the game's spring in log2 exposure, with the map's adaptation times (0 = instant)
       springStep(this.spring, lt / Math.LN2, this.expoData.adaptTimes, Math.min(0.25, dt));
@@ -1119,6 +1215,7 @@ export class LightingRig {
   private buildEnv() {
     this.envDirty = false;
     const mat = this.skyMat.clone();
+    mat.depthTest = false; // unit 119: the env bake draws the dome alone
     mat.uniforms.sunDir.value.copy(this.skyMat.uniforms.sunDir.value);
     mat.uniforms.pano.value = this.skyMat.uniforms.pano.value; // clone() copies textures: keep the one upload
     mat.uniforms.panoRot.value = this.skyMat.uniforms.panoRot.value;
@@ -1163,7 +1260,7 @@ export class LightingRig {
 
   /** Camera cut: the next frames take the new view's exposure at once instead of adapting to it. */
   cut(): void {
-    this.snapFrames = CUT_SNAP_FRAMES;
+    this.snap.cut(frameReadbackFlags.on && frameReadbackFlags.query);
   }
 
   /** Cuts no event reports: another camera object, another followed player, a teleport. */
@@ -1319,6 +1416,7 @@ export class LightingRig {
     this.sky.geometry.dispose();
     this.skyMat.dispose();
     this.sun.shadow.map?.dispose();
+    this.shadowCache.dispose();
     if (this.scene.environment === this.envRT?.texture) this.scene.environment = null;
     this.envRT?.dispose();
     this.pmrem?.dispose();
@@ -1333,8 +1431,6 @@ export class LightingRig {
  */
 const LAMP_EST_K = 0.02;
 
-/** Frames the adaptation snaps after a camera cut: the meter's read-back lag (~2) plus margin. */
-const CUT_SNAP_FRAMES = 6;
 /** A camera step longer than this in one frame is a cut (m): teleports, device views, far switches. */
 const CUT_JUMP_M = 4;
 

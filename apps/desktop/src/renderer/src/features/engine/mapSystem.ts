@@ -109,6 +109,7 @@ export function register(): void {
     abort?.abort();
     abort = null;
     if (current) {
+      getLightingRig(ctx.scene)?.shadowCache.bind(null);
       ctx.world.remove(current.root);
       ctx.removeRaycastTarget(current.root);
       current.dispose();
@@ -201,6 +202,13 @@ export function register(): void {
     ctx.addRaycastTarget(res.root);
     const rig = getLightingRig(ctx.scene);
     if (rig) rig.fitShadow(res.coreBounds);
+    // unit 112: the static layer of the sun shadow map (built by the full refresh the fit asks for)
+    rig?.shadowCache.bind({
+      root: res.root,
+      groups: res.culler.groups,
+      chunks: res.culler.chunks,
+      breakableChunks: res.destruction.chunks,
+    });
     ctx.map = { manifest: src.manifest, baseUrl: src.baseUrl, root: res.root };
     firstFrames = { left: 8, last: performance.now() };
     res.stats.phases.programsAtShow = ctx.renderer.info.programs?.length ?? 0;
@@ -298,9 +306,11 @@ export function register(): void {
           return;
         }
         if (!current) {
-          if (rig?.shadowPending && ctx.renderer.shadowMap.enabled) {
+          if (rig && (rig.shadowPending || rig.shadowDestruction) && ctx.renderer.shadowMap.enabled) {
             ctx.renderer.shadowMap.needsUpdate = true;
             rig.shadowPending = false;
+            rig.shadowDestruction = false;
+            rig.shadowPass = null;
           }
           return;
         }
@@ -314,7 +324,19 @@ export function register(): void {
           firstFrames.left--;
         }
         const q = qualityOf(ctx.settings);
-        const all = !!rig?.shadowPending && ctx.renderer.shadowMap.enabled;
+        const sm = ctx.renderer.shadowMap;
+        // unit 112: a destruction refresh redraws the breakables over the cached static layer (./shadowCache.ts),
+        // with the map culled for the camera as it is; a full refresh while the cache cannot
+        let partial = false;
+        if (rig?.shadowDestruction) {
+          rig.shadowDestruction = false;
+          if (!rig.shadowPending && sm.enabled) {
+            rig.shadowCache.showBreakables = showBreakables;
+            if (rig.shadowCache.ready(rig.sun.shadow)) partial = true;
+            else rig.shadowPending = true;
+          }
+        }
+        const all = !!rig?.shadowPending && sm.enabled;
         current.culler.update({
           camera: ctx.activeCamera,
           root: current.root,
@@ -329,10 +351,15 @@ export function register(): void {
         });
         if (rig?.shadowPending) {
           if (all) {
-            ctx.renderer.shadowMap.needsUpdate = true;
+            sm.needsUpdate = true;
+            rig.shadowPass = 'full';
+            rig.shadowCache.showBreakables = showBreakables;
             current.culler.invalidate(); // re-cull for the camera next frame
           }
           rig.shadowPending = false;
+        } else if (rig && partial) {
+          sm.needsUpdate = true;
+          rig.shadowPass = 'partial';
         }
         if (!current.raycaster.ready) current.raycaster.prebuild(3);
       });

@@ -11,6 +11,7 @@
  */
 import type { MapPlacementGroup } from '@r6/shared';
 import type { LodInfo, SubmeshInfo } from './attributes';
+import type { ChunkShareRef } from './chunkShare';
 
 export type Category = 'main' | 'breakable' | 'backdrop';
 
@@ -322,6 +323,11 @@ export interface MergedChunkData {
   elemIds?: number[];
   /** Per-item LODs (`mergeItems` with `itemLods`): absent when no item has the game's LOD distances. */
   lod?: ChunkLodData;
+  /**
+   * Unit 116 (./chunkShare.ts): the chunk's vertices live in a shared group's arrays (its own arrays are views of
+   * its range; `index` and `lod` are rebased onto the group's vertices).
+   */
+  share?: ChunkShareRef;
 }
 
 /**

@@ -127,6 +127,8 @@ export class DestructionRuntime {
   readonly atlas = new HoleAtlas();
   fold: DestructionFold;
   barricades: BarricadeSubject[] = [];
+  /** Unit 115: the subjects the last `update` wrote (./regions.ts: the minimap tiles they touch). */
+  readonly written: number[] = [];
   /** Entity id → subject. */
   private entitySubject = new Map<string, number>();
   private frames = new Map<number, SurfaceFrame>();
@@ -167,7 +169,7 @@ export class DestructionRuntime {
    * Unit 110: map objects written with a folded state since the last `bindRound` (the others are at the
    * intact state the bind resets to). A rebind resets only these, unless `leanRebind` is off.
    */
-  private written = new Set<number>();
+  private dirtyObjects = new Set<number>();
   /** A round was bound since the map loaded (the first bind resets every object). */
   private bound = false;
   /** Unit 110 switch (`engine.experiment({ destructionRebind })`): rebind resets only what changed. */
@@ -259,7 +261,7 @@ export class DestructionRuntime {
     this.motions.clear();
     if (lean) {
       const touched = new Set<number>();
-      for (const o of this.written) {
+      for (const o of this.dirtyObjects) {
         this.applyObject(o, null);
         for (const e of this.objects[o].intact) touched.add(e);
         for (const e of this.objects[o].pieces) if (e >= 0) touched.add(e);
@@ -270,7 +272,7 @@ export class DestructionRuntime {
       this.gateChunks(new Set(Array.from({ length: this.map.index.elemCount }, (_, e) => e)));
       this.visChanged = true;
     }
-    this.written.clear();
+    this.dirtyObjects.clear();
     if (!this.bound) this.intactVisible = this.map.visible.slice();
     this.bound = true;
     this.map.gpu.flush();
@@ -620,6 +622,7 @@ export class DestructionRuntime {
    * budget writes everything pending.
    */
   update(now: number, renderer?: THREE.WebGLRenderer, budgetMs = Number.POSITIVE_INFINITY): number {
+    this.written.length = 0;
     const changed = this.fold.seek(now);
     if (!changed.size && !this.pending.size) return 0;
     const n = this.objects.length;
@@ -628,6 +631,7 @@ export class DestructionRuntime {
       if (s < n) this.pending.add(s);
       else {
         this.visChanged = true; // barricade layer reads the fold directly
+        this.written.push(s);
         written++;
       }
     }
@@ -639,6 +643,7 @@ export class DestructionRuntime {
       this.applyObject(s, this.fold.states[s]);
       for (const e of this.objects[s].intact) touched.add(e);
       for (const e of this.objects[s].pieces) if (e >= 0) touched.add(e);
+      this.written.push(s);
       written++;
       if (limited && performance.now() - t0 >= budgetMs) break;
     }
@@ -689,8 +694,8 @@ export class DestructionRuntime {
     const obj = this.objects[o];
     const gpu = this.map.gpu;
     const vis = this.map.visible;
-    if (st) this.written.add(o);
-    else this.written.delete(o);
+    if (st) this.dirtyObjects.add(o);
+    else this.dirtyObjects.delete(o);
     // holes first: full coverage hides the surface
     let tile: Tile | null = null;
     if (st && obj.procedural && st.holes.length) tile = this.syncHoles(o, st);
