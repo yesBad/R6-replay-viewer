@@ -87,6 +87,8 @@ The most common report is "only the simplified gun, same with the scope". Once p
 | `pending` | still loading when the round started         | the loading screen went (skipped or timed out) while the weapons were loading                                                                                                                                                                                            |
 | `part`    | the part was not found on the weapon model   | the attachment's mount socket is missing on the weapon model (`composeWeapon` `unplacedParts`)                                                                                                                                                                           |
 
+Unit 129: a part without a manifest (the extraction job failed) or whose manifest or GLB did not load (`glb`) may work later, so it is fetched again once in the round and on the next round ([unit 129](129-weapon-models.md#3-stand-ins-that-stayed-for-the-session)); a part still failing bumps its entry's count.
+
 Items use game names: the weapon name from the loadout and the item name from the attachment record, plus the uid. The reason ends with where the assets came from: `assets of the installed game (replay Y11S3_Alpha04)`, `assets of the downloaded build y11s2-10011111`, or `assets of the installed game; the replay's own build (…) is not on this PC (build missing)`. The main process remembers each attachment's build error from the job log (`attachment <key>: <error>` lines, reticle and mesh lines excluded) to answer `assets:attachmentFailures`.
 
 Example entries (mock data):
