@@ -61,7 +61,18 @@ source: Kanal 1.3 % of the mean (unit 38: 3.2 %), Fortress 1.4 % (2.4 %), the Ca
 an evenly lit exterior. The Kanal and Fortress frames have a wider glow in the game (ring 0.40 and 0.52 against
 0.35 and 0.24): their haze and light shafts, which the viewer does not draw, not the bloom.
 
-SPEC86_BLOOM
+In the replay views of spec 86 (real Chalet R04, Clubhouse and Outback rounds, white balance and specular as
+shipped in both rows) the difference is in the sunlit exteriors, where the unit-38 threshold let every lit
+surface bloom and lifted the whole frame:
+
+| Bloom share of the mean | Chalet ext | Clubhouse ext | Outback ext | interiors (6 views) |
+| ----------------------- | ---------- | ------------- | ----------- | ------------------- |
+| unit 38 bloom           | 5.9 %      | 1.0 %         | 4.3 %       | 0–2.0 %             |
+| game form, I = 0.25     | 0.7 %      | 0             | 0.1 %       | 0–0.2 %             |
+
+At I = 1 (4 × the shipped intensity) the exteriors still gain only 0.3–2.5 %: the composite does not lift flat
+bright areas at any strength. Outback's exterior p95 drops from 0.588 to 0.562 (no bloom: 0.562); the milky
+veil over its road and sky is gone.
 
 ### Warmth
 
@@ -85,24 +96,45 @@ four frames:
 
 (the 5000 / 5800 K and off rows are with the game-form bloom at I = 1.) 5000 K has the lower RMS, but turns the
 Calypso exterior and the Fortress hammam (whose warmth is the map's LUT, as in the game) cool by 15–22 mired;
-5400 K keeps both within 12 mired and still moves the two lamp-lit interiors 20 mired towards the game. Chroma falls
-from 0.092 to 0.071 in the garage (game 0.048) and from 0.063 to 0.045 in Kanal (game 0.042); the
+5400 K keeps both within 12 mired and still moves the two lamp-lit interiors 20 mired towards the game.
+Chroma falls from 0.092 to 0.071 in the garage (game 0.048) and from 0.063 to 0.045 in Kanal (game 0.042); the
 near-neutral share rises from 0.19 to 0.36 (game 0.64) and from 0.09 to 0.44 (game 0.68). The unit-38 bloom
 also warmed the garage (old bloom 4656 K, none 4901 K with the white balance): its threshold let the orange
 window glow over the walls.
 
-SPEC86_WB
+In the replay views (before = all three switches off, after = shipped):
+
+| View            | mean L before → after | CCT before → after | chroma before → after |
+| --------------- | --------------------- | ------------------ | --------------------- |
+| Chalet int 1    | 0.0203 → 0.0202       | 4516 → 5144 K      | 0.049 → 0.040         |
+| Chalet int 2    | 0.1541 → 0.1499       | 4726 → 5263 K      | 0.122 → 0.105         |
+| Chalet ext      | 0.1469 → 0.1392       | 3967 → 4225 K      | 0.157 → 0.133         |
+| Clubhouse int 1 | 0.0425 → 0.0420       | 3450 → 3736 K      | 0.138 → 0.116         |
+| Clubhouse int 2 | 0.0324 → 0.0322       | 5935 → 6867 K      | 0.026 → 0.024         |
+| Clubhouse ext   | 0.0643 → 0.0603       | 3988 → 4340 K      | 0.120 → 0.092         |
+| Outback int 1   | 0.0483 → 0.0476       | 3180 → 3457 K      | 0.161 → 0.136         |
+| Outback int 2   | 0.0229 → 0.0227       | 3580 → 3887 K      | 0.104 → 0.087         |
+| Outback ext     | 0.3028 → 0.2734       | 7511 → 8939 K      | 0.160 → 0.183         |
+
+No view clips (share of pixels with a channel ≥ 250: 0 to 0.0005 before and after). The white balance alone
+moves each view by 21–27 mired and leaves the mean within 2 %. Outback's exterior, mostly sky, turns bluer
+(chroma up): there is no registered game frame of it to say by how much is right.
 
 ### The sun's specular
 
 The game's world resolve lights the sun and the lamps with normalised Blinn-Phong, F0 · (n + 2) / 8 · N·H^n,
 n = 2 / α⁴ − 2, with no Fresnel and no visibility term (research/lighting.md § Look parity). three's GGX ·
-Smith · Schlick has about the same peak (the unit test: 0.8–1.3 × at normal incidence, roughness 0.3–0.8), but its Schlick
-Fresnel rises towards 1 at grazing angles, 25 × F0 = 0.04, and the low sun of Chalet (15°) or an evening map
+Smith · Schlick has about the same peak (the unit test: 0.8–1.3 × at normal incidence, roughness 0.3–0.8),
+but its Schlick Fresnel rises towards 1 at grazing angles, 25 × F0 = 0.04, and the low sun of Chalet (15°) or an evening map
 meets most floors and walls near grazing from a player's eye. In the hub frames (lamp-lit interiors) the switch
 changes the mean by under 2 % (garage 0.0545 / 0.0552 without it, Kanal 0.0477 / 0.0487).
 
-SPEC86_SPEC
+In the sunlit exteriors of spec 86 three's specular is a visible share of the frame: switching
+`gameSpecular` off raises the mean by 1.7 % on Chalet (sun at 15°), 4.6 % on Clubhouse and 5.7 % on Outback,
+and the p95 from 0.522 to 0.536, 0.155 to 0.165 and 0.562 to 0.596; interiors move by at most 1 %. Together with
+the bloom, the exteriors are 5–10 % darker in the mean than before (Chalet 0.147 → 0.139, Clubhouse 0.064 →
+0.060, Outback 0.303 → 0.273), all of it in the highlights and the veil, not in the
+exposure (the adapted EV moves by at most 0.08 between the variants: the meter sees three's specular).
 
 ## What changed
 
@@ -128,8 +160,9 @@ the form is the game's); the specular is the game's form with no free constant.
   Gaussian at its own sizes; the game's lens dirt (`cb10`) is not drawn.
 - The white balance is one global fit. The warm cast comes from the baked GI on the albedos; an interior lit by
   daylight (Calypso, Kanal's windows) and one lit by tungsten lamps (the garage) need different corrections, and
-  the game gets there without one. The interiors are still 30–40 mired warmer than the game's frames, the
-  exteriors 10–12 mired cooler.
+  the game gets there without one. The lamp-lit hub interiors are still 30–40 mired warmer than the game's
+  frames, the Calypso exterior 12 mired cooler; Outback's sky-filled exterior view moved 21 mired bluer with no
+  game frame to check it against.
 - The garage window is orange in the viewer and near white in the game: the exterior seen through it is less
   exposed (or less blue) than the game's; not a bloom or white-balance matter.
 - The game frames' haze and light shafts (Kanal, Fortress) are not drawn.
