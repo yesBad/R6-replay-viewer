@@ -14,8 +14,10 @@ import type { MatchDetail, RoundData, RoundRef } from '@r6/shared';
 import { clsx } from 'clsx';
 import { type ReactNode, useEffect, useState } from 'react';
 import { invoke } from '../../bridge';
-import { useSettings } from '../../data';
+import { chooseCurrentLayout, useSettings } from '../../data';
 import { Button, DateChip, Kbd, Spinner } from '../../ui';
+import { openBuildsPanel, requestDepotLogin } from '../builds';
+import { depotInvoke } from '../builds/transport';
 import { noteDiagnosticsRound } from '../diagnostics/client';
 import { FallbackBadge } from '../diagnostics/FallbackBadge';
 import { diagnosticsRequest } from '../diagnostics/request';
@@ -23,7 +25,7 @@ import { teamVar } from '../hud/team';
 import { MapArt } from '../library/MapArt';
 import { formatEta, formatEtaShort } from './eta';
 import { type LoadInfo, loadInfo } from './info';
-import { diagnosticsQuery, replayBuildHint } from './mapFailure';
+import { diagnosticsQuery, type OlderLayoutFailure, olderLayoutFailure, replayBuildHint } from './mapFailure';
 import { dismissLoading, holdLoading, type StageView, useLoading } from './session';
 
 export const FADE_MS = 350;
@@ -291,6 +293,67 @@ function CopyDiagnostics({ round, worldId }: { round?: RoundData; worldId?: stri
   );
 }
 
+/**
+ * Unit 140: the actions for a round on an older map layout. "Download …" queues the replay build's core and map
+ * files (the same requests as `settings.depot.autoDownload`, after a Steam sign-in when none is remembered) and
+ * holds the screen; "Show current layout" is the opt-in view of the same map's current World (data/currentLayout.ts).
+ */
+function OlderLayoutActions({ f, worldId }: { f: OlderLayoutFailure; worldId: string }) {
+  const [state, setState] = useState<'idle' | 'busy' | 'queued' | 'failed'>(
+    f.downloading ? 'queued' : 'idle',
+  );
+  const [error, setError] = useState<string>();
+  const download = async () => {
+    const d = f.download;
+    if (!d) return;
+    // held from the press on: the Steam QR sign-in can outlast the auto-continue countdown (a cancelled sign-in
+    // leaves the screen held; Watch without map still continues)
+    holdLoading();
+    setState('busy');
+    try {
+      if (d.login && !(await requestDepotLogin())) {
+        setState('idle');
+        return;
+      }
+      for (const r of d.requests) await depotInvoke('depot:download', r);
+      setState('queued');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setState('failed');
+    }
+  };
+  return (
+    <>
+      {state === 'queued' ? (
+        <Button variant="primary" size="sm" onClick={openBuildsPanel} data-testid="loading-older-downloads">
+          Show downloads
+        </Button>
+      ) : f.download ? (
+        <Button
+          variant="primary"
+          size="sm"
+          disabled={state === 'busy'}
+          onClick={() => void download()}
+          title={error}
+          data-testid="loading-older-download"
+        >
+          {state === 'failed' ? 'Download failed: retry' : f.download.label}
+        </Button>
+      ) : null}
+      <Button
+        size="sm"
+        onClick={() => {
+          chooseCurrentLayout(worldId);
+          dismissLoading();
+        }}
+        data-testid="loading-older-current"
+      >
+        {f.currentLayout}
+      </Button>
+    </>
+  );
+}
+
 function formatDate(iso: string | undefined): string | undefined {
   if (!iso) return undefined;
   const d = new Date(iso);
@@ -331,6 +394,11 @@ export function LoadingOverlay({ roundKey, roundRef, round, match, onBack, onRet
   const info = loadInfo(roundRef, round, match);
   const fatal = current ? st.fatal : undefined;
   const degraded = current && st.ready ? st.degraded : undefined;
+  // unit 140: the map failed because the replay is on an older layout of it
+  const older =
+    degraded?.stage === 'build' && info.worldId
+      ? olderLayoutFailure(info.worldId, round?.build, round?.header)
+      : undefined;
   const state = fatal ? 'fatal' : degraded ? 'degraded' : active ? 'loading' : 'ready';
   const continueIn =
     degraded && st.continueAt !== undefined && Number.isFinite(st.continueAt)
@@ -435,16 +503,24 @@ export function LoadingOverlay({ roundKey, roundRef, round, match, onBack, onRet
         ) : degraded ? (
           <Failure
             title={
-              degraded.stage === 'characters'
-                ? 'Operators incomplete'
-                : degraded.stage === 'equipment'
-                  ? 'Equipment unavailable'
-                  : 'Map unavailable'
+              older
+                ? older.title
+                : degraded.stage === 'characters'
+                  ? 'Operators incomplete'
+                  : degraded.stage === 'equipment'
+                    ? 'Equipment unavailable'
+                    : 'Map unavailable'
             }
-            message={degraded.message}
-            hint={degraded.stage === 'build' ? replayBuildHint(round?.build) : undefined}
+            message={older ? older.message : degraded.message}
+            hint={older ? older.hint : degraded.stage === 'build' ? replayBuildHint(round?.build) : undefined}
           >
-            <Button variant="primary" size="sm" onClick={dismissLoading} data-testid="loading-continue">
+            {older && info.worldId && <OlderLayoutActions f={older} worldId={info.worldId} />}
+            <Button
+              variant={older?.download ? undefined : 'primary'}
+              size="sm"
+              onClick={dismissLoading}
+              data-testid="loading-continue"
+            >
               {degraded.stage === 'characters'
                 ? 'Watch anyway'
                 : degraded.stage === 'equipment'

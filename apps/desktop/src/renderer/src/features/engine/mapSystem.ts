@@ -10,7 +10,7 @@
  */
 import type { MapSceneManifest } from '@r6/shared';
 import * as THREE from 'three';
-import { buildTag, loadMapScene, mapLoadProgress } from '../../data';
+import { buildTag, currentLayoutFor, loadMapScene, mapLoadProgress, onCurrentLayoutChange } from '../../data';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { recordFallback } from '../diagnostics/fallbacks';
 import { effectiveDrawDistance } from './AdaptiveQuality';
@@ -35,6 +35,12 @@ export interface SceneSource {
   /** The manifest's URL (the map worker fetches it itself; unit 98). */
   manifestUrl?: string;
   fetchBytes?: MapLoadOptions['fetchBytes'];
+}
+
+/** Load-key part for an older map layout shown with its current one (unit 140, data/currentLayout.ts). */
+function layoutTag(worldId: string): string {
+  const stand = currentLayoutFor(worldId);
+  return stand ? `>${stand}` : '';
 }
 
 /** Shader compile probe: a BC5-normal-mapped map material on a quad, compiled on the live renderer. */
@@ -232,7 +238,7 @@ export function register(): void {
     const loadKey =
       override || !worldId
         ? worldId
-        : `${buildTag()}|${worldId}|${mapLoadTuning.roundLayers ? roundLayerKey(ctx.round?.header) : 'all'}`;
+        : `${buildTag()}|${worldId}${layoutTag(worldId)}|${mapLoadTuning.roundLayers ? roundLayerKey(ctx.round?.header) : 'all'}`;
     // a kept map built at another quality (Settings changed while the library was shown) loads again now,
     // under the loading screen, not on the first frame after it is gone
     const stale = !!current && !loading && loadQualityKey(ctx) !== loadedQuality;
@@ -257,6 +263,12 @@ export function register(): void {
         else {
           const scene = await loadMapScene(worldId);
           if (ac.signal.aborted) return;
+          if (scene?.layoutOf)
+            recordFallback(
+              'map',
+              `older layout (world ${worldId})`,
+              `current layout (world ${scene.layoutOf})`,
+            );
           if (!scene) showGhost(ctx);
           else await attach(ctx, scene, ac);
         }
@@ -287,6 +299,8 @@ export function register(): void {
     init(ctx) {
       showBreakables = ctx.settings.render?.showBreakables !== false;
       const offRound = ctx.on('round', () => void load(ctx));
+      // unit 140: the user chose to see an older map layout with its current one (the load key changes)
+      const offLayout = onCurrentLayoutChange(() => void load(ctx));
       const onRestored = () => void load(ctx, true);
       ctx.canvas.addEventListener('webglcontextrestored', onRestored);
       // unit 99: a test scene (loadStress / loadWorld) belongs to the open that loaded it
@@ -439,6 +453,7 @@ export function register(): void {
       return () => {
         suspendHook = null;
         offRound();
+        offLayout();
         offFrame();
         ctx.canvas.removeEventListener('webglcontextrestored', onRestored);
         for (const h of hooks) h();

@@ -29,6 +29,7 @@ export type DepotChannel =
   | 'depot:login'
   | 'depot:cancelLogin'
   | 'depot:logout'
+  | 'depot:download'
   | 'depot:cancel'
   | 'depot:deleteBuild'
   | 'depot:fetchOodle';

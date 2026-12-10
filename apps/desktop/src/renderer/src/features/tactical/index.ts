@@ -221,7 +221,7 @@ export function register(): void {
     const round = ctx.round;
     const c = srcCache;
     if (!c || c.manifest !== manifest || c.mapKey !== mapKey || c.round !== round) {
-      const src = resolveFloors(manifest?.floors, mapKey);
+      const src = resolveFloors(manifest?.floors, mapKey, round?.header?.worldId);
       src.surfaces = round ? estimateSurfaces(src.floors, round.tracks) : undefined;
       srcCache = { manifest, mapKey, round, src };
       return src;

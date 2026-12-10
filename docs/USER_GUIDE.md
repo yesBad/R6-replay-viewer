@@ -145,3 +145,11 @@ What a replay shows depends on its season (the match details in the library list
 | Older, or a file that is not a replay | Listed in the library, but the round does not open; the error says why.                       |
 
 A replay is drawn with the game files of its own build: the map, operators, gadgets and weapon attachments come from that build. Your installed game covers its own season. For any other season, **Settings › Game files** downloads the core files and the map that replay needs from Steam with DepotDownloader (sign in once with the Steam app's QR code; there is no password field). With **Download automatically** on, opening such a replay starts the download by itself. Until the files are there, the round still plays, drawn with your installed game's models and, when it has the same map, its map. A full build is about 53 GB; one map and the core files are a few GB.
+
+Some maps changed since older replays were recorded (for example Coastline, Kanal, House, Oregon and Presidential
+Plane in Y10S4, Outback in Y11S1). Your installed game only has their current layout, so the loading screen says
+**Older map layout**, names the map and the replay's season, and offers what can get it: **Download Y10S4 map files**
+(after a Steam sign-in when needed; the screen stays up, **Show downloads** opens Settings › Game files), or, for a
+season whose files cannot be downloaded (Y9S3), says so. **Show current layout (geometry may differ)** draws the
+round on the map's current layout instead: walls, doors and holes may not match what was played. It is never chosen
+by itself and lasts until the app is closed. **Watch without map** plays the round without one.
