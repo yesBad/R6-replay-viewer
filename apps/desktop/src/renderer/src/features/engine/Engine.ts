@@ -42,6 +42,7 @@ import { vmPass } from '../characters/viewmodel';
 import { vmWarmFlags } from '../characters/vmWarm';
 import { getSceneAt, ScenePool } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
+import { overheadSwitches } from '../tactical/overheadFlags';
 import {
   ADAPTIVE_TUNING,
   AdaptiveQuality,
@@ -1596,6 +1597,7 @@ export class Engine {
     const q = qualityOf(this.ctx.settings);
     experimentEpoch.value++;
     const cpu = cpuSwitches(o); // unit 106: lightUniformCache, cullGrid, scanEvents (./EngineCpuSwitches.ts)
+    const ovh = overheadSwitches(o); // unit 118: capMerge, overheadPrepass (tactical/overheadFlags.ts)
     const lightCost = lightCostSwitches(o); // unit 119: lightCost, giGammaSkip, skyLate (./lightingCostSwitches.ts)
     if (o.reset) {
       // the steps first: they restore what they replaced (pre-pass, minimap interval) before the defaults below
@@ -1828,6 +1830,7 @@ export class Engine {
 
       memory: { ...memoryFlags },
       ...cpu,
+      ...ovh,
       ...lightCost,
       ...scrubExperimentState(),
       ...followExperimentState(),

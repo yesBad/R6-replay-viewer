@@ -37,10 +37,13 @@ export const foliagePrepassFlags: { mode: PrepassMode } = { mode: FOLIAGE_PREPAS
 
 /**
  * The pre-pass children live on this layer alone, and only the main (perspective) camera enables it: the
- * overhead and minimap cameras look down at floors where hidden surfaces are rare (the pre-pass measured a
- * net loss there), and the sun's shadow and relight cameras never need it.
+ * overhead and minimap cameras look down at floors where hidden surfaces are rare (the full pre-pass measured a
+ * net loss there), and the sun's shadow and relight cameras never need it. The orthographic overhead can take
+ * the chunk batches alone, limited to the viewed floor (`SLAB_PREPASS_LAYER`, `setDepthSlab`: ./depthBatch.ts,
+ * unit 118 `engine.experiment({ overheadPrepass })`).
  */
 export const PREPASS_LAYER = 5;
+export { SLAB_PREPASS_LAYER } from './depthBatch';
 
 /** Alpha above the full-coverage point a texel must have to be pre-passed (texture and derivative noise). */
 export const PREPASS_ALPHA_MARGIN = 0.04;
