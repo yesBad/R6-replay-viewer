@@ -46,7 +46,7 @@ Validation targets (unit 03): R01 exact numbers above; no exceptions on any roun
 - Lean roll already in the quaternion — don't add synthetic roll.
 - FOV: three.js `fov` is vertical degrees like Siege. Game default 60; user's `C:\Users\<user>\Documents\My Games\Rainbow Six - Siege\<profileId>\GameSettings.ini` `DefaultFOV` (90 on this machine). ADS: `fov = 2·atan(tan(base/2)·zoom)` (keep a switch to `base·zoom`). Near plane 0.05 m.
 - Death: freeze at the kill frame, show killer view ~2 s or follow possession `0x100`. DBNO (once decoded): camera ~0.35 m + vignette.
-- Drone/cam: drone pos + 0.12 m, rotation = drone yaw × possession `0x1000` pitch (verify); Black Eye full quat; fixed cams: mount orientation × (`0x1000` yaw, pitch).
+- Drone/cam (unit 128): drone eye at the lens bone `b_6E33F3D7` (0, 0.025, −0.007) m from the body origin, rotation = drone yaw × possession `0x1000` pitch; fixed cams: eye 0.12 m below the mount, mount orientation × (`0x1000` yaw, pitch); Black Eye and placed gadget cameras: eye on the lens (0.059 m / 0.09 m along device +Z), gravity-levelled gimbal (rec-format.md §2.3).
 - Free cam: pointer lock, WASD, Space/E up, Ctrl/Q down, Shift ×4, Alt ×0.25, wheel = base speed; third-person 2.5 m back with raycast.
 - Aim indicator (Y11S4): ray from eye along view dir, stopped at first wall hit (three-mesh-bvh), dot + 3 m cone; flash on shot; kill line attacker→victim.
 

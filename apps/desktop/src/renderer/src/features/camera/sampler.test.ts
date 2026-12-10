@@ -10,6 +10,7 @@ import {
 } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
 import { getSceneAt } from '../playback/scene';
+import { DRONE_LENS, deviceViewFlags, SECURITY_LENS } from './deviceView';
 import { deviceFor, lifeOf } from './follow';
 import { horizontalFov, viewportFov, zoomToFov } from './fov';
 import {
@@ -210,16 +211,24 @@ describe('ViewSampler — mock round', () => {
     expect(leanKeys(t, classic, 'off').active).toBe(false);
   });
 
-  it('device POV: drone pose + 0.12 m, facing the drone heading', () => {
+  it('device POV: drone lens (unit 128), facing the drone heading; the unit 25 model behind the switch', () => {
     const snap = getSceneAt(round, 20);
     const v0 = s.sample(0, 20, OPTS);
     expect(v0?.viewing).toBe(String(0xf00c3000));
     const d = deviceFor(snap, 0, v0?.viewing, 'auto');
     expect(d?.kind).toBe('drone');
     if (!d) return;
+    expect(s.deviceViewKind(d)).toBe('drone');
     const v = s.sampleDevice(0, 20, d, OPTS);
     expect(v.mode).toBe('device');
-    expect(v.eye[2]).toBeCloseTo(d.pos[2] + CAMERA_TUNING.droneEye, 5);
+    expect(v.eye[2]).toBeCloseTo(d.pos[2] + DRONE_LENS[2], 5);
+    expect(Math.hypot(v.eye[0] - d.pos[0], v.eye[1] - d.pos[1])).toBeCloseTo(DRONE_LENS[1], 4);
+    deviceViewFlags.model = false;
+    try {
+      expect(s.sampleDevice(0, 20, d, OPTS).eye[2]).toBeCloseTo(d.pos[2] + CAMERA_TUNING.droneEye, 5);
+    } finally {
+      deviceViewFlags.model = true;
+    }
     expect(angleBetween(fwd(v.q), fwd(d.q ?? [0, 0, 0, 1]))).toBeLessThan(0.5 * DEG);
     expect(deviceFor(snap, 0, v0?.viewing, 'never')).toBeUndefined();
     expect(deviceFor(snap, 0, undefined, 'auto')).toBeUndefined();
@@ -239,14 +248,59 @@ describe('ViewSampler — mock round', () => {
     const cam = deviceFor(snap, 9, sm.viewingAt(9, 116), 'auto');
     expect(cam?.kind).toBe('camera');
     if (!cam) return;
+    expect(sm.deviceViewKind(cam)).toBe('security');
     const v = sm.sampleDevice(9, 116, cam, OPTS, lifeOf(snap, 9));
-    for (let k = 0; k < 3; k++) expect(v.eye[k]).toBeCloseTo(MOCK_CAMERA.pos[k], 5);
+    // the lens sits in the dome below the mount (mount frame −Z; the mock mount is tilted 0.25 rad down)
+    const lens = quatRotate(quatFromYawPitch(MOCK_CAMERA.yaw, -0.25), SECURITY_LENS);
+    for (let k = 0; k < 3; k++) expect(v.eye[k]).toBeCloseTo(MOCK_CAMERA.pos[k] + lens[k], 5);
     expect(v.alive).toBe(false);
     const mount = quatFromYawPitch(MOCK_CAMERA.yaw, -0.25);
     const expected = quatRotate(mount, fwd(quatFromYawPitch(0.5, -0.2)));
     expect(angleBetween(fwd(v.q), expected)).toBeLessThan(0.01 * DEG);
     expect(sm.lookAnglesAt(9, 116)).toEqual({ yaw: 0.5, pitch: expect.closeTo(-0.2, 5) });
     expect(sm.lookAnglesAt(9, 100)).toBeUndefined();
+  });
+
+  it('device POV: Black Eye on a ceiling looks down through the gimbal, upright (unit 128)', () => {
+    const r: RoundData = createMockRound(1);
+    const id = '777000111';
+    // stuck on a ceiling: device +Z points down (the Border / Casino Black Eyes)
+    r.devices.push({
+      entityId: id,
+      kind: 'blackEye',
+      gadget: 'black_eye',
+      t: Float32Array.from([0]),
+      pos: Float32Array.from([5, 5, 2.9]),
+      q: Float32Array.from([1, 0, 0, 0]),
+      spawn: 0,
+    });
+    r.tracks[9].viewing = [{ start: 114, end: 120, entityId: id }];
+    r.tracks[9].lookAngles = {
+      t: Float32Array.from([114]),
+      yaw: Float32Array.from([-2.76]),
+      pitch: Float32Array.from([0.79]),
+    };
+    const sm = new ViewSampler(r);
+    const dev = {
+      entityId: id,
+      kind: 'blackEye' as const,
+      pos: [5, 5, 2.9] as Vec3,
+      q: [1, 0, 0, 0] as [number, number, number, number],
+      active: true,
+    };
+    const v = sm.sampleDevice(9, 116, dev, OPTS);
+    expect(v.eye[2]).toBeCloseTo(2.9 - 0.059, 5);
+    const f = fwd(v.q);
+    expect(Math.asin(f[2]) / DEG).toBeCloseTo(-90 + 0.79 / DEG, 3);
+    expect(quatRotate(v.q, [0, 0, 1])[2]).toBeGreaterThan(0);
+    deviceViewFlags.model = false;
+    try {
+      // the unit 25 model used the device quaternion: level and upside down
+      const old = sm.sampleDevice(9, 116, dev, OPTS);
+      expect(quatRotate(old.q, [0, 0, 1])[2]).toBeLessThan(-0.99);
+    } finally {
+      deviceViewFlags.model = true;
+    }
   });
 
   it('missing players and smoothing off', () => {

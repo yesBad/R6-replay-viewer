@@ -32,6 +32,7 @@ import * as THREE from 'three';
 import { getSettings, setAssetBuild, updateSettings, useSettingsStore } from '../../data';
 import type { EngineStats } from '../../test/r6test';
 import { markReady, registerTestHook } from '../../test/r6test';
+import { deviceViewFlags } from '../camera/deviceView';
 import { outlineFlags } from '../characters/character';
 import { charCullFlags } from '../characters/cull';
 import { deviceDrawFlags, deviceMergeStats, setDeviceMerge } from '../characters/deviceMerge';
@@ -1715,6 +1716,7 @@ export class Engine {
       applyScrubExperiment({ reset: true });
       applyRebindExperiment({ reset: true });
       applyFollowExperiment({ reset: true });
+      deviceViewFlags.model = true; // unit 128
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
       o = { env: true };
@@ -1831,6 +1833,8 @@ export class Engine {
     applyScrubExperiment(o);
     applyRebindExperiment(o);
     applyFollowExperiment(o); // unit 115: tilePace, tileRescale, tileRegions, vmCache (./followSwitches.ts)
+    // unit 128: the device POV model (lens offsets, Black Eye / gadget camera gimbal); false = unit 25's
+    if (typeof o.deviceViews === 'boolean') deviceViewFlags.model = o.deviceViews;
     if (typeof o.changeOnlyMatrices === 'boolean') {
       installChangeOnlyMatrices(o.changeOnlyMatrices);
       this.ctx.scene.updateMatrixWorld(true);
@@ -1908,6 +1912,7 @@ export class Engine {
       ...scrubExperimentState(),
       ...rebindExperimentState(),
       ...followExperimentState(),
+      deviceViews: deviceViewFlags.model,
     };
   }
 
