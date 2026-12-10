@@ -15,6 +15,7 @@ import type { FloorKey } from '@r6/shared';
 import * as THREE from 'three';
 import { minimapTuning, profileMark, profileResume } from '../engine/EngineProfile';
 import { lightingUniforms } from '../engine/lightingShader';
+import { clipWarmNeeded } from '../engine/pacingFlags';
 import { MinimapTileCache, type TileFrame } from './minimapTiles';
 import type { Vec2 } from './transforms';
 
@@ -197,7 +198,9 @@ function renderClipped(
   camera: THREE.OrthographicCamera,
   planes: THREE.Plane[],
 ): void {
-  const cut = minimapTuning.nearCut && !minimapTuning.clipNext ? nearPlaneCut(camera, planes) : null;
+  // unit 133 (`clipUseAuto`): the clipped warm-up draw only while a view still draws the clipped programs
+  const warm = minimapTuning.clipNext && clipWarmNeeded(minimapTuning.overheadNearCut);
+  const cut = minimapTuning.nearCut && !warm ? nearPlaneCut(camera, planes) : null;
   const near0 = camera.near;
   renderer.clippingPlanes = cut === null ? planes : [];
   try {
@@ -212,9 +215,9 @@ function renderClipped(
       camera.updateProjectionMatrix();
     }
   }
-  // it showed something never drawn with the clipping plane (the engine sets clipNext after the render):
-  // draw it so now, in this frame, as every render did before (see nearPlaneCut)
-  if (cut !== null && minimapTuning.clipNext) {
+  // it showed something never drawn with the clipping plane (the engine sets clipNext after the render, so it is
+  // read again here): draw it so now, in this frame, as every render did before (see nearPlaneCut)
+  if (cut !== null && minimapTuning.clipNext && clipWarmNeeded(minimapTuning.overheadNearCut)) {
     renderer.clippingPlanes = planes;
     renderer.render(scene, camera);
   }

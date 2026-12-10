@@ -39,8 +39,28 @@ export const RESCALE_STOPS = 2;
  *   the half-float tile saturates (an exterior drawn at an interior adaptation) and display-referred surfaces do
  *   not scale, so a rescaled tile differs visibly from a re-drawn one (spec 82: 7 stops, mean 13 levels).
  */
-export const TILE_TUNING = { layers: true, maxNew: 1, rescaleStops: 0 } as const;
-export const tileTuning: { layers: boolean; maxNew: number; rescaleStops: number } = { ...TILE_TUNING };
+export const TILE_TUNING = { layers: true, maxNew: 1, rescaleStops: 0, settleMs: 1500 } as const;
+export const tileTuning: { layers: boolean; maxNew: number; rescaleStops: number; settleMs: number } = {
+  ...TILE_TUNING,
+};
+
+/**
+ * Unit 133 (`tileSettle`, `tileTuning.settleMs`; 0 = off): while the main view's adaptation moves (the free camera
+ * flying in and out of a building, a player walking out), tiles are not drawn again at every quarter stop (one
+ * whole-map tile render per 200 ms, a 30–80 ms frame each on a slow CPU: a stutter several times a second). They
+ * keep the adaptation they were lit at and their quads rescale it to the current one, which is exact for the lit
+ * scene (the rig folds the adaptation into every light). Once the adaptation has held its quarter stop for
+ * `settleMs`, the tiles off by a quarter stop are drawn again at `SETTLED_REFRESH_MS`, so a settled minimap is the
+ * same image as before; a tile more than `SETTLE_RESCALE_STOPS` off is drawn again at once (the half-float tile and
+ * display-referred surfaces do not rescale that far).
+ */
+export const SETTLED_REFRESH_MS = 500;
+export const SETTLE_RESCALE_STOPS = 3;
+
+/** Unit 133: tiles keep their adaptation and rescale it (`tileTuning.settleMs` or `rescaleStops`). */
+export function tilesRescale(): boolean {
+  return tileTuning.settleMs > 0 || tileTuning.rescaleStops > 0;
+}
 
 export interface TileIndex {
   ix: number;
@@ -101,6 +121,11 @@ export interface TileFrame {
    * rescaled to it. Absent: no rescale (the epoch carries the adaptation, `minimapTuning.tileAdapt`).
    */
   adapt?: number;
+  /**
+   * Unit 133 (`tileTuning.settleMs`): the adaptation has held its quarter stop for that long, so tiles lit at
+   * another quarter stop may be drawn again. Absent: settled.
+   */
+  settled?: boolean;
   /**
    * Unit 115: a timeline drag is on: the adaptation makes no tile stale (they are rescaled; the drag's held epoch,
    * unit 101, draws them again after it), as the quarter-stop epoch was held during a drag.
@@ -163,7 +188,34 @@ function epochOf(f: TileFrame, ix: number, iy: number): number {
 /** Unit 115: the current adaptation when tiles are rescaled to it (NaN: no rescale). */
 function adaptOf(f: TileFrame): number {
   const a = f.adapt;
-  return tileTuning.rescaleStops > 0 && a !== undefined && Number.isFinite(a) && a > 0 ? a : Number.NaN;
+  return tilesRescale() && a !== undefined && Number.isFinite(a) && a > 0 ? a : Number.NaN;
+}
+
+/** Unit 133: the quarter stop of an adaptation (the step at which tiles were drawn again before). */
+export const quarterStop = (a: number): number => Math.round(Math.log2(a) * 4);
+
+/** Stops the quads rescale a tile at most (beyond it the tile is drawn again). */
+function rescaleLimit(): number {
+  return tileTuning.rescaleStops > 0 ? tileTuning.rescaleStops : SETTLE_RESCALE_STOPS;
+}
+
+/**
+ * Why tile `t` must be drawn again for frame `f`: its content (`epoch`), its adaptation (`adapt`), or not at all
+ * (null).
+ */
+export function tileStaleWhy(
+  f: TileFrame,
+  t: { ix: number; iy: number; epoch: number; adapt: number },
+): 'epoch' | 'adapt' | null {
+  if (t.epoch !== epochOf(f, t.ix, t.iy)) return 'epoch';
+  const a = adaptOf(f);
+  if (Number.isNaN(a) || f.holdAdapt) return null;
+  // drawn without an adaptation (rescale switched on since), or further off than the rescale covers
+  if (!(t.adapt > 0) || Math.abs(Math.log2(a / t.adapt)) > rescaleLimit()) return 'adapt';
+  // unit 133: once settled, at the quarter stop it would have been drawn at before
+  if (tileTuning.rescaleStops <= 0 && f.settled !== false && quarterStop(a) !== quarterStop(t.adapt))
+    return 'adapt';
+  return null;
 }
 
 /** True when tile `t` must be drawn again for frame `f` (its content or its adaptation is out of date). */
@@ -171,11 +223,7 @@ export function tileStale(
   f: TileFrame,
   t: { ix: number; iy: number; epoch: number; adapt: number },
 ): boolean {
-  if (t.epoch !== epochOf(f, t.ix, t.iy)) return true;
-  const a = adaptOf(f);
-  if (Number.isNaN(a) || f.holdAdapt) return false;
-  // drawn without an adaptation (rescale switched on since), or further off than the rescale covers
-  return !(t.adapt > 0) || Math.abs(Math.log2(a / t.adapt)) > tileTuning.rescaleStops;
+  return tileStaleWhy(f, t) !== null;
 }
 
 const _cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 2000);
@@ -190,6 +238,7 @@ export class MinimapTileCache {
   private geometry = new THREE.PlaneGeometry(1, 1);
   private material = quadMaterial();
   private lastStale = Number.NEGATIVE_INFINITY;
+  private lastAdaptRedraw = Number.NEGATIVE_INFINITY;
   private tick = 0;
   /** Unit 115: the adaptation of the frame being composed (NaN: tiles drawn as they are). */
   private adaptNow = Number.NaN;
@@ -234,6 +283,8 @@ export class MinimapTileCache {
     let renderedNow = 0;
     let missing = 0;
     const stale: Tile[] = [];
+    /** Unit 133: of them, the first whose content is stale (not only its adaptation). */
+    let staleEpoch: Tile | undefined;
     for (const w of want) {
       const id = `${layer}#${w.ix},${w.iy}`;
       let t = this.tiles.get(id);
@@ -247,7 +298,13 @@ export class MinimapTileCache {
         this.draw(f, t);
         this.renderedNew++;
         renderedNow++;
-      } else if (tileStale(f, t)) stale.push(t);
+      } else {
+        const why = tileStaleWhy(f, t);
+        if (why) {
+          stale.push(t);
+          if (why === 'epoch') staleEpoch ??= t;
+        }
+      }
       t.used = this.tick;
       t.quad.visible = true;
     }
@@ -267,11 +324,18 @@ export class MinimapTileCache {
         return renderedNow;
       }
     }
-    // one stale tile per STALE_REFRESH_MS (nearest first), and only when no new tile took the time
+    // one stale tile per STALE_REFRESH_MS (nearest first), and only when no new tile took the time; unit 133: a
+    // tile only a quarter stop off the settled adaptation (its quad rescales it meanwhile) per SETTLED_REFRESH_MS
     if (stale.length && renderedNow === 0 && now - this.lastStale >= STALE_REFRESH_MS) {
-      this.draw(f, stale[0]);
-      this.lastStale = now;
-      renderedNow++;
+      const settledOnly = tileTuning.settleMs > 0 && tileTuning.rescaleStops <= 0 && !staleEpoch;
+      const t = staleEpoch ?? stale[0];
+      const adaptOnly = settledOnly && Math.abs(Math.log2(this.adaptNow / t.adapt)) <= rescaleLimit();
+      if (!adaptOnly || now - this.lastAdaptRedraw >= SETTLED_REFRESH_MS) {
+        this.draw(f, t);
+        this.lastStale = now;
+        if (adaptOnly) this.lastAdaptRedraw = now;
+        renderedNow++;
+      }
     }
     this.evict();
     return renderedNow;
@@ -293,7 +357,7 @@ export class MinimapTileCache {
       // unit 115: lit at t.adapt, shown at the current adaptation (1 without a rescale)
       // (clamped to the rescale range: during a drag the adaptation makes no tile stale)
       const a = this.adaptNow;
-      const lim = 2 ** tileTuning.rescaleStops;
+      const lim = 2 ** rescaleLimit();
       material.uniforms.uScale.value =
         Number.isNaN(a) || !(t.adapt > 0) ? 1 : Math.min(lim, Math.max(1 / lim, a / t.adapt));
       material.uniformsNeedUpdate = true;

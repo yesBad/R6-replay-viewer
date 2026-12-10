@@ -771,6 +771,18 @@ interface FlowResult {
   over50: number;
   over100: number;
   over250: number;
+  /**
+   * Unit 133 (pacing): share of gaps over 1.5× the median gap, the gaps' standard deviation, the gaps in whole
+   * display intervals (key: the multiple of the shortest common gap, 1 = on time) and the ten longest gaps.
+   */
+  pacing: {
+    over1_5x: number;
+    sd: number;
+    vsyncs: Record<string, number>;
+    longest: { at: number; ms: number }[];
+  };
+  /** Unit 133: the performance overlay's numbers at the end of the flow (when something measures). */
+  perf?: unknown;
   /** Engine-side trace (ticks, sections, GL time), when the build has `engine.trace`. */
   tick?: TraceResult['tick'];
   sections?: Record<string, number>;
@@ -786,6 +798,8 @@ interface FlowResult {
   loaf: unknown[];
   /** Unit 115: minimap tiles rendered during the flow, and destruction epoch bumps (each makes every tile stale). */
   tileRenders: number;
+  /** Unit 133: the flow's tile renders: mean CPU ms and draws, and the last one's draws by subtree. */
+  tileCost?: { renders: number; ms: number; draws: number; last: string[] };
   destructionChanges: number;
   /** Missing tiles drawn (the rest re-drew stale ones) and program-gate epoch bumps. */
   tileStats: { fresh: number; gateEpochs: number; why: Record<string, number> };
@@ -849,6 +863,7 @@ async function tileRenders(page: Page): Promise<number> {
                   programGateEpoch?: number;
                   staleWhy?: Record<string, number>;
                   epochParts?: Record<string, number>;
+                  cost?: TileCost;
                 };
               }
             | undefined
@@ -856,6 +871,7 @@ async function tileRenders(page: Page): Promise<number> {
     )
     .catch(() => undefined);
   lastDestructionEpoch = t?.destructionEpoch ?? 0;
+  lastTileCost = t?.cost;
   lastTileStats = {
     fresh: t?.renderedNew ?? 0,
     gate: t?.programGateEpoch ?? 0,
@@ -867,11 +883,34 @@ async function tileRenders(page: Page): Promise<number> {
   return t?.rendered ?? 0;
 }
 let lastDestructionEpoch = 0;
+/** Unit 133: tile renders' CPU ms and draws (mean, max) and the last one's draws by subtree. */
+interface TileCost {
+  renders: number;
+  ms: number;
+  maxMs: number;
+  draws: number;
+  maxDraws: number;
+  last: string[];
+}
+let lastTileCost: TileCost | undefined;
 let lastTileStats: { fresh: number; gate: number; why: Record<string, number> } = {
   fresh: 0,
   gate: 0,
   why: {},
 };
+
+/** Unit 133: the tile renders between two `cost` readings (means over them). */
+function costSince(a: TileCost | undefined, b: TileCost | undefined): FlowResult['tileCost'] {
+  if (!b) return undefined;
+  const n = b.renders - (a?.renders ?? 0);
+  const total = (c: TileCost | undefined, k: 'ms' | 'draws') => (c ? c[k] * c.renders : 0);
+  return {
+    renders: n,
+    ms: n ? Math.round(((total(b, 'ms') - total(a, 'ms')) / n) * 10) / 10 : 0,
+    draws: n ? Math.round((total(b, 'draws') - total(a, 'draws')) / n) : 0,
+    last: b.last,
+  };
+}
 
 function pctOf(v: number[], q: number) {
   if (!v.length) return 0;
@@ -879,17 +918,95 @@ function pctOf(v: number[], q: number) {
   return Math.round(s[Math.min(s.length - 1, Math.floor(s.length * q))] * 10) / 10;
 }
 
+/**
+ * Unit 133: how even the frames were. The display interval is the median of the gaps below 1.25× the shortest
+ * decile (on a 55 Hz display about 18.2 ms), and every gap is counted in whole intervals.
+ */
+function pacing(raf: number[]): FlowResult['pacing'] {
+  const gaps: { at: number; ms: number }[] = [];
+  for (let i = 1; i < raf.length; i++) gaps.push({ at: Math.round(raf[i]), ms: raf[i] - raf[i - 1] });
+  if (!gaps.length) return { over1_5x: 0, sd: 0, vsyncs: {}, longest: [] };
+  const v = gaps.map((g) => g.ms);
+  const med = pctOf(v, 0.5);
+  const lo = pctOf(v, 0.1);
+  const short = v.filter((g) => g < lo * 1.25);
+  const iv = short.length ? pctOf(short, 0.5) : med;
+  const vsyncs: Record<string, number> = {};
+  for (const g of v) {
+    const k = String(Math.max(1, Math.round(g / iv)));
+    vsyncs[k] = (vsyncs[k] ?? 0) + 1;
+  }
+  const mean = v.reduce((a, b) => a + b, 0) / v.length;
+  const sd = Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / v.length);
+  return {
+    over1_5x: Math.round((v.filter((g) => g > med * 1.5).length / v.length) * 1000) / 1000,
+    sd: Math.round(sd * 10) / 10,
+    vsyncs,
+    longest: [...gaps]
+      .sort((a, b) => b.ms - a.ms)
+      .slice(0, 10)
+      .map((g) => ({ at: g.at, ms: Math.round(g.ms * 10) / 10 })),
+  };
+}
+
+/**
+ * Unit 133: a user flying the free camera, with real input (keys held, left-drag mouse look on the canvas):
+ * pans, strafes, flies forward through rooms and out of the building, rises, sweeps outside and flies back.
+ * `scale` stretches every segment (R6_46_FREECAM_X).
+ */
+async function freeCamTour(page: Page, scale = 1) {
+  const box = await page.getByTestId('viewport3d').boundingBox();
+  const cx = (box?.x ?? 0) + (box?.width ?? 1600) / 2;
+  const cy = (box?.y ?? 0) + (box?.height ?? 900) / 2;
+  // ms, keys held, mouse look in px per second (0: no drag)
+  const segments: [number, string[], number, number][] = [
+    [2000, [], 250, 0], // look around
+    [3000, ['KeyW'], -100, 0], // walk forward
+    [2000, ['KeyD'], 0, 0], // strafe
+    [2000, ['KeyA'], 0, -80], // strafe back, look up
+    [3000, ['ShiftLeft', 'KeyW'], 0, 0], // fly through the rooms
+    [2000, ['KeyX'], 0, 120], // rise, look down
+    [3000, ['ShiftLeft', 'KeyW'], 200, 0], // sweep outside
+    [2500, [], -350, 0], // pan back
+    [2000, ['KeyS', 'KeyZ'], 0, 0], // back and down
+    [3000, ['KeyW', 'KeyD'], 150, 0], // diagonal with a turn
+    [2500, ['ShiftLeft', 'KeyS'], 0, -60], // fly back in
+  ];
+  for (const [ms, keys, dx, dy] of segments) {
+    for (const k of keys) await page.keyboard.down(k);
+    const drag = dx !== 0 || dy !== 0;
+    if (drag) {
+      await page.mouse.move(cx, cy);
+      await page.mouse.down();
+    }
+    const t0 = Date.now();
+    const dur = ms * scale;
+    for (let t = 0; t < dur; t = Date.now() - t0) {
+      if (drag) await page.mouse.move(cx + (dx * t) / 1000 / scale, cy + (dy * t) / 1000 / scale);
+      await page.waitForTimeout(16);
+    }
+    if (drag) await page.mouse.up();
+    for (const k of keys) await page.keyboard.up(k);
+  }
+}
+
 /** Run `fn` under the rAF / LoAF recorders, the engine trace and a sampled CPU profile. */
-async function flow(page: Page, name: string, fn: () => Promise<void>): Promise<FlowResult> {
+async function flow(
+  page: Page,
+  name: string,
+  fn: () => Promise<void>,
+  opts: { longMs?: number } = {},
+): Promise<FlowResult> {
   const keys0 = process.env.R6_46_KEYS === '1' ? await programKeys(page) : null;
   const t0 = await page.evaluate(() => performance.now());
-  const traced = await hook(page, 'engine.trace', { start: true }).then(
+  const traced = await hook(page, 'engine.trace', { start: true, longMs: opts.longMs }).then(
     () => true,
     () => false,
   );
   const tiles0 = await tileRenders(page); // unit 115: minimap tile renders in the flow
   const destr0 = lastDestructionEpoch;
   const stats0 = lastTileStats;
+  const cost0 = lastTileCost;
   const hprof = process.env.R6_46_HPROF;
   const cdp = hprof === '1' || hprof === 'raw' ? await page.context().newCDPSession(page) : null;
   if (cdp) {
@@ -927,6 +1044,8 @@ async function flow(page: Page, name: string, fn: () => Promise<void>): Promise<
     over50: gaps.filter((g) => g > 50).length,
     over100: gaps.filter((g) => g > 100).length,
     over250: gaps.filter((g) => g > 250).length,
+    pacing: pacing(raf),
+    perf: await hook(page, 'engine.perf').catch(() => undefined),
     ...(trace
       ? {
           tick: trace.tick,
@@ -942,6 +1061,7 @@ async function flow(page: Page, name: string, fn: () => Promise<void>): Promise<
     firstUses: clog.firstUses,
     loaf,
     tileRenders: (await tileRenders(page)) - tiles0,
+    tileCost: costSince(cost0, lastTileCost),
     destructionChanges: lastDestructionEpoch - destr0,
     tileStats: {
       fresh: lastTileStats.fresh - stats0.fresh,
@@ -954,7 +1074,7 @@ async function flow(page: Page, name: string, fn: () => Promise<void>): Promise<
   };
   if (res.keys) console.log(`[46] hitches ${name}: new program keys`, JSON.stringify(res.keys));
   console.log(
-    `[46] hitches ${name}: frames ${res.frames}, gap p50 ${res.gap.p50} p90 ${res.gap.p90} p99 ${res.gap.p99} max ${res.gap.max}, >50 ${res.over50} >100 ${res.over100} >250 ${res.over250}, tick ${JSON.stringify(res.tick)}, programs ${clog.entries.reduce((a, e) => a + e.programs.length, 0)}, tiles ${res.tileRenders} (new ${res.tileStats.fresh}, destruction epochs ${res.destructionChanges}, gate epochs ${res.tileStats.gateEpochs}, why ${JSON.stringify(res.tileStats.why)}), slow first uses ${clog.firstUses.length}${res.profile ? `, profile ${JSON.stringify(res.profile.cats)}` : ''}`,
+    `[46] hitches ${name}: frames ${res.frames}, gap p50 ${res.gap.p50} p90 ${res.gap.p90} p99 ${res.gap.p99} max ${res.gap.max}, >50 ${res.over50} >100 ${res.over100} >250 ${res.over250}, tick ${JSON.stringify(res.tick)}, programs ${clog.entries.reduce((a, e) => a + e.programs.length, 0)}, tiles ${res.tileRenders} ${JSON.stringify(res.tileCost ?? {})} (new ${res.tileStats.fresh}, destruction epochs ${res.destructionChanges}, gate epochs ${res.tileStats.gateEpochs}, why ${JSON.stringify(res.tileStats.why)}), slow first uses ${clog.firstUses.length}${res.profile ? `, profile ${JSON.stringify(res.profile.cats)}` : ''}`,
   );
   return res;
 }
@@ -988,7 +1108,11 @@ const pbState = (page: Page) =>
  * Each spike is attributed from the engine trace (sections, GL time in shader / texture / buffer / read-back
  * calls, programs created), the compile log (programs created, slow first uses) and, with R6_46_HPROF=1, a
  * sampled CPU profile (ms by category: gc, shader, texture, geometry, json, gltf, react, render). R6_46_PLAY_S caps the played seconds (default: the whole round),
- * R6_46_FLOWS picks flows (play,seek,camera,follow,round). Output: <tag>-hitches.json.
+ * R6_46_FLOWS picks flows (play,seek,camera,follow,round; also freecam). Output: <tag>-hitches.json.
+ * Unit 133: `freecam` flies the free camera with real keys and mouse while the round plays from R6_46_FREECAM_T
+ * (default 30 s), about 27 s (R6_46_FREECAM_X stretches it); its long frames are those over R6_46_LONG_MS
+ * (default 28 ms, 1.5 display intervals at 55 Hz) and its causes count gaps over 1.5× the median. Every flow
+ * reports `pacing` (share over 1.5× the median, standard deviation, gaps in display intervals, the longest).
  * Unit 101: `drag` / `dragoff` flows (any number, run in the order given, after `seek`) drag the timeline for
  * R6_46_DRAG_S seconds (default 4, a seek per frame back and forth over the round) with the drag throttle on /
  * off; R6_46_DRAGSHOT=1 adds a screenshot of the settled view after each drag and after a discrete seek to the
@@ -1140,6 +1264,21 @@ test('real round: hitches', async () => {
         }),
       );
     }
+    // unit 133: the free camera flown by a user while the round plays
+    if (flows.includes('freecam')) {
+      await control(page, 'seek', at(Number(process.env.R6_46_FREECAM_T ?? 30)));
+      await control(page, 'follow', 0);
+      await control(page, 'setCameraMode', 'free');
+      await control(page, 'play');
+      await page.waitForTimeout(2500);
+      const scale = envNumber(process.env.R6_46_FREECAM_X, 1);
+      out.push(
+        await flow(page, 'freecam', () => freeCamTour(page, scale), {
+          longMs: envNumber(process.env.R6_46_LONG_MS, 28),
+        }),
+      );
+      await control(page, 'pause');
+    }
     if (flows.includes('follow')) {
       await control(page, 'seek', at(45));
       await control(page, 'setCameraMode', 'fpv');
@@ -1213,6 +1352,10 @@ test('real round: hitches', async () => {
       over50: f.over50,
       over100: f.over100,
       over250: f.over250,
+      gapP99: f.gap.p99,
+      over1_5x: f.pacing.over1_5x,
+      sd: f.pacing.sd,
+      vsyncs: f.pacing.vsyncs,
       tickP50: f.tick?.p50,
       tickP90: f.tick?.p90,
       programs: f.compiles.reduce((a, e) => a + e.programs.length, 0),
@@ -1222,7 +1365,7 @@ test('real round: hitches', async () => {
       tileRenders: f.tileRenders,
       destructionChanges: f.destructionChanges,
       causes: (f.longFrames ?? []).reduce<Record<string, number>>((a, x) => {
-        if (x.gap > 50) a[x.cause] = (a[x.cause] ?? 0) + 1;
+        if (x.gap > (f.name === 'freecam' ? f.gap.p50 * 1.5 : 50)) a[x.cause] = (a[x.cause] ?? 0) + 1;
         return a;
       }, {}),
     }));

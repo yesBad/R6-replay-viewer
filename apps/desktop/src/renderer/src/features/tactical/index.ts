@@ -51,7 +51,7 @@ import {
   minimapHost,
   nearPlaneCut,
 } from './minimapRender';
-import { TILE_M, type TileFrame, tilePixels, tileTuning } from './minimapTiles';
+import { quarterStop, TILE_M, type TileFrame, tilePixels, tilesRescale, tileTuning } from './minimapTiles';
 import { overheadFlags } from './overheadFlags';
 import { OverheadOverlay } from './overlay';
 import {
@@ -107,17 +107,36 @@ function mirrorSign(ctx: EngineContext): number {
  * adaptation of the frame they were drawn in, so a tile re-renders once it is off by a quarter stop.
  */
 function adaptEpoch(ctx: EngineContext): number {
-  // unit 115: with the rescale the tiles carry their adaptation instead (`tileAdaptation`)
-  const a =
-    minimapTuning.tileAdapt && !(tileTuning.rescaleStops > 0) ? getLightingRig(ctx.scene)?.adapt : undefined;
-  return a && a > 0 ? Math.round(Math.log2(a) * 4) * 15_485_863 : 0;
+  // unit 115: with the rescale the tiles carry their adaptation instead (`tileAdaptation`; unit 133: also while it
+  // settles, `tileTuning.settleMs`)
+  const a = minimapTuning.tileAdapt && !tilesRescale() ? getLightingRig(ctx.scene)?.adapt : undefined;
+  return a && a > 0 ? quarterStop(a) * 15_485_863 : 0;
 }
 
-/** Unit 115: the adaptation tiles are rescaled to (`tileTuning.rescaleStops`), undefined without the rescale. */
+/**
+ * Unit 115: the adaptation tiles are rescaled to (`tileTuning.rescaleStops`, unit 133 `settleMs`), undefined
+ * without the rescale.
+ */
 function tileAdaptation(ctx: EngineContext): number | undefined {
-  return minimapTuning.tileAdapt && tileTuning.rescaleStops > 0
-    ? getLightingRig(ctx.scene)?.adapt
-    : undefined;
+  return minimapTuning.tileAdapt && tilesRescale() ? getLightingRig(ctx.scene)?.adapt : undefined;
+}
+
+/**
+ * Unit 133: whether the main view's adaptation has held its quarter stop for `tileTuning.settleMs` (the tiles off
+ * by a quarter stop are drawn again only then; meanwhile their quads rescale them).
+ */
+class AdaptSettle {
+  private q = Number.NaN;
+  private since = 0;
+  settled(a: number | undefined, now: number): boolean {
+    if (!(a !== undefined && a > 0)) return true;
+    const q = quarterStop(a);
+    if (q !== this.q) {
+      this.q = q;
+      this.since = now;
+    }
+    return now - this.since >= tileTuning.settleMs;
+  }
 }
 
 /** Map bounds when a MapScene is loaded. */
@@ -146,6 +165,9 @@ export function register(): void {
   const tileClip = new THREE.Plane(new THREE.Vector3(0, -1, 0), 1e6);
   /** Unit 115: per-tile destruction counts (changes while playing). */
   const regionTiles = new RegionTiles();
+  const adaptSettle = new AdaptSettle();
+  /** Unit 133 (e2e / profiling): what tile renders cost (CPU ms, draws) and what the last one drew. */
+  const tileCost = { renders: 0, ms: 0, maxMs: 0, draws: 0, maxDraws: 0, last: [] as string[] };
   /** Unit 115 (e2e / profiling): how often each part of the global tile epoch changed. */
   const epochParts = { destruction: 0, content: 0, gate: 0, experiment: 0, adapt: 0 };
   const PART_KEYS = ['destruction', 'content', 'gate', 'experiment', 'adapt'] as const;
@@ -466,10 +488,12 @@ export function register(): void {
     ]);
     const fixtures = fixtureEpochs(ctx);
     const destr = regions.tile;
+    const adapt = tileAdaptation(ctx);
     return {
       key: `${ctx.map?.root.uuid ?? 'none'}|${rid}|${mirrorSign(ctx)}`,
       layer: `${floor ?? '-'}|${clipZ}|${px}`,
-      adapt: tileAdaptation(ctx),
+      adapt,
+      settled: adaptSettle.settled(adapt, performance.now()),
       holdAdapt: dragging(),
       // programGateEpoch: content the program gate held back while its programs linked is drawable now
       epoch: tileEpoch.get(
@@ -496,6 +520,9 @@ export function register(): void {
         setOrthoFrustum(tileCam, size / 2, 1, 0.1, far);
         placeTopDown(tileCam, ctx.world, x0 + size / 2, y0 + size / 2, eyeZ, 0);
         setClipPlane(tileClip, ctx.world, clipZ);
+        const info = ctx.renderer.info.render;
+        const calls0 = info.calls;
+        const t0 = performance.now();
         minimap.renderTile(
           ctx.renderer,
           ctx.scene,
@@ -504,6 +531,14 @@ export function register(): void {
           target,
           () => hideDynamic(ctx),
         );
+        const ms = performance.now() - t0;
+        const draws = info.calls - calls0;
+        tileCost.renders++;
+        tileCost.ms += ms;
+        tileCost.maxMs = Math.max(tileCost.maxMs, ms);
+        tileCost.draws += draws;
+        tileCost.maxDraws = Math.max(tileCost.maxDraws, draws);
+        tileCost.last = drawGroups(ctx.renderer, ctx.scene);
       },
     };
   };
@@ -744,6 +779,15 @@ export function register(): void {
             capTwins: caps?.twinCount ?? 0,
             dynamicDraws: minimap.dynamicDraws,
             dynamicNames: minimap.dynamicNames,
+            // unit 133: mean / max CPU ms and draws per tile render, and the last one's draws by subtree
+            cost: {
+              renders: tileCost.renders,
+              ms: tileCost.renders ? tileCost.ms / tileCost.renders : 0,
+              maxMs: tileCost.maxMs,
+              draws: tileCost.renders ? tileCost.draws / tileCost.renders : 0,
+              maxDraws: tileCost.maxDraws,
+              last: tileCost.last,
+            },
           },
           markers: markers?.debug,
           footprint: caps?.footprint
@@ -810,6 +854,33 @@ export function register(): void {
 
 /** True when the object is, or holds, a light (cached per object: light rigs do not change shape). */
 const lightCache = new WeakMap<THREE.Object3D, boolean>();
+/**
+ * Unit 133 (profiling): the last render of `scene`'s draws (its render list: a tile render's, right after it) by
+ * subtree, the two top-most names under the world, the most first.
+ */
+function drawGroups(renderer: THREE.WebGLRenderer, scene: THREE.Scene): string[] {
+  const list = renderer.renderLists.get(scene, 0) as unknown as Record<
+    'opaque' | 'transmissive' | 'transparent',
+    { object: THREE.Object3D }[]
+  >;
+  const n = new Map<string, number>();
+  for (const items of [list.opaque, list.transmissive, list.transparent])
+    for (const i of items) {
+      let a: THREE.Object3D | null = i.object;
+      let b: THREE.Object3D | null = null;
+      while (a?.parent && a.parent.name !== 'world' && a.parent.type !== 'Scene') {
+        b = a;
+        a = a.parent;
+      }
+      const k = `${a?.name || a?.type}/${b ? b.name || b.type : '-'}`;
+      n.set(k, (n.get(k) ?? 0) + 1);
+    }
+  return [...n.entries()]
+    .sort((x, y) => y[1] - x[1])
+    .slice(0, 10)
+    .map(([k, v]) => `${v} ${k}`);
+}
+
 function hasLight(o: THREE.Object3D): boolean {
   const hit = lightCache.get(o);
   if (hit !== undefined) return hit;
