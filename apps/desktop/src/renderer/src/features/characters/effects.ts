@@ -320,7 +320,8 @@ export class KillLines {
 export class NameTag {
   readonly sprite: THREE.Sprite;
   private tex: THREE.CanvasTexture | null = null;
-  private key = '';
+  /** What the texture shows (unit 120: compared field by field, no key string built per frame). */
+  private shown: TagContent | null = null;
 
   constructor() {
     this.sprite = new THREE.Sprite(
@@ -339,9 +340,10 @@ export class NameTag {
   }
 
   set(c: TagContent): void {
-    const key = `${c.name}|${c.operator}|${c.color}|${c.state}`;
-    if (key === this.key) return;
-    this.key = key;
+    const s = this.shown;
+    if (s && s.name === c.name && s.operator === c.operator && s.color === c.color && s.state === c.state)
+      return;
+    this.shown = { name: c.name, operator: c.operator, color: c.color, state: c.state };
     const tex = drawTag(this.tex, c);
     if (tex && tex !== this.tex) {
       this.tex = tex;
@@ -353,7 +355,7 @@ export class NameTag {
 
   /** Force a redraw (fonts finished loading). */
   refresh(): void {
-    this.key = '';
+    this.shown = null;
   }
 
   place(at: Vec3, camera: THREE.Camera, viewportH: number, opacity: number): void {

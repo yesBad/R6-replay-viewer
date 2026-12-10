@@ -2,7 +2,16 @@ import * as THREE from 'three';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Category, ChunkLodData } from './batching';
 import { cloneCuller, cullDiff, rng, runCullCheck } from './cullCompare';
-import { buildCullIndex, cullGridFlags, setLodSlack, sqrtLen, withinLodSlack } from './cullGrid';
+import {
+  boxOutside,
+  buildChunkBins,
+  buildCullIndex,
+  cullGridFlags,
+  groupReach,
+  setLodSlack,
+  sqrtLen,
+  withinLodSlack,
+} from './cullGrid';
 import {
   type CellRt,
   type ChunkRt,
@@ -19,7 +28,7 @@ import {
  * distances, some breakable with destruction elements, some backdrop, a few with no cell or a cell index
  * past the list); merged chunks, half with per-item LODs.
  */
-function randomMap(seed: number) {
+function randomMap(seed: number, opts: { wideChunks?: boolean } = {}) {
   const rand = rng(seed);
   const N = 6;
   const S = 32;
@@ -114,9 +123,12 @@ function randomMap(seed: number) {
     groups.push(g);
   }
   const chunks: ChunkRt[] = [];
+  // `wideChunks`: every chunk in one map-wide cell, as Chalet's (its chunks are cut per material, not per cell)
+  const wide = cells.length;
   for (let ci = 0; ci < 160; ci++) {
-    const cell = cellOf();
-    const [x, y, z] = inCell(cell);
+    const at = cellOf();
+    const [x, y, z] = inCell(at);
+    const cell = opts.wideChunks ? wide : at;
     const geo = new THREE.BufferGeometry();
     const mesh = new THREE.Mesh(geo);
     const rt: ChunkRt = { mesh, category: category(), cell, sphere: [x, y, z, 2 + rand() * 20], minZ: z - 3 };
@@ -163,6 +175,8 @@ function randomMap(seed: number) {
     }
     chunks.push(rt);
   }
+  if (opts.wideChunks)
+    cells.push({ min: [-50, -50, -10], max: [N * S + 50, N * S + 50, 40], visible: false });
   return new MapCuller(cells, groups, chunks);
 }
 
@@ -184,6 +198,8 @@ const BOUNDS = {
 afterEach(() => {
   cullGridFlags.on = true;
   cullGridFlags.fastDist = true;
+  cullGridFlags.bins = true;
+  cullGridFlags.inside = true;
   Object.assign(lodTuning, LOD_TUNING);
 });
 
@@ -345,5 +361,190 @@ describe('cullGrid (unit 106): incremental culling', () => {
     expect(a.chunks[ci].lod?.level.join()).not.toBe(near);
     expect(pass(0.5001, true)).toEqual([]); // back inside the first pick's slack
     expect(a.chunks[ci].lod?.level.join()).toBe(near);
+  });
+});
+
+describe('cullBins / cullInside (unit 117)', () => {
+  it('bins every chunk once, by its sphere; each bin box holds its members; huge chunks go to the last bin', () => {
+    const rand = rng(21);
+    const spheres: number[][] = [];
+    for (let i = 0; i < 300; i++)
+      spheres.push([rand() * 120, rand() * 90, rand() * 12, i % 50 === 0 ? 400 : 0.5 + rand() * 6]);
+    spheres.push([Number.NaN, 0, 0, 1]);
+    const b = buildChunkBins(spheres);
+    const large = b.count - 1;
+    expect(b.size).toBeGreaterThanOrEqual(4);
+    expect(b.start[b.count]).toBe(spheres.length);
+    const seen = new Set<number>();
+    for (let k = 0; k < b.count; k++)
+      for (let j = b.start[k]; j < b.start[k + 1]; j++) {
+        const i = b.items[j];
+        expect(seen.has(i)).toBe(false);
+        seen.add(i);
+        expect(b.binOf[i]).toBe(k);
+        const s = spheres[i];
+        if (k === large) continue;
+        for (let a = 0; a < 3; a++) {
+          expect(b.box[k * 6 + a]).toBeLessThanOrEqual(s[a] - s[3]);
+          expect(b.box[k * 6 + 3 + a]).toBeGreaterThanOrEqual(s[a] + s[3]);
+        }
+      }
+    expect(seen.size).toBe(spheres.length);
+    for (let i = 0; i < 300; i += 50) expect(b.binOf[i]).toBe(large);
+    expect(b.binOf[300]).toBe(large); // NaN: never binned by position
+    expect(buildChunkBins([]).start[0]).toBe(0);
+    // a far outlier (a backdrop ring 3 km out) neither coarsens the grid nor multiplies its bins
+    const far = buildChunkBins([...spheres, [3000, 2500, 0, 2]]);
+    expect(far.size).toBeCloseTo(b.size, 1);
+    expect(far.count).toBeLessThanOrEqual(b.count + 2);
+    expect(far.binOf[301]).toBe(far.count - 1);
+    // a huge map: at most 64 bins along an axis
+    const wide = buildChunkBins(spheres.map((s) => [s[0] * 1000, s[1] * 1000, s[2], s[3]]));
+    expect(wide.count).toBeLessThanOrEqual(64 * 64 + 1);
+  });
+
+  it('boxOutside and groupReach', () => {
+    const cam = new THREE.PerspectiveCamera(60, 1, 0.1, 100);
+    cam.position.set(0, 0, 0);
+    cam.lookAt(0, 0, -1);
+    cam.updateMatrixWorld();
+    const f = new THREE.Frustum().setFromProjectionMatrix(
+      new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse),
+    );
+    const box = Float64Array.from([-1, -1, -11, 1, 1, -9, -1, -1, 9, 1, 1, 11]);
+    expect(boxOutside(f.planes, box, 0)).toBe(false); // in front
+    expect(boxOutside(f.planes, box, 6)).toBe(true); // behind
+    const sp = Float32Array.from([1, 0, 0, 0.5, -2, 0, 0, 1]);
+    expect(groupReach([0, 0, 0, 3], sp, 2)).toBeCloseTo(1, 6);
+    expect(groupReach([0, 0, 0, 3], Float32Array.from([Number.NaN, 0, 0, 1]), 1)).toBe(Infinity);
+  });
+
+  it.each([1, 2, 3])(
+    'leaves chunks outside the view, finishes them for other views: same as the full pass (seed %i)',
+    (seed) => {
+      const res = runCullCheck(randomMap(seed, { wideChunks: true }), mapRoot(), BOUNDS, {
+        steps: 400,
+        seed: seed * 31,
+      });
+      expect(res.mismatches).toEqual([]);
+      expect(res.meanChunksDeferred ?? 0).toBeGreaterThan(10);
+      expect(res.finishes ?? 0).toBeGreaterThan(20);
+      expect(res.meanGroupsInside ?? 0).toBeGreaterThan(0);
+    },
+  );
+
+  it('cullBins / cullInside off: the unit 106 paths still draw what the full pass draws', () => {
+    cullGridFlags.bins = false;
+    cullGridFlags.inside = false;
+    const res = runCullCheck(randomMap(4), mapRoot(), BOUNDS, { steps: 300, seed: 5 });
+    expect(res.mismatches).toEqual([]);
+    expect(res.meanChunksDeferred ?? 0).toBe(0);
+    expect(res.meanGroupsInside ?? 0).toBe(0);
+    expect(res.meanChunksVisited).toBeLessThan(res.chunks);
+  });
+
+  it('prepareRender finishes the left chunks for another view, not for its own view or a hidden map', () => {
+    const a = randomMap(17, { wideChunks: true });
+    const b = cloneCuller(a);
+    const root = mapRoot();
+    const world = root.parent as THREE.Object3D;
+    const cam = new THREE.PerspectiveCamera(60, 1.6, 0.05, 1000);
+    world.add(cam); // the position is in the replay frame: replay (x, y, z) → three (x, z, −y)
+    const view = {
+      camera: cam,
+      root,
+      clipZ: Infinity,
+      maxDrawDistance: 600,
+      lodBias: 1,
+      showBreakables: true,
+    };
+    const look = (x: number, y: number, tx: number, ty: number) => {
+      cam.position.set(x, 3, -y);
+      cam.lookAt(tx, 3, -ty);
+      world.updateMatrixWorld(true);
+    };
+    const pass = () => {
+      a.update(view);
+      cullGridFlags.on = false;
+      b.update(view);
+      cullGridFlags.on = true;
+    };
+    look(96, 96, 190, 96);
+    pass();
+    look(96, 96.05, 0, 96); // turn around: what was in view before is behind now
+    pass();
+    expect(a.gridStats.binned).toBe(true);
+    const left = a.chunks.map((_, i) => i).filter((i) => a.isDeferred(i));
+    expect(left.length).toBeGreaterThan(10);
+    // the camera the pass ran for: nothing to do
+    expect(a.prepareRender(cam)).toBe(false);
+    expect(a.isDeferred(left[0])).toBe(true);
+    // what the view draws already matches; the left chunks are stale
+    expect(cullDiff(a, b, 20, true)).toEqual([]);
+    // the map hidden (the minimap's live pass over its tiles): nothing drawn, nothing to do
+    root.visible = false;
+    const top = new THREE.OrthographicCamera(-40, 40, 40, -40, 0.1, 500);
+    world.add(top);
+    top.position.set(96, 60, -96);
+    top.lookAt(96, 0, -96);
+    world.updateMatrixWorld(true);
+    expect(a.prepareRender(top)).toBe(false);
+    root.visible = true;
+    // another view: finished, now the same as the full pass everywhere
+    expect(a.prepareRender(top)).toBe(true);
+    expect(left.some((i) => a.isDeferred(i))).toBe(false);
+    expect(a.prepareRender(top)).toBe(false); // once
+    expect(cullDiff(a, b, 20, true)).toEqual([]);
+    expect(cullDiff(a, b)).toEqual([]);
+    expect(a.stats.visibleChunks).toBe(b.stats.visibleChunks);
+    // the shadow map refresh (sun's view): finished too
+    look(96, 96.1, 190, 96);
+    pass();
+    expect(a.gridStats.chunksDeferred ?? 0).toBeGreaterThan(0);
+    expect(a.prepareRender(cam, true)).toBe(true);
+    expect(cullDiff(a, b, 20, true)).toEqual([]);
+  });
+
+  it('the check sees a left LOD pick that is never finished', () => {
+    const a = randomMap(19, { wideChunks: true });
+    const b = cloneCuller(a);
+    const root = mapRoot();
+    const world = root.parent as THREE.Object3D;
+    const cam = new THREE.PerspectiveCamera(60, 1.6, 0.05, 1000);
+    world.add(cam);
+    const view = {
+      camera: cam,
+      root,
+      clipZ: Infinity,
+      maxDrawDistance: 600,
+      lodBias: 1,
+      showBreakables: true,
+    };
+    cam.position.set(96, 96, 3); // under the world root: the replay frame
+    cam.lookAt(190, 3, -96); // a world point: replay (x, y, z) → three (x, z, −y)
+    world.updateMatrixWorld(true);
+    const pass = () => {
+      a.update(view);
+      cullGridFlags.on = false;
+      b.update(view);
+      cullGridFlags.on = true;
+    };
+    pass();
+    expect(cullDiff(a, b)).toEqual([]);
+    // coarser LODs everywhere: the full pass re-picks every drawn chunk, the grid copy only those in view
+    view.lodBias = 0.05;
+    pass();
+    const i = a.chunks.findIndex(
+      (c, k) => a.isDeferred(k) && c.lod?.level.join() !== b.chunks[k].lod?.level.join(),
+    );
+    expect(i).toBeGreaterThanOrEqual(0);
+    expect(a.chunks[i].mesh.visible).toBe(true); // visibility is never left: other systems read it
+    expect(cullDiff(a, b, 20, true)).toEqual([]);
+    // skip the finish (as a render wrapper without the hook would): the full compare sees it
+    const finish = a.finishDeferred.bind(a);
+    a.finishDeferred = () => 0;
+    expect(cullDiff(a, b, 200).some((d) => d.startsWith(`chunk ${i} `))).toBe(true);
+    a.finishDeferred = finish;
+    expect(cullDiff(a, b)).toEqual([]);
   });
 });

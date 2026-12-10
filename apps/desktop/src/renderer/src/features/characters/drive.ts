@@ -21,7 +21,7 @@ import {
   yawPitchFromQuat,
 } from '@r6/shared';
 import { adsPolish } from './adsPolish';
-import { clamp, smoothstep, unrotateYaw } from './math3';
+import { clamp, hypot2, smoothstep, unrotateYaw } from './math3';
 import { approach, gaitCycleLength, leanSide, stanceIndex } from './pose';
 import type { RigInput, ViewmodelMotion, WeaponKind, WeaponState } from './rig';
 import {
@@ -139,7 +139,7 @@ export function velocityAt(round: RoundData, player: number, t: number): [number
   sampleVec3(tr.t, tr.pos, t, b, GAP_1);
   const vx = (b[0] - a[0]) / dt;
   const vy = (b[1] - a[1]) / dt;
-  return Number.isFinite(vx) && Number.isFinite(vy) && Math.hypot(vx, vy) < 15 ? [vx, vy] : [0, 0];
+  return Number.isFinite(vx) && Number.isFinite(vy) && hypot2(vx, vy) < 15 ? [vx, vy] : [0, 0];
 }
 
 /** View yaw/pitch rates (rad/s) over the last 80 ms. */
@@ -156,15 +156,22 @@ export function viewRates(round: RoundData, player: number, t: number): { yaw: n
 
 /** Foot targets: the snapshot's (unit 22) or sampled from the round's IK track (unit 03). */
 export function feetAt(round: RoundData, p: PlayerSnapshot, t: number): { l: Vec3; r: Vec3 } | null {
-  if (p.ik) return { l: [...p.ik.lFoot], r: [...p.ik.rFoot] };
+  if (p.ik) {
+    // unit 120: by index, not by spread (an iterator per call outside optimised code)
+    const a = p.ik.lFoot;
+    const b = p.ik.rFoot;
+    return { l: [a[0], a[1], a[2]], r: [b[0], b[1], b[2]] };
+  }
   const ik = round.tracks[p.index]?.ik;
   if (!ik?.t.length || ik.lFoot.length < 3) return null;
   const l: Vec3 = [0, 0, 0];
   const r: Vec3 = [0, 0, 0];
-  sampleVec3(ik.t, ik.lFoot, t, l, { maxGap: 0.5 });
-  sampleVec3(ik.t, ik.rFoot, t, r, { maxGap: 0.5 });
+  sampleVec3(ik.t, ik.lFoot, t, l, GAP_HALF);
+  sampleVec3(ik.t, ik.rFoot, t, r, GAP_HALF);
   return { l, r };
 }
+
+const GAP_HALF = { maxGap: 0.5 } as const;
 
 /** Body-frame direction the victim falls toward: away from the killer (0 = backward). */
 export function fallDirection(round: RoundData, tl: RoundTimeline, victim: number, bodyYaw: number): number {
@@ -243,9 +250,9 @@ export function stepDrive(
 
   // locomotion
   const v = velocityAt(round, p.index, t);
-  const speed = v ? Math.hypot(v[0], v[1]) : Math.max(0, p.speed || 0);
+  const speed = v ? hypot2(v[0], v[1]) : Math.max(0, p.speed || 0);
   const local = v ? unrotateYaw([v[0], v[1], 0], bodyYaw) : ([0, 1, 0] as Vec3);
-  const ll = Math.hypot(local[0], local[1]);
+  const ll = hypot2(local[0], local[1]);
   const moveDir: [number, number] = ll > 0.05 ? [local[0] / ll, local[1] / ll] : [0, 1];
   if (p.alive) st.gait += (2 * Math.PI * speed * dt) / gaitCycleLength(stance, speed);
   if (st.gait > 1e4) st.gait %= 2 * Math.PI;

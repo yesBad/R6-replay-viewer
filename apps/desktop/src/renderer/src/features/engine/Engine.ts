@@ -413,6 +413,12 @@ export class Engine {
         render(obj, cam);
         return;
       }
+      // unit 117: map chunks the culler left outside its view are finished for any other (map/culling.ts)
+      const sm = renderer.shadowMap;
+      (this.ctx.map?.root.userData.culler as MapCuller | undefined)?.prepareRender(
+        cam,
+        sm.enabled && (sm.autoUpdate || sm.needsUpdate),
+      );
       const other = cam !== this.ctx.activeCamera;
       // other views drawn with the clipping plane draw everything (they finish the clipped programs:
       // EngineClipWarm.ts ClipUse)
