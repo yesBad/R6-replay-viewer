@@ -3,7 +3,8 @@
  * collimated reticles, magnified scopes, barrels, grips, lasers and magazines on the replay's own weapon, in
  * first and third person. The characters system asks `weapon(player, slot)` every frame; until the
  * attachment models are built and loaded (asset job `attachments`) it keeps the operator export with the
- * procedural rail optic.
+ * procedural rail optic. Unit 129: parts whose fetch failed for a reason that may pass are fetched again
+ * (./retry.ts), and a broken skinned build falls back to the default-skin one.
  */
 import type { AttachmentAsset, AttachmentRef, AttachmentRole, RoundData, Vec3 } from '@r6/shared';
 import type * as THREE from 'three';
@@ -25,6 +26,7 @@ import {
 } from './diagnose';
 import { loadoutUids, partKey, roundWeaponLoadouts, type WeaponLoadout, weaponKey } from './loadout';
 import { clearReticleTextures, loadReticleTexture } from './reticle';
+import { brokenAttachment, nothingToDraw, RETRY_MS } from './retry';
 
 export interface OpticsWeaponStats {
   player: number;
@@ -58,6 +60,8 @@ export interface OpticsStats {
   fallbackOptics: number;
   attachments: { real: number; unplaced: number; failed: number };
   weapons: OpticsWeaponStats[];
+  /** Unit 129: part keys whose failure may pass (fetched again `RETRY_MS` after composing, and next round). */
+  retrying: number;
 }
 
 export class OpticsLibrary {
@@ -77,6 +81,9 @@ export class OpticsLibrary {
   /** Unit 124: why a part key has no model (the step that failed), per build like `assets`. */
   private failures = new Map<string, PartFailure>();
   private offReveal: (() => void) | undefined;
+  /** Unit 129: failed part keys a later fetch may fix (no manifest, or the manifest or GLB didn't load). */
+  private transient = new Set<string>();
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** Unit 85: draw the replay's equipped weapon skins (default on); a change reloads the round's weapons. */
   setSkins(on: boolean): void {
@@ -94,6 +101,7 @@ export class OpticsLibrary {
     const gen = ++this.gen;
     this.weapons.clear();
     this.loadouts = roundWeaponLoadouts(round);
+    clearTimeout(this.retryTimer);
     if (!this.loadouts.size) {
       this.state = 'none';
       return;
@@ -113,6 +121,22 @@ export class OpticsLibrary {
       ); // unit 124
       if (gen === this.gen) this.state = 'ready';
     });
+  }
+
+  /** Unit 129: once per round, fetch the parts that failed for a reason that may pass again, and recompose. */
+  private scheduleRetry(gen: number): void {
+    if (!this.transient.size || gen !== this.gen) return;
+    this.retryTimer = setTimeout(() => {
+      if (gen !== this.gen) return;
+      this.load(gen, false).catch((e) =>
+        console.warn('[optics] retry failed', e instanceof Error ? e.message : e),
+      );
+    }, RETRY_MS);
+  }
+
+  /** Unit 129: a fetched part key that can't be drawn (no manifest, a build error, a model that didn't load). */
+  private broken(k: string): boolean {
+    return brokenAttachment(this.assets.get(k));
   }
 
   /** Unit 124: the loading screen went while the weapons were still loading (skipped, or the gate timed out). */
@@ -161,37 +185,52 @@ export class OpticsLibrary {
     for (const k of keys) {
       if (!this.assets.has(k)) continue;
       done++;
-      // a skinned build that failed falls back to the default-skin build of the part (unit 85)
+      // a skinned build that failed falls back to the default-skin build of the part (unit 85); unit 129: a build
+      // with an error or a model that didn't load is missing too (not only one without a manifest)
       const base = k.split('-')[0];
-      if (this.assets.get(k) === null && !this.assets.get(base)) missing++;
+      if (this.broken(k) && (base === k || !this.assets.get(base) || this.broken(base))) missing++;
     }
     // composing (reticle textures) is the last step
     if (this.state !== 'ready') done = Math.min(done, keys.length - 1);
     return { done: Math.max(0, done), total: keys.length, missing };
   }
 
-  /** A weapon part's loaded asset: its skinned build, else the default-skin build. */
+  /** A weapon part's loaded asset: its skinned build, else (unit 129: also when that is broken) the default. */
   private part(w: WeaponLoadout, uid: string): LoadedAttachment | null | undefined {
-    const a = this.assets.get(partKey(w, uid, this.skins));
-    return a ?? this.assets.get(uid);
+    const k = partKey(w, uid, this.skins);
+    const a = this.assets.get(k);
+    if (a && !this.broken(k)) return a;
+    const b = this.assets.get(uid);
+    return b && !this.broken(uid) ? b : (a ?? b);
   }
 
-  private async load(gen: number): Promise<void> {
+  /** `retry` (unit 129): schedule one more fetch of the parts whose failure may pass. */
+  private async load(gen: number, retry = true): Promise<void> {
     const build = assetBuildKey();
     if (build !== this.assetsBuild) {
       this.assets.clear();
       this.failures.clear();
       this.assetsBuild = build;
+      this.transient.clear();
     }
+    // unit 129: parts that failed for a reason that may pass are fetched again
+    for (const k of this.transient) {
+      this.assets.delete(k);
+      this.failures.delete(k);
+    }
+    this.transient.clear();
     await this.fetchAssets(loadoutUids(this.loadouts.values(), this.skins));
-    // unit 85: a skinned build that failed falls back to the part's default-skin build
+    // unit 85: a skinned build that failed falls back to the part's default-skin build (unit 129: also one with
+    // a build error or a model that didn't load)
     const fallback = new Set<string>();
     for (const w of this.loadouts.values())
-      for (const u of Object.values(w.parts))
-        if (u && partKey(w, u, this.skins) !== u && this.assets.get(partKey(w, u, this.skins)) === null)
-          fallback.add(u);
+      for (const u of Object.values(w.parts)) {
+        const k = u ? partKey(w, u, this.skins) : undefined;
+        if (u && k !== u && k && this.broken(k)) fallback.add(u);
+      }
     if (fallback.size) await this.fetchAssets([...fallback].sort());
     await this.compose(gen);
+    if (retry) this.scheduleRetry(gen);
   }
 
   private async fetchAssets(keys: string[]): Promise<void> {
@@ -212,6 +251,7 @@ export class OpticsLibrary {
           const ref = refs[u];
           if (!ref) {
             unbuilt.push(u);
+            this.transient.add(u); // unit 129
             this.assets.set(u, null);
             return;
           }
@@ -231,10 +271,12 @@ export class OpticsLibrary {
             // unit 124: why this part draws nothing (the registry entry is written once the weapons compose)
             const f = glbError ? glbFailure(glbError, 'model') : part ? undefined : manifestFailure(asset);
             if (f) this.failures.set(u, f);
+            if (asset.model?.url && !part) this.transient.add(u); // unit 129: the GLB may load next time
             this.assets.set(u, { asset, part });
           } catch (e) {
             console.warn(`[optics] attachment ${u} unavailable`, e instanceof Error ? e.message : e);
             this.failures.set(u, glbFailure(e, manifest ? 'manifest' : 'model'));
+            this.transient.add(u); // unit 129
             this.assets.set(u, null);
           }
         }),
@@ -275,7 +317,8 @@ export class OpticsLibrary {
       for (const [role, u] of Object.entries(w.parts) as [AttachmentRole, string | undefined][]) {
         if (role === 'weapon' || !u) continue;
         const a = this.part(w, u);
-        if (a?.part || a?.asset.none) continue;
+        // unit 129: placeholders (iron sight, horizontal grip) have nothing to draw, as in game
+        if (a?.part || (a && nothingToDraw(a.asset))) continue;
         const e = partEntry(name, role, u, a?.asset.name);
         recordFallback(e.area, e.item, e.fallback, failureReason(failureOf(w, u), source));
       }
@@ -364,16 +407,19 @@ export class OpticsLibrary {
         failed,
       },
       weapons,
+      retrying: this.transient.size,
     };
   }
 
   dispose(): void {
+    clearTimeout(this.retryTimer);
     this.gen++;
     this.offReveal?.();
     this.offReveal = undefined;
     this.weapons.clear();
     this.assets.clear();
     this.failures.clear();
+    this.transient.clear();
     clearReticleTextures();
   }
 }
