@@ -25,6 +25,7 @@
  */
 import * as THREE from 'three';
 import { CLUSTER_LOOP, CLUSTER_PARS, clusterUniforms, VOL_BOUNDS, VOL_FETCH } from './lightingClusters';
+import { guarded } from './programKeyDiag';
 
 /** Max volumes the shader loops over (more are dropped, coarsest last). */
 export const MAX_GI_VOLUMES = 32;
@@ -195,8 +196,8 @@ export function setGiLoop(loop: number): void {
 const cacheKey = () =>
   `r6lit-5|${config.gi}|${config.lights}|${FX_LIGHT_SLOTS}${giShaderFlags.loop ? '|gl1' : ''}`;
 
-/** Program cache-key derivations of hooked materials (three's getProgram; `engine.profile`). */
-export const programKeyCalls = { n: 0, names: null as Map<string, number> | null };
+/** Program cache-key derivations of every material (three's getProgram; `engine.profile`): ./programKeyDiag.ts. */
+export { programKeyCalls } from './programKeyDiag';
 
 /** GI uniforms and helpers (`r6OctEncode`, `r6ProbeUV`) for shaders that sample the probe volumes. */
 export const GI_COMMON = /* glsl */ `
@@ -693,15 +694,10 @@ export function applyLightingHook(material: THREE.Material): boolean {
     prev.call(this, shader, renderer);
     patchLightingShader(shader);
   };
-  material.customProgramCacheKey = function (this: THREE.Material) {
-    programKeyCalls.n++;
-    const names = programKeyCalls.names;
-    if (names) {
-      const k = `${this.name}|${this.id}|${(Object.getPrototypeOf(this) as THREE.Material | null)?.isMaterial ? 'variant' : ''}`;
-      names.set(k, (names.get(k) ?? 0) + 1);
-    }
+  // counted once per derivation, with the override it wraps (./programKeyDiag.ts)
+  material.customProgramCacheKey = guarded(function (this: THREE.Material) {
     return `${prevKey.call(this)}|${cacheKey()}`;
-  };
+  });
   material.userData.r6Lighting = true;
   material.needsUpdate = true; // a material compiled before the hook gets its hooked program
   hooked.add(new WeakRef(material));

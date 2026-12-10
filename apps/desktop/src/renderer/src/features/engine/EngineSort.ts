@@ -41,13 +41,38 @@ interface Item {
   z: number;
   id: number;
   object?: { name?: string };
+  /** Unit 121 (`primeProgramIds`): the program id of `r6ProgM`, read once per render before the sort. */
+  r6Prog?: number;
+  r6ProgM?: THREE.Material | null;
 }
 
 type Props = { get(o: object): { currentProgram?: { id: number } } };
 
+/**
+ * Unit 121 (`renderWrap`): read each opaque item's current program id once, right before three sorts the list
+ * (two `properties.get` WeakMap lookups per comparison before: ~9,000 comparisons a frame on real rounds).
+ * The comparator uses an id only while the item still holds the material it was read for.
+ */
+export function primeProgramIds(renderer: THREE.WebGLRenderer, items: readonly Item[]): void {
+  const props = renderer.properties as unknown as Props;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const m = it.material;
+    it.r6ProgM = m;
+    it.r6Prog = props.get(m).currentProgram?.id ?? 0;
+  }
+}
+
+/** Forget the primed ids (`renderWrap` off: the comparator looks every program up again). */
+export function clearProgramIds(items: readonly Item[]): void {
+  for (let i = 0; i < items.length; i++) items[i].r6ProgM = null;
+}
+
 /** three's `painterSortStable` with the program id before the material id (see the file comment). */
 export function programSort(renderer: THREE.WebGLRenderer): (a: Item, b: Item) => number {
   const props = renderer.properties as unknown as Props;
+  const programOf = (it: Item, m: THREE.Material): number =>
+    it.r6ProgM === m ? (it.r6Prog as number) : (props.get(m).currentProgram?.id ?? 0);
   return (a, b) => {
     if (a.groupOrder !== b.groupOrder) return a.groupOrder - b.groupOrder;
     if (a.renderOrder !== b.renderOrder) return a.renderOrder - b.renderOrder;
@@ -60,8 +85,8 @@ export function programSort(renderer: THREE.WebGLRenderer): (a: Item, b: Item) =
     const mb = b.material;
     if (ma.id !== mb.id) {
       if (programSortFlags.on) {
-        const pa = props.get(ma).currentProgram?.id ?? 0;
-        const pb = props.get(mb).currentProgram?.id ?? 0;
+        const pa = programOf(a, ma);
+        const pb = programOf(b, mb);
         if (pa !== pb) return pa - pb;
       }
       return ma.id - mb.id;

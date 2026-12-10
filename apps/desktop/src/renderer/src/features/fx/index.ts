@@ -713,18 +713,24 @@ class FxSystem {
     pos: [number, number, number],
     spec: LightSpec,
     estimate: number,
+    kind: string,
+    id: number,
     color: readonly [number, number, number] = spec.color,
   ): PointLightReq {
     const intensity = estimate * this.lampK(spec);
     const c = this.cdPerUnit(spec);
-    return {
+    // unit 121: one object per light (no spreads): `cd` only when on the lamp scale, as before
+    const req: PointLightReq = {
       pos,
       color,
       intensity,
       radius: spec.radius,
       weight: this.weight(intensity, pos),
-      ...(c !== undefined ? { cd: estimate * c } : {}),
+      kind,
+      id,
     };
+    if (c !== undefined) req.cd = estimate * c;
+    return req;
   }
 
   private merge(): void {
@@ -876,11 +882,15 @@ class FxSystem {
       const l = eventLight(ev, age);
       const li = l ? l.intensity * this.lampK(l.spec) : 0;
       if (l && li > 0.01)
-        lights.push({
-          ...this.lightReq([ev.pos[0], ev.pos[1], this.groundOf(ev) + 0.45], l.spec, l.intensity),
-          kind: ev.kind,
-          id: ev.id,
-        });
+        lights.push(
+          this.lightReq(
+            [ev.pos[0], ev.pos[1], this.groundOf(ev) + 0.45],
+            l.spec,
+            l.intensity,
+            ev.kind,
+            ev.id,
+          ),
+        );
     }
     this.batch.end();
     this.lastLights = lights;
@@ -1055,11 +1065,9 @@ class FxSystem {
               lit = true;
               const k = ml.curve ? Math.max(0, keyed(ml.curve, age)) : 1 - age / ml.dur;
               if (ml.peak * k * this.lampK(ml) > 0.01)
-                lights.push({
-                  ...this.lightReq([pose.pos[0], pose.pos[1], pose.pos[2]], ml, ml.peak * k),
-                  kind: 'muzzle',
-                  id: p,
-                });
+                lights.push(
+                  this.lightReq([pose.pos[0], pose.pos[1], pose.pos[2]], ml, ml.peak * k, 'muzzle', p),
+                );
             }
           }
         }

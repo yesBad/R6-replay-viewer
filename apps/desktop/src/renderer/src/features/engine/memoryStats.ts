@@ -170,6 +170,8 @@ export function memoryReport(
   const cv = renderer.domElement;
   const ctxAttrs = renderer.getContext().getContextAttributes();
   const samples = ctxAttrs?.antialias ? 4 : 1;
+  // unit 121 (`leanCanvas`): no depth buffer on the canvas
+  const depthBytes = ctxAttrs?.depth === false ? 0 : 4;
   return {
     gl,
     info: { geometries: renderer.info.memory.geometries, textures: renderer.info.memory.textures },
@@ -179,11 +181,11 @@ export function memoryReport(
     jsHeap: pm
       ? { used: pm.usedJSHeapSize, total: pm.totalJSHeapSize, limit: pm.jsHeapSizeLimit }
       : undefined,
-    // default framebuffer: colour + depth, multisampled when antialiased, plus the resolved colour
+    // default framebuffer: colour (+ depth), multisampled when antialiased, plus the resolved colour then
     canvas: {
       width: cv.width,
       height: cv.height,
-      estBytes: cv.width * cv.height * (8 * samples + 4),
+      estBytes: cv.width * cv.height * ((4 + depthBytes) * samples + (samples > 1 ? 4 : 0)),
     },
   };
 }
