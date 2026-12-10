@@ -51,6 +51,16 @@ const TOL_BASE = 0.15;
 const TOL_PER_M = 0.1;
 /** Probe irradiance texels per tile (the bake's 6×6 + border). */
 const IT = 8;
+/** Mean sunlit albedo when the RSM sees no sunlit surface. */
+const MEAN_ALBEDO_FALLBACK: [number, number, number] = [0.3, 0.3, 0.3];
+
+/**
+ * Unit 113 (`engine.experiment({ bounceGpuAlbedo })`): Pass A takes the mean sunlit albedo from the RSM's
+ * 1×1 mip on the GPU instead of a synchronous `readPixels` in the middle of the relight (which waited for
+ * the whole RSM and everything queued before it).
+ */
+export const BOUNCE_GPU_ALBEDO_DEFAULT = true;
+export const bounceFlags = { gpuAlbedo: BOUNCE_GPU_ALBEDO_DEFAULT as boolean };
 
 /** A room fill for Pass A: box (replay frame) and the irradiance it gives the surfaces in it (GI units). */
 export interface BounceFill {
@@ -149,6 +159,9 @@ export interface SunBounceStats {
   sunE: [number, number, number];
   /** Room fills lit into the probes. */
   fills: number;
+  /** Unit 113: this relight's number (1, 2, …) and whether Pass A took the mean albedo on the GPU. */
+  run?: number;
+  gpuAlbedo?: boolean;
 }
 
 interface Rect {
@@ -192,6 +205,7 @@ uniform vec3 uToSun;
 uniform vec3 uRsmTol;
 uniform vec3 uSunE;
 uniform vec3 uMeanAlbedo;
+uniform float uMeanLevel;
 uniform float uMulti;
 uniform highp sampler2D uFills;
 uniform int uFillCount;
@@ -267,6 +281,11 @@ void main() {
 	vec3 h = p + dir * t;
 	vec3 L = vec3( 0.0 );
 	vec3 rho = uMeanAlbedo;
+	if ( uMeanLevel >= 0.0 ) {
+		// unit 113: the mean sunlit albedo from the RSM's 1×1 mip (meanAlbedo() without the read-back)
+		vec4 m = textureLod( uRsm, vec2( 0.5 ), uMeanLevel );
+		rho = m.a > 1e-4 ? clamp( m.rgb / m.a, 0.0, 0.9 ) : vec3( ${MEAN_ALBEDO_FALLBACK.map((x) => x.toFixed(2)).join(', ')} );
+	}
 	vec4 c = uRsmFromReplay * vec4( h, 1.0 );
 	vec3 ndc = c.xyz / c.w;
 	ivec2 size = textureSize( uRsm, 0 );
@@ -406,6 +425,8 @@ export class SunBounce {
   private readonly matA: THREE.ShaderMaterial;
   private readonly matB: THREE.ShaderMaterial;
   stats: SunBounceStats | null = null;
+  /** Relights run (unit 113). */
+  private runs = 0;
 
   constructor() {
     const geo = new THREE.BufferGeometry();
@@ -442,6 +463,7 @@ export class SunBounce {
         uSunE: { value: new THREE.Vector3() },
         uMeanAlbedo: { value: new THREE.Vector3(0.3, 0.3, 0.3) },
         uMulti: { value: 0 },
+        uMeanLevel: { value: -1 },
         uFills: { value: null },
         uFillCount: { value: 0 },
         uVol: { value: 0 },
@@ -534,8 +556,13 @@ export class SunBounce {
     let fillTex: THREE.DataTexture | null = null;
     try {
       rsmMeshes = this.renderRsm(i, rsm);
-      // mean sunlit albedo: the RSM's last mip holds mean(ρ·N·L) and mean(N·L)
-      const meanAlbedo = this.meanAlbedo(renderer, rsm);
+      // mean sunlit albedo: the RSM's last mip holds mean(ρ·N·L) and mean(N·L); unit 113 (`bounceGpuAlbedo`):
+      // Pass A reads that mip itself instead of a synchronous read-back that waited for the whole RSM
+      const gpuMean = bounceFlags.gpuAlbedo;
+      const meanAlbedo: [number, number, number] = gpuMean
+        ? MEAN_ALBEDO_FALLBACK
+        : this.meanAlbedo(renderer, rsm);
+      this.matA.uniforms.uMeanLevel.value = gpuMean ? Math.round(Math.log2(RSM_SIZE)) : -1;
       const cam = i.sun.shadow.camera;
       const uA = this.matA.uniforms;
       uA.r6GiIrr.value = gpu.irr;
@@ -623,6 +650,8 @@ export class SunBounce {
         format: 'R11F_G11F_B10F',
         sunE: i.sunE.map((x) => Math.round(x * 1e4) / 1e4) as [number, number, number],
         fills: uA.uFillCount.value as number,
+        run: ++this.runs,
+        gpuAlbedo: gpuMean,
       };
       return true;
     } finally {
@@ -700,7 +729,7 @@ export class SunBounce {
 
   /** Mean albedo of the sunlit surfaces (rgb): mean(ρ·N·L) / mean(N·L) from the RSM's 1×1 mip. */
   private meanAlbedo(renderer: THREE.WebGLRenderer, rsm: THREE.WebGLRenderTarget): [number, number, number] {
-    const fallback: [number, number, number] = [0.3, 0.3, 0.3];
+    const fallback = MEAN_ALBEDO_FALLBACK;
     const gl = renderer.getContext() as WebGL2RenderingContext;
     const props = renderer.properties.get(rsm.texture) as { __webglTexture?: WebGLTexture };
     const tex = props.__webglTexture;

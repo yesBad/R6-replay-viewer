@@ -3,8 +3,8 @@
  * p90 over interleaved rounds, after warm-up) for:
  *  - the locomotion blend (`sampleBlend`): the TS path; the WASM path as the app calls it (hook, sample writes,
  *    pose copied out); the bare kernel; and the whole `locoPose` with the switch off / on;
- *  - the light clusters (`LightClusters.build`): the TS build, the WASM build and the bare kernels, plus the TS
- *    `updateCells` that both pay every frame.
+ *  - the light clusters (`LightClusters.build`): with a moving camera, the TS build (unit 119), the WASM build,
+ *    unit 65's legacy TS build and the bare kernels; with a still camera (lists reused), the TS and WASM builds.
  * Workloads: synthetic (testWorkloads.ts) and, with R6_REAL=1 and R6_SHOTS_CACHE (or R6_122_CACHE) pointing at
  * an asset cache, the real animation library on a real operator skeleton. Prints numbers only (no names).
  * R6_122_OUT=<file> also writes the JSON. `R6_122_ROUNDS` (default 40) sets the recorded rounds.
@@ -12,19 +12,19 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AnimLibrary, BoneInfo } from '@r6/shared';
-import type * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { AnimLibraryStore, type ClipSkeleton, clipSkeleton } from '../../characters/anim';
 import { type ClipSampleRef, locoPose, locoSamples, sampleBlend, sizeRatio } from '../../characters/animLoco';
 import { defaultRigInput, type RigInput } from '../../characters/rig';
 import { B, type RigSkeleton, resolveSkeleton } from '../../characters/skeleton';
 import { LightClusters } from '../lightingClusters';
+import { LIGHT_COST_DEFAULT, lightCostFlags } from '../lightingCostFlags';
 import './index';
 import { clusterKernelOnly } from './clusters';
 import { wasmKernelFlags } from './flags';
 import { loadKernels } from './kernels';
 import { poseKernelOnly } from './pose';
-import { clusterFixture, poseFixture, rng, sampleSet } from './testWorkloads';
+import { clusterFixture, poseFixture, rng, sampleSet, turnedFixture } from './testWorkloads';
 
 const BENCH = process.env.R6_122_BENCH === '1';
 const ROUNDS = Number(process.env.R6_122_ROUNDS ?? 40);
@@ -172,33 +172,52 @@ function poseBench(w: PoseWork) {
   return bench(variants);
 }
 
+/**
+ * One cluster workload: a moving camera (each call alternates between two views 1° apart, so every build bins
+ * again) on the TS build (unit 119's `buildFast`), the WASM build, unit 65's legacy TS build (`lightCost` off)
+ * and the bare kernels; and a still camera (the same inputs: 119 reuses the lists) on TS and WASM.
+ */
 function clusterBench(n: number, cap: number) {
   const fx = clusterFixture(rng(n), n);
-  const ts = new LightClusters();
-  const wasm = new LightClusters();
+  const views = [fx, turnedFixture(fx, 1)];
+  const moving = (on: boolean, legacy = false) => {
+    const lc = new LightClusters();
+    let f = 0;
+    return () => {
+      const v = views[f];
+      f ^= 1;
+      wasmKernelFlags.clusters = on;
+      lightCostFlags.on = !legacy;
+      lc.build(v.lights, v.camera, v.toView, cap);
+      lightCostFlags.on = LIGHT_COST_DEFAULT;
+      wasmKernelFlags.clusters = false;
+    };
+  };
+  const still = (on: boolean) => {
+    const lc = new LightClusters();
+    return () => {
+      wasmKernelFlags.clusters = on;
+      lc.build(fx.lights, fx.camera, fx.toView, cap);
+      wasmKernelFlags.clusters = false;
+    };
+  };
+  const probe = new LightClusters();
   wasmKernelFlags.clusters = true;
-  wasm.build(fx.lights, fx.camera, fx.toView, cap);
+  probe.build(fx.lights, fx.camera, fx.toView, cap);
   wasmKernelFlags.clusters = false;
-  const kernel = clusterKernelOnly(wasm, n, cap);
+  const { ms: _ms, reused: _r, ...stats } = probe.stats;
+  const kernel = clusterKernelOnly(probe, n, cap);
   expect(kernel).not.toBeNull();
-  const cam = fx.camera as THREE.PerspectiveCamera;
-  const cells = ts as unknown as { updateCells(p: THREE.Matrix4, o: boolean, n: number, f: number): void };
   const variants = {
-    ts: { calls: 1, fn: () => ts.build(fx.lights, fx.camera, fx.toView, cap) },
-    wasm: {
-      calls: 1,
-      fn: () => {
-        wasmKernelFlags.clusters = true;
-        wasm.build(fx.lights, fx.camera, fx.toView, cap);
-        wasmKernelFlags.clusters = false;
-      },
-    },
+    tsMoving: { calls: 1, fn: moving(false) },
+    wasmMoving: { calls: 1, fn: moving(true) },
+    tsLegacyMoving: { calls: 1, fn: moving(false, true) },
     kernelOnly: { calls: 1, fn: () => kernel?.() },
-    updateCells: { calls: 1, fn: () => cells.updateCells(cam.projectionMatrix, false, cam.near, cam.far) },
+    tsStill: { calls: 1, fn: still(false) },
+    wasmStill: { calls: 1, fn: still(true) },
   };
   for (let i = 0; i < 30; i++) for (const v of Object.values(variants)) v.fn();
   const rows = bench(variants);
-  const { ms: _ms, ...stats } = ts.stats;
   return { lights: n, perCluster: cap, stats, us: rows };
 }
 

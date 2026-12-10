@@ -174,3 +174,17 @@ export function clusterFixture(r: () => number, n: number, ortho = false): Clust
   }
   return { camera, toView, lights };
 }
+
+/**
+ * The same lights seen from a camera turned by `deg` about the view's y axis (view positions and `toView` turn;
+ * the replay-frame boxes stay): a moving camera's next frame, which bins the lists again.
+ */
+export function turnedFixture(fx: ClusterFixture, deg: number): ClusterFixture {
+  const r = new THREE.Matrix4().makeRotationY((deg * Math.PI) / 180);
+  const toView = r.clone().multiply(fx.toView);
+  const lights = fx.lights.map((l) => {
+    const p = new THREE.Vector3(l.pos.x, l.pos.y, l.pos.z).applyMatrix4(r);
+    return { ...l, pos: new THREE.Vector4(p.x, p.y, p.z, l.pos.w) };
+  });
+  return { camera: fx.camera, toView, lights };
+}

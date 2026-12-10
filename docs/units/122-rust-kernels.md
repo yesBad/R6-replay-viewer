@@ -6,10 +6,13 @@ measures that gain. It ports two per-frame, pure-compute kernels from the render
 to WebAssembly with SIMD128, wires each one in behind a switch, and times both paths on this machine. Both ports give
 the same output as the TypeScript, bit for bit.
 
-**Answer:** Rust as WebAssembly runs these kernels 1.7–3.6 times faster than TypeScript. That saves about 0.5–1.5 ms
-of a 16.6 ms frame on this VM (micro-benchmarks; the real-round A/B could not get the shared GPU lock). The frame's main CPU cost is three.js draw submission (about 14.5 ms), and WASM cannot
-touch it. The round-change freeze is not a compute kernel either. Rust is not the lever for 60 fps here. Details
-and the per-kernel verdict are under [Verdict](#verdict).
+**Answer:** Rust as WebAssembly runs these kernels 1.3–3.6 times faster than TypeScript. That saves about 0.3–0.8 ms
+of a 16.6 ms frame on this VM with a moving camera, and about 0.2 ms with a still one (micro-benchmarks; the
+real-round A/B is left to the integrated master). Unit 119's TypeScript rewrite of the cluster build, merged in the
+same batch, cut more than the WASM port of the old build did, and it shrank the WASM gain on clusters from 0.5 ms to
+0.09 ms at 62 lights. The frame's main CPU cost is three.js draw submission (about 14.5 ms), and WASM cannot touch it.
+The round-change freeze is not a compute kernel either. Rust is not the lever for 60 fps here. Details and the
+per-kernel verdict are under [Verdict](#verdict).
 
 ## What was built
 
@@ -19,7 +22,7 @@ and the per-kernel verdict are under [Verdict](#verdict).
   wasm-bindgen and no allocator. The TS side lays out every array and passes byte offsets. SIMD128 is on
   (`.cargo/config.toml`), and the code uses `f64x2` lanes where the TS does the same sum per component.
 - `build.mjs`: runs `cargo build --release` for `wasm32-unknown-unknown` and writes the artifact
-  `apps/desktop/src/renderer/src/features/engine/wasm/kernelsWasm.gen.ts`, about 5 KB of wasm as base64. The file
+  `apps/desktop/src/renderer/src/features/engine/wasm/kernelsWasm.gen.ts`, about 7 KB of wasm as base64. The file
   also holds the SHA-256 of the crate sources and of the wasm bytes. `node native/kernels/build.mjs --check` rebuilds
   the crate and fails unless the committed module is byte-identical. With rustc 1.100.1 the build is reproducible.
 - CI has no Rust toolchain and needs none. The committed module is the artifact, and `kernels.test.ts` hashes the crate
@@ -35,7 +38,7 @@ To rebuild: `rustup target add wasm32-unknown-unknown`, then `node native/kernel
 | `flags.ts`      | The switch state and the two hooks the call sites test. It has no side effects, so the kernels' owners import only this file.                                                                                                                                                                                                                                                                                                 |
 | `index.ts`      | `setWasmKernels` (the `engine.experiment` key), `wasmKernelState`, and the hook installation. Turning a kernel on starts the load. The TS path runs until the module is ready.                                                                                                                                                                                                                                                |
 | `pose.ts`       | `sampleBlend` on `blend_pose`.                                                                                                                                                                                                                                                                                                                                                                                                |
-| `clusters.ts`   | `LightClusters.build` on `cell_world`, `bin_lights` and `pack_clusters`.                                                                                                                                                                                                                                                                                                                                                      |
+| `clusters.ts`   | `LightClusters.buildFast` (unit 119) with its binning and packing on `cell_world`, `bin_lights`, `index_extent` and `pack_clusters`. With `lightCost` off it declines, and the TS legacy build runs.                                                                                                                                                                                                                          |
 | `*.test.ts`     | Exactness tests, the source-hash check, and the opt-in benchmark (`kernels.bench.test.ts`).                                                                                                                                                                                                                                                                                                                                   |
 | `testWorkloads` | The synthetic inputs (test-only).                                                                                                                                                                                                                                                                                                                                                                                             |
 
@@ -45,7 +48,7 @@ and neither kernel's logic was changed:
 ```ts
 // animLoco.ts sampleBlend, after locoRig
 if (wasmKernelFlags.pose && wasmHooks.pose?.(cs, r.need, r.hips, samples, ratio, r.pose)) return r.pose;
-// lightingClusters.ts LightClusters.build, first line
+// lightingClusters.ts LightClusters.build, first line (before 119's buildFast / buildLegacy dispatch)
 if (wasmKernelFlags.clusters && wasmHooks.clusters?.(this, lights, camera, toView, perCluster)) return;
 ```
 
@@ -66,31 +69,33 @@ sign-aligned weighted sum, normalised by `Math.hypot`), then runs forward kinema
 - **Not supported:** a clip with an empty or short track, where the TS reads past its keys, and more than 32 samples.
   Those return false, and the TS path runs.
 
-### Kernel 2: the light clusters (`cell_world`, `bin_lights`, `pack_clusters`)
+### Kernel 2: the light clusters (`cell_world`, `bin_lights`, `index_extent`, `pack_clusters`)
 
-`LightClusters.build` lists up to 256 lights into 3,456 cells each frame. The replica (`engine/wasm/clusters.ts`) keeps
-these parts in TS, line for line: the light records, each light's tile and slice range (`clusterSlice` takes a log,
-which stays in JS so the slices are the same), the upload ranges and the stats. Three parts move to WASM:
+`LightClusters.build` lists up to 256 lights into 3,456 cells each frame. Unit 119 (merged in the same batch) rewrote
+it behind its `lightCost` switch (on by default) as `buildFast`: the lists are reused while the binning inputs stay the
+same, each slice and row visits only the run of cells the range sphere can reach (the cut), a full cell caches its
+weakest slot, and only the changed texels are uploaded. The replica (`engine/wasm/clusters.ts`) follows `buildFast`.
+It calls 119's own `updateCells`, `sameInputs` and `uploadSpan`, and keeps these parts in TS, line for line: the
+compared light-record writes, each light's tile and slice range (`clusterSlice` takes a log, which stays in JS so the
+slices are the same) and the stats. When the inputs are the same, nothing reaches WASM. Otherwise `bin` moves there:
 
 - the cell centres moved into the replay frame (3,456 matrix-vector products);
-- the binning loop: the sphere and box tests per (light, cell), and the per-cell cap with the replacement of the
-  weakest light;
-- the headers and the compact index lists, written to a mirror that is copied into the texture data (all headers,
-  and the index slots in use).
+- the binning loop with 119's cut (`nearest`, `reach`, `runStart`, `runEnd` over the per-slice column and row
+  centres, copied in when the projection changes), the sphere and box tests per (light, cell), and the per-cell cap
+  with the cached weakest slot;
+- the headers and the compact index lists, compared as written: the texture's header range and the index slots the
+  new lists take are copied in, the kernel writes only what differs and reports the changed spans, and those spans
+  are copied back and uploaded.
 
-The `Math.max` calls map to wasm's `f64x2.max`, which has the same NaN and signed-zero rules. `clusters.test.ts`
-checks that the texture data is identical to the last bit, the unused padding slots included, along with the stats
-and the upload ranges. It covers perspective and ortho views, 0–300 lights, caps of 2–32 (with dropped pairs), and
-`clear()` and switching paths mid-run.
+With `lightCost` off the hook declines and 119's `buildLegacy` runs in TS. The `Math.max` calls map to wasm's
+`f64x2.max`, which has the same NaN and signed-zero rules. `clusters.test.ts` checks that the texture data is identical
+to the last bit, with the same stats (`visited` and `reused` included) and the same upload ranges. It covers
+perspective and ortho views, 0–300 lights, caps of 2–32 (with dropped pairs), a repeated frame (lists reused), a turned
+camera (binned again), a skewed projection (no cut), `rank`, `clear()`, `lightCost` off, and switching paths mid-run.
 
-**The cells are rebuilt only when the projection changes.** The cells' view-space spheres depend only on the
-projection, near, far and ortho. The TS method caches them under a key in a `Float32Array`, and the key compare
-(`key[17] === near`) fails for any value that is not a float32, such as near = 0.05 or most projection elements. So
-the TS method rebuilds all 3,456 cells, with 8 corners each, on every call. That costs 0.27 ms per frame here
-(`updateCells` row below). The replica keys the cells in a `Float64Array` and rebuilds them when an input changes or
-when the TS path or `clear()` ran in between. This is exact, because the cells are a pure function of that key. It is
-a TS fix, not a WASM gain, and the numbers below report it separately. Unit 119 owns `lightingClusters.ts` and can
-make the same one-line change in the TS method (`cellProj` as a `Float64Array`).
+Before the merge the replica followed unit 65's build, and it found a TS cache bug: the cells were keyed in a
+`Float32Array`, so the key never matched and all 3,456 cells were rebuilt on every call (0.27 ms per frame here). Unit
+119 fixed that in TS (`cellProj` is a `Float64Array`), so the cell cache is no longer a gain of this unit.
 
 ## Measurements
 
@@ -104,58 +109,63 @@ R6_122_BENCH=1 R6_REAL=1 R6_122_CACHE=<asset cache> R6_122_OUT=<file.json> \
 
 The benchmark ran in Node 26 (V8, the same engine family as Electron's renderer) on the QEMU vCPU at 2.2 GHz, with
 other workers loading the machine. Each round times every variant once, alternating the order. There are 4 warm-up
-rounds, then 40 recorded ones (after 30 unrecorded passes for the JIT). The tables give µs per call. Four runs were
-made, and the ranges span runs 2–4; the clusters' WASM build with its cell cache is from runs 3–4 (it came after run
-2). Some rows ran under heavier load (p50 up to 1.8 times p10), so p10 is the steadier figure.
+rounds, then 40 recorded ones (after 30 unrecorded passes for the JIT). The tables give µs per call, as ranges over
+three runs made after merging unit 119 (so the cluster TS baseline is 119's build). p10 is the steadier figure.
 
 **Locomotion blend, real data:** the game's animation library and a real operator's 96-bone body skeleton. The 75
 blends come from `locoSamples` over 5 speeds × 5 directions × 3 crouch levels, with 1–6 clips each (mean 2.2).
 
 | Variant                                                          | p10 (µs)  | p50 (µs)  |
 | ---------------------------------------------------------------- | --------- | --------- |
-| `sampleBlend`, TS                                                | 21.7–22.5 | 23.0–27.6 |
-| `sampleBlend`, WASM as the app calls it (hook, writes, copy-out) | 6.1–6.8   | 6.4–7.2   |
-| `blend_pose` kernel alone                                        | 4.5–4.8   | 4.8–5.3   |
-| `locoPose` (whole locomotion pose), TS                           | 52.9–56.6 | 57.8–65.4 |
-| `locoPose`, WASM blend                                           | 34.2–35.5 | 36.6–40.9 |
+| `sampleBlend`, TS                                                | 20.5–21.8 | 20.8–24.0 |
+| `sampleBlend`, WASM as the app calls it (hook, writes, copy-out) | 5.8–6.8   | 5.9–7.3   |
+| `blend_pose` kernel alone                                        | 4.2–4.8   | 4.3–5.2   |
+| `locoPose` (whole locomotion pose), TS                           | 51.6–57.5 | 52.8–61.0 |
+| `locoPose`, WASM blend                                           | 33.7–36.7 | 34.5–39.4 |
 
-The kernel is 3.3–3.6 times faster than the TS blend. Crossing the boundary (writing the samples and copying 672
-doubles out) costs 1.5–2 µs per call. The TS loses most of its time to allocation: `locate` returns an array per key
-lookup, and `Math.hypot` with 4 arguments is a builtin call. A whole locomotion pose gets 19–21 µs cheaper per player.
-On the synthetic workload (the 23-bone mock skeleton, 12 clips × 40 keys) the figures are TS 28–29 µs, WASM 8.5–8.9 µs
-and the kernel 4.9–5.0 µs.
+As the app calls it, the WASM blend is 3.2–3.6 times faster than the TS one (the kernel alone 4.6–4.9 times). Crossing
+the boundary (writing the samples and copying 672 doubles out) costs 1.5–2 µs per call. The TS loses most of its time
+to allocation: `locate` returns an array per key lookup, and `Math.hypot` with 4 arguments is a builtin call. A whole
+locomotion pose gets 17–21 µs cheaper per player. On the synthetic workload (the 23-bone mock skeleton, 12 clips × 40
+keys) the figures are TS 27.9–28.5 µs, WASM 8.5–8.6 µs and the kernel 4.9 µs. (Before the merge: the same within a
+microsecond.)
 
 **Light clusters, synthetic:** lights in a 50 × 50 × 9 m volume around a standing camera (80° FOV), with ranges of
 3–12 m and a room-sized clip box on half of them. The 62-light case is sized after unit 65's Clubhouse frame (62
 lights; 2,510 cells used, mean 6.18 per cell). Here it uses 2,262 cells with a mean of 3.6. The 256-light case is the
-frame cap, which Villa and Outback reach (unit 65: 199–256 lights). p10 in µs:
+frame cap, which Villa and Outback reach (unit 65: 199–256 lights). A moving camera alternates between two views 1°
+apart, so every build bins again; a still camera repeats the same inputs, so 119's build reuses the lists. p10 in µs:
 
-| Lights / cap per cell | TS build  | of which `updateCells` | WASM build (cells cached) | WASM build, cells every call (run 2) | Kernels alone |
-| --------------------- | --------- | ---------------------- | ------------------------- | ------------------------------------ | ------------- |
-| 62 / 16               | 778–811   | 272–274                | 274–291                   | 548                                  | 236–238       |
-| 160 / 16              | 1199–1243 | 272–293                | 512–553                   | 779                                  | 417–431       |
-| 256 / 16              | 2496–2570 | 272–276                | 1185–1264                 | 1461                                 | 1055–1094     |
-| 256 / 8 (more drops)  | 2780–2893 | 272–281                | 1514–1534                 | 1672                                 | 1291–1327     |
+| Lights / cap per cell | TS, moving (119) | WASM, moving | Saved   | Kernels alone | TS legacy, moving (unit 65) | TS, still | WASM, still |
+| --------------------- | ---------------- | ------------ | ------- | ------------- | --------------------------- | --------- | ----------- |
+| 62 / 16               | 374–376          | 280–288      | 87–93   | 214–224       | 834–843                     | 5.7–5.8   | 6.5–6.6     |
+| 160 / 16              | 676–703          | 501–516      | 160–202 | 390–392       | 1243–1252                   | 11.4–11.5 | 12.3–12.4   |
+| 256 / 16              | 1753–1775        | 1156–1221    | 554–607 | 1006–1032     | 2562–2613                   | 19.6–19.7 | 20.3–20.4   |
+| 256 / 8 (more drops)  | 1905–1906        | 1297–1331    | 575–608 | 1171–1174     | 2789–2805                   | 11.3–11.8 | 18.6–19.0   |
 
-Leaving the cell rebuild aside, the rest of the build (the binning, the packing and the TS around them) goes from
-about 0.51–2.6 ms in TS to 0.27–1.53 ms with WASM, 1.7–1.9 times faster. That is less than the pose kernel gains,
-because the TS binning loop already runs over typed arrays without allocating, and V8 compiles such a loop well.
-SIMD barely helped: moving the sphere and box tests to `f64x2` lanes cut the kernels by about 6 % (254 → 239 µs at
-62 lights), since the loop is branchy and scalar at heart. The replica's TS around the kernels (the light records,
-the corner projections and the copies out) costs 40–200 µs of its build.
+With a moving camera the WASM build is 1.3–1.5 times faster than 119's TS build (the binning and packing alone,
+1.4–1.6 times). On a still camera both run 119's reuse path in TS, and WASM adds a few microseconds of checks. Before
+the merge, against unit 65's build, the same port saved 0.5 ms at 62 lights (778–811 → 274–291 µs), and 0.27 ms of
+that was the cell cache; 119's TS build alone now takes 62 lights from 0.83 ms to 0.37 ms (2.2 times), more than the
+port did. The kernels are also slower per visited cell than the arithmetic suggests (about 16 ns): the loop is
+branchy, and each accepted pair writes a slot, a score and a count in three cache lines. SIMD barely helped: moving
+the sphere and box tests to `f64x2` lanes cut the kernels by about 6 % (254 → 239 µs at 62 lights, before the merge).
+The replica's TS around the kernels (the light records, the input key, the corner projections and the copies in and
+out) costs 60–190 µs of its build.
 
 **Per frame on this machine (16.6 ms budget):**
 
-| Kernel                                | Saving per frame                                                      | Share of budget |
-| ------------------------------------- | --------------------------------------------------------------------- | --------------: |
-| Pose blend, 10 posed players          | about 0.2 ms (fewer players are posed while the pose cull skips them) |       about 1 % |
-| Clusters, WASM part (62 → 256 lights) | 0.23 → 1.0 ms                                                         |           1–6 % |
-| Clusters, the cell cache (a TS fix)   | 0.27 ms                                                               |     about 1.6 % |
+| Kernel                                         | Saving per frame                                                      | Share of budget |
+| ---------------------------------------------- | --------------------------------------------------------------------- | --------------: |
+| Pose blend, 10 posed players                   | about 0.2 ms (fewer players are posed while the pose cull skips them) |       about 1 % |
+| Clusters, moving camera (62 → 256 lights)      | 0.09 → 0.6 ms                                                         |       0.5–3.6 % |
+| Clusters, still camera (paused, a fixed angle) | 0                                                                     |               0 |
 
 ### Real round (spec 46)
 
-**Not measured.** The run was queued under the shared GPU lock (13 workers on one Quadro P2200) and did not get the
-lock within 2 hours, so this report rests on the micro-benchmarks. The command to take it:
+**Not measured here.** Before the merge, the run was queued under the shared GPU lock (13 workers on one Quadro
+P2200) and did not get the lock within 2 hours. After the merge the real-round A/B is left to the integrated master,
+so this report rests on the micro-benchmarks. The command to take it:
 
 ```sh
 export PATH="/c/Program Files/nodejs:$PATH"; source .cache/realenv.sh
@@ -167,27 +177,30 @@ npx playwright test 46-frame-cost.spec.ts -g "real round: per-pass" --retries=0
 ```
 
 The base measurement is `old` (switch off), then `new`, `new2`, `old2`: drift-balanced. Compare the `chars` and
-`lighting` sections' CPU (expected: about −0.2 ms and −0.5 to −0.8 ms) and the totals. In Electron the module did
-load (spec 46 `stress` with the switch: `ready: true`, no console errors), but the stress scene has no lamps and no
-clip locomotion, so it does not exercise the kernels.
+`lighting` sections' CPU (expected: about −0.2 ms and −0.1 to −0.6 ms while the camera moves, nothing for the
+clusters while it is still) and the totals. In Electron the module did load (spec 46 `stress` with the switch:
+`ready: true`, no console errors), but the stress scene has no lamps and no clip locomotion, so it does not exercise
+the kernels.
 
 ## Verdict
 
-| Kernel                        | Faster than TS                          | Saved per frame here (of 16.6 ms)            | Default                             |
-| ----------------------------- | --------------------------------------- | -------------------------------------------- | ----------------------------------- |
-| Locomotion blend (`pose`)     | 3.3–3.6× (kernel), 3.2–3.4× (as called) | about 0.2 ms at 10 posed players (about 1 %) | off                                 |
-| Light clusters (`clusters`)   | 1.7–1.9× (binning and packing)          | 0.23–1.0 ms (1–6 %)                          | off                                 |
-| Cluster cell rebuild (TS bug) | n/a: a cache-key fix                    | 0.27 ms (1.6 %)                              | in the replica; TS fix for unit 119 |
+| Kernel                      | Faster than TS                                        | Saved per frame here (of 16.6 ms)                      | Default |
+| --------------------------- | ----------------------------------------------------- | ------------------------------------------------------ | ------- |
+| Locomotion blend (`pose`)   | 3.2–3.6× as called (kernel alone 4.6–4.9×)            | about 0.2 ms at 10 posed players (about 1 %)           | off     |
+| Light clusters (`clusters`) | 1.3–1.5× against 119's build, moving camera; 1× still | 0.09–0.6 ms moving (0.5–3.6 %), 0 still                | off     |
+| (Before unit 119)           | 1.9–2.8× against unit 65's build, cell cache included | 0.5–1.3 ms, of which 0.27 ms was the cell-cache TS fix | n/a     |
 
-- **Both switches stay off for now.** They are exact by construction (bit-identical output, so the image cannot
-  change), and they are faster in the micro-benchmark. The real-round A/B could not run, though. They are also
-  parallel copies of code that units 119 and 120 are changing in this batch. If either unit changes
-  `LightClusters.build` or `sampleBlend`, the exactness tests here fail, which is the intended alarm, and the Rust
-  port must follow. Turn them on once the batch has merged, the exactness tests still pass, and spec 46 shows the
-  `chars` and `lighting` drops.
-- **The cell-rebuild fix belongs in TypeScript.** Making `LightClusters.cellProj` a `Float64Array` saves 0.27 ms per
-  frame with no Rust. Here that is as much as the WASM clusters gain at 62 lights.
-- **Rust is not the lever for 60 fps on this machine.** Together the kernels save about 0.5–1.5 ms of a frame whose
+- **Both switches stay off.** They are exact by construction (bit-identical output, so the image cannot change), and
+  they are faster in the micro-benchmark, but by little: about 0.3–0.8 ms per frame with a moving camera. Each is a
+  parallel copy of TypeScript that other units keep improving. Unit 119 changed the cluster build in this batch, and
+  the Rust port had to follow it (this merge); the exactness tests caught the drift as intended. Every later change to
+  `sampleBlend` or `LightClusters.buildFast` now needs the same change in Rust. Turn a switch on only if spec 46 on
+  the integrated master shows a drop worth that upkeep.
+- **Better TypeScript beat the port.** Unit 119's TS rewrite (reuse, the cut, the weakest-slot cache, the cell-key
+  fix this unit found) made the cluster build 1.5–2.2 times faster with no Rust, and it cut the WASM gain at 62 lights
+  from 0.5 ms to 0.09 ms. The pose blend is the same story waiting to happen: most of its TS time is allocation, which
+  a TS rewrite could remove too.
+- **Rust is not the lever for 60 fps on this machine.** Together the kernels save about 0.3–0.8 ms of a frame whose
   CPU p50 is 15–23 ms. About 14.5 ms of that is three.js draw submission (`scene`): per-draw JavaScript in
   `setProgram`, uniform refresh and uploads. WASM cannot reach it without a different renderer architecture
   (multi-draw or `BatchedMesh`, persistent uniform buffers, fewer program switches), which units 116 and 121 attack in
@@ -222,9 +235,9 @@ clip locomotion, so it does not exercise the kernels.
 
 ## Switches
 
-| `engine.experiment` key                              | Default | What                                                                                                    |
-| ---------------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------- |
-| `wasmKernels: true \| false \| { pose?, clusters? }` | off     | `pose`: the locomotion blend on `blend_pose`; `clusters`: the light-cluster binning and packing on WASM |
+| `engine.experiment` key                              | Default | What                                                                                                                                                                         |
+| ---------------------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wasmKernels: true \| false \| { pose?, clusters? }` | off     | `pose`: the locomotion blend on `blend_pose`; `clusters`: the light-cluster binning and packing of unit 119's build on WASM (with `lightCost` off, the TS legacy build runs) |
 
 `engine.experiment` reports `wasmKernels: { pose, clusters, ready, heapBytes, error }`. `ready` turns true once the
 module is loaded, a few milliseconds after the first switch-on. If WebAssembly is unavailable or the ABI does not
@@ -235,9 +248,11 @@ match, `error` says why, and both kernels stay on their TS paths.
 - `engine/wasm/pose.test.ts` (4): the switch and the hook; 600 random blends on 4 skeleton and clip sets (with 1-key
   and up to 70-key tracks), checked bit-exact; that the kernel ran every time rather than handing back to TS; the edge
   cases; the inputs it leaves to TS.
-- `engine/wasm/clusters.test.ts` (4): 8 frames of perspective and ortho views with 0–300 lights and caps of 4–32, with
-  the texture data bit-exact and the same stats and upload ranges; `clear()` and switching paths mid-run; a light with
-  a NaN box left out as the TS loops leave it; drops under a cap of 2.
+- `engine/wasm/clusters.test.ts` (6), against unit 119's build: 8 workloads of perspective and ortho views with 0–300
+  lights and caps of 4–32, each built new, repeated (the lists reused) and from a turned camera (binned again), with
+  the texture data bit-exact and the same stats and upload ranges, and the kernel run every time; a skewed projection
+  (no cut); `clear()`, `lightCost` off (the hook declines) and switching paths mid-run; a light with a NaN box left out
+  as the TS loops leave it; drops under a cap of 2; ranking by `rank`.
 - `engine/wasm/kernels.test.ts` (3): the module is the build of the committed crate sources (SHA-256); it loads, the
   ABI matches, and the heap grows; a failed `memory.grow` drops the kernels (the hook returns false) instead of
   throwing out of the frame.

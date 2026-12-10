@@ -22,6 +22,7 @@ import {
   LightClusters,
   MAX_FRAME_LIGHTS,
 } from './lightingClusters';
+import { lightCostFlags } from './lightingCostFlags';
 import { lightingUniforms } from './lightingShader';
 
 export interface PoolStats {
@@ -55,6 +56,10 @@ interface PoolLight {
   fade: number;
   score: number;
   picked: boolean;
+  /** Index in the pool (unit 119: equal scores keep this order, as the stable sort over the pool did). */
+  idx: number;
+  /** Luminance of `color` (unit 119: the cluster rank without the adaptation). */
+  lum: number;
   /** Shader record (view-space parts rewritten per frame). */
   rec: ClusterLight;
   src: MapLight;
@@ -62,7 +67,7 @@ interface PoolLight {
 
 const BIG = 1e6;
 
-function toPool(l: MapLight, rawColor: boolean): PoolLight {
+function toPool(l: MapLight, rawColor: boolean, idx: number): PoolLight {
   const [r, g, b] = l.color;
   const L = 0.2126 * r + 0.7152 * g + 0.0722 * b;
   const color = L > 1e-6 ? new THREE.Color(r / L, g / L, b / L) : new THREE.Color(1, 1, 1);
@@ -99,6 +104,8 @@ function toPool(l: MapLight, rawColor: boolean): PoolLight {
     fade: 0,
     score: 0,
     picked: false,
+    idx,
+    lum: 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b,
     rec: {
       pos: new THREE.Vector4(),
       color: new THREE.Vector4(),
@@ -112,6 +119,97 @@ function toPool(l: MapLight, rawColor: boolean): PoolLight {
   };
 }
 
+/** Unit 119: side of the light grid's cells (m, replay x / y). */
+const GRID_CELL = 16;
+/** Largest grid side (cells). */
+const GRID_MAX = 64;
+
+/**
+ * Unit 119 (`lightCost`): the pool's lights binned by position into a grid of `GRID_CELL` columns (CSR lists),
+ * each cell with the union of its lights' influence boxes and of their range-sphere boxes. A cell whose union
+ * misses the frustum holds no candidate: three's box test takes each plane's farthest corner, which is no
+ * nearer for a box that holds another, so the test is exact.
+ */
+interface LightGrid {
+  /** Per cell: first member in `items` (cells + 1 entries). */
+  start: Int32Array;
+  items: Int32Array;
+  /** Per cell: clip-box union min xyz, max xyz, then sphere-box union min xyz, max xyz. */
+  boxes: Float64Array;
+  cells: number;
+  /** Lights at a non-finite position (bad data): no cell holds them, they are tested every time. */
+  loose: Int32Array;
+}
+
+function buildGrid(lights: readonly PoolLight[]): LightGrid {
+  let x0 = Number.POSITIVE_INFINITY;
+  let y0 = Number.POSITIVE_INFINITY;
+  let x1 = Number.NEGATIVE_INFINITY;
+  let y1 = Number.NEGATIVE_INFINITY;
+  const finite = (l: PoolLight) => Number.isFinite(l.pos.x) && Number.isFinite(l.pos.y);
+  for (const l of lights) {
+    if (!finite(l)) continue;
+    x0 = Math.min(x0, l.pos.x);
+    y0 = Math.min(y0, l.pos.y);
+    x1 = Math.max(x1, l.pos.x);
+    y1 = Math.max(y1, l.pos.y);
+  }
+  const some = x1 >= x0 && y1 >= y0;
+  const nx = some ? Math.min(GRID_MAX, Math.max(1, Math.ceil((x1 - x0) / GRID_CELL))) : 1;
+  const ny = some ? Math.min(GRID_MAX, Math.max(1, Math.ceil((y1 - y0) / GRID_CELL))) : 1;
+  const cells = nx * ny;
+  const cellOf = (l: PoolLight) => {
+    if (!finite(l)) return -1;
+    const cx = Math.min(nx - 1, Math.max(0, Math.floor(((l.pos.x - x0) / Math.max(1e-6, x1 - x0)) * nx)));
+    const cy = Math.min(ny - 1, Math.max(0, Math.floor(((l.pos.y - y0) / Math.max(1e-6, y1 - y0)) * ny)));
+    return cy * nx + cx;
+  };
+  const start = new Int32Array(cells + 1);
+  const cell = lights.map(cellOf);
+  const loose: number[] = [];
+  for (let i = 0; i < lights.length; i++) if (cell[i] < 0) loose.push(i);
+  for (const c of cell) if (c >= 0) start[c + 1]++;
+  for (let c = 0; c < cells; c++) start[c + 1] += start[c];
+  const fill = start.slice(0, cells);
+  const items = new Int32Array(lights.length - loose.length);
+  const boxes = new Float64Array(cells * 12);
+  for (let c = 0; c < cells; c++) {
+    boxes.fill(Number.POSITIVE_INFINITY, c * 12, c * 12 + 3);
+    boxes.fill(Number.NEGATIVE_INFINITY, c * 12 + 3, c * 12 + 6);
+    boxes.fill(Number.POSITIVE_INFINITY, c * 12 + 6, c * 12 + 9);
+    boxes.fill(Number.NEGATIVE_INFINITY, c * 12 + 9, c * 12 + 12);
+  }
+  // members in pool order
+  for (let i = 0; i < lights.length; i++) {
+    const c = cell[i];
+    if (c < 0) continue;
+    items[fill[c]++] = i;
+    const l = lights[i];
+    const o = c * 12;
+    if (!l.box.isEmpty()) grow(boxes, o, l.box);
+    grow(boxes, o + 6, l.sphereBox);
+  }
+  return { start, items, boxes, cells, loose: Int32Array.from(loose) };
+}
+
+function grow(b: Float64Array, o: number, box: THREE.Box3): void {
+  b[o] = Math.min(b[o], box.min.x);
+  b[o + 1] = Math.min(b[o + 1], box.min.y);
+  b[o + 2] = Math.min(b[o + 2], box.min.z);
+  b[o + 3] = Math.max(b[o + 3], box.max.x);
+  b[o + 4] = Math.max(b[o + 4], box.max.y);
+  b[o + 5] = Math.max(b[o + 5], box.max.z);
+}
+
+function kset(k: Float64Array, j: number, v: number): number {
+  if (k[j] === v) return 0;
+  k[j] = v;
+  return 1;
+}
+
+/** Best first; equal scores in pool order (what the stable sort over the pool order gave). */
+const byScore = (a: PoolLight, b: PoolLight) => b.score - a.score || a.idx - b.idx;
+
 export class LightPool {
   stats: PoolStats = { total: 0, candidates: 0, active: 0 };
   private lights: PoolLight[] = [];
@@ -123,10 +221,20 @@ export class LightPool {
   private recs: ClusterLight[] = [];
   private lastT = performance.now();
   private readonly clusters = new LightClusters();
+  /** Unit 119: the lights grid, the lights picked last frame, and the candidate list's inputs (frustum, camera). */
+  private grid: LightGrid = buildGrid([]);
+  private readonly prevPicked: PoolLight[] = [];
+  private readonly candKey = new Float64Array(16 + 5);
+  private candValid = false;
+  private readonly cellBox = new THREE.Box3();
 
   /** `rawColor`: the stored colour scales the power (engine convention); false = unit-luminance colours. */
   setLights(lights: readonly MapLight[], rawColor = true): void {
-    this.lights = lights.filter((l) => l.lumens > 0).map((l) => toPool(l, rawColor));
+    this.lights = lights.filter((l) => l.lumens > 0).map((l, i) => toPool(l, rawColor, i));
+    this.grid = buildGrid(this.lights);
+    this.prevPicked.length = 0;
+    this.order.length = 0;
+    this.candValid = false;
     this.stats = { total: this.lights.length, candidates: 0, active: 0 };
     lightingUniforms.r6LightCount.value = 0;
     this.clusters.clear();
@@ -162,29 +270,39 @@ export class LightPool {
     this.m.multiply(world.matrixWorld);
     this.frustum.setFromProjectionMatrix(this.m);
     this.toView.multiplyMatrices(camera.matrixWorldInverse, world.matrixWorld);
+    const fast = lightCostFlags.on;
     const order = this.order;
-    order.length = 0;
-    for (const l of this.lights) {
-      l.picked = false;
-      const box = clip ? l.box : l.sphereBox;
-      if (box.isEmpty() || !this.frustum.intersectsBox(box)) {
-        l.score = 0;
-        continue;
+    if (!fast) {
+      this.candValid = false;
+      order.length = 0;
+      for (const l of this.lights) {
+        l.picked = false;
+        const box = clip ? l.box : l.sphereBox;
+        if (box.isEmpty() || !this.frustum.intersectsBox(box)) {
+          l.score = 0;
+          continue;
+        }
+        this.score(l, cam, ortho);
+        order.push(l);
       }
-      const dx = l.pos.x - cam[0];
-      const dy = l.pos.y - cam[1];
-      const dz = ortho ? 0 : l.pos.z - cam[2];
-      const d2 = dx * dx + dy * dy + dz * dz;
-      // inside its range the light lights the camera's surroundings: favour it strongly
-      l.score = (l.intensity / Math.max(1, d2)) * (d2 < l.range * l.range ? 4 : 1);
-      order.push(l);
-    }
+      order.sort((a, b) => b.score - a.score);
+    } else if (!this.sameCandidates(cam, ortho, clip)) this.candidates(cam, ortho, clip);
     this.stats.candidates = order.length;
-    order.sort((a, b) => b.score - a.score);
     const count = Math.min(MAX_FRAME_LIGHTS, order.length);
-    for (let i = 0; i < count; i++) order[i].picked = true;
     const rate = dt * 4;
-    for (const l of this.lights) l.fade = l.picked ? Math.min(1, l.fade + rate) : 0;
+    const prev = this.prevPicked;
+    if (!fast) {
+      for (let i = 0; i < count; i++) order[i].picked = true;
+      for (const l of this.lights) l.fade = l.picked ? Math.min(1, l.fade + rate) : 0;
+    } else {
+      // only last frame's picks can hold a fade: every other light is at 0 already
+      for (const l of prev) l.picked = false;
+      for (let i = 0; i < count; i++) order[i].picked = true;
+      for (const l of prev) if (!l.picked) l.fade = 0;
+      for (let i = 0; i < count; i++) order[i].fade = Math.min(1, order[i].fade + rate);
+    }
+    prev.length = 0;
+    for (let i = 0; i < count; i++) prev.push(order[i]);
     const recs = this.recs;
     recs.length = 0;
     for (let i = 0; i < count; i++) {
@@ -208,6 +326,8 @@ export class LightPool {
       const box = clip ? l.box : l.sphereBox;
       r.boxMin.copy(box.min);
       r.boxMax.copy(box.max);
+      // unit 119: the cluster cap's rank without the adaptation (`scale`): the same order, steady lists
+      r.rank = fast ? l.intensity * l.fade * l.lum : undefined;
       recs.push(r);
     }
     this.clusters.build(recs, camera, this.toView, n);
@@ -217,6 +337,57 @@ export class LightPool {
     this.stats.active = count;
     this.stats.perCluster = n;
     this.stats.clusters = this.clusters.stats;
+  }
+
+  /** Unit 119: `l` is a candidate if its box meets the frustum (the full scan's test). */
+  private consider(l: PoolLight, cam: Readonly<Vec3>, ortho: boolean, clip: boolean): void {
+    const box = clip ? l.box : l.sphereBox;
+    if (box.isEmpty() || !this.frustum.intersectsBox(box)) return;
+    this.score(l, cam, ortho);
+    this.order.push(l);
+  }
+
+  /** Candidate score: intensity / distance² from the camera (× 4 inside the light's range). */
+  private score(l: PoolLight, cam: Readonly<Vec3>, ortho: boolean): void {
+    const dx = l.pos.x - cam[0];
+    const dy = l.pos.y - cam[1];
+    const dz = ortho ? 0 : l.pos.z - cam[2];
+    const d2 = dx * dx + dy * dy + dz * dz;
+    // inside its range the light lights the camera's surroundings: favour it strongly
+    l.score = (l.intensity / Math.max(1, d2)) * (d2 < l.range * l.range ? 4 : 1);
+  }
+
+  /** Unit 119: the frustum (`this.m`), camera and box choice equal the last candidate list's. Stores them. */
+  private sameCandidates(cam: Readonly<Vec3>, ortho: boolean, clip: boolean): boolean {
+    const k = this.candKey;
+    const e = this.m.elements;
+    let diff = this.candValid ? 0 : 1;
+    for (let i = 0; i < 16; i++) diff |= kset(k, i, e[i]);
+    diff |= kset(k, 16, cam[0]) | kset(k, 17, cam[1]) | kset(k, 18, cam[2]);
+    diff |= kset(k, 19, ortho ? 1 : 0) | kset(k, 20, clip ? 1 : 0);
+    this.candValid = true;
+    return diff === 0;
+  }
+
+  /** Unit 119: the lights in view through the grid (the cells' union boxes first), best first. */
+  private candidates(cam: Readonly<Vec3>, ortho: boolean, clip: boolean): void {
+    const order = this.order;
+    order.length = 0;
+    const g = this.grid;
+    const bx = g.boxes;
+    const b = this.cellBox;
+    const lights = this.lights;
+    for (let c = 0; c < g.cells; c++) {
+      if (g.start[c] === g.start[c + 1]) continue;
+      const o = c * 12 + (clip ? 0 : 6);
+      if (!(bx[o] <= bx[o + 3])) continue; // every member's box is empty
+      b.min.set(bx[o], bx[o + 1], bx[o + 2]);
+      b.max.set(bx[o + 3], bx[o + 4], bx[o + 5]);
+      if (!this.frustum.intersectsBox(b)) continue;
+      for (let j = g.start[c]; j < g.start[c + 1]; j++) this.consider(lights[g.items[j]], cam, ortho, clip);
+    }
+    for (let j = 0; j < g.loose.length; j++) this.consider(lights[g.loose[j]], cam, ortho, clip);
+    order.sort(byScore);
   }
 
   /** The last frame's candidates (in view), best first, for research (unit 65: the `lighting.pool` test hook). */

@@ -12,7 +12,7 @@
 import { WASM_BASE64 } from './kernelsWasm.gen';
 
 /** ABI version the TS side was written against (`kernels_abi()` in lib.rs). */
-export const KERNELS_ABI = 1;
+export const KERNELS_ABI = 2;
 
 /**
  * Registrations past which they are dropped and rebuilt (clip libraries reloaded, renderers re-made). A wasm
@@ -46,14 +46,19 @@ export interface KernelExports {
     li: number,
     cv: number,
     cw: number,
+    cut: number,
+    cutOk: number,
     clusterX: number,
     clusterY: number,
     clusters: number,
     cap: number,
     counts: number,
+    minSlot: number,
     slots: number,
     score: number,
+    visited: number,
   ): number;
+  index_extent(clusters: number, counts: number, capacity: number): number;
   pack_clusters(
     clusters: number,
     counts: number,

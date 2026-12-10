@@ -4,8 +4,9 @@
 //! Each kernel is a port of a TypeScript function that stays the reference:
 //!  - `blend_pose`: `sampleBlend` (apps/desktop/src/renderer/src/features/characters/animLoco.ts), the
 //!    locomotion clip blend and forward kinematics of one character;
-//!  - `cell_world`, `bin_lights`, `pack_clusters`: the cell transform, the binning loop and the header / index
-//!    packing of `LightClusters.build` (engine/lightingClusters.ts).
+//!  - `cell_world`, `bin_lights`, `index_extent`, `pack_clusters`: the cell transform, the binning loop (unit
+//!    119's `bin`, with its slice / row / column cut and weakest-slot cache) and the compared header / index
+//!    writes of `LightClusters.buildFast` (engine/lightingClusters.ts).
 //!
 //! The ports are bit-exact: every floating-point operation is the TS one, in the same order and precision
 //! (f64, with the Float32Array reads widened and the writes rounded to f32 as the typed arrays do), so the
@@ -27,7 +28,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 /// Version of the exported ABI (bumped when a signature or a layout changes).
 #[no_mangle]
 pub extern "C" fn kernels_abi() -> u32 {
-    1
+    2
 }
 
 #[inline(always)]
@@ -355,7 +356,7 @@ pub unsafe extern "C" fn blend_pose(
     }
 }
 
-// ── light clusters: `LightClusters.build` ──
+// ── light clusters: `LightClusters.buildFast` (unit 119) ──
 
 /// The cells' centres in the replay frame: `cw[c] = toWorld · cv[c].xyz` (f32 out, f64 maths), for `count`
 /// cells; `tw` is the column-major 4 × 4 (f64).
@@ -383,18 +384,108 @@ pub unsafe extern "C" fn cell_world(cv: *const f32, cw: *mut f32, tw: *const f64
     }
 }
 
-/// Values per light in `bin_lights`'s float input: view position (3), range, luminance, influence box min (3)
-/// and max (3).
+/// Values per light in `bin_lights`'s float input: view position (3), range, rank, influence box min (3) and
+/// max (3).
 pub const LIGHT_F: usize = 11;
 /// Values per light in the int input: tile x0, x1, y0, y1, slice z0, z1, and 1 = skip (not binned).
 pub const LIGHT_I: usize = 8;
 /// Slots per cell in `slots` / `score`.
 pub const SLOTS: usize = 32;
+/// `min_slot`: not known (`NO_SLOT` in lightingClusters.ts).
+const NO_SLOT: u8 = 255;
 
-/// The binning loop of `LightClusters.build`: every light's cells (its tile and slice range) whose bounding
-/// sphere (`cv`: view centre + radius; `cw`: replay-frame centre) meets the range sphere and the influence
-/// box take it, up to `cap` per cell; a full cell swaps its weakest light for a stronger one. Clears
-/// `counts` (`clusters` cells) first. Returns the (light, cell) pairs dropped by the cap.
+/// `nearest`: in monotone `v[lo ..= hi]`, the index nearest `p`.
+#[inline(always)]
+unsafe fn nearest(v: *const f64, lo: usize, hi: usize, p: f64) -> usize {
+    let inc = *v.add(hi) >= *v.add(lo);
+    let (mut a, mut b) = (lo, hi);
+    while a < b {
+        let m = (a + b) >> 1;
+        if (*v.add(m) < p) == inc {
+            a = m + 1;
+        } else {
+            b = m;
+        }
+    }
+    if a > lo && abs(*v.add(a - 1) - p) <= abs(*v.add(a) - p) {
+        a - 1
+    } else {
+        a
+    }
+}
+
+/// `reach`: (v[i] − p)² + a + b < rr, summed in that order.
+#[inline(always)]
+unsafe fn reach(v: *const f64, i: usize, p: f64, a: f64, b: f64, rr: f64) -> bool {
+    let d = *v.add(i) - p;
+    d * d + a + b < rr
+}
+
+/// `runStart`: the first index of `[lo, m]` within reach.
+#[inline(always)]
+unsafe fn run_start(
+    v: *const f64,
+    mut lo: usize,
+    m: usize,
+    p: f64,
+    a: f64,
+    b: f64,
+    rr: f64,
+) -> usize {
+    let mut hi = m;
+    while lo < hi {
+        let k = (lo + hi) >> 1;
+        if reach(v, k, p, a, b, rr) {
+            hi = k;
+        } else {
+            lo = k + 1;
+        }
+    }
+    lo
+}
+
+/// `runEnd`: the last index of `[m, hi]` within reach.
+#[inline(always)]
+unsafe fn run_end(
+    v: *const f64,
+    m: usize,
+    mut hi: usize,
+    p: f64,
+    a: f64,
+    b: f64,
+    rr: f64,
+) -> usize {
+    let mut lo = m;
+    while lo < hi {
+        let k = (lo + hi + 1) >> 1;
+        if reach(v, k, p, a, b, rr) {
+            lo = k;
+        } else {
+            hi = k - 1;
+        }
+    }
+    lo
+}
+
+/// `weakest`: the weakest of a full cell's `k` slots from `b` (the first of equal ones).
+#[inline(always)]
+unsafe fn weakest(score: *const f32, b: usize, k: usize) -> usize {
+    let mut m = 0usize;
+    for j in 1..k {
+        if *score.add(b + j) < *score.add(b + m) {
+            m = j;
+        }
+    }
+    m
+}
+
+/// The binning loop of `LightClusters.bin` (unit 119): every light's cells (its tile and slice range, cut per
+/// slice and row to the run of cells whose centre is within the range plus the slice's largest cell radius when
+/// `cut_ok`) whose bounding sphere (`cv`: view centre + radius; `cw`: replay-frame centre) meets the range sphere
+/// and the influence box take it, up to `cap` per cell; a full cell swaps its weakest light (cached in
+/// `min_slot`) for a stronger one. `cut` holds, as f64, each slice's centre z and largest radius, then each
+/// slice's column x and row y (`sliceZ`, `sliceR`, `colX`, `rowY`). Clears `counts` and `min_slot` (`clusters`
+/// cells) first; writes the (light, cell) pairs tested to `visited`. Returns the pairs dropped by the cap.
 #[no_mangle]
 pub unsafe extern "C" fn bin_lights(
     n: u32,
@@ -402,21 +493,33 @@ pub unsafe extern "C" fn bin_lights(
     li: *const i32,
     cv: *const f32,
     cw: *const f32,
+    cut: *const f64,
+    cut_ok: u32,
     cluster_x: u32,
     cluster_y: u32,
     clusters: u32,
     cap: u32,
     counts: *mut u8,
+    min_slot: *mut u8,
     slots: *mut i16,
     score: *mut f32,
+    visited: *mut u32,
 ) -> u32 {
     for c in 0..clusters as usize {
         *counts.add(c) = 0;
+        *min_slot.add(c) = NO_SLOT;
     }
     let cx = cluster_x as usize;
     let cy = cluster_y as usize;
+    let cz = clusters as usize / (cx * cy);
+    let slice_z = cut;
+    let slice_r = cut.add(cz);
+    let col_x = cut.add(2 * cz);
+    let row_y = cut.add(2 * cz + cz * cx);
+    let cut_ok = cut_ok != 0;
     let cap = cap as usize;
     let mut dropped = 0u32;
+    let mut seen = 0u32;
     for i in 0..n as usize {
         let ip = li.add(LIGHT_I * i);
         if *ip.add(6) != 0 {
@@ -431,17 +534,53 @@ pub unsafe extern "C" fn bin_lights(
             *ip.add(5) as usize,
         );
         let fp = lf.add(LIGHT_F * i);
-        let (pz, range, lum) = (*fp.add(2), *fp.add(3), *fp.add(4));
-        let pxy = f64x2(*fp, *fp.add(1));
+        let (px, py, pz, range, lum) = (*fp, *fp.add(1), *fp.add(2), *fp.add(3), *fp.add(4));
+        let pxy = f64x2(px, py);
         let bmin_xy = f64x2(*fp.add(5), *fp.add(6));
         let bmax_xy = f64x2(*fp.add(8), *fp.add(9));
         let (bminz, bmaxz) = (*fp.add(7), *fp.add(10));
         let zero = f64x2_splat(0.0);
         for z in s0..=s1 {
-            for y in ty0..=ty1 {
+            // the cut (see buildFast): one run of rows, one run of cells per row
+            let mut rr = 0.0;
+            let mut zz = 0.0;
+            let mut xm = tx0;
+            let mut ya = ty0;
+            let mut yb = ty1;
+            let xs = col_x.add(z * cx);
+            let ys = row_y.add(z * cy);
+            if cut_ok {
+                let sdz = *slice_z.add(z) - pz;
+                let r = range + *slice_r.add(z);
+                rr = r * r;
+                zz = sdz * sdz;
+                if zz >= rr {
+                    continue;
+                }
+                let ym = nearest(ys, ty0, ty1, py);
+                if !reach(ys, ym, py, zz, 0.0, rr) {
+                    continue;
+                }
+                ya = run_start(ys, ty0, ym, py, zz, 0.0, rr);
+                yb = run_end(ys, ym, ty1, py, zz, 0.0, rr);
+                xm = nearest(xs, tx0, tx1, px);
+            }
+            for y in ya..=yb {
+                let mut ax0 = tx0;
+                let mut ax1 = tx1;
+                if cut_ok {
+                    let sdy = *ys.add(y) - py;
+                    let yy = sdy * sdy;
+                    if !reach(xs, xm, px, yy, zz, rr) {
+                        continue;
+                    }
+                    ax0 = run_start(xs, tx0, xm, px, yy, zz, rr);
+                    ax1 = run_end(xs, xm, tx1, px, yy, zz, rr);
+                }
                 let row = (z * cy + y) * cx;
-                for x in tx0..=tx1 {
+                for x in ax0..=ax1 {
                     let c = row + x;
+                    seen += 1;
                     // the cell's bounding sphere against the range sphere (view space): x, y in lanes
                     let cxy =
                         f64x2_promote_low_f32x4(v128_load64_zero(cv.add(c * 4) as *const u64));
@@ -477,26 +616,45 @@ pub unsafe extern "C" fn bin_lights(
                     }
                     // full: the weakest light here makes way for a stronger one
                     dropped += 1;
-                    let mut m = 0usize;
-                    for j in 1..k {
-                        if *score.add(b + j) < *score.add(b + m) {
-                            m = j;
-                        }
+                    let mut m = *min_slot.add(c);
+                    if m == NO_SLOT {
+                        m = weakest(score, b, k) as u8;
+                        *min_slot.add(c) = m;
                     }
+                    let m = m as usize;
                     if sc > *score.add(b + m) as f64 {
                         *slots.add(b + m) = i as i16;
                         *score.add(b + m) = sc as f32;
+                        *min_slot.add(c) = NO_SLOT;
                     }
                 }
             }
         }
     }
+    *visited = seen;
     dropped
 }
 
-/// The headers (two per texel: offset, count) and compact, texel-aligned index lists of `LightClusters.build`
-/// (`head` and `idx` are the texture's header and index ranges, f32). Writes clusters used, the largest list
-/// and the sum of the list lengths to `stats` (u32 × 3); returns the index slots used.
+/// The index slots the lists of `counts` take (texel-aligned, a list past `capacity` left out): the extent of
+/// `idx` that `pack_clusters` compares and writes.
+#[no_mangle]
+pub unsafe extern "C" fn index_extent(clusters: u32, counts: *const u8, capacity: u32) -> u32 {
+    let mut off = 0usize;
+    let capacity = capacity as usize;
+    for c in 0..clusters as usize {
+        let k = *counts.add(c) as usize;
+        if k != 0 && off + k <= capacity {
+            off += (k + 3) & !3;
+        }
+    }
+    off as u32
+}
+
+/// The headers (two per texel: offset, count) and compact, texel-aligned index lists of `LightClusters.bin`,
+/// compared as written: `head` and `idx` hold the texture's header and index ranges (f32, as the texture has
+/// them, up to `index_extent` for `idx`). Writes clusters used, the largest list, the sum of the list lengths,
+/// then the changed spans `[lo, hi)` of `head` and of `idx` (lo = u32::MAX, hi = 0: none) to `stats` (u32 × 7);
+/// returns the index slots used.
 #[no_mangle]
 pub unsafe extern "C" fn pack_clusters(
     clusters: u32,
@@ -509,19 +667,45 @@ pub unsafe extern "C" fn pack_clusters(
 ) -> u32 {
     let mut off = 0usize;
     let (mut used, mut max_per, mut sum) = (0u32, 0u32, 0u32);
+    let (mut hlo, mut hhi, mut ilo, mut ihi) = (usize::MAX, 0usize, usize::MAX, 0usize);
     let capacity = capacity as usize;
     for c in 0..clusters as usize {
         let k = *counts.add(c) as usize;
         let h = (c >> 1) * 4 + (c & 1) * 2;
-        if k == 0 || off + k > capacity {
-            *head.add(h) = 0.0;
-            *head.add(h + 1) = 0.0;
+        let none = k == 0 || off + k > capacity;
+        let (a, b) = if none {
+            (0.0, 0.0)
+        } else {
+            (off as f32, k as f32)
+        };
+        if *head.add(h) != a || *head.add(h + 1) != b {
+            *head.add(h) = a;
+            *head.add(h + 1) = b;
+            if h < hlo {
+                hlo = h;
+            }
+            if h + 2 > hhi {
+                hhi = h + 2;
+            }
+        }
+        if none {
             continue;
         }
-        *head.add(h) = off as f32;
-        *head.add(h + 1) = k as f32;
+        let mut changed = false;
         for j in 0..k {
-            *idx.add(off + j) = *slots.add(c * SLOTS + j) as f32;
+            let v = *slots.add(c * SLOTS + j) as f32;
+            if *idx.add(off + j) != v {
+                *idx.add(off + j) = v;
+                changed = true;
+            }
+        }
+        if changed {
+            if off < ilo {
+                ilo = off;
+            }
+            if off + k > ihi {
+                ihi = off + k;
+            }
         }
         off += (k + 3) & !3;
         used += 1;
@@ -533,5 +717,9 @@ pub unsafe extern "C" fn pack_clusters(
     *stats = used;
     *stats.add(1) = max_per;
     *stats.add(2) = sum;
+    *stats.add(3) = hlo as u32;
+    *stats.add(4) = hhi as u32;
+    *stats.add(5) = ilo as u32;
+    *stats.add(6) = ihi as u32;
     off as u32
 }

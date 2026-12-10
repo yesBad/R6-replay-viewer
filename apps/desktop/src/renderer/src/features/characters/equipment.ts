@@ -35,9 +35,10 @@ import * as THREE from 'three';
 import { gadgetModel, instantiateGadget, loadGadgets, readyGadgetModel } from '../../data/gadgets';
 import { useLoadSignals } from '../../data/loading';
 import { registerTestHook } from '../../test/r6test';
-import { holedClone } from '../destruction/barricadeHoles';
+import { type HoleStyle, holedClone } from '../destruction/barricadeHoles';
 import type { BarricadeFrame } from '../destruction/barricades';
 import { planksFromModel } from '../destruction/realBarricades';
+import { cutReinforcementUids } from '../destruction/reinforcements';
 import type { EngineContext } from '../engine/context';
 import { equipmentCaps, warmFlags } from '../engine/warmFlags';
 import { registerWarmup } from '../engine/warmups';
@@ -54,6 +55,7 @@ import type { OpticsLibrary } from '../optics';
 import { animLibrary } from './anim';
 import type { LoadedCharacter, LoadedPart, LoadedWeapon } from './assets';
 import { WeaponHolder } from './character';
+import { mergedDeviceSource, prepareDeviceInstance } from './deviceMerge';
 import { accentProbe } from './devices';
 import { fpAnims } from './fpanim';
 import { itemWeapon } from './fpItems';
@@ -138,6 +140,13 @@ export interface EquipmentStats extends EquipmentSignal {
 export class EquipmentPrefetch {
   private round: RoundData | null = null;
   private set: RoundEquipment = roundEquipment(null);
+  /**
+   * Unit 114: reinforcement models a hard breach cuts this round (their metal-style holed clones), found again each
+   * time more gadget models settle (a reinforcement is known by its manifest's category, else by a uid range).
+   */
+  private cutReinforcements: string[] = [];
+  /** Gadget models settled when `cutReinforcements` was found (-1: not yet this round). */
+  private cutSettled = -1;
   private gen = 0;
   /** Warm-up generation: compiles of an earlier round or map are not counted. */
   private warmGen = 0;
@@ -202,6 +211,8 @@ export class EquipmentPrefetch {
     ++this.gen;
     this.round = round;
     this.set = roundEquipment(round);
+    this.cutReinforcements = [];
+    this.cutSettled = -1;
     this.startedAt = performance.now();
     this.gadgets.clear();
     this.held.clear();
@@ -367,9 +378,20 @@ export class EquipmentPrefetch {
     // its loose planks (destruction/realBarricades.ts): own programs
     for (const uid of this.set.barricades)
       if (this.gadgets.get(uid) === 'ready') {
-        add({ key: `holes:${uid}`, clipped: 'world', build: () => holedBarricade(uid) });
+        add({ key: `holes:${uid}`, clipped: 'world', build: () => holedGadget(uid, 'wood') });
         add({ key: `planks:${uid}`, clipped: 'world', build: () => barricadePlanks(uid) });
       }
+    // unit 114: a reinforcement a hard breach cuts this round draws in metal-style holed clones from the first cut
+    // (destruction/reinforcements.ts): built in that frame before (real Chalet R04: two programs, 0.5 s)
+    let settled = 0;
+    for (const st of this.gadgets.values()) if (st !== 'loading') settled++;
+    if (settled !== this.cutSettled) {
+      this.cutSettled = settled;
+      this.cutReinforcements = warmFlags.midround ? cutReinforcementUids(this.round) : [];
+    }
+    for (const uid of this.cutReinforcements)
+      if (this.gadgets.get(uid) === 'ready')
+        add({ key: `rholes:${uid}`, clipped: 'world', build: () => holedGadget(uid, 'metal') });
     const weapons: LoadedWeapon[] = [];
     if (this.deps.optics.ready)
       for (const p of this.round?.players ?? []) weapons.push(...this.deps.optics.playerWeapons(p.index));
@@ -763,21 +785,35 @@ function materialUsers(scene: THREE.Object3D, names: Set<string>) {
 let holeMask: THREE.DataTexture | null = null;
 
 /**
- * A barricade instance as destruction/barricadeHoles.ts draws it once shot: an instance of the template, lit as
- * the lighting rig lights the devices layer's instances, then every mesh in a holed clone of its material (the
- * clone keeps the lighting hook and adds the holes patch to the program key). Never drawn.
+ * A barricade (`wood`) or reinforcement (`metal`) instance as destruction/barricadeHoles.ts and reinforcements.ts
+ * draw it once hit: an instance of the template, lit as the lighting rig lights the devices layer's instances,
+ * then every mesh in a holed clone of its material (the clone keeps the lighting hook and adds the holes patch to
+ * the program key). Unit 114: the devices layer draws the merged copy of the model (characters/deviceMerge.ts),
+ * whose meshes can differ in program inputs from the parts (attributes): both shapes are compiled. Never drawn.
  */
-function holedBarricade(uid: string): { root: THREE.Object3D; dispose: () => void } | null {
+function holedGadget(uid: string, style: HoleStyle): { root: THREE.Object3D; dispose: () => void } | null {
   const model = readyGadgetModel(uid);
   if (!model) return null;
   const root = instantiateGadget(model);
+  const merged = warmFlags.midround
+    ? mergedDeviceSource(model.template, {
+        skinned: model.asset?.model?.skinned,
+        spinNodes: model.asset?.model?.spin?.map((s) => s.node),
+      })
+    : null;
+  if (merged) {
+    const inst = merged.clone(true);
+    prepareDeviceInstance(inst);
+    root.add(inst);
+  }
   litNow(root);
   holeMask ??= new THREE.DataTexture(new Uint8Array(2), 1, 1, THREE.RGFormat, THREE.UnsignedByteType);
   const mask = holeMask;
   const axis = new THREE.Vector4(1, 0, 0, 0);
+  const heat = { value: 0 };
   const clones: THREE.Material[] = [];
   const holed = (m: THREE.Material) => {
-    const c = holedClone(m, mask, new THREE.Matrix4(), axis, axis);
+    const c = holedClone(m, mask, new THREE.Matrix4(), axis, axis, style, heat);
     clones.push(c);
     return c;
   };

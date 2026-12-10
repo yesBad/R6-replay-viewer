@@ -106,8 +106,11 @@ import {
   uniformCacheStats,
 } from './EngineUniformCache';
 import { InstancingVariants, mixedMaterials, type VariantStats } from './EngineVariants';
-import { frameReadbackFlags } from './frameReadback';
+import { applyFollowExperiment, followExperimentState } from './followSwitches';
+import { frameReadbackFlags, METER_QUERY_DEFAULT } from './frameReadback';
 import { LightingRig, type LightingStats, setLightingRig } from './lighting';
+import { BOUNCE_GPU_ALBEDO_DEFAULT, bounceFlags } from './lightingBounce';
+import { lightCostSwitches } from './lightingCostSwitches';
 import { setLookFlags } from './lightingLook';
 import {
   GI_LOOP_DEFAULT,
@@ -138,9 +141,10 @@ import { PostPipeline, type PostStats, postFlags } from './post/PostPipeline';
 import { qualityOf, shadowsOn } from './quality';
 import { getSystems, onSystemsChanged } from './registry';
 import { applyScrubExperiment, scrubExperimentState } from './scrubSystems';
+import { ShadowWarm } from './shadowWarm';
 import { registerAllSystems } from './systems';
 import { equipmentCaps, setEquipmentCaps, warmFlags } from './warmFlags';
-import { onWarmupLoading, registerWarmup, warmupState, warmupStats } from './warmups';
+import { onWarmupLoading, registerWarmup, trackWarmup, warmupState, warmupStats } from './warmups';
 import { setWasmKernels, wasmKernelState } from './wasm';
 
 type Listener = (payload: never) => void;
@@ -340,6 +344,8 @@ export class Engine {
   private appliedShadows: boolean | null = null;
   /** 1×1 linear target: compiles programs for linear targets when the post chain is off. */
   private linearKey: THREE.WebGLRenderTarget | null = null;
+  /** Unit 114: the shadow pass's depth programs, compiled with every main-view compile (./shadowWarm.ts). */
+  private readonly shadowWarm: ShadowWarm;
   /** Running `engine.profile` (per-pass timings), else null. */
   private prof: FrameProfiler | null = null;
   /** Running `engine.trace` (per-frame hitch record, ./EngineFrameTrace.ts), else null. */
@@ -396,6 +402,7 @@ export class Engine {
       return true;
     });
     this.compileLog = new CompileLog(renderer);
+    this.shadowWarm = new ShadowWarm(renderer);
     this.programKeep = new ProgramKeep(renderer);
     // array uniforms (effect-light slots, shadow matrices) sent only when they change (unit 106, `lightUniformCache`)
     installUniformCache(renderer);
@@ -510,6 +517,13 @@ export class Engine {
           const linking = compileNow(obj, cam, target);
           if (linking) out.push(linking.then(() => this.gate.markReady(obj, bits)));
           else this.gate.markReady(obj, bits);
+          // unit 114: and the shadow pass's depth programs of the casters among them (finished as they link); the
+          // scene gate waits for them under the loading screen, nothing waits in play (the gate draws on the main key)
+          const shadow = warmFlags.midround ? this.shadowWarm.compile(obj, cam, scene) : [];
+          if (shadow.length) {
+            const linked = whenLinked(shadow);
+            if (warmupState.loading) void trackWarmup('shadow', linked);
+          }
         }
         if (which !== 'plain') {
           this.linearKey ??= new THREE.WebGLRenderTarget(1, 1);
@@ -694,6 +708,7 @@ export class Engine {
       this.contextRestores++;
       this.adaptive.contextRestored();
       this.lighting.setShadows(shadowsOn(this.ctx.settings) ? qualityOf(this.ctx.settings).shadowMapSize : 0);
+      this.lighting.requestRelight(); // unit 113: the relit atlas came back empty
       installUniformCache(this.ctx.renderer); // three made a new program list (unit 106)
       console.warn('[engine] WebGL context restored');
     };
@@ -746,6 +761,7 @@ export class Engine {
         clipQueue: this.sceneWarm.clipPending,
         programGate: { ...this.gate.stats },
         sweep: { ...this.sceneWarm.stats },
+        shadow: { ...this.shadowWarm.stats },
       })),
       registerTestHook('engine.compileLog', ((o?: { since?: number }) => ({
         created: this.compileLog.created,
@@ -1574,6 +1590,7 @@ export class Engine {
     const q = qualityOf(this.ctx.settings);
     experimentEpoch.value++;
     const cpu = cpuSwitches(o); // unit 106: lightUniformCache, cullGrid, scanEvents (./EngineCpuSwitches.ts)
+    const lightCost = lightCostSwitches(o); // unit 119: lightCost, giGammaSkip, skyLate (./lightingCostSwitches.ts)
     if (o.reset) {
       // the steps first: they restore what they replaced (pre-pass, minimap interval) before the defaults below
       this.adaptive.simulate = null;
@@ -1611,6 +1628,7 @@ export class Engine {
       warmFlags.equipmentClip = true;
       setEquipmentCaps(null);
       warmFlags.scene = true;
+      warmFlags.midround = true;
       if (this.savedShader) setLightingShaderConfig(this.savedShader);
       this.savedShader = null;
       vmPass.ownNear = true;
@@ -1625,6 +1643,11 @@ export class Engine {
       programSortFlags.on = true;
       programSortFlags.occluderFirst = false;
       frameReadbackFlags.on = true;
+      frameReadbackFlags.query = METER_QUERY_DEFAULT;
+      if (bounceFlags.gpuAlbedo !== BOUNCE_GPU_ALBEDO_DEFAULT) {
+        bounceFlags.gpuAlbedo = BOUNCE_GPU_ALBEDO_DEFAULT;
+        this.lighting.requestRelight();
+      }
       cameraPoseFlags.rootOnly = true;
       installChangeOnlyMatrices(true);
       setLookFlags(null);
@@ -1632,6 +1655,7 @@ export class Engine {
       setMemoryFlags({ reset: true });
       setAllocFlags({ reset: true });
       applyScrubExperiment({ reset: true });
+      applyFollowExperiment({ reset: true });
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
       o = { env: true };
@@ -1672,6 +1696,13 @@ export class Engine {
     if (typeof o.programSort === 'boolean') programSortFlags.on = o.programSort;
     if (typeof o.occluderFirst === 'boolean') programSortFlags.occluderFirst = o.occluderFirst;
     if (typeof o.frameReadback === 'boolean') frameReadbackFlags.on = o.frameReadback;
+    if (typeof o.meterQuery === 'boolean') frameReadbackFlags.query = o.meterQuery;
+    // unit 113: the switch takes effect at the next relight; one is queued when it changes
+    const gpuAlbedo = typeof o.bounceGpuAlbedo === 'boolean' ? o.bounceGpuAlbedo : bounceFlags.gpuAlbedo;
+    if (gpuAlbedo !== bounceFlags.gpuAlbedo) {
+      bounceFlags.gpuAlbedo = gpuAlbedo;
+      this.lighting.requestRelight();
+    }
     if (typeof o.cameraRootOnly === 'boolean') cameraPoseFlags.rootOnly = o.cameraRootOnly;
     if (typeof o.clipUse === 'boolean') {
       this.clipUseOn = o.clipUse;
@@ -1707,6 +1738,7 @@ export class Engine {
     if (typeof o.equipmentClip === 'boolean') warmFlags.equipmentClip = o.equipmentClip;
     if (o.equipmentCaps !== undefined) setEquipmentCaps(o.equipmentCaps);
     if (typeof o.sceneWarm === 'boolean') warmFlags.scene = o.sceneWarm;
+    if (typeof o.midroundWarm === 'boolean') warmFlags.midround = o.midroundWarm;
     if (typeof o.env === 'boolean') {
       const sc = this.ctx.scene;
       if (!o.env && this.savedEnv === undefined) {
@@ -1731,6 +1763,7 @@ export class Engine {
     if (o.memory) setMemoryFlags(o.memory as Parameters<typeof setMemoryFlags>[0]);
     const alloc = setAllocFlags(o);
     applyScrubExperiment(o);
+    applyFollowExperiment(o); // unit 115: tilePace, tileRescale, tileRegions, vmCache (./followSwitches.ts)
     if (typeof o.changeOnlyMatrices === 'boolean') {
       installChangeOnlyMatrices(o.changeOnlyMatrices);
       this.ctx.scene.updateMatrixWorld(true);
@@ -1763,6 +1796,7 @@ export class Engine {
       equipmentClip: warmFlags.equipmentClip,
       equipmentCaps: { ...equipmentCaps },
       sceneWarm: warmFlags.scene,
+      midroundWarm: warmFlags.midround,
       env: !!this.ctx.scene.environment,
       lighting: lightingShaderConfig(),
       shadows: this.ctx.renderer.shadowMap.enabled,
@@ -1777,6 +1811,8 @@ export class Engine {
       programSort: programSortFlags.on,
       occluderFirst: programSortFlags.occluderFirst,
       frameReadback: frameReadbackFlags.on,
+      meterQuery: frameReadbackFlags.query,
+      bounceGpuAlbedo: bounceFlags.gpuAlbedo,
       cameraRootOnly: cameraPoseFlags.rootOnly,
       changeOnlyMatrices: changeOnlyMatricesInstalled(),
       look,
@@ -1786,7 +1822,9 @@ export class Engine {
 
       memory: { ...memoryFlags },
       ...cpu,
+      ...lightCost,
       ...scrubExperimentState(),
+      ...followExperimentState(),
     };
   }
 
@@ -1971,6 +2009,7 @@ export class Engine {
     this.adaptive.dispose();
     this.programKeep.dispose();
     this.linearKey?.dispose();
+    this.shadowWarm.dispose();
     setLightingRig(this.ctx.scene, null);
     this.ctx.renderer.dispose();
     readyMarked = false;
