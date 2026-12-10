@@ -163,3 +163,99 @@ describe('compileShadowDepth', () => {
     expect(calls).toHaveLength(0);
   });
 });
+
+describe('compileShadowDepth: direct (unit 130)', () => {
+  type Prog = { id: number; isReady(): boolean };
+  function stub(withShadow: boolean) {
+    const compiled: { target: unknown; clip: unknown; fog: unknown; env: unknown; n: number }[] = [];
+    const programs: Prog[] = [{ id: 0, isReady: () => true }];
+    const current = new Map<THREE.Material, Prog>();
+    let target: unknown = 'main';
+    const r = {
+      shadowMap: { enabled: true },
+      clippingPlanes: ['floor'],
+      info: { programs },
+      properties: { get: (m: THREE.Material) => ({ currentProgram: current.get(m) }) },
+      getRenderTarget: () => target,
+      getActiveCubeFace: () => 0,
+      getActiveMipmapLevel: () => 0,
+      setRenderTarget: (t: unknown) => {
+        target = t;
+      },
+      compile(this: { clippingPlanes: unknown }, root: THREE.Object3D, _c: unknown, sc: THREE.Scene) {
+        let n = 0;
+        root.traverse((o) => {
+          const m = (o as THREE.Mesh).material as THREE.Material | undefined;
+          if (!m) return;
+          n++;
+          // the first stand-in finds a program built before, the others build new ones
+          if (n === 1) current.set(m, programs[0]);
+          else {
+            const p = { id: programs.length, isReady: () => false };
+            programs.push(p);
+            current.set(m, p);
+          }
+        });
+        compiled.push({ target, clip: this.clippingPlanes, fog: sc.fog, env: sc.environment, n });
+      },
+      compileAsync: () => {
+        throw new Error('not through the engine wrapper');
+      },
+    };
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0xffffff, 0.01);
+    if (withShadow) {
+      const sun = new THREE.DirectionalLight();
+      sun.castShadow = true;
+      sun.shadow.map = new THREE.WebGLRenderTarget(4, 4);
+      scene.add(sun);
+    }
+    return { r: r as unknown as THREE.WebGLRenderer, raw: r, scene, compiled, programs };
+  }
+
+  const items = (gpu: DestructionGpu) =>
+    new ShadowDepthWarm(gpu).items(
+      [
+        {
+          mesh: caster(new THREE.MeshStandardMaterial()),
+          material: new THREE.MeshStandardMaterial(),
+          mode: 'solid',
+        },
+        {
+          mesh: caster(new THREE.MeshStandardMaterial()),
+          material: new THREE.MeshStandardMaterial({ side: THREE.DoubleSide }),
+          mode: 'holes',
+        },
+      ],
+      false,
+    );
+
+  it("compiles with three's compile under the pass state and waits for exactly its programs", async () => {
+    const { r, raw, scene, compiled, programs } = stub(true);
+    const gpu = new DestructionGpu(4, 2);
+    let waited: unknown[] = [];
+    await compileShadowDepth(r, items(gpu), new THREE.Camera(), scene, {
+      waitLinked: (p) => {
+        waited = p;
+        return Promise.resolve();
+      },
+    });
+    expect(compiled).toEqual([{ target: shadowTarget(scene), clip: [], fog: null, env: null, n: 2 }]);
+    // the program found in the cache and the one built
+    expect(new Set(waited)).toEqual(new Set([programs[0], programs[1]]));
+    expect(raw.getRenderTarget()).toBe('main');
+    expect(raw.clippingPlanes).toEqual(['floor']);
+    expect(scene.fog).toBeInstanceOf(THREE.FogExp2);
+  });
+
+  it('without a shadow map yet, compiles into the fallback target (none: nothing)', async () => {
+    const { r, scene, compiled } = stub(false);
+    const gpu = new DestructionGpu(4, 2);
+    const fallback = new THREE.WebGLRenderTarget(1, 1);
+    const waitLinked = () => Promise.resolve();
+    await compileShadowDepth(r, items(gpu), new THREE.Camera(), scene, { fallback, waitLinked });
+    expect(compiled.map((c) => c.target)).toEqual([fallback]);
+    await compileShadowDepth(r, items(gpu), new THREE.Camera(), scene, { waitLinked });
+    expect(compiled).toHaveLength(1);
+  });
+});

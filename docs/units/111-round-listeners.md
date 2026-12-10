@@ -185,6 +185,7 @@ The 1.7–2.4 s character shadow-depth frame did not come back. The frames still
 Unit 110's `destruction-depth-holes` program is compiled with the round's destruction variants (224–253 ms for 9
 programs) and is first drawn 30–180 ms later, before it has linked, so that draw waits 656–778 ms in GL shader
 calls. The other frames are gaps outside the tick, at 250–360 ms, while the GPU process links those variants.
+[Unit 130](130-round-shader-stall.md) builds the depth programs at map load and paces the variants.
 
 ## Same look
 

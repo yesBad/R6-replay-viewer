@@ -133,6 +133,14 @@ export interface EngineContext {
     /** `never`: the main view's key only (objects no clipped view draws: the first-person viewmodel). */
     opts?: { clipped?: 'now' | 'later' | 'load' | 'never' },
   ): Promise<unknown>;
+  /**
+   * Unit 130: hold the programs of `objects` in the program gate (the main view's key, and the clipped one with
+   * `clipped`) as if their compile were in flight: they do not draw, and the gate does not compile them itself,
+   * until `compilePrograms` (or `renderer.compileAsync`) of the same programs has linked them. For a system that
+   * paces its own compiles. Returns the release: what is still held goes back to the gate. Optional (test
+   * contexts).
+   */
+  holdPrograms?(objects: readonly THREE.Object3D[], clipped: boolean): () => void;
 }
 
 // ── frame helpers (replay frame ↔ three) ──

@@ -381,6 +381,50 @@ export class ProgramGate {
   }
 
   /**
+   * Unit 130: hold the programs of `objects` (their materials × kind, for each render state in `bits`) as
+   * pending without compiling them: the objects stay out of those renders, and the gate does not compile them
+   * itself, until a compile of the same programs marks them linked (`markReady`, from Engine's compileAsync /
+   * compilePrograms). A caller that paces its own compiles uses this so the gate does not build them all at
+   * once. Combinations already pending or linked are left alone. Returns the release: what is still held goes
+   * back to the gate (compiled on its next draw, as before).
+   */
+  hold(objects: readonly THREE.Object3D[], bits: readonly number[]): () => void {
+    if (!this.enabled) return () => undefined;
+    const held: { m: THREE.Material; k: number }[] = [];
+    for (const o of objects) {
+      if (!isDrawable(o)) continue;
+      const ms = o.material;
+      for (const x of Array.isArray(ms) ? ms : [ms]) {
+        if (!x) continue;
+        const m = originalOf(x);
+        for (const b of bits) {
+          const k = kindBits(o) | b;
+          const s = this.entry(m);
+          if (s.has(k)) continue;
+          s.set(k, PENDING);
+          if (k & GATE_CLIP) this.pendingClip++;
+          else this.pendingMain++;
+          held.push({ m, k });
+        }
+      }
+    }
+    this.syncStats();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const { m, k } of held) {
+        const s = this.state.get(m);
+        if (s?.get(k) !== PENDING) continue;
+        s.delete(k);
+        if (k & GATE_CLIP) this.pendingClip--;
+        else this.pendingMain--;
+      }
+      this.syncStats();
+    };
+  }
+
+  /**
    * After three built a render list of the main scene (before it draws): leave out items whose program is
    * not linked yet. `bits`: the render's state (GATE_CLIP / GATE_CANVAS). `memo` (unit 121, `renderWrap`):
    * an item that passed in the previous render of this list at the same position, with the same object,
