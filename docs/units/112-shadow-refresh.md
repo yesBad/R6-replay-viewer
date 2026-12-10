@@ -150,9 +150,11 @@ overlay).
   full one; the second overlay / full pair is identical (no pixel over 8 levels apart, max 1). The first overlay shot
   differs from both full shots by 0.0012 % of pixels, exactly as much as from the second overlay shot (repeat noise).
   With the switch off the same seek runs a full refresh.
-- Real: spec 84 (destruction parity, Chalet R03) passes with the cache on. The real-round part of spec 112 (overhead and first person at
-  R6_112_TIMES) waited on the shared GPU lock: real-data pixel check pending coordinator run
-  (`R6_REAL=1 … playwright test 112-shadow-cache.spec.ts -g "real round"`).
+- Real Chalet R04 at 90 s, the overhead (the whole map's shadows from above) and first person: both overlay / full
+  pairs identical (no pixel over 8 levels apart, max 1 level, the same as full vs full and overlay vs overlay). The
+  shadow pass's CPU there: 3.9–4.5 ms for an overlay refresh, 7.4–7.6 ms for a full one (paused, so the main view's
+  `all` state cost is not in these).
+- Spec 84 (destruction parity, Chalet R03) passes with the cache on.
 
 ## Costs
 
