@@ -180,8 +180,9 @@ test('unit 148: a real round plays its weapon switch and revive cues (R6_REAL)',
   const death = new Map<number, number>();
   for (const e of round.events)
     if ((e.kind === 'kill' || e.kind === 'death') && !death.has(e.victim)) death.set(e.victim, e.t);
+  type Switch = Extract<(typeof round.events)[number], { kind: 'weaponSwitch' }>;
   const switches = round.events.filter(
-    (e) =>
+    (e): e is Switch =>
       e.kind === 'weaponSwitch' &&
       !(e as { initial?: boolean }).initial &&
       e.t > (round.phases.actionStart ?? 0) &&
@@ -189,11 +190,22 @@ test('unit 148: a real round plays its weapon switch and revive cues (R6_REAL)',
   );
   const revive = round.events.find((e) => e.kind === 'revive');
   expect(switches.length, 'the round has weapon switches').toBeGreaterThan(0);
-  // the window: from 2 s before the revive (else the first switch) to the first switch after it
-  const from = (revive?.t ?? switches[0].t) - 2;
-  const sw = switches.find((e) => e.t >= from + 0.5) ?? switches[0];
+  // the window: the listener follows the reviver (else the first switching player) in first person, from
+  // 2 s before the revive (else that player's first switch) to that player's next switch: a free camera
+  // can sit beyond the 20 m foley range and cull them
+  const followP = revive ? (revive.by ?? revive.player) : switches[0].player;
+  const own = switches.filter((e) => e.player === followP);
+  const start = (revive?.t ?? (own[0] ?? switches[0]).t) - 2;
+  const sw = own.find((e) => e.t >= start + 0.5) ?? own[0] ?? switches[0];
+  const from = Math.min(start, sw.t - 2);
   const until = Math.max(revive?.t ?? 0, sw.t) + 1;
-  const log: Record<string, unknown> = { from, until, switchAt: sw.t, reviveAt: revive?.t };
+  const log: Record<string, unknown> = {
+    from,
+    until,
+    switchAt: sw.t,
+    reviveAt: revive?.t,
+    ownSwitch: sw.player === followP,
+  };
   const ud = mkdtempSync(path.join(tmpdir(), 'r6-29-'));
   const settings = {
     ui: { firstRunCompleted: true, showIntroVideo: false },
@@ -203,13 +215,26 @@ test('unit 148: a real round plays its weapon switch and revive cues (R6_REAL)',
   const app = await launchApp({
     mock: false,
     seek: Math.max(0, from),
-    view: 'free',
+    view: 'fpv',
     env: { R6_OPEN_REPLAY: ROUND, R6_USER_DATA_DIR: ud },
     timeoutMs: 180_000,
+    mainLog: path.join(OUT, 'real-148-main.log'),
   });
   const { page } = app;
   try {
     await waitForFeature(page, 'audio');
+    await page.evaluate(
+      ([t, p]) => {
+        const c = window.__r6test?.call('playbackControl') as Record<string, (...a: unknown[]) => void>;
+        c.pause();
+        c.follow(p);
+        c.setCameraMode('fpv');
+        c.seek(t);
+        c.play();
+      },
+      [Math.max(0, from), sw.player] as const,
+    );
+    log.startedAt = (await stats(page)).time;
     await page.waitForFunction(
       (end) => ((window.__r6test?.call('audio') as { time: number } | undefined)?.time ?? 0) > end,
       until,
@@ -217,12 +242,25 @@ test('unit 148: a real round plays its weapon switch and revive cues (R6_REAL)',
     );
     const s = await stats(page);
     log.scheduledByKind = s.scheduledByKind;
+    const n = s as unknown as Record<string, number | undefined>;
+    log.counters = {
+      total: n.cuesTotal,
+      dropped: n.cuesDropped,
+      skipped: n.cuesSkipped,
+      culled: n.cuesCulled,
+      missing: n.cuesMissing,
+      unavailable: n.cuesUnavailable,
+    };
     log.recent = s.recent;
     expect(s.scheduledByKind?.weaponSwitch ?? 0, 'weapon switch cues').toBeGreaterThan(0);
     if (revive) expect(s.scheduledByKind?.revive ?? 0, 'revive cues').toBeGreaterThan(0);
   } finally {
     writeFileSync(path.join(OUT, 'real-148.json'), JSON.stringify(log, null, 2));
     await app.close();
-    rmSync(ud, { recursive: true, force: true });
+    try {
+      rmSync(ud, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      /* a lingering renderer still holds the profile: %TEMP% cleans up */
+    }
   }
 });

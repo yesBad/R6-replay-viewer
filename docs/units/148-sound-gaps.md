@@ -136,8 +136,19 @@ a position.
   without the categories.
 - `stmg.test.ts` (the layout, another bank version, a truncated table), `forgeProvider.test.ts` (defaults, `view.firstPerson`, ranges, `voiceToLayer`) and the category
   counts in `build.test.ts` and `soundlab.test.tsx` (41).
-- e2e `29-audio-engine.spec.ts`: a real-round test (R6_REAL=1, `R6_SHOTS_ROUND`, `R6_SHOTS_CACHE`) plays over the
-  round's first revive, or else its first switch, and asserts `scheduledByKind.weaponSwitch` (and `revive`).
+- e2e `29-audio-engine.spec.ts`: a real-round test (R6_REAL=1, `R6_SHOTS_ROUND`, `R6_SHOTS_CACHE`) follows the
+  reviver (else the first switching player) in first person. It plays from that player's switch, or 2 s before
+  the revive, until both have passed. It asserts `scheduledByKind.weaponSwitch` (and `revive`).
+  - The test follows a player because a free camera above the map culls the 20 m switch foley. A first try in
+    free view scheduled no switch cues at all.
+  - Villa R04, from 42.7 s to 106.3 s: 24 switch cues and 1 revive. The run also scheduled 236 footsteps and
+    123 shots; 507 cues were culled and none were missing or unavailable.
+  - Results are written to `%TEMP%\r6-e2e\29\real-148.json`.
+- Other e2e runs:
+  - 17 (mock) passes after its category count went from 39 to 41.
+  - 29 (mock) and 95 (real) pass.
+  - 95's mock test fails on its first footstep after the drag release (−0.5 to −4 ms lead, 4 of 6 runs). On
+    master it fails 6 of 6 the same way (−1.7 to −6.9 ms), so the failure predates this unit.
 
 ## What is still not like the game
 
