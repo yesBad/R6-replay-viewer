@@ -13,6 +13,7 @@ import { registerAssets } from './assets';
 import type { MainContext, MainServices } from './context';
 import { registerDepot } from './depot';
 import { registerInstall } from './install';
+import { quietCancel } from './ipcCancel';
 import { readLaunchOptions, replayFromArgv, replayFromPath, selftestPath } from './launch';
 import { registerLibrary } from './library';
 import { createLogService, type LogService, registerLogs } from './log';
@@ -149,7 +150,9 @@ function createContext(): MainContext {
       for (const [channel, fn] of Object.entries(handlers) as [string, (...a: unknown[]) => unknown][]) {
         if (!channel.startsWith(`${domain}:`) || !IPC_CHANNEL_PATTERN.test(channel))
           throw new Error(`bad channel ${channel}`);
-        ipcMain.handle(channel, (_e, ...args) => fn(...args));
+        // unit 145: a cancelled request answers `IpcCancelled` (no "Error occurred in handler" in the console)
+        const run = quietCancel(fn);
+        ipcMain.handle(channel, (_e, ...args) => run(...args));
       }
     },
     provide: (name, service) => {

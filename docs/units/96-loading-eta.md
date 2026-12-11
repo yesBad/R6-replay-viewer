@@ -234,6 +234,7 @@ P2200. All times are therefore several times longer than on an idle machine. The
     priors would help.
   - On the quiet machine's cold builds (integration batch) the time left went the other way after the map:
     from 60 s up to 150–240 s while the operator models and the equipment extracted (50–64 s to go), so it
-    went up once on a first open.
+    went up once on a first open. Fixed in [unit 145](145-load-robustness.md) (queued extraction after the build,
+    stepped rates, extraction priors scaled by the build's pace).
 - **History is per machine and per user-data dir.** It is not shared between installs, and it does not know
   about texture-quality changes, which change map load time.

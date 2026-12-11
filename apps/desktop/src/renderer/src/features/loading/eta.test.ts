@@ -7,14 +7,19 @@ import {
   formatEta,
   formatEtaShort,
   HIDE_AFTER_MS,
+  measurePace,
+  PACE_MAX,
   PRIOR_BUILT_MS,
   PRIOR_EQUIPMENT_SWITCH_MS,
+  PRIOR_EXTRACT_MS,
   PRIOR_MS,
+  PRIOR_SCENE_COLD_MS,
   quantizeSeconds,
   type StageEstimate,
   smoothEta,
   stageTimings,
   stageVariant,
+  steppedRemaining,
 } from './eta';
 import type { TimingRecord } from './history';
 import type { Stage, StageId } from './stages';
@@ -344,5 +349,152 @@ describe('stageTimings', () => {
       W,
     );
     expect(out).toEqual({});
+  });
+});
+
+describe('unit 145: no rise after the map on a cold build', () => {
+  const rate = (remainingMs: number, totalMs: number): StageEstimate => ({
+    remainingMs,
+    totalMs,
+    source: 'rate',
+  });
+
+  it('an extraction stage without history guesses its extraction (operators, equipment)', () => {
+    const ch = st('characters', { weight: WEIGHTS.charactersExtract });
+    expect(stageVariant(ch)).toBe('extract');
+    expect(expectedDuration(ch, 'extract', W, {})).toEqual({
+      ms: PRIOR_EXTRACT_MS.characters,
+      source: 'prior',
+    });
+    const eq = st('equipment', { weight: WEIGHTS.equipmentExtract });
+    expect(stageVariant(eq)).toBe('extract');
+    expect(stageVariant(st('equipment'))).toBe('load');
+    expect(expectedDuration(eq, 'extract', W, {}).ms).toBe(PRIOR_EXTRACT_MS.equipment);
+    // a record of the kind of work wins
+    expect(expectedDuration(eq, 'extract', W, { 'equipment:extract': rec(21_000) })).toEqual({
+      ms: 21_000,
+      source: 'history',
+    });
+  });
+
+  it('a queued extraction has no rate: its wait is not read as a slow stage', () => {
+    const clock = { startedAt: 0, movedAt: 1_000, movedFrom: 0, lastPAt: 2_000, steps: 1 };
+    const q = st('equipment', { progress: 0.46, queued: true });
+    const e = estimateStage(q, clock, { ms: 10_000, source: 'prior' }, 90_000);
+    expect(e.remainingMs).toBeCloseTo(5_400);
+    expect(e.source).toBe('prior');
+    // the same stage running: its (stalled) rate counts
+    expect(
+      estimateStage({ ...q, queued: undefined }, clock, { ms: 10_000, source: 'prior' }, 90_000).source,
+    ).toBe('rate');
+  });
+
+  it('a stage that moves in steps counts down between steps, until the pause is far longer than a step', () => {
+    // 4 steps of 5 s each moved it 0 → 0.4
+    const clock = { movedAt: 0, movedFrom: 0, lastPAt: 20_000, steps: 4 };
+    const atLast = (0.6 * 20_000) / 0.4; // 30 s at the measured rate
+    expect(steppedRemaining(0.4, 0.4, 20_000, clock, 20_000)).toBeCloseTo(atLast);
+    expect(steppedRemaining(0.4, 0.4, 24_000, clock, 24_000)).toBeCloseTo(atLast - 4_000);
+    // the pause never brings it below half a step
+    expect(steppedRemaining(0.4, 0.4, 34_000, clock, 34_000)).toBeGreaterThanOrEqual(2_500);
+    // past 3 usual steps (15 s) the pause counts in the rate: it slowed down
+    expect(steppedRemaining(0.4, 0.4, 36_000, clock, 36_000)).toBeCloseTo((0.6 * 36_000) / 0.4);
+    // no step bookkeeping: the whole time since it moved (the unit 96 rate)
+    expect(steppedRemaining(0.4, 0.4, 24_000, { movedAt: 0 }, 24_000)).toBeCloseTo((0.6 * 24_000) / 0.4);
+  });
+
+  it('the pace: measured total over expected, eased in from 30 % to 60 % of the stage, bounded', () => {
+    expect(
+      measurePace({ estimate: rate(20_000, 80_000), expectedMs: 40_000, progress: 0.2 }),
+    ).toBeUndefined();
+    expect(measurePace({ estimate: rate(20_000, 80_000), expectedMs: 40_000, progress: 0.6 })).toBeCloseTo(2);
+    expect(measurePace({ estimate: rate(20_000, 80_000), expectedMs: 40_000, progress: 0.3 })).toBeCloseTo(
+      1.5,
+    );
+    expect(measurePace({ estimate: rate(1, 1e9), expectedMs: 1_000, progress: 1 })).toBe(PACE_MAX);
+    expect(
+      measurePace({ estimate: { remainingMs: 1, totalMs: 1, source: 'prior' }, expectedMs: 1, progress: 1 }),
+    ).toBeUndefined();
+  });
+
+  it('a guess scaled by the pace counts as known', () => {
+    const e = estimateStage(
+      st('characters', { state: 'pending' }),
+      {},
+      { ms: 40_000, source: 'prior' },
+      0,
+      1.7,
+    );
+    expect(e).toMatchObject({ remainingMs: 68_000, source: 'paced' });
+    // history is not scaled
+    expect(
+      estimateStage(st('scene', { state: 'pending' }), {}, { ms: 1_000, source: 'history' }, 0, 2)
+        .remainingMs,
+    ).toBe(1_000);
+  });
+
+  it('operators queued behind the map scene build come after it, so the time left does not jump at the build end', () => {
+    const building = [
+      st('round', { state: 'done' }),
+      st('build', { progress: 0.6 }),
+      st('map', { state: 'pending' }),
+      st('characters', { progress: 0, queued: true }),
+      st('equipment', { progress: 0.4, queued: true }),
+      st('scene', { state: 'pending' }),
+    ];
+    const est = {
+      round: { remainingMs: 0, totalMs: 0, source: 'done' as const },
+      build: rate(20_000, 50_000),
+      map: { remainingMs: 12_000, totalMs: 12_000, source: 'paced' as const },
+      characters: { remainingMs: 60_000, totalMs: 60_000, source: 'paced' as const },
+      equipment: { remainingMs: 15_000, totalMs: 15_000, source: 'paced' as const },
+      scene: { remainingMs: 2_000, totalMs: 2_000, source: 'paced' as const },
+    };
+    const before = estimateOverall(building, est);
+    // build 20 + operators 60 + equipment 15 + scene 2 (unit 96 ran the operators alongside: 20 + 12 + 15 + 2)
+    expect(before?.remainingMs).toBe(97_000);
+    expect(before?.confident).toBe(true);
+    // the build ended (20 s later): the operators extract now, alongside the map
+    const after = estimateOverall(
+      building.map((s) =>
+        s.id === 'build'
+          ? { ...s, state: 'done' as const }
+          : s.id === 'characters'
+            ? { ...s, queued: undefined }
+            : s,
+      ),
+      { ...est, build: { remainingMs: 0, totalMs: 0, source: 'done' } },
+    );
+    expect(after?.remainingMs).toBe(77_000);
+  });
+
+  it('an equipment extraction that runs counts by its job, not by the stage progress that ignores it', () => {
+    const eq = st('equipment', { progress: 0.87, weight: WEIGHTS.equipmentExtract, extractLeft: 0.75 });
+    const clock = { startedAt: 0, movedAt: 1_000, movedFrom: 0, lastPAt: 2_000, steps: 2 };
+    const e = estimateStage(eq, clock, { ms: 20_000, source: 'prior' }, 60_000);
+    expect(e.remainingMs).toBeCloseTo(15_000);
+    // its job done: the stage's own progress again
+    expect(
+      estimateStage({ ...eq, extractLeft: 0 }, clock, { ms: 20_000, source: 'prior' }, 60_000).remainingMs,
+    ).toBeCloseTo(2_600);
+  });
+
+  it('the renderer gate after a cold map build is its own kind of work', () => {
+    const sc = st('scene');
+    expect(stageVariant(sc, { coldMap: true })).toBe('cold');
+    expect(stageVariant(sc)).toBe('settle');
+    expect(expectedDuration(sc, 'cold', W, {})).toEqual({ ms: PRIOR_SCENE_COLD_MS, source: 'prior' });
+    const timed = (s: Stage) => ({ ...s, state: 'done' as const, startedAt: 0, endedAt: 23_000 });
+    const out = stageTimings(
+      [
+        timed(st('build', { note: 'Built in 39 s' })),
+        timed(st('scene')),
+        timed(st('equipment', { weight: WEIGHTS.equipmentExtract })),
+      ],
+      W,
+    );
+    expect(out['scene:cold']).toBe(23_000);
+    expect(out['scene:settle']).toBeUndefined();
+    expect(out['equipment:extract']).toBe(23_000);
   });
 });

@@ -15,7 +15,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ANIM_LIBRARY_FILE, ANIM_LIBRARY_VERSION } from '@r6/forge';
-import { ANIM_LIBRARY_DIR, type AnimLibrary } from '@r6/shared';
+import {
+  ANIM_LIBRARY_DIR,
+  type AnimLibrary,
+  type AnimLibraryEnsure,
+  type AssetBuildOptions,
+} from '@r6/shared';
 import { writeMockAnimLibrary } from './animMock';
 import type { JobEnv } from './executors';
 import type { AssetService } from './service';
@@ -152,4 +157,56 @@ export class AnimLibraryService {
       return no(`build failed: ${this.lastError}`);
     }
   }
+}
+
+/** Build + reason pairs whose fallback to the live library was logged this session. */
+const fallbacksLogged = new Set<string>();
+
+export interface RoundAnimDeps {
+  /** The canonical build of a request: undefined = the live install, null = a malformed key. */
+  buildOf(opts?: AssetBuildOptions): Promise<string | undefined | null>;
+  /** Ensure one build's library (undefined = the live install's); never throws. */
+  ensure(buildKey: string | undefined): Promise<{ ready: boolean; reason?: string }>;
+  log(msg: string): void;
+}
+
+/**
+ * Unit 145: `assets:ensureAnimLibrary` for a round. A round of another game build reads that build's own library
+ * (its clips match its skeletons and its melee / death sets); `ensureCharacters` already started its build, this
+ * joins it. When that build has none (it can't be built, it failed, its index is not ready yet), the live
+ * install's library is served with the reason in `fallback`, logged once per build and reason.
+ */
+export async function ensureRoundAnimLibrary(
+  opts: AssetBuildOptions | undefined,
+  d: RoundAnimDeps,
+  logged: Set<string> = fallbacksLogged,
+): Promise<AnimLibraryEnsure> {
+  let key: string | undefined | null;
+  try {
+    key = await d.buildOf(opts && typeof opts === 'object' ? opts : undefined);
+  } catch {
+    key = null;
+  }
+  let fallback: string | undefined;
+  if (key === null) fallback = `unknown game build ${String(opts?.buildKey)}`;
+  else if (key) {
+    const own = await d.ensure(key);
+    if (own.ready) return { ready: true, buildKey: key };
+    fallback = own.reason ?? 'not built';
+  }
+  if (fallback !== undefined) {
+    const once = `${key ?? opts?.buildKey}|${fallback}`;
+    if (!logged.has(once)) {
+      logged.add(once);
+      d.log(
+        `anims: build ${key ?? opts?.buildKey} library unavailable (${fallback}), using the live install's`,
+      );
+    }
+  }
+  const live = await d.ensure(undefined);
+  const out: AnimLibraryEnsure = live.ready
+    ? { ready: true }
+    : { ready: false, reason: live.reason ?? 'not built' };
+  if (fallback !== undefined) out.fallback = fallback;
+  return out;
 }

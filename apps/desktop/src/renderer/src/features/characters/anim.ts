@@ -23,7 +23,7 @@ import {
   type AnimMeleeOutcome,
   type AnimPosture,
   type AnimTrackData,
-  animLibraryUrl,
+  buildAnimLibraryUrl,
   decodeAnimClip,
 } from '@r6/shared';
 import { recordFallback } from '../diagnostics/fallbacks';
@@ -68,10 +68,18 @@ export interface MeleeClip {
 
 export type AnimLibraryState = 'idle' | 'loading' | 'ready' | 'missing';
 
-/** The cached animation library (loaded once; a missing library is retried every `retryMs`). */
+/**
+ * The cached animation library (loaded once; a missing library is retried every `retryMs`). Unit 145: it reads the
+ * library of one game build at a time (`use(buildKey)`, undefined = the live install's); `lib` stays the one read
+ * last (`libBuild`) until a library of the new build replaces it.
+ */
 export class AnimLibraryStore {
   lib: AnimLibrary | null = null;
   state: AnimLibraryState = 'idle';
+  /** Unit 145: the game build the next read is for (undefined = the live install). */
+  build: string | undefined = undefined;
+  /** Unit 145: the game build `lib` was read from. */
+  libBuild: string | undefined = undefined;
   private bin: Uint8Array | null = null;
   private readonly clips = new Map<number, AnimClipData | null>();
   private inflight: Promise<boolean> | null = null;
@@ -93,6 +101,16 @@ export class AnimLibraryStore {
 
   get ready(): boolean {
     return this.state === 'ready';
+  }
+
+  /** Unit 145: read game build `buildKey`'s library from now on (a ready library stays until `refresh()`). */
+  use(buildKey: string | undefined): void {
+    this.build = buildKey;
+  }
+
+  /** Unit 145: the library in use was read from game build `buildKey` (undefined = the live install). */
+  serves(buildKey: string | undefined): boolean {
+    return this.ready && this.libBuild === buildKey;
   }
 
   /**
@@ -123,15 +141,17 @@ export class AnimLibraryStore {
 
   /** Load the manifest and clip file; resolves true when ready. `keep`: a failure keeps the current library. */
   async load(keep = false): Promise<boolean> {
+    const build = this.build;
     try {
-      const m = await this.fetchBytes(animLibraryUrl());
+      const m = await this.fetchBytes(buildAnimLibraryUrl(build));
       const lib = m ? parseAnimLibrary(JSON.parse(new TextDecoder().decode(m))) : null;
-      const bin = lib ? await this.fetchBytes(animLibraryUrl(lib.bin)) : null;
+      const bin = lib ? await this.fetchBytes(buildAnimLibraryUrl(build, lib.bin)) : null;
       if (!lib || !bin) {
         if (!keep) this.state = 'missing';
         return false;
       }
       this.lib = lib;
+      this.libBuild = build;
       this.bin = new Uint8Array(bin);
       this.clips.clear();
       this.state = 'ready';
