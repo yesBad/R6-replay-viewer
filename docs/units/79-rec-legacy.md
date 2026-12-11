@@ -198,9 +198,11 @@ None in `packages/shared`.
 
 - **Verified on synthetic fixtures only:**
   - Y7S1–Y7S4: the container form is assumed to be one of the two read here;
-  - Y8S4, Y9S1 before Update 3, Y9S3, Y9S4–Y10S3, Y10S4–Y11S1 and Y11S2.
+  - Y8S4, Y9S1 before Update 3, Y9S4–Y10S3 and Y11S2.
 
-  No replay from these eras was available. The Y11S2 kill-feed reader was cross-checked only on Y11S3
+  No replay from these eras was available. Y9S3, Y10S4 and Y11S1 replays have since been added to the
+  corpus; they decode with full layouts, and this reader's kill feed and winners match the full decoders on
+  them ([rec-y10s4.md](../research/rec-y10s4.md) §5, [unit 137](137-y9s3-full.md)). The Y11S2 kill-feed reader was cross-checked only on Y11S3
   rounds (§ Findings). Player records of the Y11S2 era (the Y11S2_1 id marker, `playerIdAfter`) are not
   checked on real data.
 - **Plant and defuse are not verified on real older data.** No golden replay has a plant.

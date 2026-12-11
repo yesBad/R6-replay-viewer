@@ -140,3 +140,5 @@ None.
 - Fallback (failed) summaries are not disk-cached, so every scan re-summarises those matches.
 - The library's format follows the parser's version profiles (`formatSupport`, unit 78); see
   [unit 138](138-format-from-parser.md).
+- The corpus has Y9S3 replays (4 matches), which the parser decodes in full with its `Y9S3` profile
+  ([unit 137](137-y9s3-full.md)).

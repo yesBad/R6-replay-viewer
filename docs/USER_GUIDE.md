@@ -156,7 +156,8 @@ What a replay shows depends on its season. Every match in the library carries a 
 | ------------------------------------- | --------------------------------------------------------------------------------------------- |
 | Y11S3, Y11S4 (and newer)              | Everything. A season newer than Y11S4 is decoded with the Y11S4 layout until it is verified.  |
 | Y10S4, Y11S1                          | Everything (Y10S4 is verified; Y11S1 was measured with the same layout).                      |
-| Y7S1 to Y11S2, except the two above   | Scoreboard, kill feed and outcome only (the legacy reader). Their 3D playback is in progress. |
+| Y9S3                                  | Everything (verified on two builds). One player in a few rounds may have no 3D track.         |
+| Y7S1 to Y11S2, except the three above | Scoreboard, kill feed and outcome only (the legacy reader). Their 3D playback is in progress. |
 | Older, or a file that is not a replay | Listed in the library, but the round does not open; the error says why.                       |
 
 The library marks the matches that will not play completely, so a round never opens to an empty map without a word:

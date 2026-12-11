@@ -18,8 +18,11 @@ Sources:
   - Also measured on the 205 local Y11S3 rounds (35 matches), with the Y11S2 code paths forced.
   - Not committed. Kept under `%TEMP%\r6-e2e\79\replays\`.
 
-No replay from Y7, Y8S4, Y9S1 (before Update 3), Y9S3, or Y9S4 to Y11S2 was available. Those eras follow the
-byte layouts in the sources and are tested only on synthetic fixtures (`legacy/fixtures.ts`). Each claim
+No replay from Y7, Y8S4, Y9S1 (before Update 3), or Y9S4 to Y10S3 and Y11S2 was available. Those eras follow
+the byte layouts in the sources and are tested only on synthetic fixtures (`legacy/fixtures.ts`). Replays from
+Y9S3 (4 matches, 21 rounds, builds 8583286 and 8605680), Y10S4 and Y11S1 are in the local corpus; they decode
+with full layouts ([rec-y10s4.md](rec-y10s4.md), [unit 137](../units/137-y9s3-full.md)), and the legacy reader's
+kill feed and winners on them are the parity reference. Each claim
 below is marked **measured** (real files) or **layout** (from the sources only).
 
 ## 1. Eras
@@ -47,6 +50,11 @@ Not legacy:
 - Y10S4 and Y11S1 on container 8: `formatSupport` sends them to the full parser with the `Y10S4` profile
   before this check ([rec-y10s4.md](rec-y10s4.md)). `isLegacyFormat` still claims them, so
   `parseLegacyRound` reads them when called directly.
+- Y9S3 on container 8: the full parser with the `Y9S3` profile (the Y10S4 constants). Its header lists one
+  team only, so round assembly runs this reader on the same file for the body's player records and, since the
+  header has no `startingteamscore` keys, its starting scores ([unit 137](../units/137-y9s3-full.md)).
+- A header whose `version` is not a season string takes the season from its build `code` (`seasonOfCode`,
+  game-data) for the full layouts; this reader's own `legacyEraOf` rule below is unchanged.
 - Anything older than Y7S1: r6-dissect does not read it. The fork's container v4 (Y6S1) is opened, but its
   code is below Y7S1, so `isLegacyFormat` is false.
 
