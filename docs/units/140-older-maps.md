@@ -137,4 +137,14 @@ so it needs no `engine.experiment` switch: nothing changes unless the user press
 
 ## Results
 
-RESULTS_PLACEHOLDER
+- Gates: `bun run typecheck && bun run lint && R6_WORKER=1 bun run test` pass (335 files, 3245 tests).
+- `learn.ts --older` over the corpus: the table above. Per World, the learned current levels did not change: Kanal
+  B 0.51 / 1F 3.99 / 2F 7.52, Oregon B −3.41 / 1F 0.43 / 2F 4.03, Outback 1F 31.46 / 2F 35.51. Coastline's current
+  World now learns 1F 2.98 / 2F 6.50 / R 10.03 from its 16 Y11S1 rounds; `learned.ts` was not regenerated here.
+- e2e, real Y10S4 Coastline R01 on this PC's install: `RoundData.build` is `{ season: 'Y10S4', code: 9429324,
+  missing: 'login' }`, and the build stage fails with "This replay's older layout of Coastline (world 42090092951)
+  is not in the game files of …", as expected. The first run of the new test looked for the panel before the round
+  was `ready`; the overlay shows degraded panels only once the round is ready, so the test now waits for
+  `ready && degraded`. **The rerun with that fix had not run when this was written**: it was queued behind other
+  workers on the shared GPU lock for over 90 minutes. The panel words and download requests are covered by
+  `mapFailure.test.ts`; the panel itself and the current-layout load have not been checked in the app yet.
