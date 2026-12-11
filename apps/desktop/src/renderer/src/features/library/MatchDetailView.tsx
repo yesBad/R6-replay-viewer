@@ -8,6 +8,7 @@ import { clsx } from 'clsx';
 import type { ReactNode, Ref } from 'react';
 import { Button, Panel, Spinner } from '../../ui';
 import { MatchScoreboard } from '../scoreboard';
+import { FormatNoticeBox } from './FormatNotice';
 import { MapArt } from './MapArt';
 import { BadgeChip, RESULT_TEXT, teamColor } from './MatchList';
 import {
@@ -23,6 +24,7 @@ import {
   roundOutcomes,
 } from './model';
 import { RoundStrip } from './RoundStrip';
+import { formatBadges, matchFormatNotice, seasonLabel } from './replayFormat';
 import { archiveMatch, useLibraryLive } from './store';
 
 const NOTE = 'font-display text-xs uppercase tracking-[0.18em] text-slate';
@@ -100,7 +102,9 @@ export function MatchDetailView({
   const rec = m.recordingPlayer;
   const recTeam = recordingTeam(m);
   const rounds = roundOutcomes(m);
-  const badges = matchBadges(m);
+  const badges = [...matchBadges(m), ...formatBadges(m)];
+  const notice = matchFormatNotice(m);
+  const season = seasonLabel(m);
   const archived = m.archived || m.source === 'archive';
   const teamName = (t: 0 | 1) => m.teamNames[t] || `Team ${t + 1}`;
 
@@ -233,10 +237,15 @@ export function MatchDetailView({
             </Fact>
           )}
           <Fact label="Size">{formatBytes(m.totalBytes)}</Fact>
+          <Fact label="Season" testId="fact-season">
+            {season ?? '—'}
+          </Fact>
           <Fact label="Version">
             <span className="font-mono text-sm text-muted">{m.version || '—'}</span>
           </Fact>
         </div>
+
+        {notice && <FormatNoticeBox notice={notice} />}
 
         <Panel
           title="Rounds"
