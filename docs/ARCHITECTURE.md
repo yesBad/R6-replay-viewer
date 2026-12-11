@@ -144,6 +144,9 @@ React, in `features/engine/EngineHost.ts` with the app's instance in `appEngine.
 - **Keep policy** (Settings › Graphics › Keep 3D view loaded, `engineKeep.ts`): Auto keeps the engine unless the
   machine has 8 GB of RAM or less, or memory runs low. The check runs on leave and every 60 s while the library
   is shown; the RAM figures come from main (`app:getMemoryInfo`). Off disposes the engine on leave.
+- **Dispose** (unit 146): the renderer's `dispose` listeners on objects that outlive the engine (module-level
+  materials, cached textures) are removed (`disposeLedger.ts`), so nothing keeps a disposed engine reachable. The
+  data layer keeps the last two finished rounds no view shows, and evicts older ones.
 - **Context loss**: a kept engine is freed. On screen, the engine is rebuilt on a new canvas once the context is
   restored.
 

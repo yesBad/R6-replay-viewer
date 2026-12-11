@@ -73,6 +73,11 @@ export interface EngineHostState {
   mode: KeepLoadedMode;
   lastDecision: (KeepDecision & { facts: MemoryFacts; at: number }) | null;
   lastRelease: ReleaseReason | null;
+  /**
+   * Unit 146: disposed engines (and their canvases) still reachable from the page. Read after a forced garbage
+   * collection (the e2e's CDP `HeapProfiler.collectGarbage`); anything above 0 then is a leak.
+   */
+  disposedAlive: number;
 }
 
 export class EngineHost<E extends HostedEngine> {
@@ -91,6 +96,8 @@ export class EngineHost<E extends HostedEngine> {
   private s = { engines: 0, serial: 0, opens: 0, reuses: 0, releases: 0, rebuilds: 0 };
   private lastDecision: EngineHostState['lastDecision'] = null;
   private lastRelease: ReleaseReason | null = null;
+  /** Unit 146: weak references to disposed engines and their canvases (leak probe, `disposedAlive`). */
+  private disposed: WeakRef<object>[] = [];
 
   constructor(private readonly deps: EngineHostDeps<E>) {}
 
@@ -107,7 +114,13 @@ export class EngineHost<E extends HostedEngine> {
       mode: this.deps.mode(),
       lastDecision: this.lastDecision,
       lastRelease: this.lastRelease,
+      disposedAlive: this.disposedAlive(),
     };
+  }
+
+  private disposedAlive(): number {
+    this.disposed = this.disposed.filter((r) => r.deref() !== undefined);
+    return this.disposed.length;
   }
 
   /** Called with the new engine when a context loss replaced it (or null when no new one could be made). */
@@ -246,6 +259,10 @@ export class EngineHost<E extends HostedEngine> {
       // already lost
     }
     this.canvas?.remove();
+    if (typeof WeakRef === 'function') {
+      this.disposed.push(new WeakRef(e));
+      if (this.canvas) this.disposed.push(new WeakRef(this.canvas));
+    }
     this.canvas = null;
     for (const n of this.carried) n.remove();
     this.carried = [];

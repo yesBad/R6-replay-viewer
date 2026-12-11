@@ -9,8 +9,12 @@
  * round's load signal), so opening the round again starts a fresh request with fresh progress.
  *
  * The check runs `graceMs` (default 0: the next task) after the last holder left, so a StrictMode remount or a
- * remount of the same round (Retry) keeps the request. Finished requests are never released: their result stays
- * cached like before.
+ * remount of the same round (Retry) keeps the request.
+ *
+ * Unit 146: a finished request is not released, but its result is not cached for the whole session either. The
+ * last `keepIdle` (default 2) finished rounds no view holds stay (re-opening the round just closed, the next
+ * round a warm-up fetched); an older one is evicted (`evicted(key)`: the caller forgets the cached promise), so
+ * a session of many opens holds at most that many rounds' tracks besides the ones on screen.
  */
 
 export interface RoundHoldDeps {
@@ -18,7 +22,11 @@ export interface RoundHoldDeps {
   release(handle: string): void;
   /** A pending request for `key` was released: forget its promise and its load signal. */
   dropped(key: string, promise: Promise<unknown>): void;
+  /** Unit 146: a finished round no view held was pushed out of the idle cache: forget its promise. */
+  evicted?(key: string, promise: Promise<unknown>): void;
   graceMs?: number;
+  /** Unit 146: finished rounds kept while no view holds them (most recent first; default 2). */
+  keepIdle?: number;
 }
 
 interface Pending {
@@ -32,12 +40,18 @@ export class RoundHolds {
   private pending = new Map<string, Pending>();
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private seq = 0;
+  /** Unit 146: fulfilled requests by key (the promise the caller caches). */
+  private finished = new Map<string, Promise<unknown>>();
+  /** Unit 146: finished keys no view holds, oldest first. */
+  private idle = new Set<string>();
+  private trimTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly d: RoundHoldDeps) {}
 
   /** A view shows round `key`; call the returned function when it stops (idempotent). */
   hold(key: string): () => void {
     this.holders.set(key, (this.holders.get(key) ?? 0) + 1);
+    this.idle.delete(key);
     let done = false;
     return () => {
       if (done) return;
@@ -49,6 +63,7 @@ export class RoundHolds {
       }
       this.holders.delete(key);
       this.schedule(key);
+      if (this.finished.has(key)) this.markIdle(key);
     };
   }
 
@@ -64,9 +79,47 @@ export class RoundHolds {
     });
     entry.promise = p;
     this.pending.set(key, entry);
+    // unit 146: a fulfilled request joins the finished ones (idle at once when no view holds it)
+    p.then(
+      () => {
+        if (entry.released) return;
+        this.finished.set(key, p);
+        this.idle.delete(key);
+        if (!this.holders.get(key)) this.markIdle(key);
+      },
+      () => undefined,
+    );
     // a request nobody holds (yet) is checked too: the view may already be gone
     if (!this.holders.get(key)) this.schedule(key);
     return p;
+  }
+
+  /** Unit 146: finished rounds no view holds, oldest first (tests). */
+  idleKeys(): string[] {
+    return [...this.idle];
+  }
+
+  private markIdle(key: string): void {
+    this.idle.delete(key);
+    this.idle.add(key);
+    // after `graceMs` like a release: a view that moves to an idle round in the same commit (its old round's
+    // cleanup runs first) holds the new one before anything is evicted
+    if (this.trimTimer !== undefined) return;
+    this.trimTimer = setTimeout(() => {
+      this.trimTimer = undefined;
+      this.trimIdle();
+    }, this.d.graceMs ?? 0);
+  }
+
+  private trimIdle(): void {
+    const keep = Math.max(0, this.d.keepIdle ?? 2);
+    for (const k of this.idle) {
+      if (this.idle.size <= keep) break;
+      this.idle.delete(k);
+      const p = this.finished.get(k);
+      this.finished.delete(k);
+      if (p) this.d.evicted?.(k, p);
+    }
   }
 
   /** Whether a request for `key` is pending (not released, not settled). */

@@ -21,6 +21,11 @@ export interface MemoryFlags {
   compressCharacterDataMaps: boolean;
   /** Drop the GLBs (and their textures) of operators not in the current round. */
   evictRoundCharacters: boolean;
+  /**
+   * Unit 146: when an engine is disposed, remove its renderer's `dispose` listeners from the objects that outlive
+   * it (./disposeLedger.ts), so they no longer keep the disposed engine reachable. Read at dispose.
+   */
+  releaseRendererListeners: boolean;
 }
 
 export const MEMORY_DEFAULTS: Readonly<MemoryFlags> = Object.freeze({
@@ -31,6 +36,7 @@ export const MEMORY_DEFAULTS: Readonly<MemoryFlags> = Object.freeze({
   compressCharacterTextures: true,
   compressCharacterDataMaps: false,
   evictRoundCharacters: true,
+  releaseRendererListeners: true,
 });
 
 export const memoryFlags: MemoryFlags = { ...MEMORY_DEFAULTS };

@@ -259,6 +259,12 @@ const roundHolds = new RoundHolds({
     if (promiseCache.get(`round:${key}`) === promise) promiseCache.delete(`round:${key}`);
     dropRoundSignal(key);
   },
+  // unit 146: a finished round nobody shows, pushed out by newer ones (the next open loads it afresh)
+  evicted: (key, promise) => {
+    if (promiseCache.get(`round:${key}`) !== promise) return;
+    promiseCache.delete(`round:${key}`);
+    dropRoundSignal(key);
+  },
 });
 
 let roundCancelInit = false;

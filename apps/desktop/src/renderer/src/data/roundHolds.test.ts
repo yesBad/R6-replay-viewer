@@ -121,4 +121,107 @@ describe('RoundHolds', () => {
     a.reject(new Error('cancelled'));
     stopB();
   });
+
+  describe('unit 146: finished rounds no view holds', () => {
+    function setupIdle(keepIdle?: number) {
+      const evicted: { key: string; promise: Promise<unknown> }[] = [];
+      const holds = new RoundHolds({
+        release: () => undefined,
+        dropped: () => undefined,
+        evicted: (key, promise) => evicted.push({ key, promise }),
+        keepIdle,
+      });
+      return { holds, evicted };
+    }
+
+    async function open(holds: RoundHolds, key: string) {
+      const stop = holds.hold(key);
+      const p = holds.load(key, async () => key);
+      await p;
+      await next();
+      return { stop, p };
+    }
+
+    it('keeps the last two and evicts older ones', async () => {
+      const { holds, evicted } = setupIdle();
+      const a = await open(holds, 'a');
+      expect(holds.idleKeys()).toEqual([]);
+      a.stop();
+      const b = await open(holds, 'b');
+      b.stop();
+      await next();
+      expect(holds.idleKeys()).toEqual(['a', 'b']);
+      expect(evicted).toEqual([]);
+      const c = await open(holds, 'c');
+      // c is on screen: two idle rounds besides it
+      expect(evicted).toEqual([]);
+      c.stop();
+      await next();
+      expect(holds.idleKeys()).toEqual(['b', 'c']);
+      expect(evicted).toEqual([{ key: 'a', promise: a.p }]);
+    });
+
+    it('a round shown again is not idle, and goes to the back when left', async () => {
+      const { holds, evicted } = setupIdle();
+      const a = await open(holds, 'a');
+      a.stop();
+      (await open(holds, 'b')).stop();
+      const again = holds.hold('a');
+      expect(holds.idleKeys()).toEqual(['b']);
+      again();
+      expect(holds.idleKeys()).toEqual(['b', 'a']);
+      (await open(holds, 'c')).stop();
+      await next();
+      expect(evicted.map((e) => e.key)).toEqual(['b']);
+    });
+
+    it('a view moving to an idle round in the same commit keeps it (eviction waits a task)', async () => {
+      const { holds, evicted } = setupIdle();
+      (await open(holds, 'b')).stop();
+      (await open(holds, 'c')).stop();
+      const a = await open(holds, 'a');
+      // React: the old round's cleanup, then the new round's hold, in one commit
+      a.stop();
+      const onB = holds.hold('b');
+      await next();
+      expect(evicted.map((e) => e.key)).toEqual([]);
+      expect(holds.idleKeys()).toEqual(['c', 'a']);
+      onB();
+      await next();
+      expect(evicted.map((e) => e.key)).toEqual(['c']);
+    });
+
+    it('a request that finishes with no holder (a warm-up fetch) is idle at once', async () => {
+      const { holds, evicted } = setupIdle(1);
+      await holds.load('n', async () => 'n');
+      await next();
+      expect(holds.idleKeys()).toEqual(['n']);
+      await holds.load('m', async () => 'm');
+      await next();
+      expect(holds.idleKeys()).toEqual(['m']);
+      expect(evicted.map((e) => e.key)).toEqual(['n']);
+    });
+
+    it('failed and released requests are never cached as finished', async () => {
+      const { holds, evicted } = setupIdle(0);
+      const stop = holds.hold('x');
+      const p = holds.load('x', async () => {
+        throw new Error('parse failed');
+      });
+      await p.catch(() => undefined);
+      stop();
+      await next();
+      expect(holds.idleKeys()).toEqual([]);
+      const d = deferred<string>();
+      const s2 = holds.hold('y');
+      const q = holds.load('y', () => d.promise);
+      s2();
+      await next();
+      d.resolve('y');
+      await q;
+      await next();
+      expect(holds.idleKeys()).toEqual([]);
+      expect(evicted).toEqual([]);
+    });
+  });
 });
