@@ -4,6 +4,7 @@ export * from './destruction';
 export * from './floors';
 export * from './maps';
 export * from './misc';
+export * from './olderLayouts';
 export * from './operators';
 export * from './svg';
 export {

@@ -124,17 +124,17 @@ Keys follow the in-game Match Replay, with a few additions.
 
 Press `F` (or pick Free in the camera buttons), then:
 
-| Input           | Action                                                           |
-| --------------- | ---------------------------------------------------------------- |
-| `W` `A` `S` `D` | Move along the view                                              |
-| `X`             | Up                                                               |
-| `Z` or `Ctrl`   | Down                                                             |
-| `Shift` (hold)  | 4× faster                                                        |
-| `Alt` (hold)    | 0.25× (slow)                                                     |
+| Input              | Action                                                                                    |
+| ------------------ | ----------------------------------------------------------------------------------------- |
+| `W` `A` `S` `D`    | Move along the view                                                                       |
+| `X`                | Up                                                                                        |
+| `Z` or `Ctrl`      | Down                                                                                      |
+| `Shift` (hold)     | 4× faster                                                                                 |
+| `Alt` (hold)       | 0.25× (slow)                                                                              |
 | `Caps Lock` (hold) | 0.25× (slow), the game's move-slow key; change it under **Settings › Camera › Move slow** |
-| Mouse wheel     | Base speed (×0.1 to ×16; **Settings › Camera › Free cam speed**) |
-| Right-drag      | Look around; the mouse is captured while the button is held      |
-| Left-drag       | Look around without capturing the mouse                          |
+| Mouse wheel        | Base speed (×0.1 to ×16; **Settings › Camera › Free cam speed**)                          |
+| Right-drag         | Look around; the mouse is captured while the button is held                               |
+| Left-drag          | Look around without capturing the mouse                                                   |
 
 `Space` stays play / pause and `Q` / `E` still switch players, so they do not fly the camera. While `Ctrl` or `Alt` is held, the other keys (pause, player switch) wait until you let go. Mouse sensitivity and Invert Y are under **Settings › Camera**. The free camera works while paused.
 
@@ -174,3 +174,11 @@ Hover a badge for the reason (the version, build and layout the reader used, or 
 A replay is drawn with the game files of its own build: the map, operators, gadgets and weapon attachments come from that build. Your installed game covers its own season. For any other season, **Settings › Game files** downloads the core files and the map that replay needs from Steam with DepotDownloader (sign in once with the Steam app's QR code; there is no password field). With **Download automatically** on, opening such a replay starts the download by itself. Until the files are there, the round still plays, drawn with your installed game's models and, when it has the same map, its map. A full build is about 53 GB; one map and the core files are a few GB.
 
 Some builds cannot be downloaded because the app does not know their Steam depot manifests. This covers builds released between mid-March 2024 and mid-February 2025 (the later Y9S1 patches to Y9S4, including the Y9S3 replays of late 2024), builds before September 2023, and a build newer than the app. The game-files line of such a round says which case it is; update the app for a newer build.
+
+Some maps changed since older replays were recorded (for example Coastline, Kanal, House, Oregon and Presidential
+Plane in Y10S4, Outback in Y11S1). Your installed game only has their current layout, so the loading screen says
+**Older map layout**, names the map and the replay's season, and offers what can get it: **Download Y10S4 map files**
+(after a Steam sign-in when needed; the screen stays up, **Show downloads** opens Settings › Game files), or, for a
+season whose files cannot be downloaded (Y9S3), says so. **Show current layout (geometry may differ)** draws the
+round on the map's current layout instead: walls, doors and holes may not match what was played. It is never chosen
+by itself and lasts until the app is closed. **Watch without map** plays the round without one.

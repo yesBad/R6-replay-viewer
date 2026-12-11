@@ -7,16 +7,27 @@ export type { WeaponClass, WeaponInfo } from './weapons';
 export { normalizeWeaponHash, WEAPONS, weaponByHash, weaponType } from './weapons';
 
 // ── floors ──
-export function floorsFor(mapKey: string | undefined): FloorInfo[] {
+/**
+ * Floors of a map: the current layout's, or with `worldId` (the replay's `worldid`) that World's bands, which
+ * differ for an older layout measured on its own (unit 140).
+ */
+export function floorsFor(mapKey: string | undefined, worldId?: string): FloorInfo[] {
+  const w = worldId ? mapByWorldId(worldId) : undefined;
+  if (w && w.key === mapKey) return w.floors;
   return mapByKey(mapKey)?.floors ?? genericFloors();
 }
 /** Floors for a replay `worldid` (generic storeys for unknown maps). */
 export function floorsForWorld(worldId: string | undefined): FloorInfo[] {
   return mapByWorldId(worldId)?.floors ?? genericFloors();
 }
-/** Floor for feet height `z` on a map, with hysteresis against `prev`. */
-export function floorForZ(mapKey: string | undefined, z: number, prev?: FloorKey): FloorKey | undefined {
-  return floorForZIn(floorsFor(mapKey), z, prev);
+/** Floor for feet height `z` on a map (World `worldId`, see `floorsFor`), with hysteresis against `prev`. */
+export function floorForZ(
+  mapKey: string | undefined,
+  z: number,
+  prev?: FloorKey,
+  worldId?: string,
+): FloorKey | undefined {
+  return floorForZIn(floorsFor(mapKey, worldId), z, prev);
 }
 
 // ── modes ──

@@ -4,16 +4,19 @@
  * Sources:
  * - Current world ids + package names: read from the installed map forges' package trailers (Y11S3,
  *   `learn.ts maps`), matching docs/research/rec-format.md §6.
- * - Older world ids (pre-Y10 replays): ported from redraskal/r6-dissect `dissect/header.go` (MIT,
- *   © 2022 Benjamin Ryan).
+ * - Older world ids (`worldIds[1..]`: a map's World before the game re-exported it): ported from
+ *   redraskal/r6-dissect `dissect/header.go` (MIT, © 2022 Benjamin Ryan). Local replays use them up to Y10S4
+ *   (Outback: Y11S1); the current install no longer holds them. Seasons and floors: `olderLayouts.ts` (unit 140).
  * - Bomb site names: Holdi601/3DHeat-Ext-R6 `sites.json` (MIT, © 2026 Holdi601), newest map version.
  * - Floors: derived from pawn feet-height histograms of the local replays (`learned.ts`, see
- *   `floors.ts`); maps never seen locally use generic storeys with the map's real floor list.
+ *   `floors.ts`); maps never seen locally use generic storeys with the map's real floor list. An older
+ *   layout uses its own measured levels, else the current layout's (`floorsOf`).
  */
 import type { FloorInfo, FloorKey, MapInfo } from '@r6/shared';
 import { MOCK_FLOORS, MOCK_MAP_KEY, MOCK_MAP_NAME, MOCK_WORLD_ID } from '@r6/shared';
 import { FLOOR_LABELS, floorsFromLevels } from './floors';
 import { LEARNED_MAPS } from './learned';
+import { OLDER_LAYOUTS, type OlderLayout } from './olderLayouts';
 
 /** Generic floors relative to ground level `z0` (storey ≈ 3.6 m). */
 export function genericFloors(z0 = 0, storey = 3.6, basement = true, upper = 2): FloorInfo[] {
@@ -356,14 +359,23 @@ export const MAP_FLOOR_KEYS: Record<string, readonly FloorKey[]> = Object.fromEn
   ROWS.map((r) => [r.key, r.floors]),
 );
 
-/** Learned bands apply only to the map version (world id) they were measured on. */
+/**
+ * Bands of one World of a map: the levels learned on it (current layout: `learned.ts`; older layout: its own
+ * `olderLayouts.ts` levels), else, for an older layout, the current layout's learned levels (every measured
+ * older layout matched them within 0.05 m, docs/units/140-older-maps.md), else generic storeys.
+ */
 function floorsOf(r: Row, worldId = r.worldIds[0]): FloorInfo[] {
   const learned = LEARNED_MAPS[r.key];
+  const current = learned?.levels.length && learned.worldId === r.worldIds[0] ? learned : undefined;
   if (learned?.levels.length && learned.worldId === worldId) return floorsFromLevels(learned.levels);
+  if (worldId === r.worldIds[0]) return genericFloorsFor(r.floors);
+  const own = OLDER_LAYOUTS[worldId]?.levels;
+  if (own?.length) return floorsFromLevels(own);
+  if (current) return floorsFromLevels(current.levels);
   return genericFloorsFor(r.floors);
 }
 
-/** Older map versions (pre-rework world ids): same identity, generic floors (different z-origin). */
+/** Older map versions whose bands differ from the current layout's (same identity otherwise). */
 const LEGACY: [worldId: string, map: MapInfo][] = [];
 
 export const MAPS: MapInfo[] = [
@@ -383,11 +395,11 @@ export const MAPS: MapInfo[] = [
 ];
 
 for (const r of ROWS) {
-  const learned = LEARNED_MAPS[r.key];
-  if (!learned?.levels.length) continue; // main entry already uses generic floors
   const main = MAPS.find((m) => m.key === r.key) as MapInfo;
-  for (const w of r.worldIds)
-    if (w !== learned.worldId) LEGACY.push([w, { ...main, floors: floorsOf(r, w) }]);
+  for (const w of r.worldIds.slice(1)) {
+    const floors = floorsOf(r, w);
+    if (JSON.stringify(floors) !== JSON.stringify(main.floors)) LEGACY.push([w, { ...main, floors }]);
+  }
 }
 
 const byWorld = new Map<string, MapInfo>();
@@ -404,6 +416,24 @@ export function mapByWorldId(worldId: string | undefined): MapInfo | undefined {
 export function mapByKey(key: string | undefined): MapInfo | undefined {
   return key ? byKey.get(key) : undefined;
 }
+/** A replay world id that is an older layout of a known map (not the map's current World). */
+export interface OlderLayoutInfo {
+  map: MapInfo;
+  worldId: string;
+  /** The map's current World (what the installed game has). */
+  currentWorldId: string;
+  /** Local-replay facts (`olderLayouts.ts`), when this World was seen in the corpus. */
+  seen?: OlderLayout;
+}
+
+/** The older layout behind `worldId`, or undefined for a current World or an unknown id. */
+export function olderLayout(worldId: string | undefined): OlderLayoutInfo | undefined {
+  const map = mapByWorldId(worldId);
+  if (!map || !worldId || map.worldIds[0] === worldId) return undefined;
+  const seen = OLDER_LAYOUTS[worldId];
+  return { map, worldId, currentWorldId: map.worldIds[0], ...(seen ? { seen } : {}) };
+}
+
 /** Display name for a world id, falling back to "Unknown map (<id>)". */
 export function mapName(worldId: string | undefined): string {
   return mapByWorldId(worldId)?.name ?? `Unknown map${worldId ? ` (${worldId})` : ''}`;

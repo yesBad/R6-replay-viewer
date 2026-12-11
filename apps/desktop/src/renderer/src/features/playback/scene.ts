@@ -175,15 +175,16 @@ function resolveMapKey(round: RoundData): string | undefined {
  */
 export function roundFloors(round: RoundData): FloorInfo[] {
   const key = indexOf(round).mapKey;
-  return key ? [...floorsFor(key)].sort((a, b) => a.zMin - b.zMin) : [];
+  return key ? [...floorsFor(key, round.header?.worldId)].sort((a, b) => a.zMin - b.zMin) : [];
 }
 
-function buildFloors(mapKey: string, tr: PlayerTrack): Uint8Array {
+/** `worldId`: the replay's World, whose bands an older layout may have of its own (unit 140). */
+function buildFloors(mapKey: string, tr: PlayerTrack, worldId: string | undefined): Uint8Array {
   const n = tr.t.length;
   const out = new Uint8Array(n);
   let prev: FloorKey | undefined;
   for (let i = 0; i < n; i++) {
-    const f = floorForZ(mapKey, tr.pos[i * 3 + 2], prev);
+    const f = floorForZ(mapKey, tr.pos[i * 3 + 2], prev, worldId);
     prev = f;
     const k = f ? FLOOR_KEYS.indexOf(f) : -1;
     out[i] = k < 0 ? 255 : k;
@@ -217,7 +218,7 @@ function buildIndex(round: RoundData): RoundIndex {
       dbno: [],
       ops: [],
       opT: [],
-      floors: mapKey && track?.t.length ? buildFloors(mapKey, track) : undefined,
+      floors: mapKey && track?.t.length ? buildFloors(mapKey, track, round.header?.worldId) : undefined,
       weapons: [],
       weaponHints: new Int32Array(0),
       switchT: new Float64Array(0),

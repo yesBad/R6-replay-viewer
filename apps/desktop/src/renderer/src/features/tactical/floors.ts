@@ -14,6 +14,8 @@ export interface FloorSource {
   /** True when the floors come from the MapScene manifest (else the game-data table). */
   fromManifest: boolean;
   mapKey?: string;
+  /** The replay's World: an older layout may have bands of its own (unit 140). */
+  worldId?: string;
   /** Walking surface per floor (see `estimateSurfaces`), when known. */
   surfaces?: Map<FloorKey, number>;
 }
@@ -29,9 +31,10 @@ export function sortFloors(floors: readonly FloorInfo[]): FloorInfo[] {
 export function resolveFloors(
   manifestFloors: readonly FloorInfo[] | undefined,
   mapKey?: string,
+  worldId?: string,
 ): FloorSource {
   if (manifestFloors?.length) return { floors: sortFloors(manifestFloors), fromManifest: true, mapKey };
-  return { floors: sortFloors(floorsFor(mapKey)), fromManifest: false, mapKey };
+  return { floors: sortFloors(floorsFor(mapKey, worldId)), fromManifest: false, mapKey, worldId };
 }
 
 /**
@@ -42,7 +45,7 @@ export function resolveFloors(
  */
 export function autoFloor(src: FloorSource, z: number, prev?: FloorKey): FloorKey | undefined {
   if (src.fromManifest || !src.mapKey) return floorForZIn(src.floors, z, prev);
-  return floorForZ(src.mapKey, z, prev) ?? floorForZIn(src.floors, z, prev);
+  return floorForZ(src.mapKey, z, prev, src.worldId) ?? floorForZIn(src.floors, z, prev);
 }
 
 /** Plain band lookup (no hysteresis) for markers; clamps to the nearest band. */

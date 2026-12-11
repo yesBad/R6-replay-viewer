@@ -27,6 +27,15 @@ import { create } from 'zustand';
 import { invoke } from '../bridge';
 import { withAutoQuality } from '../features/settings/autoQuality';
 import { assetBuildKey, assetBuildOptions, buildTag, liveAssetOptions, roundBuildKey } from './assetBuild';
+import { currentLayoutFor } from './currentLayout';
+
+export {
+  chooseCurrentLayout,
+  clearCurrentLayout,
+  currentLayoutFor,
+  onCurrentLayoutChange,
+} from './currentLayout';
+
 import { subscribe } from './events';
 import { finishRound, initLoadSignals, trackMapScene, useLoadSignals } from './loading';
 import { setPlayerNamesHidden, trackPlayerNames, useNamesVersion } from './playerNames';
@@ -395,6 +404,8 @@ export interface LoadedMapScene {
   /** Base URL that manifest-relative uris resolve against. */
   baseUrl: string;
   manifest: MapSceneManifest;
+  /** Unit 140: the current World loaded in place of the round's older layout (the user's choice). */
+  layoutOf?: string;
 }
 
 /** Why a build's MapScene job failed (its last job error), from the asset status; undefined when unknown. */
@@ -467,7 +478,9 @@ export function clearManifestMemo(): void {
 /**
  * Ensure (build if needed) and fetch a map scene manifest; null when no scene is available. `buildKey` = the game
  * build to take it from (default: the current round's, see assetBuild.ts). The manifest is memoized (see
- * `fetchManifest`).
+ * `fetchManifest`). An older map layout the user chose to see with its current layout (./currentLayout.ts, unit 140)
+ * still comes from the round's own build when that build is here (downloaded after the choice); otherwise the live
+ * install's current World of that map loads instead (`layoutOf`), tracked under `worldId`.
  */
 export async function loadMapScene(
   worldId: string,
@@ -475,26 +488,39 @@ export async function loadMapScene(
 ): Promise<LoadedMapScene | null> {
   trackMapScene(worldId, 'ensuring');
   try {
-    let ref = await invoke('assets:ensureMapScene', worldId, assetBuildOptions(buildKey));
+    const stand = currentLayoutFor(worldId);
+    let ref =
+      !stand || buildKey ? await invoke('assets:ensureMapScene', worldId, assetBuildOptions(buildKey)) : null;
     // the round's own build could not provide the map (files missing, build failed): the live install's map
     // of the same world is closer to the game than the ghost map
-    if (!ref && buildKey) {
+    if (!ref && buildKey && !stand) {
       const why = await mapSceneFailure(worldId, buildKey);
       console.warn(
         `[map] ${worldId} unavailable from build ${buildKey}${why ? ` (${why})` : ''}; using the live install's map`,
       );
       ref = await invoke('assets:ensureMapScene', worldId, liveAssetOptions());
     }
+    let layoutOf: string | undefined;
+    if (!ref && stand) {
+      ref = await invoke('assets:ensureMapScene', stand, liveAssetOptions());
+      if (ref) layoutOf = stand;
+    }
     if (!ref) {
-      const why = await mapSceneFailure(worldId);
-      if (why) console.warn(`[map] ${worldId} unavailable: ${why}`);
+      const why = await mapSceneFailure(stand ?? worldId);
+      if (why)
+        console.warn(`[map] ${stand ? `current layout ${stand} of ` : ''}${worldId} unavailable: ${why}`);
       trackMapScene(worldId, 'unavailable');
       return null;
     }
     trackMapScene(worldId, 'manifest');
     const manifest = await fetchManifest(ref.manifestUrl);
     trackMapScene(worldId, 'ready');
-    return { manifestUrl: ref.manifestUrl, baseUrl: ref.manifestUrl.replace(/[^/]+$/, ''), manifest };
+    return {
+      manifestUrl: ref.manifestUrl,
+      baseUrl: ref.manifestUrl.replace(/[^/]+$/, ''),
+      manifest,
+      ...(layoutOf ? { layoutOf } : {}),
+    };
   } catch (e) {
     trackMapScene(worldId, 'error', e instanceof Error ? e.message : String(e));
     throw e;
@@ -503,7 +529,8 @@ export async function loadMapScene(
 
 export function useMapScene(worldId: string | undefined): AsyncState<LoadedMapScene | null> {
   const key = assetBuildKey();
-  return useAsync(worldId ? `mapscene:${buildTag(key)}:${worldId}` : null, () =>
+  const stand = currentLayoutFor(worldId);
+  return useAsync(worldId ? `mapscene:${buildTag(key)}:${worldId}${stand ? `>${stand}` : ''}` : null, () =>
     loadMapScene(worldId as string, key),
   );
 }
