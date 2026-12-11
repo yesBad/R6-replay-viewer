@@ -10,6 +10,7 @@ import path from 'node:path';
 import { mapName } from '@r6/game-data';
 import {
   chainScores,
+  chainStartingScores,
   formatSupport,
   KNOWN_CONTAINER_VERSIONS,
   matchProfile,
@@ -122,8 +123,10 @@ export async function fallbackSummary(
     ),
   );
   const ok = read.filter((r): r is RoundHeaderSummary => !!r);
-  // before Y9S4: winners from the score chain of the readable rounds (unit 142)
+  // before Y9S4: winners from the score chain of adjacent readable rounds (unit 142), then from the round
+  // before by number where the chain does not reach (unit 144)
   chainScores(ok);
+  chainStartingScores(read);
   const rounds: RoundSummary[] = mf.files.map(
     (f, i) =>
       read[i]?.summary ?? {
