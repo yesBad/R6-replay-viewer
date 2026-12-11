@@ -13,6 +13,7 @@ import type {
   TeamIndex,
 } from '@r6/shared';
 import { parseLegacyRound } from '../legacy';
+import { chainStartingScores } from '../legacy/outcome';
 import { openRecProbe, type RecHeader } from './container';
 import {
   type FormatSupport,
@@ -230,6 +231,20 @@ export function matchProfile(profiles: readonly FormatSupport[]): FormatSupport 
   return { ...best, reason: best.reason ? `${best.reason}; ${note}` : note };
 }
 
+/**
+ * Rounds whose header has no `startingteamscore` (before Y9S4) start from the previous round's
+ * `teamscore` (unit 142): fills `startingScores` and the winner where the match's score chain holds.
+ */
+export function chainScores(rounds: readonly RoundHeaderSummary[]): void {
+  const chain = chainStartingScores(rounds.map((r) => r.header));
+  rounds.forEach((r, i) => {
+    const before = chain[i];
+    if (!before || r.header.raw.some(([k]) => k === 'startingteamscore0')) return;
+    r.header.startingScores = before;
+    r.summary.winnerTeam = winnerOf(r.header);
+  });
+}
+
 /** Start time from a `Match-YYYY-MM-DD_HH-MM-SS-…` folder name (local time), for headers without one. */
 export function startTimeFromMatchFolder(name: string): number | undefined {
   const m = /^Match-(\d{4})-(\d\d)-(\d\d)_(\d\d)-(\d\d)-(\d\d)/.exec(name);
@@ -259,6 +274,7 @@ export async function summarizeMatch(
   const files = await listRoundFiles(folder);
   if (!files.length) throw new Error(`no .rec files in ${folder}`);
   const rounds = await Promise.all(files.map((f, i) => summarizeRound(f, i)));
+  chainScores(rounds);
   const first = rounds[0];
   const profile = matchProfile(rounds.map((r) => r.profile));
   const startTime = first.header.startTime || startTimeFromMatchFolder(path.basename(folder)) || 0;

@@ -32,6 +32,7 @@ import { headerFromKV, listRoundFiles, summarizeMatch } from '../core/summary';
 import { UnsupportedReplayError } from '../core/version';
 import { zstdBackend } from '../core/zstd';
 import { parseLegacyRound, readLegacyHeader } from '../legacy';
+import { previousRoundScores } from '../legacy/previous';
 import { createRoundCache, type RoundCache } from '../serialize';
 import { assembleRound } from './assemble';
 import { hasStartingScores, idByProfileOf, legacyBodyRound, mergeBodyPlayers } from './bodyPlayers';
@@ -261,6 +262,8 @@ export async function parseRound(input: string | Uint8Array, opts: ParseOptions 
       file: typeof input === 'string' ? input : undefined,
       matchId: opts.matchId,
       roundIndex: opts.roundIndex,
+      previousScores:
+        typeof input === 'string' && legacy ? await previousRoundScores(input, legacy.kv) : undefined,
     });
     return withProfile(round, lp);
   }
@@ -270,6 +273,11 @@ export async function parseRound(input: string | Uint8Array, opts: ParseOptions 
       file: typeof input === 'string' ? input : undefined,
       matchId: opts.matchId,
       roundIndex: opts.roundIndex,
+      // before Y9S4 the previous round's score decides the winner when the body's team score does not
+      previousScores:
+        typeof input === 'string' && probe.header
+          ? await previousRoundScores(input, probe.header.kv)
+          : undefined,
     });
     return withProfile(round, profile);
   }

@@ -11,11 +11,17 @@ import { CODES, type LegacyEra, type LegacyHeaderInfo, legacyEraOf } from './era
 import { buildLegacyRound } from './round';
 
 export { CODES as LEGACY_CODES, type LegacyEra, type LegacyEraId, legacyEraOf } from './eras';
+export { type ChainRound, chainStartingScores, scoreWinner } from './outcome';
 
 export interface LegacyParseOptions {
   file?: string;
   matchId?: string;
   roundIndex?: number;
+  /**
+   * Team scores after the match's previous round (its header `teamscore0/1`). Before Y9S4 the header has
+   * no starting scores; this decides the winner when the body's team score does not (unit 142).
+   */
+  previousScores?: [number, number];
 }
 
 /** True when the legacy parser claims this header (`version`, `code`, container version): Y7S1 … Y11S2. */
@@ -90,6 +96,7 @@ export async function parseLegacyRound(bytes: Uint8Array, opts: LegacyParseOptio
     roundIndex: opts.roundIndex,
     era,
     containerMs,
+    previousScores: opts.previousScores,
   });
 }
 

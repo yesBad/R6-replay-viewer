@@ -98,8 +98,11 @@ export interface LegacyEra {
   season?: string;
   /** Build code the version switches use (header `code`, else the season's first code). */
   code: number;
-  /** How well the era is verified: real replays with golden output, or byte layouts only. */
-  verified: 'golden' | 'layout';
+  /**
+   * How well the era is verified: real replays with r6-dissect's golden output, real replays checked
+   * against their header scores and the patched r6-dissect (unit 142), or byte layouts only.
+   */
+  verified: 'golden' | 'real' | 'layout';
 }
 
 function eraOfCode(code: number): LegacyEraId {
@@ -117,6 +120,10 @@ function eraOfCode(code: number): LegacyEraId {
 
 /** Eras checked against r6-dissect's own test replays and golden JSON (docs/units/79-rec-legacy.md). */
 const GOLDEN: ReadonlySet<LegacyEraId> = new Set(['Y8S1-Y8S3', 'Y9S1U3-Y9S2']);
+/** Eras checked on local real replays (no golden output): docs/units/142-legacy-accuracy.md. */
+const REAL: ReadonlySet<LegacyEraId> = new Set(['Y9S3']);
+const verifiedOf = (era: LegacyEraId): LegacyEra['verified'] =>
+  GOLDEN.has(era) ? 'golden' : REAL.has(era) ? 'real' : 'layout';
 
 /**
  * Classify a header. The season in `version` decides; when it does not parse, the build `code` and the
@@ -152,7 +159,7 @@ export function legacyEraOf(h: LegacyHeaderInfo): LegacyEra {
       era,
       season: v.id,
       code,
-      verified: GOLDEN.has(era) ? 'golden' : 'layout',
+      verified: verifiedOf(era),
     };
   }
   const cv = h.containerVersion;
@@ -171,7 +178,7 @@ export function legacyEraOf(h: LegacyHeaderInfo): LegacyEra {
         reason: `build ${headerCode} (${era}; version "${h.version}" unreadable)`,
         era,
         code: headerCode,
-        verified: GOLDEN.has(era) ? 'golden' : 'layout',
+        verified: verifiedOf(era),
       };
     }
     return {

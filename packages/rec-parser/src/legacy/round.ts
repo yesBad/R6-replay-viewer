@@ -1,8 +1,9 @@
 /**
  * Legacy scan → RoundData (unit 79). Times come from the container's frame time table through the tick of
  * the channel entry holding each marker; without channel framing they are rebuilt from the round clock.
- * The round winner before Y9S4 (no `startingteamscore` keys) follows r6-dissect `dissect/time.go` roundEnd
- * (redraskal/r6-dissect commit e6c2ca8, MIT © 2022 Benjamin Ryan). Assembly (`assembleRound`) then fills
+ * The round winner before Y9S4 (no `startingteamscore` keys) comes from the team score in the body, else the
+ * previous round's score, else r6-dissect `dissect/time.go` roundEnd (redraskal/r6-dissect commit e6c2ca8,
+ * MIT © 2022 Benjamin Ryan) checked against the header score (unit 142, `outcome.ts`). Assembly (`assembleRound`) then fills
  * phases, the round end and the outcome, so the library and the HUD read a legacy round like any other.
  */
 import { findOperator, operatorById, resolveOperator } from '@r6/game-data';
@@ -15,18 +16,21 @@ import type {
   PlayerInfo,
   RoundData,
   RoundPhases,
-  ScoreboardRow,
   TeamIndex,
 } from '@r6/shared';
 import type { MatchEventsResult } from '../contracts';
-import { headerFromKV } from '../core/summary';
-import { assembleRound } from '../match/assemble';
+import { headerFromKV, winnerOf } from '../core/summary';
+import { assembleRound, DEFUSER_S } from '../match/assemble';
 import { DECODER_ORDER } from '../match/decoders';
 import type { LegacyContainer } from './container';
 import { CODES, type LegacyEra } from './eras';
+import { constrainWinner, type Scores, scoreWinner, treeScoreboard, treeTeamScores } from './outcome';
 import { LegacyScanner, type LPlayer, RECRUIT_ID, type ScanResult, sideOfOp, type Update } from './scan';
+import { readTree } from './tree';
 
 const PHASE_JUMP_S = 5;
+/** A last defender death this close to the detonation (s) is left to the detonation. */
+const DETONATION_MARGIN_S = 2;
 /** Repeated defuser-timer packets of one attempt are closer than this (s). */
 const ATTEMPT_GAP_S = 2;
 
@@ -36,9 +40,17 @@ export interface BuildOptions {
   roundIndex?: number;
   era: LegacyEra;
   containerMs: number;
+  /** Team scores after the match's previous round (unit 142): decides the winner before Y9S4. */
+  previousScores?: Scores;
 }
 
 const round1 = (x: number) => Math.round(x * 10) / 10;
+
+const VERIFIED: Record<LegacyEra['verified'], string> = {
+  golden: 'checked against r6-dissect golden output',
+  real: 'checked on real replays against the header scores and the patched r6-dissect',
+  layout: 'byte layout only, not checked on a real replay',
+};
 
 /** Header players → scanner players (r6-dissect Header.Players). */
 function headerPlayers(players: PlayerInfo[], code: number): LPlayer[] {
@@ -227,6 +239,7 @@ export function buildLegacyRound(c: LegacyContainer, opts: BuildOptions): RoundD
     recordingProfileId: header.recordingProfileId,
     players: hp,
   }).run();
+  const tree = readTree(c.body);
 
   // ── players ──
   const players: PlayerInfo[] = scan.players.map((p, index) => ({
@@ -355,33 +368,84 @@ export function buildLegacyRound(c: LegacyContainer, opts: BuildOptions): RoundD
 
   // ── winner before Y9S4: the header has no starting scores ──
   const hasStart = c.kv.some(([k]) => k === 'startingteamscore0');
+  let winnerSource = 'header starting scores';
   if (!hasStart) {
-    const w = dissectWinner(players, events, attackerTeam);
     const fs = header.finalScores;
-    if (w.winner !== undefined) {
-      header.startingScores = [fs[0] - (w.winner === 0 ? 1 : 0), fs[1] - (w.winner === 1 ? 1 : 0)];
-      warn(
-        `no startingteamscore keys (before Y9S4): winner team ${w.winner} from the round events (${w.reason}, r6-dissect roundEnd)`,
-      );
-    } else {
-      header.startingScores = [fs[0], fs[1]];
-      warn(`no startingteamscore keys (before Y9S4) and no decidable winner: ${w.reason}`);
+    const ts = treeTeamScores(scan.players, tree);
+    winnerSource = '';
+    const tried: string[] = [];
+    if (!ts) tried.push('no team score in the body');
+    else {
+      if (ts.end[0] === fs[0] && ts.end[1] === fs[1] && scoreWinner(ts.start, ts.end) !== undefined) {
+        header.startingScores = [ts.start[0], ts.start[1]];
+        winnerSource = 'team score in the body';
+      } else
+        tried.push(
+          `the team score in the body (${ts.start.join('-')} to ${ts.end.join('-')}) does not fit the header score ${fs.join('-')}`,
+        );
+    }
+    const prev = opts.previousScores;
+    if (!winnerSource && prev) {
+      if (scoreWinner(prev, fs) !== undefined) {
+        header.startingScores = [prev[0], prev[1]];
+        winnerSource = "previous round's score";
+      } else tried.push(`the previous round's score ${prev.join('-')} does not lead to ${fs.join('-')}`);
+    }
+    if (!winnerSource) {
+      const w = dissectWinner(players, events, attackerTeam);
+      const k = constrainWinner(w.winner, fs, header.roundNumber);
+      const why = `no startingteamscore keys (before Y9S4); ${tried.join('; ') || 'no previous round score'}`;
+      if (k.winner === undefined) {
+        header.startingScores = [fs[0], fs[1]];
+        warn(`${why}; no decidable winner: ${w.reason}`);
+      } else {
+        header.startingScores = [fs[0] - (k.winner === 0 ? 1 : 0), fs[1] - (k.winner === 1 ? 1 : 0)];
+        winnerSource = k.changed ? 'header score' : `round events (${w.reason})`;
+        warn(
+          k.changed
+            ? `${why}; winner team ${k.winner}: the only team with a point after round ${header.roundNumber + 1} (round events: ${w.winner === undefined ? 'no winner' : `team ${w.winner}`}, ${w.reason})`
+            : `${why}; winner team ${k.winner} from the round events (${w.reason}, r6-dissect roundEnd)`,
+        );
+      }
     }
   }
 
-  // ── scoreboard ──
-  const scoreboard: ScoreboardRow[] = [];
+  // ── round end after a plant: eliminating the defenders ends the round before the defuser goes off ──
+  const winner = winnerOf(header);
+  if (plantAt !== undefined && attackerTeam !== undefined && winner === attackerTeam) {
+    const defenders = players.filter((p) => p.teamIndex !== attackerTeam).map((p) => p.index);
+    const deathAt = new Map<number, number>();
+    for (const e of events) if (e.kind === 'kill' && !deathAt.has(e.victim)) deathAt.set(e.victim, e.t);
+    const lastDeath = Math.max(...defenders.map((i) => deathAt.get(i) ?? Number.POSITIVE_INFINITY));
+    // a margin before the detonation: event times can be about 1 s off, and the blast itself kills
+    if (defenders.length && lastDeath >= plantAt && lastDeath < plantAt + DEFUSER_S - DETONATION_MARGIN_S) {
+      events.push({ kind: 'roundEnd', t: lastDeath, winnerTeam: winner, reason: 'elimination' });
+      events.sort((a, b) => a.t - b.t);
+    }
+  }
+
+  // ── scoreboard: per player, the stats entities (with deaths; unit 142), else r6-dissect's fixed offsets
+  // (which miss rows whose id is not 30 bytes on, and every row from Y9S3) ──
+  const scoreboard = treeScoreboard(scan.players, tree);
+  const fromTree = scoreboard.length;
+  const placed = new Set(scoreboard.map((r) => r.playerIndex));
   for (const row of scan.scoreboard.values()) {
     const i = scan.players.findIndex((p) => p.dissectId === row.dissectId);
-    if (i >= 0)
+    if (i >= 0 && !placed.has(i)) {
+      placed.add(i);
       scoreboard.push({
         playerIndex: i,
         score: row.score ?? 0,
         kills: row.kills ?? 0,
         assists: row.assists ?? 0,
       });
+    }
   }
   scoreboard.sort((a, b) => a.playerIndex - b.playerIndex);
+  const fromOffsets = scoreboard.length - fromTree;
+  const scoreboardSource = [fromTree ? 'stats entities' : '', fromOffsets ? 'r6-dissect offsets' : '']
+    .filter(Boolean)
+    .join(' and ');
 
   const startOperators = scan.players.map((p) =>
     p.startOp && p.startOp !== '0' && p.startOp !== p.op ? resolveOperator({ id: p.startOp }) : undefined,
@@ -412,11 +476,11 @@ export function buildLegacyRound(c: LegacyContainer, opts: BuildOptions): RoundD
         ? {
             ok: true,
             ms,
-            note: `legacy scanner (r6-dissect markers), ${opts.era.reason}: ${players.length} players, ${kills} kills, times from ${tm.source}${failures ? `; reader stops: ${failures}` : ''}`,
+            note: `legacy scanner (r6-dissect markers), ${opts.era.reason}: ${players.length} players, ${kills} kills, times from ${tm.source}, winner from the ${winnerSource || 'round events'}${scoreboardSource ? `, scoreboard from the ${scoreboardSource}` : ''}${failures ? `; reader stops: ${failures}` : ''}`,
           }
         : { ok: true, ms: 0, note: `not decoded (legacy ${opts.era.era} format)` };
   warn(
-    `${opts.era.era} replay (${opts.era.verified === 'golden' ? 'checked against r6-dissect golden output' : 'byte layout only, not checked on a real replay'}): tracks, weapons, devices, health, loadouts, misc and destruction are not decoded`,
+    `${opts.era.era} replay (${VERIFIED[opts.era.verified]}): tracks, weapons, devices, health, loadouts, misc and destruction are not decoded`,
   );
   if (tm.source !== 'frame table')
     warn(`event times rebuilt from the ${tm.source} (no channel framing): about ±1 s`);

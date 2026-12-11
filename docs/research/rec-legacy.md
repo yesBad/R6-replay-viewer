@@ -245,15 +245,23 @@ r6-dissect searches the whole decompressed buffer for each marker. It then runs 
 
 - **From Y9S4** the header has `startingteamscore0/1`. Assembly takes the winner from the score change, as
   in Y11S3.
-- **Before Y9S4** r6-dissect's roundEnd decides (`r6d/time.go:46`), in this order:
-  1. A defuse complete: the defuser's team wins.
-  2. A plant complete: the planter's team wins.
-  3. All players of one team dead: the other team wins.
-  4. Otherwise time runs out, and the defenders win.
-- `header.startingScores` is derived from that winner and `teamscore0/1`, so `assembleRound` reaches the
-  same outcome.
-- Measured: the winner matches the golden JSON on all 9 samples. `ranked_1` is a time-out; the others are
-  eliminations.
+- **Before Y9S4** the header has only `teamscore0/1`, the score **after** the round (measured on Y9S3: round 1
+  reads 0–1 or 1–0). The winner comes from, in order (unit 142, `legacy/outcome.ts`):
+  1. The team score in the body (§10): its first value is the score before the round, its last the score
+     after. Used when the last values equal the header and exactly one team gained one point.
+  2. The previous round's `teamscore` (`previousScores` option), with the same check.
+  3. r6-dissect's roundEnd (`r6d/time.go:46`): a defuse complete, then a plant complete, then a team all
+     dead, else time (defenders win). A team that has no point after the round cannot have won it: when
+     `teamscore0 + teamscore1 = roundnumber + 1` and one team is on 0, the header overrides the events.
+- `header.startingScores` is set from that, so `assembleRound` reaches the same outcome.
+- The library summary reads headers only. Before Y9S4 it chains the scores across the match's rounds
+  (`chainScores`): a round starts from the previous round's `teamscore` when the round numbers follow on and
+  one team gained one point.
+- A plant followed by the last defender's death before the defuser goes off (45 s) ends the round by
+  **elimination**, not detonation. Measured on Y9S3: in 2 of the 3 such rounds the clock drops to 0 at that
+  death.
+- Measured: the winner matches the golden JSON on all 9 samples (all 9 now decided by the body's team score;
+  `ranked_1` is a time-out, the others eliminations), and the header score chain on all 21 Y9S3 rounds (§10).
 
 ## 7. Not decoded: positions and the other channels
 
@@ -287,3 +295,43 @@ The Y11S2 feed-row reader was run on all 205 local Y11S3 rounds and compared wit
 - **Winners.** 205/205 equal.
 - **Players.** 197/205 equal: 6 rounds of that match (the name), plus 2 rounds whose header lists 9 players
   where the body has a 10th record (`2026-11-22_16-04-10` R01, `2026-11-30_20-04-31` R02).
+
+## 10. Property-tree records before Y11S3 and the Y9S3 check (unit 142)
+
+The body before Y11S3 is the same property tree as in Siege X (rec-format.md): `0x23 [u64 entity][u32 hash]
+[u8 n][n]` sets a property on an entity, `0x22 [u32 hash][u8 n][n]` and `0x26 [u32 hash][u32 index][u8 n][n]`
+continue on that entity, and `0x1b [u64 parent][u32 hash][u64 child]` links a child entity. r6-dissect reads
+fixed offsets from markers; from Y9S3 those miss the stats rows (the entity id comes 9 bytes **before** the
+counter, not 30 bytes after it) and the defuser carrier. `legacy/tree.ts` resolves the owner of each value
+instead (measured on Y9S3; also present on the Y8S1, Y8S2 and Y9S1 Update 3 samples):
+
+| Record                                  | Bytes                                                                                                                               |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Player record refs                      | `1b [player][27 C0 8D CA][defuser or 0]`, `22 DC C8 86 8D 01 01`, `22 95 1C 16 50 08 [team entity]`, then the name `22 07 94 9B DC` |
+| Player → stats entity                   | `1b [player][EB 21 9B 38][stats]`; a reconnect links a new stats entity                                                             |
+| Stats counters (match totals)           | kills `1C D2 B1 9D`, deaths `CD 9C 5D 72`, assists `4D 73 7F 9E`, score `EC DA 4F 80`, each `04 [i32]`                              |
+| Team score                              | `23 [team entity] EC DA 4F 80 04 [i32]`: first value before the round, last value after                                             |
+| Player → defuser entity                 | `1b [player][27 C0 8D CA][defuser]`, re-sent with new entities at each phase                                                        |
+| Defuser timer (`22 A9 C8 58 D9 [text]`) | a property of the carrier's defuser entity (`23 [defuser] E9 A3 7F EB 04 [f32]` before it); every entity starts with an empty timer |
+
+The team entity's team index is the team of the players whose record references it. The planter or defuser
+is the player whose latest defuser link before the timer points at the timer's entity; the empty round-start
+timers are not attempts.
+
+**Check on the 21 local Y9S3 rounds** (4 matches, builds 8583286 and 8605680), against the header score chain
+(each round one point for one team, from 0–0) and the patched r6-dissect of unit 109
+(`third_party/r6-dissect/apply.sh`, run as a CLI):
+
+| Check                                                    | Before (unit 79)        | Now                     | Patched r6-dissect           |
+| -------------------------------------------------------- | ----------------------- | ----------------------- | ---------------------------- |
+| Round winner = score chain                               | 21/21 (event heuristic) | 21/21 (body team score) | 18/21                        |
+| Library round winner (header-only summary) = score chain | 13/21                   | 21/21                   | —                            |
+| Rounds with a scoreboard (every player)                  | 0/21                    | 21/21                   | 21/21                        |
+| Per-round kill rises = kill feed kills (player-rounds)   | —                       | 203/209                 | —                            |
+| Per-round death rises = kill feed deaths                 | —                       | 206/209                 | —                            |
+| Plant / defuse completes with the right player's side    | 0/5 named               | 5/5                     | 0/5 (player 0 or none named) |
+
+r6-dissect's 3 wrong winners are plants it credits to the first player of the list (its Y9S3 carrier offset
+reads junk), which gives the round to that player's team. The 6 kill rises that differ from the feed are
+kills the game credits to whoever downed the victim, not who finished them (unit 109, kill credit).
+`legacy.real.test.ts` checks all of this on every match before Y9S4 in the replay folder.
