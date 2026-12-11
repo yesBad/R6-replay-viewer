@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { freshState, type SubjectState } from './fold';
-import { MAX_REGIONS, noteRegions, REGION_MARGIN_M, RegionTiles } from './regions';
+import {
+  BOUNDS_PAD_M,
+  MAX_REGIONS,
+  MAX_SHADOW_M,
+  noteRegions,
+  REGION_MARGIN_M,
+  RegionTiles,
+  reachBox,
+  SHADOW_DROP_M,
+} from './regions';
 import { BLAST_MIN } from './runtime';
 
 const box = (x0: number, y0: number, x1: number, y1: number) => ({
@@ -73,5 +82,54 @@ describe('destruction regions (unit 115)', () => {
 
   it('nothing logged yet: no per-tile part', () => {
     expect(new RegionTiles().take(48, { boxes: [], overflow: 0 }).tile).toBeUndefined();
+  });
+});
+
+describe('destruction reach (unit 149)', () => {
+  const b = { min: [10, 20, 0], max: [12, 21, 3] };
+  const pad = BOUNDS_PAD_M;
+
+  it('no sun, no pieces: the object box plus the pad', () => {
+    expect(reachBox(b, undefined, null)).toEqual([10 - pad, 20 - pad, 12 + pad, 21 + pad]);
+  });
+
+  it('takes in the box the pieces sweep to where they land', () => {
+    const w = { x0: 9, y0: 14, x1: 12.5, y1: 21, t0: 1, t1: 2 };
+    expect(reachBox(b, w, null)).toEqual([9 - pad, 14 - pad, 12.5 + pad, 21 + pad]);
+  });
+
+  it('sweeps away from the sun by the object height plus a storey', () => {
+    // sun at 45° from +x: a point h up shades the ground h metres towards -x
+    const s = Math.SQRT1_2;
+    const r = reachBox(b, undefined, [s, 0, s]);
+    const h = 3 + SHADOW_DROP_M;
+    expect(r[0]).toBeCloseTo(10 - h - pad);
+    expect(r[2]).toBeCloseTo(12 + pad);
+    expect(r[1]).toBeCloseTo(20 - pad);
+    expect(r[3]).toBeCloseTo(21 + pad);
+    // overhead sun: no sweep
+    expect(reachBox(b, undefined, [0, 0, 1])).toEqual(reachBox(b, undefined, null));
+  });
+
+  it('a low sun sweeps at most MAX_SHADOW_M', () => {
+    const r = reachBox(b, undefined, [0, -1, 0.001]);
+    expect(r[3]).toBeCloseTo(21 + MAX_SHADOW_M + pad);
+    expect(r[1]).toBeCloseTo(20 - pad);
+  });
+
+  it('noteRegions logs the reach when given, the fixed margin otherwise', () => {
+    const src = {
+      written: [0],
+      objects: [box(10, 20, 12, 21)],
+      fold: { states: [holed(0.02)] },
+    };
+    const w = { x0: 0, y0: 20, x1: 12, y1: 21, t0: 1, t1: 2 };
+    const log = { boxes: [] as number[], overflow: 0 };
+    expect(noteRegions(src, log, { sun: null, motion: (o) => (o === 0 ? w : undefined) })).toBe(true);
+    expect(log.boxes).toEqual([0 - pad, 20 - pad, 12 + pad, 21 + pad]);
+    const old = { boxes: [] as number[], overflow: 0 };
+    noteRegions(src, old);
+    const m = REGION_MARGIN_M;
+    expect(old.boxes).toEqual([10 - m, 20 - m, 12 + m, 21 + m]);
   });
 });

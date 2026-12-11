@@ -179,7 +179,7 @@ Mock e2e: specs 25, 46 (stress), 82, 100 and 101 pass. Unit tests pass (2865), a
   makes the kept tiles stale: about 60 of the follow flow's tile renders are adaptation re-draws (one per
   `STALE_REFRESH_MS`). Rescaling is not exact (half-float saturation, display-referred surfaces); a minimap lit at
   its own fixed exposure would remove the cause, but it changes the look (left for a later unit).
-- **Effects of destruction outside the 4 m margin** (a long shadow, a piece thrown further) stay in the
+- **Effects of destruction outside the 4 m margin** (unit 149, `tileBounds`: now the change's real reach) (a long shadow, a piece thrown further) stay in the
   neighbouring tiles until the next global epoch (a seek, a drag, the program gate, the map streaming).
 - **A tile is still a whole-map render.** One new tile is 60–150 ms on this VM, so the first view of a part of
   the map still costs one long frame per tile. Pre-drawing tiles around other players was not done: every

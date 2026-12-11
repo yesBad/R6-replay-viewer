@@ -495,6 +495,14 @@ export class LightingRig {
    * view's ambient floor at the current adaptation (interiors seen through the clipped floor stay readable).
    */
   readonly minimapLook = { scale: 1, floor: new THREE.Color(0, 0, 0) };
+  /**
+   * Unit 149: the direction towards the sun (replay frame, unit) and whether it casts shadows now (the minimap
+   * tiles a destruction change can shade, destruction/regions.ts).
+   */
+  sunTowards(): { dir: [number, number, number]; shadows: boolean } {
+    const d = this.sunDir;
+    return { dir: [d.x, d.y, d.z], shadows: this.sun.castShadow };
+  }
   private baseSunSky: SunSky = DEFAULT_SUNSKY;
   private sunSky: SunSky = DEFAULT_SUNSKY;
   /** Margin of the current shadow fit around the core (m; stats). */

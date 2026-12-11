@@ -16,6 +16,7 @@ import {
   tileStale,
   tileStaleWhy,
   tilesAround,
+  tilesSplit,
   tileTuning,
 } from './minimapTiles';
 
@@ -63,8 +64,9 @@ function frame(o: Partial<TileFrame> = {}): TileFrame & { renders: string[] } {
       cam.lookAt(cx, cy, 0);
       cam.updateMatrixWorld();
     },
-    renderTile: (_t, x0, y0) => {
+    renderTile: (_t, x0, y0, _size, display) => {
       renders.push(`${x0 / TILE_M},${y0 / TILE_M}`);
+      return { display: display !== undefined, residual: false };
     },
     renders,
     ...o,
@@ -176,7 +178,7 @@ describe('MinimapTileCache', () => {
 
 describe('unit 115: layers, pacing, adaptation rescale', () => {
   it('the rescale is off by default (look parity), layers and one new tile per refresh on', () => {
-    expect(TILE_TUNING).toEqual({ layers: true, maxNew: 1, rescaleStops: 0, settleMs: 1500 });
+    expect(TILE_TUNING).toEqual({ layers: true, maxNew: 1, rescaleStops: 0, settleMs: 1500, split: true });
   });
 
   beforeEach(() => {
@@ -307,6 +309,9 @@ describe('unit 115: layers, pacing, adaptation rescale', () => {
 });
 
 describe('unit 133: tiles rescaled while the adaptation moves, drawn again once it settles', () => {
+  beforeEach(() => {
+    tileTuning.split = false; // unit 149's split makes the quarter-stop re-draw unnecessary
+  });
   afterEach(() => {
     Object.assign(tileTuning, TILE_TUNING);
   });
@@ -388,5 +393,128 @@ describe('unit 133: tiles rescaled while the adaptation moves, drawn again once 
     expect(tileStaleWhy(frame({}), t)).toBeNull();
     tileTuning.settleMs = 0;
     expect(tileStaleWhy(frame({ adapt: 2 ** 3.5, settled: true }), t)).toBeNull();
+  });
+});
+
+describe('unit 149: split tiles (the unlit part apart) rescale exactly', () => {
+  afterEach(() => {
+    Object.assign(tileTuning, TILE_TUNING);
+  });
+
+  /** A frame whose renders record whether an unlit target was passed. */
+  const splitFrame = (o: Partial<TileFrame> & { residual?: boolean } = {}) => {
+    const displays: (THREE.WebGLRenderTarget | undefined)[] = [];
+    const f = frame({
+      ...o,
+      renderTile: (_t, _x0, _y0, _size, display) => {
+        displays.push(display);
+        return { display: display !== undefined, residual: o.residual === true };
+      },
+    });
+    return { f, displays };
+  };
+  const run = (c: MinimapTileCache, f: TileFrame, t0: number, ms: number) => {
+    let n = 0;
+    for (let t = 0; t < ms; t += 100) n += c.prepare(f, 10, 10, 5, t0 + t);
+    return n;
+  };
+  const quadOf = (c: MinimapTileCache) => {
+    const quad = c.scene.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+    (quad.onBeforeRender as unknown as () => void)();
+    return quad.material.uniforms;
+  };
+
+  it('is on by default with the settle rescale; off without a rescale', () => {
+    expect(TILE_TUNING.split).toBe(true);
+    expect(tilesSplit()).toBe(true);
+    tileTuning.settleMs = 0;
+    expect(tilesSplit()).toBe(false); // nothing is rescaled
+    tileTuning.rescaleStops = 2;
+    expect(tilesSplit()).toBe(true);
+    tileTuning.split = false;
+    expect(tilesSplit()).toBe(false);
+  });
+
+  it('draws the unlit part with the tile (sRGB 8-bit, tile size), only when an adaptation is known', () => {
+    const c = new MinimapTileCache();
+    const a = splitFrame({ adapt: 1 });
+    run(c, a.f, 0, 100);
+    expect(a.displays).toHaveLength(1);
+    const d = a.displays[0] as THREE.WebGLRenderTarget;
+    expect(d).toBeInstanceOf(THREE.WebGLRenderTarget);
+    expect(d.width).toBe(128);
+    expect(d.texture.type).toBe(THREE.UnsignedByteType);
+    expect(d.texture.colorSpace).toBe(THREE.SRGBColorSpace);
+    expect(c.renderedSplit).toBe(1);
+    const u = quadOf(c);
+    expect(u.uSplit.value).toBe(1);
+    expect(u.tDisp.value).toBe(d.texture);
+    // no adaptation (tile adaptation off): no unlit part
+    const c2 = new MinimapTileCache();
+    const b = splitFrame({});
+    run(c2, b.f, 0, 100);
+    expect(b.displays).toEqual([undefined]);
+    expect(quadOf(c2).uSplit.value).toBe(0);
+  });
+
+  it('a split tile is not drawn again at a settled quarter stop: its quad rescales it', () => {
+    const c = new MinimapTileCache();
+    run(c, frame({ adapt: 1 }), 0, 1000);
+    expect(run(c, frame({ adapt: 2, settled: true }), 1000, 3000)).toBe(0);
+    expect(quadOf(c).uScale.value).toBeCloseTo(2);
+    // past the rescale range (half-float range) it is drawn again
+    expect(run(c, frame({ adapt: 2 ** (SETTLE_RESCALE_STOPS + 0.5), settled: false }), 4000, 1000)).toBe(1);
+    expect(quadOf(c).uScale.value).toBe(1);
+  });
+
+  it('switched off, split tiles show as one image and take the quarter-stop re-draw again', () => {
+    const c = new MinimapTileCache();
+    run(c, frame({ adapt: 1 }), 0, 1000);
+    tileTuning.split = false;
+    expect(quadOf(c).uSplit.value).toBe(0);
+    const s = splitFrame({ adapt: 2, settled: true });
+    expect(run(c, s.f, 1000, 1000)).toBe(1);
+    expect(s.displays).toEqual([undefined]); // its unlit part dropped
+    expect(quadOf(c).uSplit.value).toBe(0);
+  });
+
+  it('a tile with map emissive (not in the unlit part) keeps the settled quarter-stop re-draw', () => {
+    const c = new MinimapTileCache();
+    run(c, splitFrame({ adapt: 1, residual: true }).f, 0, 1000);
+    expect(c.renderedSplit).toBe(1);
+    expect(c.renderedExact).toBe(0);
+    expect(quadOf(c).uSplit.value).toBe(1); // its caps still rescale right meanwhile
+    expect(run(c, frame({ adapt: 2, settled: false }), 1000, 1000)).toBe(0);
+    expect(run(c, frame({ adapt: 2, settled: true }), 2000, 1000)).toBe(1);
+  });
+
+  it('a render that drew no unlit part (no caps) leaves no stale unlit part in use', () => {
+    const c = new MinimapTileCache();
+    run(c, frame({ adapt: 1 }), 0, 100);
+    expect(quadOf(c).uSplit.value).toBe(1);
+    const f = frame({ adapt: 1, epoch: 2, renderTile: () => ({ display: false, residual: false }) });
+    expect(run(c, f, 1000, 300)).toBe(1);
+    expect(quadOf(c).uSplit.value).toBe(0);
+    expect(
+      tileStaleWhy(frame({ adapt: 2, epoch: 2 }), { ix: 0, iy: 0, epoch: 2, adapt: 1, split: false }),
+    ).toBe('adapt');
+  });
+
+  it('tileStaleWhy: a split tile goes stale for its content or past the rescale only', () => {
+    const t = { ix: 0, iy: 0, epoch: 1, adapt: 1, split: true };
+    expect(tileStaleWhy(frame({ adapt: 2, settled: true }), t)).toBeNull();
+    expect(tileStaleWhy(frame({ epoch: 2, adapt: 1 }), t)).toBe('epoch');
+    expect(tileStaleWhy(frame({ adapt: 2 ** 3.5 }), t)).toBe('adapt');
+    expect(tileStaleWhy(frame({ adapt: 2, settled: true }), { ...t, split: false })).toBe('adapt');
+  });
+
+  it('a per-tile epoch with a fraction (paused motion phase) makes the tile stale', () => {
+    const c = new MinimapTileCache();
+    let frac = 0;
+    const f = frame({ tileEpoch: () => frac });
+    run(c, f, 0, 100);
+    expect(run(c, f, 1000, 1000)).toBe(0);
+    frac = 0.01;
+    expect(run(c, f, 2000, 300)).toBe(1);
   });
 });

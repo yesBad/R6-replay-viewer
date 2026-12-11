@@ -51,6 +51,7 @@ import { recordFallback } from '../diagnostics/fallbacks';
 import { noteExperiment } from '../diagnostics/switches';
 import { getSceneAt, ScenePool } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
+import { applyStaleExperiment, staleExperimentState } from '../tactical/minimapStaleFlags';
 import { overheadSwitches } from '../tactical/overheadFlags';
 import {
   ADAPTIVE_TUNING,
@@ -1926,6 +1927,7 @@ export class Engine {
     applyRebindExperiment(o);
     applyFollowExperiment(o); // unit 115: tilePace, tileRescale, tileRegions, vmCache (./followSwitches.ts)
     applyPacingExperiment(o); // unit 133: tileSettle, clipUseAuto (./pacingFlags.ts)
+    applyStaleExperiment(o); // unit 149: tileMotion, tileBounds, tileSplit (../tactical/minimapStaleFlags.ts)
     // unit 128: the device POV model (lens offsets, Black Eye / gadget camera gimbal); false = unit 25's.
     // Unit 152: droneLookYaw, deviceLens, deviceHeads (../camera/deviceView.ts)
     applyDeviceViewExperiment(o);
@@ -1938,6 +1940,7 @@ export class Engine {
       dynres: this.adaptive.stats(),
       minimap: { ...minimapTuning, clipUse: this.clipUseOn },
       pacing: pacingExperimentState(),
+      stale: staleExperimentState(),
       variants: this.variantsOn,
       programGate: this.gate.enabled,
       compilePace: compilePaceFlags.on,
