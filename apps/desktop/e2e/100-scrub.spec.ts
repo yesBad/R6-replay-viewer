@@ -551,6 +551,9 @@ test('real round: gadget dots take a click from their lane (unit 150)', async ()
     expectNoConsoleErrors(app);
   } finally {
     await app.close();
-    fs.rmSync(ud, { recursive: true, force: true });
+    // the closed app may still hold a file of its data folder for a moment (EPERM on Windows)
+    try {
+      fs.rmSync(ud, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+    } catch {}
   }
 });
