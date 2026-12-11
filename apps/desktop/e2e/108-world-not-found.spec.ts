@@ -115,9 +115,10 @@ test('real round on an older map layout: map and season named, current layout on
     >;
   try {
     let s: LoadingHook | undefined;
-    for (let i = 0; i < 1500 && !s?.degraded; i++) {
+    // the hook reports `degraded` as soon as the map stage fails; the panel shows once the round is ready
+    for (let i = 0; i < 1500; i++) {
       s = await loading();
-      if (s?.ready && !s.active && !s.degraded) break;
+      if (s?.ready && (s.degraded || !s.active)) break;
       await page.waitForTimeout(1000);
     }
     const round = await invoke<RoundData>(page, 'library:getRound', { file: OLD_ROUND });
