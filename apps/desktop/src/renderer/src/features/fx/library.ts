@@ -4,9 +4,7 @@
  * keeps unit 42's procedural atlas.
  */
 
-// TODO(coordinator): import from '@r6/shared' once contracts/index.ts exports contracts/fx
-import type { FxLibrary } from '@r6/shared';
-import { cacheUrl } from '@r6/shared';
+import { cacheUrl, type FxLibrary } from '@r6/shared';
 import { reportLibrary } from '../equipment/progress';
 
 export type FetchBytes = (url: string, signal?: AbortSignal) => Promise<ArrayBuffer | null>;

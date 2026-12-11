@@ -159,7 +159,7 @@ None. This uses the existing `chokidar` 6 (already bundled into main by the elec
 - `bun run lint` fails only on the pre-existing formatting of `docs/units/BRIEF.md` (coordinator-owned, untouched). Every unit-18 file passes Biome; the remaining items are warnings in other units' renderer code.
 - With the scaffold decoders, parsed rounds have no kill events, so match stats are zeros until units 01–05 land. The build-id key invalidates the cached stats once they do.
 - The Ubisoft Connect path is covered by tests with a fake registry; this machine only has the Steam install.
-- Double-clicking a `.rec` or a second-instance argv (`open-file`) is not wired, because `main/index.ts` is coordinator-owned. `R6_OPEN_REPLAY` and `{ file }` refs (including folders) work.
+- ~~Double-clicking a `.rec` or a second-instance argv (`open-file`) is not wired.~~ Fixed: `main/index.ts` handles `second-instance` and macOS `open-file` (`openReplay`), covered by `e2e/31-open-replay.spec.ts`.
 
 ## Follow-up: archiving is opt-in by default
 

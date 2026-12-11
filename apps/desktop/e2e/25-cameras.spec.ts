@@ -115,6 +115,49 @@ test('cameras: fpv, follow3p, free, device, DBNO and dead', async () => {
     expect(await canvasNonBlank(page)).toBe(true);
     await shot(page, SLUG, 'free');
 
+    // ── unit 147: Ctrl flies down, Alt is the 0.25× slow mode, and no application menu takes Alt ──
+    const camPos = async () =>
+      ((await engineStats(page)) as { camera: { position: number[] } } | undefined)?.camera.position ?? [
+        0, 0, 0,
+      ];
+    /** Hold `keys` (in order) for `ms`, release (reverse order), settle; the camera displacement. */
+    const hold = async (keys: string[], ms: number) => {
+      const a = await camPos();
+      for (const k of keys) await page.keyboard.down(k);
+      await page.waitForTimeout(ms);
+      for (const k of [...keys].reverse()) await page.keyboard.up(k);
+      await page.waitForTimeout(400);
+      const b = await camPos();
+      return [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    };
+    const menu = () =>
+      app.app.evaluate(({ BrowserWindow, Menu }) => {
+        const w = BrowserWindow.getAllWindows()[0];
+        return { app: Menu.getApplicationMenu() !== null, bar: w?.isMenuBarVisible() ?? false };
+      });
+    expect(await menu()).toEqual({ app: false, bar: false });
+    const down = await hold(['Control'], 600);
+    console.log(`[25] Ctrl 0.6 s: dy ${down[1].toFixed(2)} m`);
+    expect(down[1]).toBeLessThan(-1); // three Y = replay Z (up)
+    const normal = Math.hypot(...(await hold(['KeyW'], 700)));
+    const slow = Math.hypot(...(await hold(['Alt', 'KeyW'], 700)));
+    console.log(
+      `[25] W 0.7 s: ${normal.toFixed(2)} m; Alt+W: ${slow.toFixed(2)} m (×${(slow / normal).toFixed(2)})`,
+    );
+    expect(normal).toBeGreaterThan(1.5);
+    expect(slow).toBeGreaterThan(0.05);
+    expect(slow / normal).toBeLessThan(0.45);
+    // Alt alone (press and release) must not show a menu bar or move focus away from the view
+    const h0 = await page.evaluate(() => window.innerHeight);
+    await page.keyboard.press('Alt');
+    await page.waitForTimeout(300);
+    expect(await menu()).toEqual({ app: false, bar: false });
+    expect(await page.evaluate(() => window.innerHeight)).toBe(h0);
+    expect((await camera(page)).mode).toBe('free');
+    // nothing sticks: with every key up the camera stays put
+    const idle = Math.hypot(...(await hold([], 500)));
+    expect(idle).toBeLessThan(0.05);
+
     // ── device: player 0 flies drone 0xf00c3000 during prep (5–40 s) ──
     await page.getByTestId('mode-device').click();
     await seek(page, 20);

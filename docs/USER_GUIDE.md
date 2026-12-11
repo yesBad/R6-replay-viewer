@@ -115,11 +115,26 @@ Keys follow the in-game Match Replay, with a few additions.
 | `R`               | Hide / show the control bar                                       |
 | `Tab` (hold)      | Scoreboard                                                        |
 | `F3`              | Performance overlay                                               |
+| `F11`             | Full screen                                                       |
 | `Esc`             | Release the mouse, or go back to the library                      |
 
 ### Free camera
 
-Drag with the right mouse button to look around (the pointer is captured until you let go; the left button looks without capturing it). Use `W` `A` `S` `D` to move, `X` to go up and `Z` to go down. Hold `Shift` to move 4× faster, or hold `Caps Lock` to move slowly (0.25×), like the game's move-slow input. To use another key for moving slowly, open **Settings › Camera › Move slow**, click the button and press the key; keys already used by a shortcut, and `Ctrl` / `Alt`, are refused. The mouse wheel sets the base speed.
+Press `F` (or pick Free in the camera buttons), then:
+
+| Input           | Action                                                           |
+| --------------- | ---------------------------------------------------------------- |
+| `W` `A` `S` `D` | Move along the view                                              |
+| `X`             | Up                                                               |
+| `Z` or `Ctrl`   | Down                                                             |
+| `Shift` (hold)  | 4× faster                                                        |
+| `Alt` (hold)    | 0.25× (slow)                                                     |
+| `Caps Lock` (hold) | 0.25× (slow), the game's move-slow key; change it under **Settings › Camera › Move slow** |
+| Mouse wheel     | Base speed (×0.1 to ×16; **Settings › Camera › Free cam speed**) |
+| Right-drag      | Look around; the mouse is captured while the button is held      |
+| Left-drag       | Look around without capturing the mouse                          |
+
+`Space` stays play / pause and `Q` / `E` still switch players, so they do not fly the camera. While `Ctrl` or `Alt` is held, the other keys (pause, player switch) wait until you let go. Mouse sensitivity and Invert Y are under **Settings › Camera**. The free camera works while paused.
 
 ## Diagnostics
 

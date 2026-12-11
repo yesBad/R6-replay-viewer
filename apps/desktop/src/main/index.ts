@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { IPC_CHANNEL_PATTERN, type IpcDomain, type IpcHandlers, type RoundRef } from '@r6/shared';
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu } from 'electron';
 import { registerApp } from './app';
 import { registerAssets } from './assets';
 import type { MainContext, MainServices } from './context';
@@ -20,6 +20,7 @@ import { applyDataRoot, canWriteDir, resolveDataRoot } from './portable';
 import { registerProtocolHandlers, registerSchemesAsPrivileged } from './protocol';
 import { registerSettings } from './settings';
 import { registerSound } from './sound';
+import { windowKeyAction } from './windowKeys';
 import { WorkerClient } from './workers/client';
 import createExtractWorker from './workers/extract.worker?nodeWorker';
 import createParseWorker from './workers/parse.worker?nodeWorker';
@@ -180,7 +181,6 @@ function createWindow(ctx: MainContext): BrowserWindow {
     show: false,
     backgroundColor: '#0C0F16',
     title: 'R6 Replay Viewer',
-    autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(import.meta.dirname, '../preload/index.cjs'),
       sandbox: true,
@@ -193,6 +193,15 @@ function createWindow(ctx: MainContext): BrowserWindow {
   win.once('ready-to-show', () => {
     if (selftest) win.showInactive();
     else win.show();
+  });
+  // unit 147: no application menu, so the few menu shortcuts worth keeping are handled here (windowKeys.ts)
+  win.webContents.on('before-input-event', (e, input) => {
+    const action = windowKeyAction(input, !ctx.isPackaged);
+    if (!action) return;
+    e.preventDefault();
+    if (action === 'fullscreen') win.setFullScreen(!win.isFullScreen());
+    else if (action === 'devtools') win.webContents.toggleDevTools();
+    else win.webContents.reload();
   });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (e, url) => {
@@ -242,6 +251,10 @@ function boot(): void {
   });
 
   app.whenReady().then(() => {
+    // unit 147: no application menu. Electron's default one took Alt (focus the hidden menu bar, Alt+W/E/V/H
+    // open its menus) and Ctrl chords (Ctrl+W closes the window), which the free camera binds (Ctrl down,
+    // Alt slow). Windows-only app; F11 and the dev-build devtools / reload keys live in windowKeys.ts.
+    Menu.setApplicationMenu(null);
     const c = createContext();
     registerSettings(c);
     registerLogs(c);

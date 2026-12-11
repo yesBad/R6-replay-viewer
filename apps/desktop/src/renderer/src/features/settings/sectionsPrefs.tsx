@@ -255,7 +255,7 @@ export function CameraSection({ settings, update, gameFov }: SectionProps) {
         </SettingRow>
       </SettingGroup>
       <SettingGroup title="Free camera">
-        <SettingRow label="Mouse sensitivity" description="Mouse look speed for the free and follow cameras.">
+        <SettingRow label="Mouse sensitivity" description="Mouse look speed for the free camera.">
           <SliderSetting
             value={c.mouseSensitivity}
             min={0.1}
@@ -307,7 +307,7 @@ export function CameraSection({ settings, update, gameFov }: SectionProps) {
 
 /**
  * One-key binding: click, then press a key. Esc cancels; keys the free cam or a hotkey already uses
- * and Ctrl / Alt / Meta are refused (`freeCamSlowKeyAllowed`). Listens in the capture phase so the key
+ * and Ctrl / Alt / Meta (flight keys, OS chords) are refused (`freeCamSlowKeyAllowed`). Listens in the capture phase so the key
  * never reaches the global hotkeys.
  */
 function KeyCapture({

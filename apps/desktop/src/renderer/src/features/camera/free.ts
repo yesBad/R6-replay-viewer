@@ -1,15 +1,15 @@
 /**
  * Free cam ("smoother free cam", Y11S1):
- *   W/A/S/D move along the view, X up / Z down, Shift ×4, held move-slow key ×0.25 (the game's
- *   remappable "move slow", Y11S1; `settings.camera.freeCamSlowKey`, default CapsLock), mouse wheel
- *   scales the base speed (`settings.camera.freeCamSpeed`, ×0.1…×16), right-drag = mouse look with
- *   pointer lock, left-drag = mouse look without lock. Sensitivity and invert-Y come from
- *   `settings.camera`. Velocity and look are critically damped (wall-clock dt), so it works while paused.
+ *   W/A/S/D move along the view, X up / Z or Ctrl down, Shift ×4, Alt or the held move-slow key ×0.25 (the
+ *   game's remappable "move slow", Y11S1; `settings.camera.freeCamSlowKey`, default CapsLock), mouse wheel
+ *   scales the base speed (`settings.camera.freeCamSpeed`, ×0.1…×16), right-drag = mouse look with pointer
+ *   lock, left-drag = mouse look without lock. Sensitivity and invert-Y come from `settings.camera`. Velocity and look are
+ *   critically damped (wall-clock dt), so it works while paused.
  *
- * Not bound on purpose (see the unit report): Space is the frozen `playback.toggle` hotkey; Ctrl and
- * Alt hit Electron's default application menu (Ctrl+W closes the window, Ctrl+R reloads, Alt focuses
- * the hidden menu bar and Alt+W/E/V/H open its menus), so they cannot be the move-slow key either
- * (`freeCamSlowKeyAllowed`).
+ * Space stays the frozen `playback.toggle` hotkey and Q/E switch players, so neither flies. Ctrl and Alt
+ * are free since unit 147 removed Electron's default application menu (main/index.ts); while the free cam
+ * is active, the browser defaults of the flight keys with Ctrl/Alt held (Ctrl+A select all, Alt alone) are
+ * suppressed, and the keymap drops a modifier as soon as any event reports it up, so neither sticks.
  */
 import {
   DEFAULT_FREE_CAM_SLOW_KEY,
@@ -22,7 +22,7 @@ import {
   type ViewState,
   yawPitchFromQuat,
 } from '@r6/shared';
-import { isKeyDown } from '../../input/keymap';
+import { isKeyDown, isTextTarget, syncModifiers } from '../../input/keymap';
 import type { EngineContext } from '../engine/context';
 import type { ResettableController } from './controllers';
 import { expSmoothing } from './curves';
@@ -106,17 +106,55 @@ export interface FreeInput {
   slow: boolean;
 }
 
-/** Held free-cam keys; `slowKey` is `settings.camera.freeCamSlowKey` (invalid → the default). */
+/** Key codes the free cam reads (`readFreeKeys`). */
+export const FREE_KEYS = {
+  forward: ['KeyW'],
+  back: ['KeyS'],
+  left: ['KeyA'],
+  right: ['KeyD'],
+  up: ['KeyX'],
+  down: ['KeyZ', 'ControlLeft', 'ControlRight'],
+  fast: ['ShiftLeft', 'ShiftRight'],
+  slow: ['AltLeft', 'AltRight'],
+} as const;
+
+const FLIGHT_CODES: ReadonlySet<string> = new Set(Object.values(FREE_KEYS).flat());
+
+/**
+ * Held free-cam keys; `slowKey` is `settings.camera.freeCamSlowKey` (invalid → the default), which slows
+ * the flight like Alt does.
+ */
 export function readFreeKeys(slowKey?: string): FreeInput {
-  const k = isKeyDown;
-  const slow = freeCamSlowKeyAllowed(slowKey) ? slowKey : DEFAULT_FREE_CAM_SLOW_KEY;
+  const k = (codes: readonly string[]) => codes.some(isKeyDown);
+  const K = FREE_KEYS;
+  const slowCode = freeCamSlowKeyAllowed(slowKey) ? slowKey : DEFAULT_FREE_CAM_SLOW_KEY;
   return {
-    forward: (k('KeyW') ? 1 : 0) - (k('KeyS') ? 1 : 0),
-    right: (k('KeyD') ? 1 : 0) - (k('KeyA') ? 1 : 0),
-    up: (k('KeyX') ? 1 : 0) - (k('KeyZ') ? 1 : 0),
-    fast: k('ShiftLeft') || k('ShiftRight'),
-    slow: k(slow),
+    forward: (k(K.forward) ? 1 : 0) - (k(K.back) ? 1 : 0),
+    right: (k(K.right) ? 1 : 0) - (k(K.left) ? 1 : 0),
+    up: (k(K.up) ? 1 : 0) - (k(K.down) ? 1 : 0),
+    fast: k(K.fast),
+    slow: k(K.slow) || isKeyDown(slowCode),
   };
+}
+
+const MODIFIER_FLIGHT_CODES: ReadonlySet<string> = new Set([
+  ...FREE_KEYS.slow,
+  'ControlLeft',
+  'ControlRight',
+]);
+
+/**
+ * Whether a key event's browser default has to be suppressed while the free cam flies: Ctrl and Alt
+ * themselves (down and up: on Windows a lone Alt keyup enters menu mode, and the modifier flag is already
+ * clear on its own keyup) and the flight keys pressed with Ctrl or Alt (Ctrl+A select all). Meta chords and
+ * keys outside the flight set (Alt+F4, Ctrl+C) keep their defaults.
+ */
+export function suppressFlightDefault(
+  e: Pick<KeyboardEvent, 'code' | 'ctrlKey' | 'altKey' | 'metaKey'>,
+): boolean {
+  if (e.metaKey) return false;
+  if (MODIFIER_FLIGHT_CODES.has(e.code)) return true;
+  return (e.ctrlKey || e.altKey) && FLIGHT_CODES.has(e.code);
 }
 
 /** Integrate one free-cam step; returns the orientation. */
@@ -196,6 +234,17 @@ function attachInput(ctx: EngineContext, s: FreeCamState): () => void {
     freeWheel(s, e.deltaY);
   };
   const menu = (e: Event) => e.preventDefault();
+  const key = (e: KeyboardEvent) => {
+    if (ctx.cameraMode !== 'free' || isTextTarget(e.target)) return;
+    if (suppressFlightDefault(e)) e.preventDefault();
+  };
+  // pointer events carry the live modifier state too: a Ctrl/Alt released outside the page stops flying
+  const mods = (e: PointerEvent) => syncModifiers(e);
+  const win = typeof window !== 'undefined' ? window : null;
+  win?.addEventListener('keydown', key);
+  win?.addEventListener('keyup', key);
+  win?.addEventListener('pointerdown', mods, true);
+  win?.addEventListener('pointermove', mods, true);
   el.addEventListener('pointerdown', down);
   el.addEventListener('pointermove', move);
   el.addEventListener('pointerup', up);
@@ -209,6 +258,10 @@ function attachInput(ctx: EngineContext, s: FreeCamState): () => void {
     el.removeEventListener('pointercancel', up);
     el.removeEventListener('wheel', wheel);
     el.removeEventListener('contextmenu', menu);
+    win?.removeEventListener('keydown', key);
+    win?.removeEventListener('keyup', key);
+    win?.removeEventListener('pointerdown', mods, true);
+    win?.removeEventListener('pointermove', mods, true);
     if (locked()) document.exitPointerLock();
   };
 }

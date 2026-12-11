@@ -26,7 +26,7 @@ in-game controls menu before calling it parity.
 | PgUp / PgDn      | Zoom                                                                                    |
 | H                | Hide HUD                                                                                |
 | Tab              | Scoreboard (hold)                                                                       |
-| ours: F          | Free cam (WASD + mouse, X up, Z down, Shift ×4, Caps Lock move slow ×0.25, wheel speed) |
+| ours: F          | Free cam (WASD + mouse, X up, Z or Ctrl down, Shift ×4, Alt or Caps Lock move slow ×0.25, wheel speed) |
 | ours: T          | Third-person follow                                                                     |
 | ours: V          | View the device the player is watching (drone / camera)                                 |
 | ours: [ / ] / \\ | Floor down / up / auto (overhead)                                                       |

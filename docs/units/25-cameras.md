@@ -35,8 +35,8 @@ The kept exports `register`, `sampleView`, `eyeHeight`, `EYE_HEIGHT` and `LEAN_O
     gimbal for Black Eyes and placed gadget cameras (`engine.experiment({ deviceViews })`, on by default; off
     restores the rules above).
 - **free**:
-  - W/A/S/D move along the view; X goes up and Z down.
-  - Shift moves ×4; holding the move-slow key (`settings.camera.freeCamSlowKey`, default Caps Lock, rebindable in Settings › Camera; the game's Y11S1 move-slow) moves ×0.25; the mouse wheel scales the base speed from ×0.1 to ×16.
+  - W/A/S/D move along the view; X goes up, Z or Ctrl down ([unit 147](147-free-camera.md) added Ctrl).
+  - Shift moves ×4; Alt (unit 147) or the held move-slow key (`settings.camera.freeCamSlowKey`, default Caps Lock, rebindable in Settings › Camera; the game's Y11S1 move-slow) moves ×0.25; the mouse wheel scales the base speed from ×0.1 to ×16.
   - Right-drag gives mouse look with pointer lock; left-drag gives look without the lock.
   - `settings.camera.mouseSensitivity`, `invertY` and `freeCamSpeed` apply.
   - Movement and look are critically damped on the wall clock, so it works while paused.
@@ -100,8 +100,9 @@ Siege's `DefaultFOV` in `GameSettings.ini` is **vertical** and uses Hor+ scaling
 ### Free-cam key choices
 
 - **Space** is not bound: it is the frozen `playback.toggle` hotkey.
-- **Ctrl and Alt** are not bound: the default Electron menu is still installed (`autoHideMenuBar`). Ctrl+W closes the window, Ctrl+R reloads, and Alt focuses the menu bar.
-- X/Z replace them for up/down. The wheel doubles as slow mode.
+- **Q and E** are not bound: they switch players.
+- **Ctrl and Alt** were not bound at first, because the default Electron menu took them (Ctrl+W closed the window, Ctrl+R reloaded, Alt focused the menu bar). [Unit 147](147-free-camera.md) removed the menu; Ctrl is now down (with Z) and Alt the 0.25× slow mode.
+- X/Z stay for up/down.
 
 ### Tests
 
@@ -150,7 +151,7 @@ The optional `PlayerTrack.spectating` (unit 03) is read structurally, through an
 
 - **Unit 27 (tactical):** floor selection uses `v.eye[2] − 1.5`. That is too low for a DBNO or dead player. Use `SampledView.feet`; `sampleView` returns a `SampledView`.
 - **Unit 26 (characters):** the followed pawn is hidden whenever `cameraMode === 'fpv'`, including while fpv shows a drone or camera feed. In both `fpv` and `device` modes, hide it only while the view is the pawn's own (`ctx.view?.mode !== 'device'`).
-- **Unit 18 or the coordinator:** call `Menu.setApplicationMenu(null)` (or install a custom menu) so Ctrl and Alt can be bound in free cam. Space stays reserved for play/pause.
+- ~~**Unit 18 or the coordinator:** call `Menu.setApplicationMenu(null)` (or install a custom menu) so Ctrl and Alt can be bound in free cam.~~ Done in [unit 147](147-free-camera.md). Space stays reserved for play/pause.
 - **Units 03 and 22:**
   - Populating `PlayerTrack.spectating` drives the handover timing and target. Without it, the camera uses the 3 s hold and the nearest teammate.
   - A confirmed lean mapping (are 1 and 2 left/right, or ADS states?) would let `leanMode` move from `'auto'` to a fixed value.
@@ -163,7 +164,7 @@ None.
 
 ## Known gaps
 
-- Space, Ctrl and Alt are not bound in free cam (see above), so Ctrl / Alt cannot be the move-slow key (`freeCamSlowKeyAllowed`). Move slow is bound to Caps Lock by default.
+- Space is not bound in free cam (see above). Ctrl and Alt are bound since [unit 147](147-free-camera.md), so neither can be the move-slow key (`freeCamSlowKeyAllowed`).
 - The lean mapping in real data is uncertain. `'auto'` mode disables lean for players whose values are rarely 0.
 - The DBNO eye height (0.35 m) and the death-cam timings are not calibrated against real data.
 - Prone height is low confidence (12 kills).
