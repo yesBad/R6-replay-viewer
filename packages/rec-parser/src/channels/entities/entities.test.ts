@@ -17,6 +17,7 @@ import { resolveRounds, roundContext, roundKillPairs } from './cli';
 import { decodePawns, EYE_HEIGHT_BY_STANCE, LEAN_EYE_OFFSET, pawnDecodeStats } from './index';
 import {
   BONE,
+  CAM_Y10S4,
   cameraAbsent,
   dataView,
   PRE_CAM_COMPONENT,
@@ -204,6 +205,18 @@ describe('pawn payload fields', () => {
     expect(parseCameraBlock(pre, dataView(pre), 6)).toBeNull();
     expect(cameraAbsent(pre, dataView(pre))).toBe(true);
     expect(cameraAbsent(hdr, dataView(hdr))).toBe(false);
+    // Y10S4/Y11S1: the same component without its leading u8 (61 bytes); only that layout reads it
+    const pre61 = new W()
+      .raw(none)
+      .u32(PRE_CAM_COMPONENT)
+      .raw(new Array(37).fill(0))
+      .u8(0x10)
+      .raw(new Array(19).fill(0))
+      .bytes();
+    expect(cameraAbsent(pre61, dataView(pre61), CAM_Y10S4)).toBe(true);
+    expect(cameraAbsent(pre61, dataView(pre61))).toBe(false);
+    expect(cameraAbsent(pre, dataView(pre), CAM_Y10S4)).toBe(false);
+    expect(parseCameraBlock(pre61, dataView(pre61), 6, undefined, CAM_Y10S4)).toBeNull();
   });
 });
 

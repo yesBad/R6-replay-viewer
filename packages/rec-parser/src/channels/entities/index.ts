@@ -273,7 +273,7 @@ export function decodePawns(ps: PacketStream, ctx: DecodeContext): PawnsResult {
       }
     } else if (u.mask & 0x08) {
       const c = parseCameraBlock(b, dv, ft.end, undefined, cam);
-      if (c || !cameraAbsent(b, dv)) st.camFlagged++;
+      if (c || !cameraAbsent(b, dv, cam)) st.camFlagged++;
       if (c) {
         st.camParsed++;
         if (c.q) s.q = c.q;
