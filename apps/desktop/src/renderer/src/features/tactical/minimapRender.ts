@@ -125,6 +125,7 @@ function toneMaterial(): THREE.ShaderMaterial {
 // ── floor cut as the near plane ──
 
 const _d = new THREE.Vector3();
+const _clear = new THREE.Color();
 const _e = new THREE.Vector3();
 
 /**
@@ -191,13 +192,17 @@ export interface MinimapRenderRequest {
   };
 }
 
-/** Scene render with the floor clip: as a near-plane cut when the plane faces the camera (cheaper), else a plane. */
+/**
+ * Scene render with the floor clip: as a near-plane cut when the plane faces the camera (cheaper), else a plane.
+ * Returns the near distance the last draw cut at (null: it clipped with `planes`), so a pass over its depth can
+ * draw with the same projection (unit 149).
+ */
 function renderClipped(
   renderer: THREE.WebGLRenderer,
   scene: THREE.Object3D,
   camera: THREE.OrthographicCamera,
   planes: THREE.Plane[],
-): void {
+): number | null {
   // unit 133 (`clipUseAuto`): the clipped warm-up draw only while a view still draws the clipped programs
   const warm = minimapTuning.clipNext && clipWarmNeeded(minimapTuning.overheadNearCut);
   const cut = minimapTuning.nearCut && !warm ? nearPlaneCut(camera, planes) : null;
@@ -220,6 +225,32 @@ function renderClipped(
   if (cut !== null && minimapTuning.clipNext && clipWarmNeeded(minimapTuning.overheadNearCut)) {
     renderer.clippingPlanes = planes;
     renderer.render(scene, camera);
+    return null;
+  }
+  return cut;
+}
+
+/** Draw `object` with `camera` cut at `cut` (near distance) or, null, clipped with `planes` (no clear). */
+function renderCutAs(
+  renderer: THREE.WebGLRenderer,
+  object: THREE.Object3D,
+  camera: THREE.OrthographicCamera,
+  planes: THREE.Plane[],
+  cut: number | null,
+): void {
+  const near0 = camera.near;
+  renderer.clippingPlanes = cut === null ? planes : [];
+  try {
+    if (cut !== null) {
+      camera.near = cut;
+      camera.updateProjectionMatrix();
+    }
+    renderer.render(object, camera);
+  } finally {
+    if (cut !== null) {
+      camera.near = near0;
+      camera.updateProjectionMatrix();
+    }
   }
 }
 
@@ -235,6 +266,8 @@ export class MinimapRenderer {
   /** Objects drawn by the last dynamic pass over the tiles (e2e / profiling). */
   dynamicDraws = 0;
   dynamicNames: string[] = [];
+  /** Unit 149: unlit-part passes drawn (e2e / profiling). */
+  displayDraws = 0;
   /** Static map tiles (minimapTuning.tiles). */
   readonly tiles = new MinimapTileCache();
   /** MSAA scratch target a tile is rendered into before it is copied (resolved) into the tile texture. */
@@ -302,6 +335,11 @@ export class MinimapRenderer {
   /**
    * Render the static scene top-down into a tile texture: MSAA scratch target (with depth), then a copy into
    * the tile (no depth, no MSAA: 0.5 MB at 256 px). `prepare` hides the dynamic objects and returns the undo.
+   *
+   * Unit 149 (`display`): then the unlit objects (`display.object`, the section caps) alone, over black and the
+   * scene's depth (the same projection: only where they showed), copied into `display.target`: the part of the tile
+   * that does not scale with the adaptation (./minimapTiles.ts `tilesSplit`). A few draws. Returns whether that
+   * unlit part was drawn.
    */
   renderTile(
     renderer: THREE.WebGLRenderer,
@@ -310,7 +348,8 @@ export class MinimapRenderer {
     planes: THREE.Plane[],
     target: THREE.WebGLRenderTarget,
     prepare: () => () => void,
-  ): void {
+    display?: { object: THREE.Object3D; target: THREE.WebGLRenderTarget },
+  ): boolean {
     const px = target.width;
     if (!this.scratch || this.scratch.width !== px) {
       this.scratch?.dispose();
@@ -339,9 +378,10 @@ export class MinimapRenderer {
       this.copyScene.add(this.copy);
     }
     const undo = prepare();
+    let cut: number | null = null;
     try {
       renderer.setRenderTarget(this.scratch);
-      renderClipped(renderer, scene, camera, planes);
+      cut = renderClipped(renderer, scene, camera, planes);
     } finally {
       undo();
     }
@@ -349,6 +389,47 @@ export class MinimapRenderer {
     this.copy.material.uniforms.tSrc.value = this.scratch.texture;
     renderer.setRenderTarget(target);
     renderer.render(this.copyScene, this.quadCam);
+    return display ? this.renderDisplay(renderer, camera, planes, cut, display) : false;
+  }
+
+  /** Unit 149: the unlit part of the tile just drawn (see `renderTile`). */
+  private renderDisplay(
+    renderer: THREE.WebGLRenderer,
+    camera: THREE.OrthographicCamera,
+    planes: THREE.Plane[],
+    cut: number | null,
+    display: { object: THREE.Object3D; target: THREE.WebGLRenderTarget },
+  ): boolean {
+    const scratch = this.scratch;
+    const copy = this.copy;
+    if (!scratch || !copy) return false;
+    const autoClear = renderer.autoClear;
+    renderer.getClearColor(_clear);
+    const alpha = renderer.getClearAlpha();
+    const shown = display.object.visible;
+    try {
+      renderer.setClearColor(0x000000, 0);
+      if (!shown) {
+        // nothing unlit: an empty unlit part
+        renderer.setRenderTarget(display.target);
+        renderer.clear(true, false, false);
+        return true;
+      }
+      renderer.setRenderTarget(scratch);
+      renderer.clear(true, false, false); // keep the scene's depth
+      renderer.autoClear = false;
+      // (the render resolves the MSAA scratch into its texture)
+      renderCutAs(renderer, display.object, camera, planes, cut);
+    } finally {
+      renderer.autoClear = autoClear;
+      renderer.setClearColor(_clear, alpha);
+      renderer.clippingPlanes = [];
+    }
+    this.displayDraws++;
+    copy.material.uniforms.tSrc.value = scratch.texture;
+    renderer.setRenderTarget(display.target);
+    renderer.render(this.copyScene, this.quadCam);
+    return true;
   }
 
   /** Render one frame and schedule the read-back into the sink canvas. */

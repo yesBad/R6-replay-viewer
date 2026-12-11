@@ -187,10 +187,10 @@ test('timeline drag: throttled shadow refreshes, exact settled state, minimap ti
 
     const runs: Record<string, unknown> = {};
     const settled: Record<string, { file: string; state: ReturnType<typeof stateOf> }> = {};
-    // the HUD minimap as a live render of the scene: its tile cache can miss content that changed on the
-    // frames of a discrete seek (or of a drag without the throttle: tiles drawn then are not drawn again),
-    // which is not what is compared here (see docs/units/101-scrub-systems.md › Known gaps)
-    await hook(page, 'engine.experiment', { minimapTiles: false });
+    // the HUD minimap from its tile cache (unit 149: tiles drawn while pieces flew are drawn again once they
+    // land, docs/units/149-minimap-stale.md); R6_101_LIVE_MINIMAP=1: as a live render of the scene, as before
+    const liveMinimap = process.env.R6_101_LIVE_MINIMAP === '1';
+    if (liveMinimap) await hook(page, 'engine.experiment', { minimapTiles: false });
     for (const throttle of [true, false]) {
       const tag = throttle ? 'on' : 'off';
       await hook(page, 'engine.experiment', { scrubThrottle: throttle });

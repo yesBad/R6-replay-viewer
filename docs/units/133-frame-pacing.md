@@ -185,7 +185,8 @@ frame; `off3` is the final build, master's behaviour (its tiles against the scen
   ones in the last, skipping frames with a shadow refresh. Not done.
 - **Destruction variants compile during play** (unit 101's next-round warm-up: 12 programs at 7–53 ms each on
   Chalet, and the one 108–110 ms gap). They are the other long frames left in the free camera.
-- **The minimap's brightness lags the main view by up to about 2 s** while the adaptation moves (above).
+- **The minimap's brightness lags the main view by up to about 2 s** while the adaptation moves (above). Fixed in
+  unit 149 (`tileSplit`): the unlit caps are kept apart, so the rescale is exact.
 - The game's free camera does not stutter. The viewer's p99 is now one vsync on Chalet (19 ms) and two on
   Clubhouse (36 ms).
 - The 35 fps of the feedback was not reproduced: this machine holds the display's 55 Hz at Low in the free camera
