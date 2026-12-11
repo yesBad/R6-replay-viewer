@@ -1,8 +1,9 @@
 /**
- * Real replays (R6_REAL=1, no game needed): the 35 matches of MatchReplay/ through LibraryService with the real
- * header summariser and parser, and build resolution for codes 10030685 / 10048442 with no install (this machine)
- * and with a fake Steam install of the Y11S3.3 build (temp dir: appmanifest with content manifest 531256703915714247 + an empty
- * datapc64.forge). Evidence goes to %TEMP%/r6-e2e/76/real-replays.json. Counts and codes only, never player names.
+ * Real replays (R6_REAL=1, no game needed): every match of MatchReplay/ through LibraryService with the real
+ * header summariser and parser, and build resolution for every season of the corpus (Y9S3 … Y11S4) with no install
+ * (this machine) and with fake Steam installs (temp dir: appmanifest with a content manifest + an empty
+ * datapc64.forge) of the Y11S3.3, Y11S1 and Y10S4 builds (units 76 and 141). Evidence goes to
+ * %TEMP%/r6-e2e/76/real-replays.json. Counts and codes only, never player names.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,6 +20,24 @@ import { testDeps } from './testkit';
 const env = testEnv();
 const OLD = 10030685;
 const LIVE = 10048442;
+const Y11S4 = 10050079;
+const Y11S1 = 9636829;
+const Y10S4 = 9429324;
+const Y9S3 = [8583286, 8605680];
+/** The corpus's codes (docs/DEVELOPMENT.md "Replay corpus"): season, parser format and match count. */
+const CORPUS: Record<
+  number,
+  { season: string; format: MatchSummary['format']; matches: number; version: string }
+> = {
+  [Y11S4]: { season: 'Y11S4', format: 'full', matches: 4, version: 'Y11S4_Alpha05' },
+  [LIVE]: { season: 'Y11S3', format: 'full', matches: 12, version: 'Y11S3_Alpha04' },
+  [OLD]: { season: 'Y11S3', format: 'full', matches: 23, version: 'Y11S3_Alpha04' },
+  [Y11S1]: { season: 'Y11S1', format: 'full', matches: 3, version: 'Y11S1_Alpha03' },
+  [Y10S4]: { season: 'Y10S4', format: 'full', matches: 12, version: 'Y10S4_01' },
+  8605680: { season: 'Y9S3', format: 'legacy', matches: 3, version: 'Y9S3' },
+  8583286: { season: 'Y9S3', format: 'legacy', matches: 1, version: 'Y9S3' },
+};
+const CORPUS_MATCHES = Object.values(CORPUS).reduce((n, c) => n + c.matches, 0);
 const TRUNCATED = 'Match-2026-11-30_21-40-24-4668';
 /** What unit 75's depot stub reports on this branch: no tool installed yet, no Steam login. */
 const stubDepotStatus = (): DepotStatus => ({
@@ -28,8 +47,8 @@ const stubDepotStatus = (): DepotStatus => ({
   jobs: [],
 });
 
-/** A fake Steam library with Siege on the live content manifest (no game files, an empty datapc64.forge). */
-export function makeFakeLiveInstall(base: string): string {
+/** A fake Steam library with Siege on a content manifest (no game files, an empty datapc64.forge). */
+export function makeFakeLiveInstall(base: string, content = '531256703915714247'): string {
   const game = path.join(base, 'steamapps', 'common', "Tom Clancy's Rainbow Six Siege");
   fs.mkdirSync(game, { recursive: true });
   fs.writeFileSync(path.join(game, 'datapc64.forge'), '');
@@ -44,7 +63,7 @@ export function makeFakeLiveInstall(base: string): string {
       '\t"LastUpdated"\t\t"1764111153"',
       '\t"InstalledDepots"',
       '\t{',
-      '\t\t"359551" { "manifest" "531256703915714247" "size" "52714908113" }',
+      `\t\t"359551" { "manifest" "${content}" "size" "52714908113" }`,
       '\t\t"377237" { "manifest" "3411406870158493012" "size" "5700000" }',
       '\t}',
       '}',
@@ -92,14 +111,20 @@ describe.skipIf(!env.realReplays)('real MatchReplay: seasons, codes and builds (
     fs.rmSync(base, { recursive: true, force: true });
   });
 
-  it('lists all 35 matches with season and code, the truncated one included', () => {
+  it('lists every match with season, code and format, the truncated one included', () => {
     const folders = fs.readdirSync(env.replayDir).filter((f) => f.startsWith('Match-'));
     expect(list).toHaveLength(folders.length);
     const byCode: Record<string, number> = {};
     for (const m of list) {
-      expect(m.season, m.matchId).toBe('Y11S3');
       expect(m.code, m.matchId).toBeGreaterThan(0);
-      expect(m.format, m.matchId).toBe('full');
+      const want = CORPUS[m.code as number];
+      if (want)
+        expect(m, m.matchId).toMatchObject({
+          season: want.season,
+          format: want.format,
+          version: want.version,
+        });
+      else expect(m.season, m.matchId).toMatch(/^Y\d+S\d$/);
       byCode[String(m.code)] = (byCode[String(m.code)] ?? 0) + 1;
     }
     const truncated = list.find((m) => m.matchId === TRUNCATED);
@@ -115,7 +140,9 @@ describe.skipIf(!env.realReplays)('real MatchReplay: seasons, codes and builds (
     }));
     evidence.byCode = byCode;
     console.log(`[76] ${list.length} matches by code: ${JSON.stringify(byCode)}`);
-    if (folders.length === 35) expect(byCode).toEqual({ [OLD]: 23, [LIVE]: 12 });
+    // the reference corpus (58 matches since 2026-12-08); a larger corpus only adds matches
+    const want = Object.fromEntries(Object.entries(CORPUS).map(([c, v]) => [c, v.matches]));
+    if (folders.length === CORPUS_MATCHES) expect(byCode).toEqual(want);
   });
 
   it('resolves 10030685 and 10048442 with no install and with a fake live install', async () => {
@@ -146,8 +173,57 @@ describe.skipIf(!env.realReplays)('real MatchReplay: seasons, codes and builds (
     expect(results[`live:${LIVE}`]).toMatchObject({ available: true, buildKey: 'live' });
     // the install's content manifest serves both codes
     expect(results[`live:${OLD}`]).toMatchObject({ available: true, buildKey: 'live' });
-    evidence.resolve = results;
     evidence.fakeInstall = { manifests: r.manifests, identity: id, builds: await live.list() };
+
+    // Unit 141: the older seasons. Every catalogued code needs a login on this machine (depot stub), Y9S3 a
+    // manifest nobody has (recorded inside the 2024-03-12 … 2025-02-18 gap of the Steam history).
+    const present = (code: number) => list.some((m) => m.code === code);
+    for (const code of [Y11S4, Y11S1, Y10S4, ...Y9S3].filter(present)) {
+      const q = { version: CORPUS[code]!.version, code, worldId: worldOf(code) };
+      results[`none:${code}`] = (await none.resolve(q)).need;
+      results[`live:${code}`] = (await live.resolve(q)).need;
+      const missing = Y9S3.includes(code) ? 'manifest' : 'login';
+      for (const k of [`none:${code}`, `live:${code}`])
+        expect(results[k], k).toMatchObject({
+          available: false,
+          missing,
+          code,
+          season: CORPUS[code]!.season,
+        });
+    }
+    for (const code of Y9S3.filter(present))
+      expect(results[`none:${code}`]?.reason).toContain(
+        'no public manifest known from 2024-03-12 to 2025-02-18',
+      );
+
+    // A fake install of the Y11S1 or the Y10S4 Steam build serves its own code (catalog pairing, unit 141).
+    for (const [code, content] of [
+      [Y11S1, '1467679724586919633'],
+      [Y10S4, '8940650768731128085'],
+    ] as const) {
+      const g = makeFakeLiveInstall(path.join(base, `fake-${code}`), content);
+      const d = await discoverInstall({ envDir: g, defaultDir: path.join(base, 'nope'), steamRoots: [] });
+      const i = installIdentity({ manifests: d.manifests, lastUpdated: d.lastUpdated });
+      expect(i).toMatchObject({ code, season: CORPUS[code]!.season, codeFrom: 'catalog' });
+      const res = createBuildResolver({
+        detect: async () => ({ ...d.info, manifests: d.manifests, code: i.code, season: i.season }),
+        identity: async () => i,
+        ...noDepot,
+      });
+      for (const other of [code, OLD, Y11S1, Y10S4, ...Y9S3].filter(present)) {
+        const k = `fake${code}:${other}`;
+        results[k] = (
+          await res.resolve({ version: CORPUS[other]!.version, code: other, worldId: worldOf(other) })
+        ).need;
+        if (other === code) expect(results[k], k).toMatchObject({ available: true, buildKey: 'live' });
+        else
+          expect(results[k], k).toMatchObject({
+            available: false,
+            missing: Y9S3.includes(other) ? 'manifest' : 'login',
+          });
+      }
+    }
+    evidence.resolve = results;
     for (const [k, v] of Object.entries(results))
       console.log(
         `[76] resolve ${k}: ${v.available ? `available (${v.buildKey})` : `missing ${v.missing}`}: ${v.reason}`,

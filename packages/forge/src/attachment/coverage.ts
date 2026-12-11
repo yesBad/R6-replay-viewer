@@ -181,6 +181,40 @@ export function coverageKeys(w: CoverageWeapon, skins: boolean): { key: string; 
   return out;
 }
 
+/** Build codes `coverage.real.test.ts` checks when `R6_COVERAGE_CODES` is unset: the Y11S3.3 corpus codes. */
+export const DEFAULT_COVERAGE_CODES: readonly number[] = [10030685, 10048442];
+
+/**
+ * The weapons of a `cli weapon-parts` file to check for `R6_COVERAGE_CODES` (unit 141): build codes separated by
+ * commas or spaces (`9429324,9636829`), or `all`; unset or blank = `DEFAULT_COVERAGE_CODES`. Throws on an entry
+ * that is not a build code, and when any requested code has no weapon in the file (naming the codes the file has),
+ * so a run pointed at old codes whose weapons are not in the file fails instead of checking less than asked.
+ */
+export function selectCoverageWeapons(
+  weapons: readonly CoverageWeapon[],
+  spec: string | undefined,
+): { codes: number[] | 'all'; weapons: CoverageWeapon[] } {
+  const raw = (spec ?? '').trim();
+  const has = [...new Set(weapons.map((w) => w.code))].sort((a, b) => a - b);
+  if (raw.toLowerCase() === 'all') {
+    if (!weapons.length) throw new Error('R6_COVERAGE_CODES=all: the parts file has no weapons');
+    return { codes: 'all', weapons: [...weapons] };
+  }
+  const entries = raw ? raw.split(/[\s,]+/).filter(Boolean) : [];
+  const bad = entries.filter((e) => !/^[1-9]\d{0,9}$/.test(e));
+  if (bad.length)
+    throw new Error(
+      `R6_COVERAGE_CODES: not build codes: ${bad.join(', ')} (want e.g. 9429324,9636829 or all)`,
+    );
+  const codes = entries.length ? [...new Set(entries.map(Number))] : [...DEFAULT_COVERAGE_CODES];
+  const absent = codes.filter((c) => !has.includes(c));
+  if (absent.length)
+    throw new Error(
+      `R6_COVERAGE_CODES ${codes.join(',')}: no weapon of build ${absent.join(', ')} in the parts file (it has ${has.join(', ') || 'none'})`,
+    );
+  return { codes, weapons: weapons.filter((w) => codes.includes(w.code)) };
+}
+
 export interface CoverageOptions {
   /** Also build every part with its weapon's equipped skin. */
   skins?: boolean;

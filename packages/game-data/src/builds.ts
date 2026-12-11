@@ -40,6 +40,8 @@ export const BUILD_SOURCES = {
   steamdb377237:
     'https://steamdb.info/depot/377237/ (manifest history; Wayback snapshots in docs/research/game-builds.md)',
   depotDownloader: 'DepotDownloader 3.4.0 -manifest-only, 2026-12-08 (docs/research/depot/manifests.tsv)',
+  depotListings:
+    'DepotDownloader 3.4.0 -manifest-only, 2026-12-11: listings docs/research/depot/manifest_359551_<id>.txt (unit 141)',
   steamNews:
     'https://store.steampowered.com/news/app/359550 (ISteamNews/GetNewsForApp; dates in docs/research/game-builds.md)',
   r6Dissect: 'https://github.com/redraskal/r6-dissect/blob/main/dissect/version.go (MIT)',
@@ -370,7 +372,8 @@ const CODE_ROWS: CodeRow[] = [
     sources: [BUILD_SOURCES.replays, BUILD_SOURCES.steamdb359551, BUILD_SOURCES.depotDownloader],
     notes:
       '4 matches recorded 2026-12-08, inside the public window of 4626296325385318099 (Y11S4 launch, public ' +
-      'since 2026-12-01 and still the live manifest on 2026-12-08). Decoded with the Y11S3 profile.',
+      'since 2026-12-01 and still the live manifest on 2026-12-08). Decoded with the Y11S4 profile ' +
+      '(docs/research/rec-y11s4.md).',
   },
   {
     code: 10048442,
@@ -406,11 +409,19 @@ const CODE_ROWS: CodeRow[] = [
     label: 'Y11S1.2',
     seen: ['2026-04-28', '2026-04-28'],
     steam: '1467679724586919633',
-    verified: false,
-    sources: [BUILD_SOURCES.replays, BUILD_SOURCES.steamdb359551],
+    verified: true,
+    sources: [
+      BUILD_SOURCES.replays,
+      BUILD_SOURCES.steamdb359551,
+      BUILD_SOURCES.depotDownloader,
+      BUILD_SOURCES.depotListings,
+    ],
     notes:
-      '3 matches recorded 2026-04-28, inside the public window of 1467679724586919633 (2026-04-23 … 2026-05-05). ' +
-      'Inferred from the dates; not checked by a download.',
+      '3 matches, 2026-04-28 15:55Z … 16:35Z, all inside the public window of 1467679724586919633 (2026-04-23 ' +
+      '13:04Z … 2026-05-05 13:04Z; its neighbours 53023140557088173 and 8196236656723257761 are in the same ' +
+      'SteamDB snapshot, so no build is missing in between). Manifest fetched again on 2026-12-11 (547 files, ' +
+      'created 2026-04-17 18:19:51). The 377237 (support) manifest of this window is unknown: SteamDB history ' +
+      'for 377237 is missing from 2026-02-14 to 2026-08-10. Downloads only need 359551 (every forge and the exe).',
   },
   {
     code: 9429324,
@@ -419,11 +430,19 @@ const CODE_ROWS: CodeRow[] = [
     label: 'Y10S4.1',
     seen: ['2026-01-03', '2026-01-06'],
     steam: '8940650768731128085',
-    verified: false,
-    sources: [BUILD_SOURCES.replays, BUILD_SOURCES.steamdb359551],
+    verified: true,
+    sources: [
+      BUILD_SOURCES.replays,
+      BUILD_SOURCES.steamdb359551,
+      BUILD_SOURCES.steamdb377237,
+      BUILD_SOURCES.depotDownloader,
+      BUILD_SOURCES.depotListings,
+    ],
     notes:
-      '12 matches recorded 2026-01-03 … 2026-01-06, inside the public window of 8940650768731128085 (2025-12-18 … ' +
-      '2026-01-13). Inferred from the dates; not checked by a download.',
+      '12 matches, 2026-01-03 20:43Z … 2026-01-06 20:55Z, all inside the public window of 8940650768731128085 ' +
+      '(2025-12-18 14:05Z … 2026-01-13 14:03Z; its neighbours 196387384873644358 and 4048375438599312392 are in ' +
+      'the same SteamDB snapshot). Manifest fetched again on 2026-12-11 (783 files, created 2025-12-15 ' +
+      '19:52:07); its 377237 manifest 4803266074711338548 was fetched on 2026-12-08.',
   },
   dissect(9211553, 'Y10S3_1', '5441402203099330374'),
   dissect(9199003, 'Y10S3', '3386993545255462336'),
@@ -443,12 +462,13 @@ const CODE_ROWS: CodeRow[] = [
     season: 'Y9S3',
     versions: ['Y9S3'],
     label: 'Y9S3',
-    seen: ['2024-11-15', '2024-11-28'],
+    seen: ['2024-11-14', '2024-11-27'],
     verified: false,
     sources: [BUILD_SOURCES.replays],
     notes:
-      '3 matches. No Steam build linked: SteamDB has no 359551 history between 2024-03-12 and 2025-02-18, so ' +
-      'its manifests are unknown and its files cannot be downloaded by manifest.',
+      '3 matches, 2024-11-14 22:07Z … 2024-11-27 22:20Z (legacy format). No Steam build linked: SteamDB has no ' +
+      '359551 history between 2024-03-12 and 2025-02-18, so its manifests are unknown and its files cannot be ' +
+      'downloaded by manifest (`whyNoManifests`).',
   },
   {
     code: 8583286,
@@ -458,7 +478,7 @@ const CODE_ROWS: CodeRow[] = [
     seen: ['2024-11-06', '2024-11-06'],
     verified: false,
     sources: [BUILD_SOURCES.replays],
-    notes: '1 match. No Steam build linked (see 8605680).',
+    notes: '1 match, 2024-11-06 20:08Z (legacy format). No Steam build linked (see 8605680).',
   },
   dissect(8506016, 'Y9S3'),
   dissect(8303162, 'Y9S2'),
@@ -634,6 +654,105 @@ export function classifyCode(code: number | undefined): CodeStatus {
   const before = GAME_BUILDS.find((b) => b.code < code);
   const after = GAME_BUILDS.findLast((b) => b.code > code);
   return { status: 'unknown', before, after };
+}
+
+/** A stretch of time the Steam history does not cover (`from`/`until` UTC ISO; `from` undefined = before it starts). */
+export interface SteamHistoryGap {
+  from?: string;
+  until: string;
+}
+
+/**
+ * The gap in the known Steam history that contains `time`, if any: before the first known build, or after a build
+ * marked `gapAfter` and before the next known one (the build public there may be that one or an unknown later one).
+ */
+export function steamHistoryGapAt(time: string | number): SteamHistoryGap | undefined {
+  const t = new Date(time).getTime();
+  const first = STEAM_BUILDS[0];
+  if (Number.isNaN(t) || !first) return undefined;
+  if (t < Date.parse(first.from)) return { until: first.from };
+  for (let i = 0; i < STEAM_BUILDS.length - 1; i++) {
+    const b = STEAM_BUILDS[i]!;
+    const next = STEAM_BUILDS[i + 1]!;
+    if (b.gapAfter && t >= Date.parse(b.from) && t < Date.parse(next.from))
+      return { from: b.from, until: next.from };
+  }
+  return undefined;
+}
+
+const day = (iso: string) => iso.slice(0, 10);
+
+/** Every gap of the known Steam history, oldest first (see `steamHistoryGapAt`). */
+function steamHistoryGaps(): SteamHistoryGap[] {
+  const first = STEAM_BUILDS[0];
+  const out: SteamHistoryGap[] = first ? [{ until: first.from }] : [];
+  for (let i = 0; i < STEAM_BUILDS.length - 1; i++)
+    if (STEAM_BUILDS[i]!.gapAfter)
+      out.push({ from: STEAM_BUILDS[i]!.from, until: STEAM_BUILDS[i + 1]!.from });
+  return out;
+}
+
+/**
+ * The history gap a code without manifests ran in: by its first replay (`seen`); else a season-start code by its
+ * season's launch day; else (an r6-dissect patch code) the first gap overlapping its season (launch … next launch).
+ */
+function gapOfBuild(b: GameBuildInfo): SteamHistoryGap | undefined {
+  if (b.seen) return steamHistoryGapAt(`${b.seen[0]}T12:00:00Z`);
+  const i = SEASONS.findIndex((s) => s.id === b.season);
+  const launch = SEASONS[i]?.launch;
+  if (!launch) return undefined;
+  if (b.seasonStart) return steamHistoryGapAt(`${launch}T12:00:00Z`);
+  const start = Date.parse(`${launch}T00:00:00Z`);
+  const next = SEASONS[i + 1]?.launch;
+  const end = next ? Date.parse(`${next}T00:00:00Z`) : Number.POSITIVE_INFINITY;
+  return steamHistoryGaps().find(
+    (g) => (g.from ? Date.parse(g.from) : Number.NEGATIVE_INFINITY) < end && Date.parse(g.until) > start,
+  );
+}
+
+const NO_DOWNLOAD = 'so its game files cannot be downloaded';
+
+function inGap(gap: SteamHistoryGap): string {
+  return gap.from
+    ? `when the Steam depot history this app knows has a gap (no public manifest known from ${day(gap.from)} to ${day(gap.until)})`
+    : `before the Steam depot history this app knows (it starts ${day(gap.until)})`;
+}
+
+/**
+ * Why `manifestsForCode(code)` has nothing, in words for the UI ("… so its game files cannot be downloaded");
+ * undefined when the catalog has the code's manifests. Old builds are told apart: recorded inside a gap of the
+ * Steam history (Y9S3 8583286 / 8605680: no public manifest known between 2024-03-12 and 2025-02-18; an unknown
+ * code between two such builds too), before the history, seen in replays but not paired yet, known only from
+ * r6-dissect, older or newer than the catalog, or simply not in it.
+ */
+export function whyNoManifests(code: number): string | undefined {
+  const c = classifyCode(code);
+  if (c.status === 'known') {
+    const b = c.build;
+    if (Object.keys(b.manifests).length) return undefined;
+    const name = `build ${code} (${b.season})`;
+    const gap = gapOfBuild(b);
+    const seen = b.seen && (b.seen[0] === b.seen[1] ? b.seen[0] : `${b.seen[0]} … ${b.seen[1]}`);
+    if (gap)
+      return `${name} ${seen ? `was recorded ${seen}` : `ran in ${b.season}`}, ${inGap(gap)}, ${NO_DOWNLOAD}`;
+    if (seen) return `${name} was recorded ${seen}, but no Steam build is paired with it yet, ${NO_DOWNLOAD}`;
+    return `${name} is known only from r6-dissect's code list; no Steam build is paired with it, ${NO_DOWNLOAD}`;
+  }
+  if (c.status === 'newer')
+    return (
+      `build ${code} is newer than this app's build catalog (newest known ${c.newestKnown.code}, checked ` +
+      `${CATALOG_CHECKED}): update the app to download its game files`
+    );
+  if (c.status === 'older')
+    return `build ${code} is older than every build this app knows (oldest ${c.oldestKnown.code}, ${c.oldestKnown.season}), ${NO_DOWNLOAD}`;
+  const season = Number.isInteger(code) && code > 0 ? seasonOfCode(code) : undefined;
+  const name = `build ${code}${season ? ` (${season})` : ''}`;
+  // Between two known builds that both ran inside the same gap: it ran there too.
+  const g1 = c.before && !Object.keys(c.before.manifests).length ? gapOfBuild(c.before) : undefined;
+  const g2 = c.after && !Object.keys(c.after.manifests).length ? gapOfBuild(c.after) : undefined;
+  if (g1 && g2 && g1.from === g2.from && g1.until === g2.until)
+    return `${name} is not in this app's build catalog; it lies between builds ${c.before!.code} and ${c.after!.code}, which ran ${inGap(g1)}, ${NO_DOWNLOAD}`;
+  return `${name} is not in this app's build catalog, so its depot manifests are not known`;
 }
 
 /** Which Steam build to use for a replay, and why. */

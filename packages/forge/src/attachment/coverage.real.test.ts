@@ -3,7 +3,11 @@
  *   - always: the reference round's parts (Outback R02) and Glaz's EosHolo, plus every game-data operator's
  *     own weapons (the character export's input), on the default install (Y11S3);
  *   - R6_COVERAGE_PARTS=<parts.json> (from `bun run --cwd packages/rec-parser cli weapon-parts <MatchReplay>`):
- *     every replay weapon of the install's builds (`R6_COVERAGE_CODES`, default the Y11S3 codes), slow;
+ *     every replay weapon of the install's builds, slow. `R6_COVERAGE_CODES` picks the builds: codes separated by
+ *     commas or spaces, or `all`; default the Y11S3 codes (`selectCoverageWeapons`, unit 141). For an older build
+ *     (Y10S4 9429324, Y11S1 9636829) point R6_GAME_DIR and R6_FORGE_INDEX at a folder of that build (a depot
+ *     download, unit 75) and its index: the parts must come from the forges of the build they were recorded on.
+ *     Codes with no weapon in the file fail the test (legacy Y9S3 replays have no loadouts);
  *   - R6_GAME_DIR_Y11S4 + R6_FORGE_INDEX_Y11S4 (as in animation.real.test.ts): the same parts on Y11S4,
  *     whose Glaz EosHolo reticle is the new class-26 distance-field shader.
  * Outputs go to %TEMP%/r6-e2e/129; nothing is written to the game folder.
@@ -15,7 +19,7 @@ import { scratchDir, testEnv } from '@r6/shared/node';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { JobContext } from '../contracts';
 import { type Forge, openForge } from '../core/forge';
-import { type CoverageWeapon, checkOperatorWeapons, checkParts } from './coverage';
+import { type CoverageWeapon, checkOperatorWeapons, checkParts, selectCoverageWeapons } from './coverage';
 
 const env = testEnv();
 
@@ -96,9 +100,11 @@ describe.runIf(env.real && env.hasOodle && env.hasForgeIndex)(
     it.runIf(!!partsFile && fs.existsSync(partsFile))(
       'every replay weapon of the corpus (R6_COVERAGE_PARTS)',
       async () => {
-        const codes = (process.env.R6_COVERAGE_CODES ?? '10030685,10048442').split(',').map(Number);
         const doc = JSON.parse(fs.readFileSync(partsFile as string, 'utf8')) as { weapons: CoverageWeapon[] };
-        const weapons = doc.weapons.filter((w) => codes.includes(w.code));
+        const { codes, weapons } = selectCoverageWeapons(doc.weapons, process.env.R6_COVERAGE_CODES);
+        console.log(
+          `[129] coverage: ${weapons.length} weapons of builds ${codes === 'all' ? 'all' : codes.join(',')}`,
+        );
         const parts = await checkParts(jobCtx(forge, path.join(out, 'corpus')), weapons, { skins: true });
         const bad = [...parts.values()].filter((p) => p.verdict === 'fail');
         expect(bad.map((p) => `${p.key}: ${p.error}`)).toEqual([]);
