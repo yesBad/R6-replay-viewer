@@ -608,7 +608,11 @@ export function update(): void {
       sig.map?.worldId === worldId &&
       sig.map.state === 'done' &&
       sig.map.startedAt < cur.startedAt,
+    coldMap: false,
   };
+  // unit 145: a map scene built in this load: the renderer gate compiles the new map's shaders
+  const buildStage = timed.find((s) => s.id === 'build');
+  hints.coldMap = !!buildStage && stageVariant(buildStage, hints) === 'built';
   const timings = readTimings();
   const est: Partial<Record<StageId, StageEstimate>> = {};
   /** Progress the overall bar counts for an indeterminate running stage (eased over its expected time). */

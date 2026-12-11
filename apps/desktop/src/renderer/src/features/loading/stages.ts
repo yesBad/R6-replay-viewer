@@ -59,6 +59,11 @@ export interface Stage {
    * another job): its progress can't move, so its time left comes from its expected duration, not a rate.
    */
   queued?: boolean;
+  /**
+   * Unit 145: share of the stage's extraction still to do (1 queued, 1 − done / total running) while its job is
+   * active and its progress does not count it (the equipment stage).
+   */
+  extractLeft?: number;
 }
 
 export interface StageInput {
@@ -609,6 +614,12 @@ function equipmentStage(i: StageInput): Stage {
       : job
         ? `${what(job).replace(/^./, (c) => c.toUpperCase())} queued`
         : (e.detail ?? 'Loading equipment');
+  const extractLeft =
+    job?.state === 'queued'
+      ? 1
+      : job?.state === 'running' && job.total > 0
+        ? 1 - job.done / job.total
+        : undefined;
   return {
     ...s,
     state: 'running',
@@ -616,6 +627,7 @@ function equipmentStage(i: StageInput): Stage {
     progress,
     detail,
     ...(job?.state === 'queued' ? { queued: true } : {}),
+    ...(extractLeft !== undefined ? { extractLeft } : {}),
   };
 }
 /** Weight of the sound stage while it gates the reveal (warm window, unit 95). */

@@ -13,6 +13,7 @@ import {
   PRIOR_EQUIPMENT_SWITCH_MS,
   PRIOR_EXTRACT_MS,
   PRIOR_MS,
+  PRIOR_SCENE_COLD_MS,
   quantizeSeconds,
   type StageEstimate,
   smoothEta,
@@ -465,5 +466,35 @@ describe('unit 145: no rise after the map on a cold build', () => {
       { ...est, build: { remainingMs: 0, totalMs: 0, source: 'done' } },
     );
     expect(after?.remainingMs).toBe(77_000);
+  });
+
+  it('an equipment extraction that runs counts by its job, not by the stage progress that ignores it', () => {
+    const eq = st('equipment', { progress: 0.87, weight: WEIGHTS.equipmentExtract, extractLeft: 0.75 });
+    const clock = { startedAt: 0, movedAt: 1_000, movedFrom: 0, lastPAt: 2_000, steps: 2 };
+    const e = estimateStage(eq, clock, { ms: 20_000, source: 'prior' }, 60_000);
+    expect(e.remainingMs).toBeCloseTo(15_000);
+    // its job done: the stage's own progress again
+    expect(
+      estimateStage({ ...eq, extractLeft: 0 }, clock, { ms: 20_000, source: 'prior' }, 60_000).remainingMs,
+    ).toBeCloseTo(2_600);
+  });
+
+  it('the renderer gate after a cold map build is its own kind of work', () => {
+    const sc = st('scene');
+    expect(stageVariant(sc, { coldMap: true })).toBe('cold');
+    expect(stageVariant(sc)).toBe('settle');
+    expect(expectedDuration(sc, 'cold', W, {})).toEqual({ ms: PRIOR_SCENE_COLD_MS, source: 'prior' });
+    const timed = (s: Stage) => ({ ...s, state: 'done' as const, startedAt: 0, endedAt: 23_000 });
+    const out = stageTimings(
+      [
+        timed(st('build', { note: 'Built in 39 s' })),
+        timed(st('scene')),
+        timed(st('equipment', { weight: WEIGHTS.equipmentExtract })),
+      ],
+      W,
+    );
+    expect(out['scene:cold']).toBe(23_000);
+    expect(out['scene:settle']).toBeUndefined();
+    expect(out['equipment:extract']).toBe(23_000);
   });
 });

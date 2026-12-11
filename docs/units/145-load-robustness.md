@@ -106,23 +106,30 @@ master `863efd4`, under the GPU lock. Ready at 196 s. Build 0–69 s; operator e
 | 120   | 76              | 60                  |                                                                                        |
 | 146   | 50              | 20, then 3 for 25 s | gadget extraction and the 31 s renderer gate                                           |
 
-Four causes, four changes (`eta.ts`, `session.ts`, `stages.ts`):
+The changes (`eta.ts`, `session.ts`, `stages.ts`):
 
 - **Queued behind the build.** The operators' job waits behind the map scene build (priority). Before, the
   overall estimate ran them alongside the build at their 5 s prior, then added their real time once the build
   ended. Now a stage whose job is queued (`Stage.queued`, new) while the build runs comes after the build in the
   critical path.
-- **Queued has no rate.** A queued stage's progress can't move. Equipment sat at 46 % for 100 s behind the
-  extractions, and that wait was measured as a rate. Now a queued stage uses expected × (1 − p), and its rate clock
-  starts when the job runs.
+- **An extraction job has no rate.**
+  - A queued stage's progress can't move: equipment sat at 46 % for 100 s behind the extractions, and that wait was
+    measured as a rate. Now its rate clock starts when the job runs.
+  - The equipment stage's progress does not count its own gadget and attachment extraction: it sat at 87 % through
+    21 s of it. While such a job is queued or runs, the stage says how much extraction is left
+    (`Stage.extractLeft`: 1 queued, 1 − done / total running). Its time left is then that share of its expected
+    time, not a rate.
 - **Stepped progress.** Extraction moves one operator at a time. Between steps the old rate, (1 − p) × time since
   it moved / moved, grew with every second of the pause. Now the rate runs to the progress's last change, and the
   pause since counts down from it, never below half a usual step (`steppedRemaining`). Once the pause grows past 3
   usual steps (`STALL_STEPS`) it counts in the rate again: the stage really slowed down.
 - **Priors and pace.**
-  - A stage that extracts first and has no history gets its own prior (`PRIOR_EXTRACT_MS`): operators 40 s
-    (75 s measured at pace 1.7), equipment 15 s (21 s at 1.7). History replaces both after the first load
-    (`equipment:extract` is a new history key).
+  - A stage that extracts first and has no history gets its own prior (`PRIOR_EXTRACT_MS`): operators 50 s
+    (measured 75 s at pace 1.7 and 54 s at pace 1.0), equipment 25 s (21 s and 28 s). `equipment:extract` is a new
+    history key.
+  - The renderer gate after a cold map scene build compiles the new map's shaders ("Compiling shaders (2652 left)"):
+    23 s and 31 s, against 1.5 s on a warm load. It is its own kind of work, `scene:cold`, with a 20 s prior
+    (`PRIOR_SCENE_COLD_MS`) and its own history key.
   - Guessed durations are scaled by this load's pace: how much slower than expected the map scene build ran
     (measured total over prior), or the map load when nothing was built (`measurePace`). The pace counts from 30 %
     of that stage, eases in fully at 60 % (an early rate is noisy), is bounded to 0.75–3, and stays for the rest of
@@ -130,26 +137,27 @@ Four causes, four changes (`eta.ts`, `session.ts`, `stages.ts`):
   - A scaled guess (`paced`) counts as known for the confidence rule.
   - The pace's own stage is estimated unscaled, so the pace can't feed itself.
 
-**Replay of the same recorded trace** through the new estimator (the stage states and progress of the baseline's
-`states.json` fed through `eta.ts` with the session's clock logic; the samples are about 2 s apart, so this
-approximates the live session):
+### Results on two cold runs
 
-| t (s) | time left to go | shown, model of master | shown, this unit |
-| ----- | --------------- | ---------------------- | ---------------- |
-| 43    | 153             | 90                     | hidden           |
-| 46    | 150             | 90                     | 150              |
-| 56    | 140             | 40, then hidden        | 120              |
-| 69    | 126             | hidden                 | 90               |
-| 94    | 102             | hidden                 | 90               |
-| 111   | 84              | **120**                | 55               |
-| 120   | 76              | 50                     | 50               |
-| 132   | 63              | 45                     | 40               |
-| 142   | 54              | 15                     | 15               |
+The first real run of this branch (`after`, before the `extractLeft` / `scene:cold` changes; ready at 142 s, with a
+faster build than the baseline: pace 1.0) still showed one weakness:
 
-The label never goes up after the map stage. It first shows at 46 s, within 1 % of the real time left, and counts
-down. The tail is still too low (see Known gaps).
+- the time first appeared at 21 s as 60 s, with 120 s to go;
+- one small rise, 35 → 50 s at 68 s;
+- then it read 1 s for the last 42 s (gadget extraction, then a 23 s renderer gate).
 
-**After (real run):** see "Measurements" below.
+The last two changes fix that tail. Both recorded traces, replayed through the final estimator (the stage states
+and progress of each run's `states.json` fed through `eta.ts` with the session's clock logic; samples are about
+2 s apart):
+
+| run                                    | first shown             | later                                                                     | rises                                       |
+| -------------------------------------- | ----------------------- | ------------------------------------------------------------------------- | ------------------------------------------- |
+| baseline trace (master: 90 → 180)      | 46 s: 240 s (150 to go) | 97 s: 120 (98); 142 s: 60 (54); 165 s: 35 (30); 172 s: 6 (24)             | one, 35 → 50 at 159 s (a second gadget job) |
+| `after` trace (live: 60, … 1 for 42 s) | 23 s: 120 s (119 to go) | 70 s: 60 (72); 93 s: 45 (49); 103 s: 20 (39); 122 s: 9 (19); 137 s: 4 (5) | none                                        |
+
+On a slow build (the baseline, pace 1.7–2.0) the time left now starts high and counts down faster than real time,
+converging by 97 s. Unit 96's smoothing allows that ("ahead of schedule"), and it no longer rises after the map.
+The final real run is under "Measurements".
 
 ## 5. The equipment warm-up compiles what is drawn first first
 
@@ -171,7 +179,8 @@ compiled, so the image does not change. Reveal-on-first-part (unit 93's other id
 | ----------------------------------------- | ------------------------------ | ----------------------- |
 | `engine.experiment({ animBuildLibrary })` | on                             | characters/roundLoad.ts |
 | `RETRY_BACKOFF_MS`                        | 90 s, 5 min                    | characters/heroRetry.ts |
-| `PRIOR_EXTRACT_MS`                        | operators 40 s, equipment 15 s | loading/eta.ts          |
+| `PRIOR_EXTRACT_MS`                        | operators 50 s, equipment 25 s | loading/eta.ts          |
+| `PRIOR_SCENE_COLD_MS`                     | 20 s                           | loading/eta.ts          |
 | `PACE_FROM` / `PACE_FULL_AT`              | 0.3 / 0.6                      | loading/eta.ts          |
 | `PACE_MIN` / `PACE_MAX`                   | 0.75 / 3                       | loading/eta.ts          |
 | `STALL_STEPS`                             | 3                              | loading/eta.ts          |
@@ -195,13 +204,13 @@ compiled, so the image does not change. Reveal-on-first-part (unit 93's other id
   - the switch off.
 - `characters/heroRetry.test.ts`: backoff, bound, reset; the first backoff is longer than main's cooldown.
 - `loading/eta.test.ts`:
-  - the extract priors and variants;
-  - queued means no rate;
+  - the extract priors and variants, `scene:cold` and its history key;
+  - queued means no rate; a running equipment extraction counts by its job;
   - stepped countdown and stall;
   - the pace (from, eased, bounded);
   - paced guesses are known;
   - operators queued behind the build come after it, so the total does not jump at the build end.
-- `loading/stages.test.ts`: a queued operators job is flagged.
+- `loading/stages.test.ts`: a queued operators job is flagged; an equipment extraction's share left.
 - `equipment/warmOrder.test.ts`: rank order, stable within a rank.
 
 Gates: `bun run typecheck`, `bun run lint` (4 warnings, all on master too) and `R6_WORKER=1 bun run test` pass.
@@ -213,15 +222,25 @@ in handler for 'library:getRound': CancelledError [AbortError]: Round load cance
 0 times (specs 92, 93, 96 and 97 mock in one run, 5 passed). The spec's own checks (Back cancels, the next round
 loads, a re-open starts fresh) pass unchanged.
 
+**Real round, Chalet R04** (`Match-2026-11-25_20-06-26-22976`, under the GPU lock):
+
+- **Spec 97 real** passes. A cold parse released at the `container` phase rejects 2 ms after the release, with the
+  same message as before (`Error invoking remote method 'library:getRound': AbortError: Round load cancelled`).
+  Main's log has **0** "Error occurred in handler" lines.
+- **Spec 92 real** (warm cache) passes: 9 operators, 63 / 63 files, animation library `ready`, `animLoco` 1, no
+  early reveal in 2,160 frames. The operators stage took 8.2 s.
+- **Spec 93 real** passes: 179 / 179 items and 189 / 189 warm-up groups compiled before the reveal (span 19.7 s,
+  Equipment stage 47.4 s), and **0** equipment programs built in 60 s of play.
+- **Spec 32 cold** (this branch's first build, `after`): passes, ready at 142 s, the overall bar monotonic. The
+  time left is in "Results on two cold runs" above.
+
 ## Known gaps
 
-- **The tail of a cold load is still underestimated.** Two causes:
-  - The equipment stage's progress counts items and shader groups, not its gadget extraction. It sat at 87 %
-    through 26 s of extraction.
-  - The renderer gate's prior is 1.5 s, but it ran 31 s on this cold load.
-
-  The time left then reads a few seconds for about 25 s (master: 20 s, then 3 s). History fixes both after the
-  first load.
+- **On a slow cold build the first time shown is high** (baseline trace: 240 s with 150 s to go), because the
+  extraction priors scale with the build's pace. It counts down to the real time within about 50 s. History
+  replaces the priors after the first load.
+- **A second extraction job of the same stage** (gadgets, then attachments) restarts its share left, so the
+  time left can rise once by a few seconds near the end.
 - **Older-build animation libraries** are covered by unit tests only: this machine has no other build downloaded.
 - **Retries happen on a round change**, not in the middle of a long round.
 - **Equipment warm-up:** reveal once the `first` rank is through is not done; the cap still ends the stage.

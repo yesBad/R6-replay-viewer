@@ -631,6 +631,8 @@ describe('equipment stage (unit 93)', () => {
       detail: 'Extracting gadget models 3 / 9',
       weight: WEIGHTS.equipmentExtract,
     });
+    // unit 145: the share of the extraction still to do (the stage's progress does not count it)
+    expect(byId(extracting).equipment.extractLeft).toBeCloseTo(6 / 9);
     const queued = computeStages(
       input({
         ...base,
@@ -638,7 +640,11 @@ describe('equipment stage (unit 93)', () => {
         jobs: { 'attachments:b': job({ kind: 'attachments', key: 'b', state: 'queued', phase: 'queued' }) },
       }),
     );
-    expect(byId(queued).equipment.detail).toBe('Weapon attachments queued');
+    expect(byId(queued).equipment).toMatchObject({
+      detail: 'Weapon attachments queued',
+      queued: true,
+      extractLeft: 1,
+    });
   });
 
   it('a failed equipment build is shown (degraded) but the round can still be watched', () => {

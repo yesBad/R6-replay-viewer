@@ -43,13 +43,18 @@ export const PRIOR_MS: Partial<Record<StageId, number>> & { other: number } = {
 };
 /**
  * Unit 145: a stage that extracts its models first, without history (the stage in all: extraction, then the
- * files). Measured on a cold Chalet R04 (docs/units/145-load-robustness.md): operators 75 s, equipment after
- * them 21 s, with the build at 1.7× its prior; the priors are those at pace 1.
+ * files / shader groups). Measured on cold Chalet R04 loads (docs/units/145-load-robustness.md): operators 75 s at a
+ * build pace of 1.7 and 54 s at 1.0; equipment 21 s and 28 s. The priors are those at pace 1.
  */
 export const PRIOR_EXTRACT_MS: Partial<Record<StageId, number>> = {
-  characters: 40_000,
-  equipment: 15_000,
+  characters: 50_000,
+  equipment: 25_000,
 };
+/**
+ * Unit 145: the renderer gate after a cold map scene build compiles the new map's shaders ("Compiling shaders (2652
+ * left)"): 23 s and 31 s measured, against 1.5 s on a warm load. Its own kind of work, `scene:cold`.
+ */
+export const PRIOR_SCENE_COLD_MS = 20_000;
 /** Unit 145: a measured pace is kept within these bounds (a noisy early rate must not run away). */
 export const PACE_MIN = 0.75;
 export const PACE_MAX = 3;
@@ -82,6 +87,8 @@ export interface VariantHints {
   worldId?: string;
   /** The engine already shows this map (a same-map round switch keeps it). */
   sameMap?: boolean;
+  /** Unit 145: this load builds the map scene (the renderer gate then compiles the new map's shaders). */
+  coldMap?: boolean;
 }
 
 /** The kind of work a stage does in this load, or undefined while it is not known yet. */
@@ -114,7 +121,7 @@ export function stageVariant(st: Stage, hints: VariantHints = {}): string | unde
       // unit 145: gadget models or attachments extract first
       return st.weight === WEIGHTS.equipmentExtract ? 'extract' : 'load';
     case 'scene':
-      return 'settle';
+      return hints.coldMap ? 'cold' : 'settle';
     default:
       return st.state === 'pending' ? undefined : 'run';
   }
@@ -156,6 +163,7 @@ export function expectedDuration(
     if (variant === 'cached') return { ms: PRIOR_MS.build ?? prior, source: 'history' };
     if (id === 'build' && variant === 'built') return { ms: PRIOR_BUILT_MS, source: 'prior' };
     if (variant === 'extract') return { ms: PRIOR_EXTRACT_MS[id] ?? prior, source: 'prior' };
+    if (id === 'scene' && variant === 'cold') return { ms: PRIOR_SCENE_COLD_MS, source: 'prior' };
     return { ms: prior, source: 'prior' };
   }
   const seen = perMap
@@ -214,9 +222,13 @@ export function estimateStage(
     return { remainingMs, source: left > 0 ? src : 'prior', totalMs: elapsed + remainingMs };
   }
   const q = Math.min(1, Math.max(0, p));
-  const histRem = E * (1 - q);
-  // unit 145: a queued extraction can't move: no rate (its wait would read as a slow stage)
-  if (st.queued) return { remainingMs: histRem, source: src, totalMs: elapsed + histRem };
+  // unit 145: an extraction job of the stage queued or running: its progress does not count the extraction (the
+  // equipment stage sat at 87 % through 21 s of gadget extraction), so the time left is the expected time's share
+  // the job still has, and there is no rate (its wait would read as a slow stage)
+  const left = st.extractLeft !== undefined ? Math.max(1 - q, Math.min(1, st.extractLeft)) : 1 - q;
+  const histRem = E * left;
+  if (st.queued || st.extractLeft !== undefined)
+    return { remainingMs: histRem, source: src, totalMs: elapsed + histRem };
   let w = 0;
   let rateRem = histRem;
   if (clock.movedAt !== undefined && clock.movedFrom !== undefined) {
@@ -402,11 +414,13 @@ export function stageTimings(
   } = {},
 ): Record<string, number> {
   const out: Record<string, number> = {};
+  const build = stages.find((s) => s.id === 'build');
+  const coldMap = !!build && stageVariant(build, { worldId }) === 'built';
   for (const st of stages) {
     if (!st.gate || st.state !== 'done' || st.startedAt === undefined || st.endedAt === undefined) continue;
     if (st.id === 'map' && st.note?.startsWith('Ghost map')) continue;
     if (st.id === 'map' && opts.mapStartedBefore && st.note !== 'Already loaded') continue;
-    const variant = stageVariant(st, { roundSource, worldId, sameMap: opts.sameMap });
+    const variant = stageVariant(st, { roundSource, worldId, sameMap: opts.sameMap, coldMap });
     if (!variant) continue;
     const ms = Math.round(st.endedAt - st.startedAt);
     out[`${st.id}:${variant}`] = ms;
