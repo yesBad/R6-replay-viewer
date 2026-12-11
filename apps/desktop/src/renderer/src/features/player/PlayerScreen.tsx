@@ -1,7 +1,8 @@
 /**
  * Player screen (FROZEN composition; unit 22 owns): loads the round, then
  * `<Viewport3D/> <HudLayer/> <Scoreboard/>(Tab) <ControlBar/> <RoundMenu/>(U)` and the game hotkeys,
- * plus (unit 102) the performance overlay (F3) and the one-time Target 60 fps prompt.
+ * plus (unit 102) the performance overlay (F3) and the one-time Target 60 fps prompt, and (unit 139) a
+ * non-blocking notice when the round has no player positions (legacy format, header-only file).
  *
  * Loading rules:
  *  - first open: settings.playback defaults (speed, autoplay, follow recording player, default view);
@@ -55,6 +56,7 @@ import { ControlBar } from './ControlBar';
 import { bindGameHotkeys } from './hotkeys';
 import { PerfPrompt } from './PerfPrompt';
 import { RoundMenu } from './RoundMenu';
+import { RoundNotice } from './RoundNotice';
 import { nextRoundRef, switchRound } from './rounds';
 
 export interface PlayerScreenProps {
@@ -312,6 +314,7 @@ function PlayerView({ round: ref, onRetry }: PlayerScreenProps & { onRetry(): vo
       {shown && <ControlBar />}
       {shown && <PerfOverlay />}
       {shown && <PerfPrompt loading={loadingActive} />}
+      {shown && <RoundNotice round={shown} match={match} loading={loadingActive} />}
       {shown && !loadingActive && <LoadingBackground />}
       <LoadingOverlay
         roundKey={key}

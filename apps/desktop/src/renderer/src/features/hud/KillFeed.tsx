@@ -2,12 +2,21 @@
  * Kill feed (top right): killer (team colour) · weapon · headshot · victim (team colour) on translucent
  * dark rows, newest at the bottom; rows slide in and fade out over their last second. Team kills get an
  * accent bar and a TK tag; rows involving the followed player are outlined.
+ *
+ * Unit 150: the weapon is the game's own white silhouette when the round's build has it (./weaponIcons.ts:
+ * the replay's weapon hash is the icon's uid), like the in-game feed; its name is the image's alt text and
+ * tooltip. The name is shown as text while the icon loads, when it fails, and for replays without weapon
+ * hashes (the legacy reader's seasons).
  */
 import { clsx } from 'clsx';
-import { memo } from 'react';
+import { memo, useState } from 'react';
 import { HudIcon } from './glyphs';
 import type { FeedPlayer, KillRowModel } from './model';
 import { PANEL_BG, teamVar } from './team';
+import { useWeaponIcon } from './weaponIcons';
+
+/** Icon height in the 30 px row (the game's icons are 136×48). */
+const ICON_H = 24;
 
 function slideIn(el: HTMLElement | null) {
   if (el && typeof el.animate === 'function')
@@ -28,7 +37,26 @@ function Name({ p }: { p: FeedPlayer }) {
   );
 }
 
-const KillRow = memo(function KillRow({ k, reduced }: { k: KillRowModel; reduced: boolean }) {
+function WeaponText({ name }: { name: string }) {
+  return (
+    <span className="text-[13px] tracking-[0.12em] text-white/90" data-testid="killfeed-weapon">
+      {name}
+    </span>
+  );
+}
+
+const KillRow = memo(function KillRow({
+  k,
+  reduced,
+  build,
+}: {
+  k: KillRowModel;
+  reduced: boolean;
+  build: string | undefined;
+}) {
+  const icon = useWeaponIcon(build, k.weaponHash);
+  const [broken, setBroken] = useState<string | null>(null);
+  const showIcon = !!icon && broken !== icon.url;
   return (
     <div
       ref={reduced ? undefined : slideIn}
@@ -50,10 +78,21 @@ const KillRow = memo(function KillRow({ k, reduced }: { k: KillRowModel; reduced
       )}
       {k.suicide ? (
         <HudIcon name="suicide" size={18} className="text-white" />
+      ) : icon && showIcon ? (
+        <img
+          src={icon.url}
+          alt={k.weapon ?? 'Weapon'}
+          title={k.weapon}
+          height={ICON_H}
+          width={Math.round((ICON_H * icon.w) / Math.max(1, icon.h))}
+          draggable={false}
+          className="shrink-0 object-contain"
+          onError={() => setBroken(icon.url)}
+          data-testid="killfeed-weapon-icon"
+          data-weapon={k.weapon}
+        />
       ) : k.weapon ? (
-        <span className="text-[13px] tracking-[0.12em] text-white/90" data-testid="killfeed-weapon">
-          {k.weapon}
-        </span>
+        <WeaponText name={k.weapon} />
       ) : (
         <HudIcon name="kill" size={18} className="text-white" />
       )}
@@ -66,9 +105,12 @@ const KillRow = memo(function KillRow({ k, reduced }: { k: KillRowModel; reduced
 export const KillFeed = memo(function KillFeed({
   rows,
   reduced,
+  build,
 }: {
   rows: KillRowModel[];
   reduced: boolean;
+  /** The round's game build (`roundBuildKey`): the icons come from it. */
+  build?: string;
 }) {
   return (
     <div
@@ -76,7 +118,7 @@ export const KillFeed = memo(function KillFeed({
       data-testid="hud-killfeed"
     >
       {rows.map((k) => (
-        <KillRow key={k.id} k={k} reduced={reduced} />
+        <KillRow key={k.id} k={k} reduced={reduced} build={build} />
       ))}
     </div>
   );

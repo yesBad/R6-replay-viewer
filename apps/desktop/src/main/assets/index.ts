@@ -22,7 +22,7 @@ import type { MainContext } from '../context';
 import { checkBuildIdentity } from '../install/identityCheck';
 import type { LogService } from '../log';
 import { WorkerClient } from '../workers/client';
-import { AnimLibraryService, readAnimLibraryHeader } from './anim';
+import { AnimLibraryService, ensureRoundAnimLibrary, readAnimLibraryHeader } from './anim';
 import createAnimWorker from './anim.worker?nodeWorker';
 import { buildCacheDir, normalizeBuildKey, perBuild } from './builds';
 import { DecalLibraryService, installFingerprint } from './decals';
@@ -36,6 +36,7 @@ import createOodleWorker from './oodle.worker?nodeWorker';
 import { SelfTestService } from './selftest';
 import createSelftestWorker from './selftest.worker?nodeWorker';
 import { AssetService } from './service';
+import { WeaponIconService } from './weaponIcons';
 
 export { AssetService } from './service';
 
@@ -170,6 +171,16 @@ export function registerAssets(ctx: MainContext): void {
         service: { canExtract, indexInfo },
         build: (env) => fxWorker.call('build', [env]),
         muzzles: (env, req) => fxWorker.call('muzzles', [env, req]) as never,
+        log,
+      }),
+      // unit 150: kill-feed weapon icons, decoded on demand in the fx worker
+      weaponIcons: new WeaponIconService({
+        mock: ctx.mock,
+        cacheDir,
+        buildKey: key,
+        canExtract,
+        indexFresh,
+        extract: (env, uids) => fxWorker.call('weaponIcons', [env, uids]) as never,
         log,
       }),
     };
@@ -317,6 +328,17 @@ export function registerAssets(ctx: MainContext): void {
     return ref;
   };
 
+  const ensureAnimLibrary = (opts?: AssetBuildOptions) =>
+    ensureRoundAnimLibrary(opts, {
+      buildOf,
+      ensure: async (key) => {
+        const anims = libraries(key).anims;
+        const ready = await anims.ensure();
+        return ready ? { ready } : { ready, reason: anims.reason ?? 'not built' };
+      },
+      log: (m) => ctx.log('assets', m),
+    });
+
   ctx.provide('assets', { ensureMapScene });
   ctx.provide('diagnostics', { report: async (q) => (await diagnostics({ ...q, copy: false })).text });
   ctx.provide('assetService', service);
@@ -335,17 +357,24 @@ export function registerAssets(ctx: MainContext): void {
       if (key !== null) void libraries(key).anims.ensure();
       return refs;
     },
-    // unit 92: the round load waits for the library the renderer reads (animLibraryUrl: the live install's,
-    // joining the build ensureCharacters started) instead of polling its URL; an older build's own library,
-    // which ensureCharacters starts too, is not waited for here
-    'assets:ensureAnimLibrary': async () => {
-      const ready = await live.anims.ensure();
-      return ready ? { ready } : { ready, reason: live.anims.reason ?? 'not built' };
-    },
+    // unit 92: the round load waits for the library the renderer reads (joining the build ensureCharacters
+    // started) instead of polling its URL. Unit 145: a round of another build gets that build's own library
+    // (`buildKey` in the answer); when it has none the live install's is served, with the reason (`fallback`)
+    'assets:ensureAnimLibrary': (opts) => ensureAnimLibrary(opts),
     'assets:ensureGadgets': (assetUids, opts) => service.ensureGadgets(assetUids, opts),
     'assets:ensureAttachments': (uids, opts) => service.ensureAttachments(uids, opts),
     'assets:attachmentFailures': (uids, opts) => service.attachmentFailures(uids, opts), // unit 124
     'assets:fxMuzzles': (req) => live.fx.muzzles(req), // unit 59 (live install)
+    // unit 150: kill-feed weapon icons of the request's build
+    'assets:weaponIcons': async (uids, opts) => {
+      const key = await buildOf(opts);
+      if (key === null) {
+        const out: Record<string, null> = {};
+        for (const u of Array.isArray(uids) ? uids : []) if (typeof u === 'string') out[u] = null;
+        return out;
+      }
+      return libraries(key).weaponIcons.ensure(uids);
+    },
     'assets:getSoundMap': () => service.getSoundMap(),
     'assets:diagnostics': (q) => diagnostics(q),
     'assets:selfTest': async (req) => {

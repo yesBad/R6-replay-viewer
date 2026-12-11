@@ -20,6 +20,7 @@ import { bindHotkey } from '../../input/keymap';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { sampleView } from '../camera';
 import { destructionEpoch } from '../destruction';
+import { destructionMotion, motionFlags } from '../destruction/motion';
 import { RegionTiles } from '../destruction/regions';
 import type { CameraModeController, EngineContext } from '../engine/context';
 import { experimentEpoch, minimapTuning } from '../engine/EngineProfile';
@@ -44,6 +45,7 @@ import {
 } from './floors';
 import { walkedMask } from './footprint';
 import { MarkerLayer, type MarkerView, markerBuildFlags } from './markers';
+import { MotionTiles } from './minimapMotion';
 import {
   activeMinimapSink,
   MinimapRenderer,
@@ -165,6 +167,10 @@ export function register(): void {
   const tileClip = new THREE.Plane(new THREE.Vector3(0, -1, 0), 1e6);
   /** Unit 115: per-tile destruction counts (changes while playing). */
   const regionTiles = new RegionTiles();
+  /** Unit 149: per-tile phases of the broken pieces' motion. */
+  const motionTiles = new MotionTiles();
+  /** Unit 149 (e2e): where the minimap was last centred (replay x / y). */
+  let lastMiniCentre: [number, number] | null = null;
   const adaptSettle = new AdaptSettle();
   /** Unit 133 (e2e / profiling): what tile renders cost (CPU ms, draws) and what the last one drew. */
   const tileCost = { renders: 0, ms: 0, maxMs: 0, draws: 0, maxDraws: 0, last: [] as string[] };
@@ -221,7 +227,7 @@ export function register(): void {
     const round = ctx.round;
     const c = srcCache;
     if (!c || c.manifest !== manifest || c.mapKey !== mapKey || c.round !== round) {
-      const src = resolveFloors(manifest?.floors, mapKey);
+      const src = resolveFloors(manifest?.floors, mapKey, round?.header?.worldId);
       src.surfaces = round ? estimateSurfaces(src.floors, round.tracks) : undefined;
       srcCache = { manifest, mapKey, round, src };
       return src;
@@ -489,6 +495,20 @@ export function register(): void {
     const fixtures = fixtureEpochs(ctx);
     const destr = regions.tile;
     const adapt = tileAdaptation(ctx);
+    // unit 149: pieces still flying or shrinking away in a tile (../destruction/motion.ts, ./minimapMotion.ts)
+    const motion =
+      motionFlags.on && motionTiles.sync(destructionMotion.log, TILE_M)
+        ? (() => {
+            const t = ctx.time;
+            const exact = !ctx.playing && !dragging();
+            return (ix: number, iy: number) => motionTiles.phase(ix, iy, t, exact);
+          })()
+        : undefined;
+    const parts = [
+      fixtures,
+      destr ? (ix: number, iy: number) => destr(ix, iy) * 3 : undefined,
+      motion,
+    ].filter((f): f is (ix: number, iy: number) => number => f !== undefined);
     return {
       key: `${ctx.map?.root.uuid ?? 'none'}|${rid}|${mirrorSign(ctx)}`,
       layer: `${floor ?? '-'}|${clipZ}|${px}`,
@@ -506,9 +526,13 @@ export function register(): void {
         dragging(),
       ),
       tileEpoch:
-        fixtures && destr
-          ? (ix, iy) => fixtures(ix, iy) + destr(ix, iy) * 3
-          : (fixtures ?? (destr ? (ix, iy) => destr(ix, iy) * 3 : undefined)),
+        parts.length > 1
+          ? (ix, iy) => {
+              let e = 0;
+              for (const f of parts) e += f(ix, iy);
+              return e;
+            }
+          : parts[0],
       px,
       eyeZ,
       quadZ,
@@ -516,20 +540,22 @@ export function register(): void {
         setOrthoFrustum(cam, half, 1, 0.1, far);
         placeTopDown(cam, ctx.world, cx, cy, eyeZ, 0);
       },
-      renderTile: (target, x0, y0, size) => {
+      renderTile: (target, x0, y0, size, display) => {
         setOrthoFrustum(tileCam, size / 2, 1, 0.1, far);
         placeTopDown(tileCam, ctx.world, x0 + size / 2, y0 + size / 2, eyeZ, 0);
         setClipPlane(tileClip, ctx.world, clipZ);
         const info = ctx.renderer.info.render;
         const calls0 = info.calls;
         const t0 = performance.now();
-        minimap.renderTile(
+        const drewDisplay = minimap.renderTile(
           ctx.renderer,
           ctx.scene,
           tileCam,
           Number.isFinite(clipZ) ? [tileClip] : [],
           target,
           () => hideDynamic(ctx),
+          // unit 149: the section caps (unlit) apart (./minimapTiles.ts `tilesSplit`)
+          display && caps ? { object: caps.group, target: display } : undefined,
         );
         const ms = performance.now() - t0;
         const draws = info.calls - calls0;
@@ -539,6 +565,8 @@ export function register(): void {
         tileCost.draws += draws;
         tileCost.maxDraws = Math.max(tileCost.maxDraws, draws);
         tileCost.last = drawGroups(ctx.renderer, ctx.scene);
+        // unit 149: map emissive keeps a display-referred term the unlit part does not hold
+        return { display: drewDisplay, residual: drewDisplay && drewEmissive(ctx.renderer, ctx.scene) };
       },
     };
   };
@@ -551,6 +579,7 @@ export function register(): void {
     minimapAuto = autoFloor(src, p.pos[2] + 0.05, minimapAuto);
     const clipZ = clipZForFloor(src.floors, minimapAuto, src.surfaces);
     const yaw = yawOf(p.viewQ);
+    lastMiniCentre = [p.pos[0], p.pos[1]];
     const half = Math.max(5, sink.range);
     const { eyeZ, far } = eyeHeight(ctx, clipZ, p.pos[2]);
     setOrthoFrustum(miniCam, half, 1, 0.1, far);
@@ -771,6 +800,20 @@ export function register(): void {
             cached: minimap.tiles.size,
             rendered: minimap.tiles.rendered,
             renderedNew: minimap.tiles.renderedNew,
+            // unit 149: tiles drawn with their unlit part apart, unlit passes, motion index rebuilds
+            renderedSplit: minimap.tiles.renderedSplit,
+            renderedExact: minimap.tiles.renderedExact,
+            displayDraws: minimap.displayDraws,
+            motionBuilds: motionTiles.builds,
+            motionWindows: destructionMotion.log?.windows.size ?? 0,
+            // unit 149 (e2e): the followed position the minimap was last centred on, and the motion windows
+            centre: lastMiniCentre,
+            motion: [...(destructionMotion.log?.windows.values() ?? [])].slice(0, 400).map((w) => ({
+              t0: w.t0,
+              t1: w.t1,
+              cx: (w.x0 + w.x1) / 2,
+              cy: (w.y0 + w.y1) / 2,
+            })),
             staleWhy: { ...minimap.tiles.staleWhy },
             epochParts: { ...epochParts },
             programGateEpoch: programGateEpoch.value,
@@ -858,6 +901,24 @@ const lightCache = new WeakMap<THREE.Object3D, boolean>();
  * Unit 133 (profiling): the last render of `scene`'s draws (its render list: a tile render's, right after it) by
  * subtree, the two top-most names under the world, the most first.
  */
+/**
+ * Unit 149: whether the last render of `scene` drew an emissive material (its exposure-compensated emissive term
+ * does not follow the adaptation, engine/map/shaderChunks.ts `r6EmissiveGain`).
+ */
+function drewEmissive(renderer: THREE.WebGLRenderer, scene: THREE.Scene): boolean {
+  const list = renderer.renderLists.get(scene, 0) as unknown as Record<
+    'opaque' | 'transmissive' | 'transparent',
+    { material: THREE.Material }[]
+  >;
+  for (const items of [list.opaque, list.transmissive, list.transparent])
+    for (const i of items) {
+      const m = i.material as THREE.MeshStandardMaterial;
+      const e = m.emissive;
+      if (e && e.r + e.g + e.b > 0 && (m.emissiveIntensity ?? 1) > 0) return true;
+    }
+  return false;
+}
+
 function drawGroups(renderer: THREE.WebGLRenderer, scene: THREE.Scene): string[] {
   const list = renderer.renderLists.get(scene, 0) as unknown as Record<
     'opaque' | 'transmissive' | 'transparent',

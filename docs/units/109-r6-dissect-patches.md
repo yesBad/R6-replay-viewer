@@ -38,8 +38,10 @@ scoreboard bounds) changed one number on this corpus: DBNO knocker 521 → 523.
 What is left:
 
 - **Y9S3** keeps upstream's logic for everything below except the panic fixes: its 3 wrong winners and 3 missing win
-  conditions are upstream's pre-Y9S4 heuristics. Our legacy reader has no planter or scoreboard for Y9S3, so 4 plant
-  players and 1 disable player are counted as misses there without being checkable.
+  conditions are upstream's pre-Y9S4 heuristics. Our legacy reader had no planter or scoreboard for Y9S3, so 4 plant
+  players and 1 disable player are counted as misses there without being checkable. Unit 142 now reads both from the
+  property tree: all 5 actors are named there, and r6-dissect names none of them right
+  ([142-legacy-accuracy.md](142-legacy-accuracy.md)).
 - **Win condition, 4 Siege X rounds.** Three rounds end with an attacker kill in the last half second; we call them
   `time`, r6-dissect `KilledOpponents` (attackers cannot win on time, so r6-dissect is likely right). One elimination with
   1.5 s left reads as `Time`: the clock showed 1 when the round end set it to 0.

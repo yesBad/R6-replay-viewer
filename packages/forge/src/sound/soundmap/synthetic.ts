@@ -158,7 +158,15 @@ export function syntheticBanks(): SoundBankInfo[] {
       ev('Play_S_Damage_Player', [voice(STEP, { gainDb: 6 })]),
     ]),
     bank('BNK_Global_Foley', [anon('footsteps', surfaces), anon('cloth', [voice(STEP, { gainDb: -20 })])]),
-    bank('BNK_Global_Foley_Gadget', [ev('Play_F_G_Common_Throw', [voice(STEP, { pitchCents: 900 })])]),
+    bank('BNK_Global_Foley_Gadget', [
+      ev('Play_F_G_Common_Throw', [voice(STEP, { pitchCents: 900 })]),
+      // unit 148: weapon switch (the shared equip foley)
+      ev('Play_F_G_Common_Equip', [voice(STEP, { gainDb: -9, pitchCents: 300 })]),
+    ]),
+    // unit 148: revive (the stim's hit)
+    bank('BNK_G_StimPistol', [
+      ev('Play_S_G_StimPistol_Hit', [voice(CLICK, { gainDb: -2, pitchCents: -300 })]),
+    ]),
     bank('BNK_G_GDrone', [
       ev('Play_S_G_GDrone_Engine', [voice(DRONE, { loop: true })]),
       ev('Stop_S_G_GDrone_Engine', []),

@@ -62,19 +62,21 @@ The match **scoreboard** in the library (kills, deaths, assists, headshots and m
 
 Open a match in the library and pick a round. The control bar at the bottom has play/pause, rewind, speed, the camera modes, the player buttons and the timeline.
 
-The timeline marks kills (tall ticks in the killer's team colour, a white cap for a headshot), players downed (short ticks), the plant and the defuse (diamonds), the detonation and the end of the prep phase. Gadget deployments (drones, cameras and other placed gadgets) are small dots below the line. Hover a marker to see what happened; **click it** to watch from 2 s before it. Drag anywhere on the timeline to scrub: the view follows the pointer and lands exactly where you let go. **Previous / next event** (the buttons on either side of play in windows 1280 px and wider, or `↑` / `↓`) jumps from one marker to the next in the same way, skipping the gadget dots. `,` and `.` pause and step one frame (1/60 s) back or forward; holding them steps continuously. `-` and `=` step the speed through 0.25×, 0.5×, 1×, 1.5×, 2× and 4×, and so does the mouse wheel over the speed button; `K` keeps the in-game cycle.
+The timeline marks kills (tall ticks in the killer's team colour, a white cap for a headshot), players downed (short ticks), the plant and the defuse (diamonds), the detonation and the end of the prep phase. Gadget deployments (drones, cameras and other placed gadgets) are small dots below the line. Hover a marker to see what happened; **click it** to watch from 2 s before it. Gadget dots answer from their own strip just below the line: point a little lower to hover or click one, while a click on the line itself still seeks to that spot. Drag anywhere on the timeline to scrub: the view follows the pointer and lands exactly where you let go. **Previous / next event** (the buttons on either side of play in windows 1280 px and wider, or `↑` / `↓`) jumps from one marker to the next in the same way, skipping the gadget dots. `,` and `.` pause and step one frame (1/60 s) back or forward; holding them steps continuously. `-` and `=` step the speed through 0.25×, 0.5×, 1×, 1.5×, 2× and 4×, and so does the mouse wheel over the speed button; `K` keeps the in-game cycle.
 
 Until the round is ready, a loading screen shows each step (replay data, map scene, map, operators, renderer) with its progress, and where the round came from (for example **From memory cache** or **Parsed (9.1 MB)**). Once the app has seen how long a step takes on your computer, it also shows the time left, for example **About 12 s left**. That estimate improves with every load. The first time a map is opened, and again after a game update, its scene is built from the game files, which takes about a minute.
 
 **Hide player names** (Settings › HUD & interface) is a streamer mode: every player name in the HUD, kill feed, scoreboard, name tags, timeline and library becomes a neutral label, "Blue 1" … "Blue 5" and "Orange 1" … "Orange 5", numbered in the same order as the follow keys below. This includes the match details the library fills in while it parses in the background, such as the scoreboard and "Recorded by".
 
+The kill feed shows the weapon as the game's own white silhouette, read from the replay's game files. Until the icon is loaded, and for replays of seasons read by the legacy reader, it shows the weapon's name instead.
+
 The same section turns single HUD elements on and off: top bar, kill feed, player cards, minimap, first-person HUD, control bar, aim indicators, name tags and crosshair. The team-coloured operator outlines are under **Settings › Graphics › Operator outlines**.
 
 **Settings › Graphics › Target 60 fps** (off by default) trades detail for frame rate while playback runs below 60 fps. It works out whether the graphics card or the processor holds the frame rate back and lowers one thing at a time. For the graphics card: the 3D view's resolution (down to two thirds; the HUD stays sharp and the image is sharpened after upscaling), anti-aliasing, ambient occlusion and, last, the bounced light. For the processor: the minimap's refresh rate, the depth pre-pass and the draw distance (300 m, then 200 m). When there is headroom again it puts them back, newest first. A change that did not help is undone and left alone for a while, so the picture does not keep flipping.
 
-**Performance overlay** (Settings › Graphics, or `F3`) shows the frame rate, frame times (median and worst 1 %), the processor's and the graphics card's milliseconds per frame, draw calls and triangles, and what Target 60 fps has changed. The fps figure is green at 55 and above, amber from 40, red below.
+**Performance overlay** (Settings › Graphics, or `F3`) shows the frame rate, frame times (median and worst 1 %), the processor's and the graphics card's milliseconds per frame, draw calls and triangles, and what Target 60 fps has changed. The fps figure is green at 55 and above, amber from 40, red below. The first line ends with your display's refresh rate as the app measures it (for example **54 Hz**): the frame rate cannot go above it.
 
-If playback stays under 55 fps for about 20 seconds while Target 60 fps is off, the player asks once: **Playback is running at N fps. Enable Target 60 fps?** **Enable** turns it on. **Not now** hides the question until the next start. **Don't ask again** stops it for good. It only counts while a round plays in the focused window, not while paused, loading or seeking, and only when the viewer itself is the limit.
+If playback stays under 55 fps for about 20 seconds while Target 60 fps is off, the player asks once: **Playback is running at N fps. Enable Target 60 fps?** **Enable** turns it on. **Not now** hides the question until the next start. **Don't ask again** stops it for good. It only counts while a round plays in the focused window, not while paused, loading or seeking, and only when the viewer itself is the limit. On a display that refreshes below 55 Hz the limit is that display's rate: 53 fps on a 54 Hz display is as fast as it can show, so it does not ask. Target 60 fps also measures the display's refresh rate when playback starts and aims for it, instead of trying to beat it.
 
 **Settings › Graphics › Render quality** has four presets:
 
@@ -115,11 +117,26 @@ Keys follow the in-game Match Replay, with a few additions.
 | `R`               | Hide / show the control bar                                       |
 | `Tab` (hold)      | Scoreboard                                                        |
 | `F3`              | Performance overlay                                               |
+| `F11`             | Full screen                                                       |
 | `Esc`             | Release the mouse, or go back to the library                      |
 
 ### Free camera
 
-Click the view to capture the mouse. Use `W` `A` `S` `D` to move, `Space` or `E` to go up, `Ctrl` or `Q` to go down, `Shift` to move 4× faster and `Alt` to move at 0.25×. The mouse wheel sets the base speed.
+Press `F` (or pick Free in the camera buttons), then:
+
+| Input              | Action                                                                                    |
+| ------------------ | ----------------------------------------------------------------------------------------- |
+| `W` `A` `S` `D`    | Move along the view                                                                       |
+| `X`                | Up                                                                                        |
+| `Z` or `Ctrl`      | Down                                                                                      |
+| `Shift` (hold)     | 4× faster                                                                                 |
+| `Alt` (hold)       | 0.25× (slow)                                                                              |
+| `Caps Lock` (hold) | 0.25× (slow), the game's move-slow key; change it under **Settings › Camera › Move slow** |
+| Mouse wheel        | Base speed (×0.1 to ×16; **Settings › Camera › Free cam speed**)                          |
+| Right-drag         | Look around; the mouse is captured while the button is held                               |
+| Left-drag          | Look around without capturing the mouse                                                   |
+
+`Space` stays play / pause and `Q` / `E` still switch players, so they do not fly the camera. While `Ctrl` or `Alt` is held, the other keys (pause, player switch) wait until you let go. Mouse sensitivity and Invert Y are under **Settings › Camera**. The free camera works while paused.
 
 ## Diagnostics
 
@@ -135,13 +152,33 @@ Reports and logs never contain player names, account or Steam names or your Wind
 
 ## Older seasons and game files
 
-What a replay shows depends on its season (the match details in the library list the replay's version):
+What a replay shows depends on its season. Every match in the library carries a season chip (for example **Y10S4**), and the match details list the season and the replay's version:
 
 | Season                                | What plays                                                                                    |
 | ------------------------------------- | --------------------------------------------------------------------------------------------- |
 | Y11S3, Y11S4 (and newer)              | Everything. A season newer than Y11S4 is decoded with the Y11S4 layout until it is verified.  |
 | Y10S4, Y11S1                          | Everything (Y10S4 is verified; Y11S1 was measured with the same layout).                      |
-| Y7S1 to Y11S2, except the two above   | Scoreboard, kill feed and outcome only (the legacy reader). Their 3D playback is in progress. |
+| Y9S3                                  | Everything (verified on two builds). One player in a few rounds may have no 3D track.         |
+| Y7S1 to Y11S2, except the three above | Scoreboard, kill feed and outcome only (the legacy reader). Their 3D playback is in progress. |
 | Older, or a file that is not a replay | Listed in the library, but the round does not open; the error says why.                       |
 
+The library marks the matches that will not play completely, so a round never opens to an empty map without a word:
+
+- **Partial** (yellow): an older replay format read by the legacy reader. The match details say what plays (players, kill feed, plant and defuse, round clock, winner) and what the format does not hold (player positions, weapons, devices, health, destruction). In the player, a notice under the top bar says the round has no player movement; the kill feed, timeline markers, scoreboard and clock still work. **Hide** closes the notice for that round, and `H` hides it with the HUD.
+- **Unverified** (blue): a full replay from a game build that was not checked on real replays. It plays with the closest known layout; some players, weapons or devices can be missing or wrong.
+- **Read errors** (red): some rounds of the match could not be read (often a file cut short when the game closed). A round that does not open says why; the others play normally.
+- **Unsupported** (red): the viewer cannot read the rounds yet. The match stays listed with what its file headers hold.
+
+Hover a badge for the reason (the version, build and layout the reader used, or the read error). The notices never show player names or folder paths.
+
 A replay is drawn with the game files of its own build: the map, operators, gadgets and weapon attachments come from that build. Your installed game covers its own season. For any other season, **Settings › Game files** downloads the core files and the map that replay needs from Steam with DepotDownloader (sign in once with the Steam app's QR code; there is no password field). With **Download automatically** on, opening such a replay starts the download by itself. Until the files are there, the round still plays, drawn with your installed game's models and, when it has the same map, its map. A full build is about 53 GB; one map and the core files are a few GB.
+
+Some builds cannot be downloaded because the app does not know their Steam depot manifests. This covers builds released between mid-March 2024 and mid-February 2025 (the later Y9S1 patches to Y9S4, including the Y9S3 replays of late 2024), builds before September 2023, and a build newer than the app. The game-files line of such a round says which case it is; update the app for a newer build.
+
+Some maps changed since older replays were recorded (for example Coastline, Kanal, House, Oregon and Presidential
+Plane in Y10S4, Outback in Y11S1). Your installed game only has their current layout, so the loading screen says
+**Older map layout**, names the map and the replay's season, and offers what can get it: **Download Y10S4 map files**
+(after a Steam sign-in when needed; the screen stays up, **Show downloads** opens Settings › Game files), or, for a
+season whose files cannot be downloaded (Y9S3), says so. **Show current layout (geometry may differ)** draws the
+round on the map's current layout instead: walls, doors and holes may not match what was played. It is never chosen
+by itself and lasts until the app is closed. **Watch without map** plays the round without one.

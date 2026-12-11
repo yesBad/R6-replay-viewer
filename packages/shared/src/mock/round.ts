@@ -266,6 +266,16 @@ export interface MockRoundOptions {
   roundIndex?: number;
 }
 
+/** Unit 150: a stable decimal stand-in weapon hash per weapon name (FNV-1a + an offset). */
+export function mockWeaponHash(name: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < name.length; i++) {
+    h ^= name.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return String(900_000_000_000 + (h >>> 0));
+}
+
 export function createMockRound(seedOrOpts: number | MockRoundOptions = 1): RoundData {
   const opts = typeof seedOrOpts === 'number' ? { seed: seedOrOpts } : seedOrOpts;
   const rnd = mulberry32(opts.seed ?? 1);
@@ -379,6 +389,8 @@ export function createMockRound(seedOrOpts: number | MockRoundOptions = 1): Roun
       headshot: k.headshot,
       teamkill: PLAYERS[k.killer].team === PLAYERS[k.victim].team,
       weaponName: PLAYERS[k.killer].primary,
+      // unit 150: a stand-in weapon hash (the kill-feed icon's uid in real replays; mock icons are placeholders)
+      weaponHash: mockWeaponHash(PLAYERS[k.killer].primary),
     };
     events.push(ev);
   }

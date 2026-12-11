@@ -121,8 +121,28 @@ Parent-id tree is enough for a first pass (event → Play → target → childre
   | (unnamed)                | 2250739140 | 0..1   | barbed wire: the scrape layers above 0.5                                                        |
   | (unnamed)                | 1124325299 | 0..100 | most banks' mixers: volume down and LPF up with the value (occlusion?)                          |
 
-  A drone at velocity 0 in third person is the idle layer alone. The defaults of unnamed parameters live in
-  the Init bank's STMG `RTPCRamping` table, which the viewer does not read yet.
+  A drone at velocity 0 in third person is the idle layer alone. Every parameter's default lives in the Init
+  bank's STMG table (unit 148, below); all of the drone's are 0.
+- **Init bank STMG (unit 148).** Bank `Init` (1355168291; chunks BKHD, INIT, STMG 7,359 B, HIRC, ENVS, PLAT).
+  v154 layout: `u16 0`, `f32` volume threshold (−60 dB), `u16` max voices (64), `u16` max dangerous virtual
+  voices (100); state groups (36) `{u32 id, u32 default transition ms, u32 n, n × (u32 from, u32 to, s32 ms)}`;
+  switch groups (13) `{u32 id, u32 rtpc, u8 rtpc type, u32 n, n × (f32 x, f32 y, u32 interp)}`; game parameters
+  (284) `{u32 id, f32 default, u32 ramp type, f32 up, f32 down, u8 built-in binding}`; then acoustic textures.
+  41 parameters default to a non-zero value (e.g. 20000, 100, 50, −48, −96, −1); 8 ramp by slew rate and 5 by
+  filtering; 3 are bound to built-in parameters. Of the parameters the sound map's curves use, only 100932818
+  (−1) is non-zero, on 104 curves of the PCX-33's two NPC single-shot recipes (open and 0 dB at −1, LPF 80 at 0).
+- **Randomizers (unit 148).** A node's ranged props (`RangedBundle`) are the per-play random offsets: over all
+  233,824 node objects, 2,561 have a pitch range (most often ±75, ±50, ±100 cents) and 82 a volume range (−3..0
+  and −6..0 dB most often). The sound map sums them along the chain onto each layer: 3,761 of 7,975 layers
+  carry a pitch range and 50 a gain range, nearly all destruction, melee, impact, ambience and 26 weapon
+  recipes. Footsteps, shots, reloads and the UI have none: the game varies them by picking among alternatives.
+- **Weapon switch and revive (unit 148).** `BNK_Global_Foley_Weapon` (22 events, 189 sounds) is unnamed in the
+  wwnames list; its events are random containers of 0.2–2.9 s mono clips, several behind switches, so the
+  equip foley cannot be told from aim and movement rattles by structure. The viewer plays
+  `Play_F_G_Common_Equip` (`BNK_Global_Foley_Gadget`, 2 variants, −9 dB, 0.5 s) for a switch and
+  `Play_S_G_StimPistol_Hit` (`BNK_G_StimPistol`, 2 variants, −2 dB, 0.35 s), the stim injection, for a
+  revive; both named rules are marked confidence `medium`. `BNK_S_Cam_GDrone` (6 unnamed events, parameters
+  686111808 and 1676830028) is the drone camera's own bank and is not used yet.
 
 ## 4. Names
 

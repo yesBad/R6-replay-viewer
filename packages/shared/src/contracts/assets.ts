@@ -189,6 +189,14 @@ export interface AnimLibraryEnsure {
   ready: boolean;
   /** Why not: cannot extract, forge index not built, the build failed (its message). */
   reason?: string;
+  /**
+   * Unit 145: the game build whose library is ready (`buildCacheUrl(buildKey, 'anims/…')`); omitted = the live
+   * install's (`animLibraryUrl()`). A request for another build answers with that build's own library when it
+   * exists, else with the live install's and `fallback`.
+   */
+  buildKey?: string;
+  /** Unit 145: the requested build's own library is unavailable, for this reason; the live install's is served. */
+  fallback?: string;
 }
 
 // ─────────────── r6asset:// URL builders (frozen) ───────────────

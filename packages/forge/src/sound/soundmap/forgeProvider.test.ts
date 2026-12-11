@@ -13,6 +13,7 @@ import {
   createForgeProvider,
   extractBankBlob,
   lpfToHz,
+  randRange,
   readSoundTags,
   rtpcWithInputs,
   SOUND_TAGS_FILE,
@@ -20,6 +21,7 @@ import {
   soundTagFiles,
   USER_SOUND_TAGS_FILE,
 } from './forgeProvider';
+import { voiceToLayer } from './variants';
 
 // Stand-ins for units 15/16 (their real implementations are built in parallel).
 const fx = vi.hoisted(() => ({
@@ -186,6 +188,7 @@ describe('forge provider helpers', () => {
       },
       {
         gp: 686111808,
+        input: 'view.firstPerson',
         param: 'volume',
         points: [
           [0, 0],
@@ -196,6 +199,43 @@ describe('forge provider helpers', () => {
     ]);
     const rpm = rtpcWithInputs([{ gp: fnv1Lower('GP_S_G_GDrone_RPM'), param: 'pitch', points: [[0, 0]] }]);
     expect(rpm[0].input).toBe('drone.rpm');
+  });
+
+  it('unit 148: carries the game parameter defaults (non-zero only)', () => {
+    const curve = (gp: number) => ({ gp, param: 'volume' as const, points: [[0, 1]] as [number, number][] });
+    const out = rtpcWithInputs(
+      [curve(1), curve(2), curve(3)],
+      new Map([
+        [1, 50],
+        [2, 0],
+      ]),
+    );
+    expect(out.map((c) => c.default)).toEqual([50, undefined, undefined]);
+  });
+
+  it('unit 148: recipe layers carry the voice randomizer ranges', () => {
+    const v = {
+      mediaId: 7,
+      kind: 'vorbis' as const,
+      channels: 1,
+      gainDb: -3,
+      pitchCents: 0,
+      delayMs: 0,
+      loop: false,
+    };
+    expect(voiceToLayer(v)).not.toHaveProperty('pitchRandCents');
+    expect(voiceToLayer({ ...v, gainRandDb: [-6, 0], pitchRandCents: [-75, 75] })).toMatchObject({
+      gainRandDb: [-6, 0],
+      pitchRandCents: [-75, 75],
+    });
+  });
+
+  it('unit 148: randomizer ranges are ordered, rounded and dropped when empty', () => {
+    expect(randRange([0, 0])).toBeUndefined();
+    expect(randRange(undefined)).toBeUndefined();
+    expect(randRange([3, -3])).toEqual([-3, 3]);
+    expect(randRange([-75.004, 75])).toEqual([-75, 75]);
+    expect(randRange(5)).toBeUndefined();
   });
 });
 

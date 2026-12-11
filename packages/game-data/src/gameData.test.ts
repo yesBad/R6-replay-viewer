@@ -19,7 +19,9 @@ import {
   mapGlyphSvg,
   mapName,
   matchTypeName,
+  OLDER_LAYOUTS,
   OPERATORS,
+  olderLayout,
   operatorById,
   operatorByUid,
   operatorGlyphSvg,
@@ -35,8 +37,10 @@ import {
   weaponCandidates,
   weaponType,
 } from './index';
+import { floorHistKey, learnOlderLayouts, levelDelta } from './learn';
 import { LEARNED_MAPS, LEARNED_OPERATORS, LEARNED_WEAPON_KILLS } from './learned';
 import { MAP_FLOOR_KEYS } from './maps';
+import { loadoutOf, SHOT_HASHES, SHOT_LOADOUT_EXTRAS } from './weapons';
 
 describe('maps', () => {
   it('maps by world id (current and legacy)', () => {
@@ -47,13 +51,50 @@ describe('maps', () => {
     expect(mapByWorldId('419965653950')?.package).toBe('PVP29_PrivateCasino_MOD');
     expect(mapByKey('kafe')?.forgeStem).toBe('datapc64_pvp12_russiancafe_mod');
   });
-  it('learned floors apply only to the measured map version', () => {
+  it("an older layout uses its own measured levels, else the current layout's (unit 140)", () => {
     const cur = mapByWorldId('409325881472');
-    const old = mapByWorldId('88107330328');
+    const old = mapByWorldId('88107330328'); // Y9S3 Villa: no tracks, the current bands stand in
     expect(old?.key).toBe('villa');
     expect(cur?.floors).toBe(mapByKey('villa')?.floors);
-    expect(old?.floors).not.toEqual(cur?.floors);
-    expect(old?.floors.find((f) => f.key === '1F')?.zMin).toBeCloseTo(-1.5, 5);
+    expect(old?.floors).toBe(cur?.floors);
+    // Y10S4 Kanal: measured on the current levels (Δ 0.02 m)
+    expect(mapByWorldId('1460220617')?.floors).toBe(mapByKey('kanal')?.floors);
+    // Y10S4 Coastline: the current layout has no learned levels, the older one has its own
+    const coast = mapByWorldId('42090092951');
+    expect(coast?.key).toBe('coastline');
+    expect(coast?.floors).not.toEqual(mapByKey('coastline')?.floors);
+    expect(coast?.floors.find((f) => f.key === '2F')?.zMin).toBeCloseTo(4.98, 5);
+    expect(floorsFor('coastline', '42090092951')).toBe(coast?.floors);
+    expect(floorsFor('coastline')).toBe(mapByKey('coastline')?.floors);
+    expect(floorsFor('coastline', '407193663917')).toBe(mapByKey('coastline')?.floors); // another map's id
+    expect(floorForZ('coastline', 6.5, undefined, '42090092951')).toBe('2F');
+  });
+  it('olderLayout: every committed older World resolves to its map with its current World', () => {
+    expect(olderLayout('436375283234')).toBeUndefined(); // current Coastline
+    expect(olderLayout('1')).toBeUndefined();
+    expect(olderLayout(undefined)).toBeUndefined();
+    for (const [w, o] of Object.entries(OLDER_LAYOUTS)) {
+      const info = olderLayout(w);
+      expect(info?.map.key, w).toBe(o.mapKey);
+      expect(info?.currentWorldId).toBe(mapByKey(o.mapKey)?.worldIds[0]);
+      expect(info?.currentWorldId).not.toBe(w);
+      expect(info?.seen).toBe(o);
+      expect(o.seasons.length).toBeGreaterThan(0);
+    }
+    expect(Object.keys(OLDER_LAYOUTS)).toEqual(
+      expect.arrayContaining([
+        '42090092951',
+        '1460220617',
+        '237873412352',
+        '231702797556',
+        '2609218856',
+        '362605108559',
+        '837214085',
+        '126196841359',
+        '365284490964',
+        '88107330328',
+      ]),
+    );
   });
   it('world ids are unique and every map has ordered contiguous floors', () => {
     const seen = new Set<string>();
@@ -136,6 +177,58 @@ describe('floors', () => {
     const floors = floorsFromLevels(levels);
     expect(floors[1].zMin).toBeCloseTo(-1.5, 5);
     expect(floors[2].zMin).toBeCloseTo(2.5, 5);
+  });
+  it('learns older layouts per World: same levels as the current layout, or their own (unit 140)', () => {
+    expect(floorHistKey('441408792952')).toBe('kanal');
+    expect(floorHistKey('1460220617')).toBe('kanal@1460220617');
+    expect(floorHistKey('5')).toBe('world_5');
+    const hist = (levels: [number, number][]) => {
+      const h: Record<string, number> = {};
+      for (const [z, n] of levels) {
+        h[(z - 0.5).toFixed(1)] = n / 4;
+        h[z.toFixed(1)] = n;
+        h[(z + 0.5).toFixed(1)] = n / 4;
+      }
+      return h;
+    };
+    const kanal = LEARNED_MAPS.kanal.levels;
+    const same = hist(kanal.filter((l) => l.key !== 'R').map((l) => [Math.round(l.z * 2) / 2, 3000]));
+    expect(levelDelta(same, kanal)).toBeLessThan(0.15);
+    expect(levelDelta(hist([[20, 3000]]), kanal)).toBeUndefined();
+    const hists = new Map([
+      ['kanal@1460220617', { worldId: '1460220617', rounds: 2, hist: same }],
+      [
+        'coastline@42090092951',
+        {
+          worldId: '42090092951',
+          rounds: 1,
+          hist: hist([
+            [3, 4000],
+            [6.5, 2000],
+          ]),
+        },
+      ],
+    ]);
+    const rows = learnOlderLayouts(
+      [
+        { worldId: '1460220617', version: 'Y10S4_01' },
+        { worldId: '1460220617', version: 'Y10S4_01' },
+        { worldId: '42090092951', version: 'Y10S4_01' },
+        { worldId: '88107330328', version: 'Y9S3' },
+        { worldId: '441408792952', version: 'Y11S3_Alpha04' }, // current: not a row
+      ],
+      hists,
+      LEARNED_MAPS,
+    );
+    expect(Object.keys(rows).sort()).toEqual(['1460220617', '42090092951', '88107330328']);
+    expect(rows['1460220617']).toMatchObject({ mapKey: 'kanal', seasons: ['Y10S4'], rounds: 2 });
+    expect(rows['1460220617'].levels).toBeUndefined();
+    expect(rows['42090092951'].levels?.map((l) => [l.key, l.z])).toEqual([
+      ['1F', 3],
+      ['2F', 6.5],
+      ['R', 11],
+    ]);
+    expect(rows['88107330328']).toEqual({ mapKey: 'villa', seasons: ['Y9S3'], rounds: 1 });
   });
   it('committed levels match the corpus position clouds', () => {
     const dir = path.join(testEnv().fixturesDir, 'clouds');
@@ -261,7 +354,7 @@ describe('weapons', () => {
     const derived = new Set(WEAPONS.filter((w) => w.confidence === 'derived').map((w) => w.name));
     for (const w of WEAPONS) {
       expect(w.hash).toMatch(/^\d+$/);
-      if (w.gadget) continue;
+      if (w.gadget || w.evidence === 'shots') continue;
       const killers = LEARNED_WEAPON_KILLS[`0x${BigInt(w.hash).toString(16)}`];
       expect(killers, w.name).toBeDefined();
       const cand = weaponCandidates(killers ?? {});
@@ -271,6 +364,27 @@ describe('weapons', () => {
         expect(weaponCandidates(killers ?? {}, others), w.name).toEqual([w.name]);
       }
     }
+  });
+  it('shot-stream hashes: one row per hash, a catalogued gun its top shooter carries', () => {
+    const hashes = WEAPONS.map((w) => w.hash);
+    expect(new Set(hashes).size).toBe(hashes.length);
+    for (const [hex, name, magazine, shooters] of SHOT_HASHES) {
+      const w = weaponByHash(hex);
+      expect(w, hex).toMatchObject({ name, evidence: 'shots', confidence: 'likely' });
+      expect(w?.class, name).toBeDefined();
+      expect(magazine).toBeGreaterThan(0);
+      const ranked = Object.entries(shooters).sort((a, b) => b[1] - a[1]);
+      expect(
+        ranked.reduce((n, [, s]) => n + s, 0),
+        name,
+      ).toBeGreaterThanOrEqual(5);
+      const top = ranked[0][0];
+      const carried = [...loadoutOf(top), ...(SHOT_LOADOUT_EXTRAS[top] ?? [])];
+      expect(carried, `${name} ← top shooter ${top}`).toContain(name);
+    }
+    // a Y10S4/Y11S1 secondary and primary that only the shot stream names
+    expect(weaponByHash('1366019448')?.name).toBe('M45 MEUSOC');
+    expect(weaponByHash('10929932395')?.name).toBe('MK17 CQB');
   });
 });
 

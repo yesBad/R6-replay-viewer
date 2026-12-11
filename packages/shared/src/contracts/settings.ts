@@ -1,4 +1,5 @@
 import type { CameraMode } from './camera';
+import { DEFAULT_FREE_CAM_SLOW_KEY } from './hotkeys';
 import type { SoundBus } from './sound';
 
 export type HudElementKey =
@@ -78,6 +79,11 @@ export interface Settings {
     /** Vertical FOV in degrees (imported from GameSettings.ini DefaultFOV when available). */
     fovDeg: number;
     freeCamSpeed: number;
+    /**
+     * (additive) Held key (KeyboardEvent.code) for the free cam's "move slow" (×0.25), the game's
+     * remappable move-slow input from Y11S1. Default `CapsLock`; see `freeCamSlowKeyAllowed`.
+     */
+    freeCamSlowKey?: string;
     mouseSensitivity: number;
     invertY: boolean;
     eyeSmoothingMs: number;
@@ -163,7 +169,14 @@ export function defaultSettings(): Settings {
       },
     },
     playback: { defaultSpeed: 1, autoplay: true, followRecordingPlayer: true, defaultView: 'fpv' },
-    camera: { fovDeg: 60, freeCamSpeed: 6, mouseSensitivity: 1, invertY: false, eyeSmoothingMs: 120 },
+    camera: {
+      fovDeg: 60,
+      freeCamSpeed: 6,
+      freeCamSlowKey: DEFAULT_FREE_CAM_SLOW_KEY,
+      mouseSensitivity: 1,
+      invertY: false,
+      eyeSmoothingMs: 120,
+    },
     render: {
       quality: 'high',
       shadows: true,

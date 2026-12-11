@@ -204,9 +204,9 @@ the real re-open measurement.
   Unit 107 (hardware tiers) may refine it.
 - A context loss while a round is shown rebuilds the scene without bringing the loading screen back (the session
   is complete). The map and operators pop in as they load, as before this unit.
-- With Off (dispose on leave, master's only behaviour), memory grows over re-opens on real rounds: the
-  renderer 1.7 → 3.0 GB and the JS heap 149 → 242 MB over five opens (Measurements). Not traced yet.
-- Weapon attachments (`optics/index.ts`): an open of another game build drops the attachment models without
-  disposing their GPU buffers. That happened before within one player mount; a kept engine meets it whenever
-  matches of different seasons are opened in turn. The parts are small (sights, grips, muzzles), and the memory
-  goes back when the engine is released.
+- Fixed in [unit 146](146-reuse-memory.md): with Off, memory grew over re-opens on real rounds (the renderer
+  1.7 → 3.0 GB, the JS heap 149 → 242 MB over five opens). Every disposed engine stayed reachable through three's
+  `dispose` listeners on module-level materials, and every opened round stayed cached.
+- Fixed in [unit 146](146-reuse-memory.md): an open of another game build dropped the weapon attachment models
+  (`optics/index.ts`) without disposing their GPU buffers; they are now freed once the new build's weapons are
+  composed.

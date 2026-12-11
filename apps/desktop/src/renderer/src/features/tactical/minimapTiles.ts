@@ -16,7 +16,7 @@ import * as THREE from 'three';
 
 /** Tile edge in metres (replay frame). */
 export const TILE_M = 48;
-/** Most tiles kept (LRU); at 256 px a tile is 0.5 MB (RGBA half float). */
+/** Most tiles kept (LRU); at 256 px a tile is 0.5 MB (RGBA half float), plus 0.25 MB split (unit 149, sRGB 8-bit). */
 export const MAX_TILES = 64;
 /** Most tiles rendered for one minimap refresh before unit 115 (missing ones; then at most one stale one). */
 export const MAX_NEW_PER_FRAME = 2;
@@ -39,10 +39,30 @@ export const RESCALE_STOPS = 2;
  *   the half-float tile saturates (an exterior drawn at an interior adaptation) and display-referred surfaces do
  *   not scale, so a rescaled tile differs visibly from a re-drawn one (spec 82: 7 stops, mean 13 levels).
  */
-export const TILE_TUNING = { layers: true, maxNew: 1, rescaleStops: 0, settleMs: 1500 } as const;
-export const tileTuning: { layers: boolean; maxNew: number; rescaleStops: number; settleMs: number } = {
+export const TILE_TUNING = { layers: true, maxNew: 1, rescaleStops: 0, settleMs: 1500, split: true } as const;
+export const tileTuning: {
+  layers: boolean;
+  maxNew: number;
+  rescaleStops: number;
+  settleMs: number;
+  split: boolean;
+} = {
   ...TILE_TUNING,
 };
+
+/**
+ * Unit 149 (`tileSplit`, `tileTuning.split`; on): a tile keeps the unlit part of its image apart. The lit scene
+ * scales with the adaptation (the rig folds it into every light), but the section caps, the under-floor dimmer and
+ * the exterior sheet are unlit (display-referred): a rescaled tile showed them at the brightness of the adaptation
+ * the tile was drawn at, until the tile was drawn again (unit 133: up to about 2 s behind the main view, tile by
+ * tile). Each tile render now also draws those objects alone over the tile's depth into a second, sRGB 8-bit
+ * texture (`MinimapRenderer.renderTile` `display`), and the quad shows (tile − unlit) × the rescale + unlit: the
+ * same image as a tile drawn at the current adaptation. A split tile is drawn again for the adaptation only past
+ * `rescaleLimit()` stops (half-float range), not at every settled quarter stop.
+ */
+export function tilesSplit(): boolean {
+  return tileTuning.split && tilesRescale();
+}
 
 /**
  * Unit 133 (`tileSettle`, `tileTuning.settleMs`; 0 = off): while the main view's adaptation moves (the free camera
@@ -104,7 +124,27 @@ interface Tile {
   base: number;
   /** Unit 115: the adaptation it was lit at (`TileFrame.adapt`; NaN: none given). */
   adapt: number;
+  /** Unit 149: the texture of its unlit part (`tilesSplit`). */
+  disp: THREE.WebGLRenderTarget | null;
+  /** Unit 149: `disp` holds the unlit part of the tile as last drawn. */
+  hasDisp: boolean;
+  /**
+   * Unit 149: its rescale is exact (drawn with its unlit part, and nothing else display-referred: no map emissive),
+   * so it is not drawn again at a settled quarter stop.
+   */
+  split: boolean;
   used: number;
+}
+
+/** Unit 149: what a tile render did (`TileFrame.renderTile`). */
+export interface TileRenderInfo {
+  /** The unlit part was drawn into `display`. */
+  display: boolean;
+  /**
+   * The lit image holds display-referred light the unlit part does not (map emissive: its exposure-compensated
+   * term does not follow the adaptation): its rescale is not exact.
+   */
+  residual: boolean;
 }
 
 /** What a tile render needs from the tactical system. */
@@ -140,8 +180,17 @@ export interface TileFrame {
   tileEpoch?(ix: number, iy: number): number;
   /** Tile resolution (px). */
   px: number;
-  /** Render the static scene top-down over replay square [x0, x0+size] × [y0, y0+size] into `target`. */
-  renderTile(target: THREE.WebGLRenderTarget, x0: number, y0: number, size: number): void;
+  /**
+   * Render the static scene top-down over replay square [x0, x0+size] × [y0, y0+size] into `target`, and (unit
+   * 149) its unlit objects alone into `display` when given.
+   */
+  renderTile(
+    target: THREE.WebGLRenderTarget,
+    x0: number,
+    y0: number,
+    size: number,
+    display?: THREE.WebGLRenderTarget,
+  ): TileRenderInfo | undefined;
   /** Place a top-down camera at replay (cx, cy, eyeZ), north up, covering `half` metres. */
   placeCamera(cam: THREE.OrthographicCamera, cx: number, cy: number, half: number): void;
   /** Replay height of the tile cameras. */
@@ -158,11 +207,15 @@ void main() {
 }`;
 const FRAG = /* glsl */ `
 uniform sampler2D tTile;
+uniform sampler2D tDisp;
 uniform float uScale;
+uniform float uSplit;
 varying vec2 vUv;
 void main() {
   vec4 c = texture2D(tTile, vUv);
-  gl_FragColor = vec4(c.rgb * uScale, c.a);
+  // unit 149: the unlit part is not rescaled
+  vec3 d = uSplit > 0.5 ? texture2D(tDisp, vUv).rgb : vec3(0.0);
+  gl_FragColor = vec4(max(c.rgb - d, 0.0) * uScale + d, c.a);
 }`;
 
 /**
@@ -172,7 +225,7 @@ void main() {
  */
 function quadMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
-    uniforms: { tTile: { value: null }, uScale: { value: 1 } },
+    uniforms: { tTile: { value: null }, tDisp: { value: null }, uScale: { value: 1 }, uSplit: { value: 0 } },
     vertexShader: VERT,
     fragmentShader: FRAG,
     depthTest: false,
@@ -205,13 +258,16 @@ function rescaleLimit(): number {
  */
 export function tileStaleWhy(
   f: TileFrame,
-  t: { ix: number; iy: number; epoch: number; adapt: number },
+  t: { ix: number; iy: number; epoch: number; adapt: number; split?: boolean },
 ): 'epoch' | 'adapt' | null {
   if (t.epoch !== epochOf(f, t.ix, t.iy)) return 'epoch';
   const a = adaptOf(f);
   if (Number.isNaN(a) || f.holdAdapt) return null;
   // drawn without an adaptation (rescale switched on since), or further off than the rescale covers
   if (!(t.adapt > 0) || Math.abs(Math.log2(a / t.adapt)) > rescaleLimit()) return 'adapt';
+  // unit 149: a split tile (drawn with its unlit part, while the split is on) rescales exactly
+  if (t.split && tilesSplit()) return null;
+  // drawn split but the split is off now: its quad shows it as one image, drawn again like any other
   // unit 133: once settled, at the quarter stop it would have been drawn at before
   if (tileTuning.rescaleStops <= 0 && f.settled !== false && quarterStop(a) !== quarterStop(t.adapt))
     return 'adapt';
@@ -221,7 +277,7 @@ export function tileStaleWhy(
 /** True when tile `t` must be drawn again for frame `f` (its content or its adaptation is out of date). */
 export function tileStale(
   f: TileFrame,
-  t: { ix: number; iy: number; epoch: number; adapt: number },
+  t: { ix: number; iy: number; epoch: number; adapt: number; split?: boolean },
 ): boolean {
   return tileStaleWhy(f, t) !== null;
 }
@@ -252,6 +308,9 @@ export class MinimapTileCache {
   rendered = 0;
   /** Unit 115: of those, missing tiles drawn (the rest re-drew stale ones). */
   renderedNew = 0;
+  /** Unit 149: of those, tiles drawn with their unlit part apart (`tilesSplit`), and of them, exact ones. */
+  renderedSplit = 0;
+  renderedExact = 0;
   /** Unit 115: stale tiles drawn again, by cause: the global epoch, the tile's own part, the adaptation. */
   readonly staleWhy = { global: 0, tile: 0, adapt: 0 };
 
@@ -354,6 +413,10 @@ export class MinimapTileCache {
     // consecutive quads share the material, so three would skip the uniform upload: flag it per quad
     quad.onBeforeRender = () => {
       material.uniforms.tTile.value = rt.texture;
+      // unit 149: its unlit part (only while the split is on: off, the tile shows as one image)
+      const split = t.hasDisp && t.disp !== null && tilesSplit();
+      material.uniforms.tDisp.value = split ? (t.disp as THREE.WebGLRenderTarget).texture : null;
+      material.uniforms.uSplit.value = split ? 1 : 0;
       // unit 115: lit at t.adapt, shown at the current adaptation (1 without a rescale)
       // (clamped to the rescale range: during a drag the adaptation makes no tile stale)
       const a = this.adaptNow;
@@ -382,6 +445,9 @@ export class MinimapTileCache {
       epoch: Number.NaN,
       base: Number.NaN,
       adapt: Number.NaN,
+      disp: null,
+      hasDisp: false,
+      split: false,
       used: this.tick,
     };
     this.tiles.set(id, t);
@@ -390,7 +456,34 @@ export class MinimapTileCache {
   }
 
   private draw(f: TileFrame, t: Tile): void {
-    f.renderTile(t.rt, t.ix * TILE_M, t.iy * TILE_M, TILE_M);
+    // unit 149: the unlit part in its own texture (sRGB 8-bit: display-referred colours, at most 1)
+    const split = tilesSplit() && !Number.isNaN(adaptOf(f));
+    if (split && (!t.disp || t.disp.width !== t.rt.width)) {
+      t.disp?.dispose();
+      t.disp = new THREE.WebGLRenderTarget(t.rt.width, t.rt.height, {
+        type: THREE.UnsignedByteType,
+        colorSpace: THREE.SRGBColorSpace,
+        depthBuffer: false,
+        generateMipmaps: false,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+      });
+    } else if (!split && t.disp) {
+      t.disp.dispose();
+      t.disp = null;
+    }
+    const info = f.renderTile(
+      t.rt,
+      t.ix * TILE_M,
+      t.iy * TILE_M,
+      TILE_M,
+      split ? (t.disp ?? undefined) : undefined,
+    );
+    // the unlit part counts only when the render drew it (no caps: nothing was drawn into `disp`)
+    t.hasDisp = split && info?.display === true;
+    t.split = t.hasDisp && info?.residual !== true;
+    if (t.hasDisp) this.renderedSplit++;
+    if (t.split) this.renderedExact++;
     if (!Number.isNaN(t.base)) {
       // a stale tile drawn again: why
       if (t.base !== f.epoch) this.staleWhy.global++;
@@ -415,6 +508,7 @@ export class MinimapTileCache {
   private drop(id: string, t: Tile): void {
     this.scene.remove(t.quad);
     t.rt.dispose();
+    t.disp?.dispose();
     this.tiles.delete(id);
   }
 

@@ -221,6 +221,7 @@ left to cancel. The mock parse now takes 15 s.
   the old map's job held until the player closes.
 - Only same-kind preemption (see the policy).
 - Electron prints every cancelled `library:getRound` in the main console as "Error occurred in handler". The
-  rejection is how the renderer learns of the cancel; the main log file stays quiet.
+  rejection is how the renderer learns of the cancel; the main log file stays quiet. Fixed in
+  [unit 145](145-load-robustness.md): main answers `IpcCancelled`, the preload rejects as before.
 - Round requests of a reloaded renderer are not released: their parse completes and is cached.
 - `loadMapScene` (unit 98's function) changed in one line: its live-install fallback carries the demand token.

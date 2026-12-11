@@ -639,3 +639,57 @@ describe('drone motor spans (unit 131)', () => {
     expect(s[0][0]).toBeGreaterThanOrEqual(1);
   });
 });
+
+describe('weapon switch and revive cues (unit 148)', () => {
+  const map = createMockSoundMap();
+  const sw = (t: number, player: number, extra: Record<string, unknown> = {}): GameEvent =>
+    ({ kind: 'weaponSwitch', t, player, from: '100', to: '200', ...extra }) as GameEvent;
+
+  it('plays the mock round revive at the revived player, attributed to the reviver', () => {
+    const cues = buildSoundCues(createMockRound(1), map);
+    const rv = of(cues, 'revive');
+    expect(rv).toHaveLength(1);
+    expect(rv[0]).toMatchObject({ t: 101, recipe: 'mock.player.revive', playerIndex: 4, followPlayer: 2 });
+    expect(rv[0].pos).toBeDefined();
+    // perspective of the reviver or the revived: boosted
+    const boosted = of(buildSoundCues(createMockRound(1), map, { perspectivePlayer: 2 }), 'revive')[0];
+    expect(boosted.priority).toBe((rv[0].priority ?? 0) + 10);
+  });
+
+  it('plays a switch at the draw, skipping the first item, re-creations, the dead and double triggers', () => {
+    const base = createMockRound(1);
+    const death = base.events.find((e) => e.kind === 'kill' && e.victim >= 0);
+    const victim = death?.kind === 'kill' ? death.victim : 0;
+    const deadAt = death?.t ?? 0;
+    const alive = victim === 1 ? 2 : 1;
+    const round = withEvents(
+      [
+        ...base.events.filter((e) => e.kind === 'kill' || e.kind === 'death'),
+        sw(46, alive, { initial: true, from: undefined }),
+        sw(50, alive),
+        sw(50.1, alive), // within switchMinGap of the previous one
+        sw(52, alive, { from: '200', to: '200' }), // the item in hand re-created
+        sw(53, alive, { from: '200', to: '300', slot: 4 }),
+        sw(deadAt + 1, victim),
+      ],
+      base,
+    );
+    const cues = of(buildSoundCues(round, map), 'weaponSwitch');
+    expect(cues.map((c) => c.t)).toEqual([50, 53]);
+    for (const c of cues) {
+      expect(c).toMatchObject({ recipe: 'mock.weapon.switch', playerIndex: alive, followPlayer: alive });
+      expect(c.pos?.[2]).toBeGreaterThan(1);
+    }
+    expect(of(buildSoundCues(round, map, { actions: false }), 'weaponSwitch')).toHaveLength(0);
+  });
+
+  it('emits nothing without the categories', () => {
+    const bare: SoundMap = { ...map, categories: { ...map.categories } };
+    delete bare.categories['weapon.switch'];
+    delete bare.categories['player.revive'];
+    const round = withEvents([...createMockRound(1).events, sw(50, 1)]);
+    const cues = buildSoundCues(round, bare);
+    expect(of(cues, 'weaponSwitch')).toHaveLength(0);
+    expect(of(cues, 'revive')).toHaveLength(0);
+  });
+});

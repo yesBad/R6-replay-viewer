@@ -20,6 +20,7 @@ import {
   PROMPT_TUNING,
   type PromptState,
   type PromptTuning,
+  promptActive,
   stepPrompt,
 } from './perfPromptRule';
 
@@ -74,15 +75,19 @@ export function PerfPrompt({ loading }: { loading: boolean }) {
       last = now;
       const pb = usePlayback.getState();
       const p = getEngine()?.perf() ?? null;
-      const active =
-        !!p &&
-        pb.playing &&
-        !pb.scrubbing &&
-        !pb.ended &&
-        !loadingRef.current &&
-        document.visibilityState === 'visible' &&
-        (!t.focus || document.hasFocus()) &&
-        now - quietSince.current >= t.quietMs;
+      const active = promptActive(
+        {
+          perf: !!p,
+          playing: pb.playing,
+          scrubbing: pb.scrubbing,
+          ended: pb.ended,
+          loading: loadingRef.current,
+          visible: document.visibilityState === 'visible',
+          focused: document.hasFocus(),
+          sinceQuiet: now - quietSince.current,
+        },
+        t,
+      );
       st = stepPrompt(
         st,
         {
@@ -93,6 +98,7 @@ export function PerfPrompt({ loading }: { loading: boolean }) {
           frames: p?.frames ?? 0,
           cpuMs: p?.cpuP50 ?? 0,
           gpuMs: p?.gpuP50 ?? null,
+          displayHz: p?.displayHz ?? null,
         },
         t,
       );

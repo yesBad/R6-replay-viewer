@@ -197,11 +197,14 @@ one the warm-up compiles (the off runs classify by the default run's names, `R6_
   both holders, every held item and every device (Chalet R04: 187 groups, Villa R04: 199), which costs 10–22 s of
   load after the map on this machine. Most groups reuse programs another group built. It competes with the map's
   own clipped variants, which the program gate starts compiling 15 s after the map. Ordering the queue by what is
-  drawn first (followed player, first devices) and revealing once that part is through is not done.
+  drawn first (followed player, first devices) and revealing once that part is through is not done. [Unit
+145](145-load-robustness.md) orders it (weapons and device templates, then held items, then planks); the reveal
+  rule is unchanged.
 - **Overlap with unit 46's viewmodel warm-up** (`vmWarm`): both compile the players' weapons for the viewmodel.
   The second compile of a program is a cache hit (no GPU work), but both keep their own material clones for the
   round. Folding `vmWarm` into the prefetch is left for later.
-- **A clone of a lit material is never lit** (engine, found here, not fixed): the lighting hook marks a material
+- **A clone of a lit material is never lit** (engine, found here; fixed by [unit 151](151-lit-clones.md),
+  `engine.experiment({ litClones })`, which tells hooked materials apart per instance): the lighting hook marks a material
   with `userData.r6Lighting`, and three's `Material.copy` copies `userData` but not the hook's `onBeforeCompile` /
   `customProgramCacheKey`. A plain `clone()` of a hooked material therefore looks hooked, and
   `applyLightingHook` skips it for good. Gadget templates are hooked as soon as they are compiled (this unit and

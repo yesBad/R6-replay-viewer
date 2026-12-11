@@ -51,6 +51,7 @@ import {
   publishEquipment,
 } from '../equipment/progress';
 import { heldItemUids, type RoundEquipment, roundEquipment } from '../equipment/set';
+import { enqueueRanked, WARM_RANK, type WarmRank } from '../equipment/warmOrder';
 import type { OpticsLibrary } from '../optics';
 import { animLibrary } from './anim';
 import type { LoadedCharacter, LoadedPart, LoadedWeapon } from './assets';
@@ -80,6 +81,8 @@ type LoadState = 'loading' | 'ready' | 'missing';
 
 interface WarmJob {
   key: string;
+  /** Unit 145: when it is drawn (equipment/warmOrder.ts): the queue compiles what a round shows first first. */
+  rank: WarmRank;
   /** 'world': drawn in the world, so also in the overhead view and the minimap (clipped); 'never': viewmodel. */
   clipped: 'world' | 'never';
   build: () => { root: THREE.Object3D; dispose?: () => void } | null;
@@ -358,14 +361,15 @@ export class EquipmentPrefetch {
         // compiled (or compiling) for an earlier round on this map: this round uses it too
         have.gen = this.gen;
         this.track(have);
-      } else this.queue.push(job);
+      } else enqueueRanked(this.queue, job);
       return true;
     };
-    add({ key: 'accent', clipped: 'world', build: () => accentProbe() });
+    add({ key: 'accent', rank: WARM_RANK.first, clipped: 'world', build: () => accentProbe() });
     for (const [uid, st] of this.gadgets) {
       if (st !== 'ready') continue;
       const added = add({
         key: `tpl:${uid}`,
+        rank: WARM_RANK.first,
         clipped: 'world',
         build: () => {
           const m = readyTemplate(uid);
@@ -378,8 +382,18 @@ export class EquipmentPrefetch {
     // its loose planks (destruction/realBarricades.ts): own programs
     for (const uid of this.set.barricades)
       if (this.gadgets.get(uid) === 'ready') {
-        add({ key: `holes:${uid}`, clipped: 'world', build: () => holedGadget(uid, 'wood') });
-        add({ key: `planks:${uid}`, clipped: 'world', build: () => barricadePlanks(uid) });
+        add({
+          key: `holes:${uid}`,
+          rank: WARM_RANK.soon,
+          clipped: 'world',
+          build: () => holedGadget(uid, 'wood'),
+        });
+        add({
+          key: `planks:${uid}`,
+          rank: WARM_RANK.late,
+          clipped: 'world',
+          build: () => barricadePlanks(uid),
+        });
       }
     // unit 114: a reinforcement a hard breach cuts this round draws in metal-style holed clones from the first cut
     // (destruction/reinforcements.ts): built in that frame before (real Chalet R04: two programs, 0.5 s)
@@ -391,35 +405,42 @@ export class EquipmentPrefetch {
     }
     for (const uid of this.cutReinforcements)
       if (this.gadgets.get(uid) === 'ready')
-        add({ key: `rholes:${uid}`, clipped: 'world', build: () => holedGadget(uid, 'metal') });
+        add({
+          key: `rholes:${uid}`,
+          rank: WARM_RANK.late,
+          clipped: 'world',
+          build: () => holedGadget(uid, 'metal'),
+        });
     const weapons: LoadedWeapon[] = [];
     if (this.deps.optics.ready)
       for (const p of this.round?.players ?? []) weapons.push(...this.deps.optics.playerWeapons(p.index));
     for (const h of this.set.heroes) weapons.push(...(this.deps.character(h)?.weapons ?? []));
+    // the players' weapons are drawn from the first frame (unit 145: queued before the held items)
+    for (const w of weapons) this.addHolders(add, w, false, WARM_RANK.first);
     for (const [uid, st] of this.held) {
       if (st !== 'ready') continue;
       const heroes = this.shieldHeroes.get(uid);
       if (heroes) {
         for (const h of heroes) {
           const w = shieldModel(h, { state: 'carried', t: 0 });
-          if (w) this.addHolders(add, w, true);
+          if (w) this.addHolders(add, w, true, WARM_RANK.soon);
         }
         continue;
       }
       const w = itemWeapon(uid);
-      if (w) weapons.push(w);
+      if (w) this.addHolders(add, w, false, WARM_RANK.soon);
     }
-    for (const w of weapons) this.addHolders(add, w, false);
   }
 
   /** A weapon / held item in the third-person holder and in the viewmodel's. */
-  private addHolders(add: (job: WarmJob) => boolean, w: LoadedWeapon, shield: boolean): void {
+  private addHolders(add: (job: WarmJob) => boolean, w: LoadedWeapon, shield: boolean, rank: WarmRank): void {
     const key = w.key ?? `glb:${w.itemUid}:${w.slot}`;
     if (!this.planned.has(`tp:${key}`))
       for (let part: LoadedPart | undefined = w.part; part; part = part.lods)
         for (const src of [...part.skinned, ...part.rigid]) this.noteMaterials(src.material);
     add({
       key: `tp:${key}`,
+      rank,
       clipped: 'world',
       build: () => {
         const rim = this.deps.rim();
@@ -430,6 +451,7 @@ export class EquipmentPrefetch {
     });
     add({
       key: `fp:${key}`,
+      rank,
       clipped: 'never',
       build: () => {
         // characters/viewmodel.ts: the shield's window glass keeps its own (see-through) material
@@ -832,8 +854,8 @@ function holedGadget(uid: string, style: HoleStyle): { root: THREE.Object3D; dis
 
 /**
  * The loose planks a broken barricade drops, made by the destruction layer's own `planksFromModel` from a lit
- * instance (boards in a plain clone of the model's first material, which loses the lighting hook: see the unit doc's
- * known gaps), so the warm-up builds the program the planks draw with, whatever it is. Never drawn.
+ * instance (boards in a plain clone of the model's first material: lit since unit 151's `litClones`, three's own
+ * lighting without it), so the warm-up builds the program the planks draw with, whatever it is. Never drawn.
  */
 function barricadePlanks(uid: string): { root: THREE.Object3D; dispose: () => void } | null {
   const model = readyGadgetModel(uid);

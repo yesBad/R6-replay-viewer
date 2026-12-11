@@ -11,6 +11,11 @@
  *            right at the eye means the view is blocked by the device itself
  *   fov      the view's vertical FOV
  *
+ * Unit 152 adds a third run per case, the unit 128 model without the unit 152 switches (`droneLookYaw`,
+ * `deviceLens`, `deviceHeads` off), against all on: the drone view's heading change (the look yaw), the eye
+ * moving onto the model's lens bone (Evil Eye 0.21 m out) and the turn of a turret head in the world (`head`, deg,
+ * from the `devices` hook).
+ *
  *   R6_REAL=1 R6_128_ROUND=<.rec> R6_128_CACHE=<copy of an asset cache> bun run --cwd apps/desktop e2e 128-device-cameras.spec.ts
  *
  * R6_128_PER_KIND (default 6) cases per device kind; R6_128_SHOTS=1 screenshots (real names may be on screen:
@@ -49,6 +54,10 @@ interface Sample {
   fov: number;
   pick?: string;
   device?: string;
+  /** Unit 152: the device's turret head turn in the world model (deg), when it has one. */
+  head?: number;
+  /** The device's gadget name (devices hook). */
+  name?: string;
 }
 
 async function hook<T = unknown>(page: Page, name: string, ...args: unknown[]): Promise<T> {
@@ -180,7 +189,11 @@ async function measure(page: Page, c: Case, shot?: string): Promise<Sample | nul
       )
     : null;
   if (shot) await page.screenshot({ path: path.join(OUT, shot) });
+  const devs = await hook<{ list: { entityId: string; head?: number; name?: string }[] }>(page, 'devices');
+  const dev = devs.list.find((x) => x.entityId === c.entityId);
   return {
+    head: dev?.head,
+    name: dev?.name,
     eyeDist: Math.hypot(v.eye[0] - c.pos[0], v.eye[1] - c.pos[1], v.eye[2] - c.pos[2]),
     upZ: rot(v.q, [0, 0, 1])[2],
     fwd: f,
@@ -238,26 +251,29 @@ test.describe('unit 128: device camera views (real data)', () => {
         JSON.stringify(list.map((c) => [c.kind, c.player, +c.t.toFixed(2)])),
       );
       expect(list.length).toBeGreaterThan(0);
-      const rows: (Case & { before: Sample | null; after: Sample | null })[] = [];
+      const rows: (Case & { before: Sample | null; u128: Sample | null; after: Sample | null })[] = [];
+      const u152 = (on: boolean) => ({ droneLookYaw: on, deviceLens: on, deviceHeads: on });
       for (const [i, c] of list.entries()) {
         const shots = process.env.R6_128_SHOTS === '1';
-        await hook(page, 'engine.experiment', { deviceViews: false });
+        await hook(page, 'engine.experiment', { deviceViews: false, ...u152(false) });
         const before = await measure(page, c, shots ? `${tag}-${i}-${c.kind}-before.png` : undefined);
-        await hook(page, 'engine.experiment', { deviceViews: true });
+        await hook(page, 'engine.experiment', { deviceViews: true, ...u152(false) });
+        const u128 = await measure(page, c, shots ? `${tag}-${i}-${c.kind}-u128.png` : undefined);
+        await hook(page, 'engine.experiment', { deviceViews: true, ...u152(true) });
         const after = await measure(page, c, shots ? `${tag}-${i}-${c.kind}-after.png` : undefined);
-        rows.push({ ...c, before, after });
+        rows.push({ ...c, before, u128, after });
         console.log(
           `[128] ${i} ${c.kind} p${c.player} t ${c.t.toFixed(2)}`,
-          JSON.stringify({ before, after }),
+          JSON.stringify({ before, u128, after }),
         );
       }
       await hook(page, 'engine.experiment', { reset: true });
       // summary per kind
       const summary: Record<string, unknown> = {};
       for (const kind of ['security', 'blackEye', 'gadgetCamera', 'drone'] as Kind[]) {
-        const rs = rows.filter((r) => r.kind === kind && r.before && r.after);
+        const rs = rows.filter((r) => r.kind === kind && r.before && r.u128 && r.after);
         if (!rs.length) continue;
-        const stat = (k: 'before' | 'after') => {
+        const stat = (k: 'before' | 'u128' | 'after') => {
           const s = rs.map((r) => r[k] as Sample);
           const med = (a: number[]) => [...a].sort((x, y) => x - y)[Math.floor((a.length - 1) / 2)];
           return {
@@ -268,9 +284,27 @@ test.describe('unit 128: device camera views (real data)', () => {
             clearMedian: med(s.map((x) => x.clear)),
             blockedPast: s.filter((x) => x.clearPast < 0.5).length,
             fov: med(s.map((x) => x.fov)),
+            eyeDistMedian: med(s.map((x) => x.eyeDist)),
+            heads: s.filter((x) => x.head !== undefined).length,
+            headTurned: s.filter((x) => (x.head ?? 0) > 1).length,
           };
         };
-        summary[kind] = { before: stat('before'), after: stat('after') };
+        // unit 152: how far the view heading moved from the unit 128 model (drones: the look yaw)
+        const turn = rs.map((r) => {
+          const a = (r.u128 as Sample).fwd;
+          const b = (r.after as Sample).fwd;
+          return (
+            (Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))) * 180) / Math.PI
+          );
+        });
+        summary[kind] = {
+          before: stat('before'),
+          u128: stat('u128'),
+          after: stat('after'),
+          turnedFrom128: turn.filter((x) => x > 1).length,
+          turnMaxDeg: Math.max(...turn),
+          names: [...new Set(rs.map((r) => r.after?.name ?? '?'))],
+        };
       }
       report.summary = summary;
       report.rows = rows;
@@ -280,7 +314,9 @@ test.describe('unit 128: device camera views (real data)', () => {
       for (const r of rows) {
         const a = r.after;
         if (!a) continue;
-        expect(a.eyeDist, `${r.kind} p${r.player} t ${r.t}: eye on the device`).toBeLessThan(0.15);
+        // unit 152: on the model's lens bone; Evil Eye's is 0.21 m out of its base
+        const maxEye = r.kind === 'gadgetCamera' ? 0.3 : 0.15;
+        expect(a.eyeDist, `${r.kind} p${r.player} t ${r.t}: eye on the device`).toBeLessThan(maxEye);
         expect(a.fov).toBeGreaterThan(20);
         expect(a.fov).toBeLessThan(120);
         if (r.kind !== 'drone')
@@ -290,6 +326,11 @@ test.describe('unit 128: device camera views (real data)', () => {
       for (const kind of ['blackEye', 'gadgetCamera']) {
         const k = summary[kind] as { before: { blocked: number }; after: { blocked: number } } | undefined;
         if (k) expect(k.after.blocked, kind).toBeLessThanOrEqual(k.before.blocked);
+      }
+      // unit 152: a turret head in the world turns with the look angles while someone looks through it
+      for (const r of rows) {
+        if (r.look && r.after?.head !== undefined && r.u128?.head !== undefined)
+          expect(r.u128.head, `${r.kind} p${r.player} t ${r.t}: head off with the switch`).toBe(0);
       }
     } finally {
       fs.writeFileSync(path.join(OUT, `${tag}.json`), JSON.stringify(report, null, 1));

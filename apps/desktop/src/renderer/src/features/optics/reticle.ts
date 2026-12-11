@@ -293,6 +293,15 @@ export function loadReticleTexture(url: string): Promise<THREE.Texture | null> {
   return p;
 }
 
+/** Unit 146: dispose the cached reticle masks of these URLs (an earlier game build's sights). */
+export function releaseReticleTextures(urls: Iterable<string>): void {
+  for (const u of urls) {
+    const p = textures.get(u);
+    textures.delete(u);
+    void p?.then((t) => t?.dispose());
+  }
+}
+
 export function clearReticleTextures(): void {
   for (const p of textures.values()) void p.then((t) => t?.dispose());
   textures.clear();

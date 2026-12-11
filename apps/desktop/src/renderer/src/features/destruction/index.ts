@@ -36,10 +36,11 @@ import { BarricadeLayer, type RayFn, setBarricadeModelProvider } from './barrica
 import { BindCompile, freshItems } from './bindWarm';
 import { ChargeDebris, chargeDetonations, chargeKindOfUid } from './chargeDebris';
 import { compileShadowDepth, isShadowDepth, ShadowDepthWarm } from './depthWarm';
+import { destructionMotion } from './motion';
 import { NextRoundWarm, nextRoundOf, warmProxies } from './nextRoundWarm';
 import { realBarricadeProvider } from './realBarricades';
 import { rebindFlags } from './rebindFlags';
-import { noteRegions, regionFlags } from './regions';
+import { noteRegions, type RegionReach, regionFlags } from './regions';
 import { deviceLookup, ReinforcementHoles, reinforcementIds, reinforcementPlans } from './reinforcements';
 import {
   HoleRubble,
@@ -79,6 +80,16 @@ const SHADOW_INTERVAL = 1;
  * surfaces), including the refold after a seek. Views that cache the map (the minimap tiles) key on it.
  */
 export const destructionEpoch = { value: 0 };
+
+/**
+ * Unit 149: what a local change can reach (./regions.ts `reachBox`): its pieces' sweep and the sun's shadow
+ * direction. Undefined with `regionFlags.bounds` off (the fixed `REGION_MARGIN_M`).
+ */
+function regionReach(ctx: EngineContext, rt: DestructionRuntime): RegionReach | undefined {
+  if (!regionFlags.bounds) return undefined;
+  const sun = getLightingRig(ctx.scene)?.sunTowards();
+  return { sun: sun?.shadows ? sun.dir : null, motion: (o) => rt.motion.windows.get(o) };
+}
 
 export function register(): void {
   let runtime: DestructionRuntime | null = null;
@@ -249,6 +260,7 @@ export function register(): void {
         rubbleAcc = [];
         runtime?.dispose();
         runtime = null;
+        destructionMotion.log = null;
         boundRoot = null;
         boundRound = undefined;
         warm.bind(null);
@@ -264,6 +276,7 @@ export function register(): void {
       if (root !== boundRoot) {
         runtime?.dispose();
         runtime = null;
+        destructionMotion.log = null;
         boundRoot = root;
         boundRound = undefined;
         const b = root?.userData.breakables as MapBreakables | undefined;
@@ -306,8 +319,13 @@ export function register(): void {
       const drag = dragging();
       if (runtime.update(ctx.time, ctx.renderer, drag ? SCRUB_UPLOAD_MS : Number.POSITIVE_INFINITY) > 0) {
         // unit 115: small holes made while playing re-draw only the minimap tiles they touch (./regions.ts)
-        if (!(regionFlags.on && !drag && !seeked && noteRegions(runtime))) destructionEpoch.value++;
+        if (
+          !(regionFlags.on && !drag && !seeked && noteRegions(runtime, undefined, regionReach(ctx, runtime)))
+        )
+          destructionEpoch.value++;
       }
+      // unit 149: the minimap tiles read where and until when pieces fly (./motion.ts)
+      destructionMotion.log = runtime.motion;
       runtime.map.gpu.setTime(ctx.time);
       // unit 134: the hole edges switch changes hole outlines (shadows, minimap) but no program
       if (runtime.map.gpu.uniforms.r6DEdges.value !== (rebindFlags.edges ? 1 : 0)) {

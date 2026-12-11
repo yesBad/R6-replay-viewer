@@ -125,6 +125,27 @@ describe('<SettingsScreen/>', () => {
     await waitFor(async () => expect((await invoke('settings:get')).camera.invertY).toBe(true));
   });
 
+  it('rebinds move slow: refuses taken keys, Esc cancels without leaving, a free key commits', async () => {
+    setSettingsSection('camera');
+    useScreenStore.setState({ screen: 'settings', params: {}, history: [{ screen: 'library', params: {} }] });
+    render(<SettingsScreen />);
+    const btn = screen.getByTestId('setting-camera-slow-key');
+    expect(btn.textContent).toBe('Caps Lock');
+    fireEvent.click(btn);
+    expect(btn.textContent).toBe('Press a key…');
+    fireEvent.keyDown(window, { code: 'KeyQ', key: 'q' });
+    expect(screen.getByTestId('setting-camera-slow-key-refused').textContent).toBe('Q is taken');
+    fireEvent.keyDown(window, { code: 'ControlLeft', key: 'Control' });
+    expect(btn.textContent).toBe('Press a key…');
+    fireEvent.keyDown(window, { code: 'Escape', key: 'Escape' });
+    expect(btn.textContent).toBe('Caps Lock');
+    expect(useScreenStore.getState().screen).toBe('settings');
+    fireEvent.click(btn);
+    fireEvent.keyDown(window, { code: 'KeyG', key: 'g' });
+    await waitFor(async () => expect((await invoke('settings:get')).camera.freeCamSlowKey).toBe('KeyG'));
+    expect(btn.textContent).toBe('G');
+  });
+
   it('changes audio bus volume and quality settings', async () => {
     setSettingsSection('audio');
     render(<SettingsScreen />);

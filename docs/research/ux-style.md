@@ -3,30 +3,35 @@
 ## 1. In-game Match Replay
 
 Match Replay = spectator mode on local `.rec` files (Options > General to enable; PC keeps 30 matches since Y11S2).
-History: Y6S1 beta · Y8S3 free cam + H hides HUD · Y9S3 caster cards in one row at the bottom (live location, device, health) · Y10S2 Siege X UI rebuild · Y11S1 smoother free cam, move-slow, camera speed/zoom options, redesigned Replay HUD with per-element hiding · Y11S3.1 replay uses the user's custom team colours · Y11S4 aim indicator showing where each operator aims.
+History: Y6S1 beta · Y8S3 free cam + H hides HUD · Y9S3 caster cards in one row at the bottom (live location, device, health) · Y10S2 Siege X UI rebuild · Y10S3 replay control widget modernised for mouse/keyboard and controller · Y11S1 smoother free cam, remappable move-slow, camera speed/zoom options, redesigned Replay HUD with a "Customize Replay HUD" panel that hides elements · Y11S3.1 fix: entering/leaving Match Replay no longer resets custom team colours (the setting itself dates from Y6S4) · Y11S4 aim indicator showing where each operator aims (Match Replay and Spectator). Sources and confidence: [Public sources](#public-sources-dec-2026).
 Drone view exists. Teams are labelled "blue" and "orange". Players outlined in team colours by default.
 
-### Controls (older guides; mirror them, plus our additions)
+### Controls (Year 6 guides, unverified for Siege X; plus our additions)
 
-| Key              | Action                                                                             |
-| ---------------- | ---------------------------------------------------------------------------------- |
-| Space            | Play / pause                                                                       |
-| U                | Round select                                                                       |
-| L                | Rewind 5 s                                                                         |
-| K                | Cycle speed 0.5x → 1x → 1.5x → 2x                                                  |
-| Q / E            | Previous / next player                                                             |
-| 1–5 / 6–0        | Follow blue / orange player                                                        |
-| C                | Toggle overhead ↔ first-person                                                     |
-| R                | Show / hide control bar                                                            |
-| PgUp / PgDn      | Zoom                                                                               |
-| H                | Hide HUD                                                                           |
-| Tab              | Scoreboard (hold)                                                                  |
-| ours: F          | Free cam (WASD + mouse, Space/E up, Ctrl/Q down, Shift ×4, Alt ×0.25, wheel speed) |
-| ours: T          | Third-person follow                                                                |
-| ours: V          | View the device the player is watching (drone / camera)                            |
-| ours: [ / ] / \\ | Floor down / up / auto (overhead)                                                  |
-| ours: ← / →      | Seek −5 / +5 s                                                                     |
-| ours: Esc        | Back to library / release pointer                                                  |
+The in-game rows come from 2021 press guides (Dexerto, Siege.gg) and predate two control reworks (Y10S3,
+Y11S1). The 2026 research found no current source for any of them, and its verifiers refuted Q / E and
+1–5 / 6–0 (0–3): only the Year 6 articles list them. Keep them as our defaults, but confirm each against the
+in-game controls menu before calling it parity.
+
+| Key              | Action                                                                                                 |
+| ---------------- | ------------------------------------------------------------------------------------------------------ |
+| Space            | Play / pause                                                                                           |
+| U                | Round select                                                                                           |
+| L                | Rewind 5 s                                                                                             |
+| K                | Cycle speed 0.5x → 1x → 1.5x → 2x                                                                      |
+| Q / E            | Previous / next player                                                                                 |
+| 1–5 / 6–0        | Follow blue / orange player                                                                            |
+| C                | Toggle overhead ↔ first-person                                                                         |
+| R                | Show / hide control bar                                                                                |
+| PgUp / PgDn      | Zoom                                                                                                   |
+| H                | Hide HUD                                                                                               |
+| Tab              | Scoreboard (hold)                                                                                      |
+| ours: F          | Free cam (WASD + mouse, X up, Z or Ctrl down, Shift ×4, Alt or Caps Lock move slow ×0.25, wheel speed) |
+| ours: T          | Third-person follow                                                                                    |
+| ours: V          | View the device the player is watching (drone / camera)                                                |
+| ours: [ / ] / \\ | Floor down / up / auto (overhead)                                                                      |
+| ours: ← / →      | Seek −5 / +5 s                                                                                         |
+| ours: Esc        | Back to library / release pointer                                                                      |
 
 Camera modes: first-person of any player; overhead (follow from above, descendant of the 2015 "Tactical View"); free cam; drone & security-camera feeds of the followed player.
 
@@ -39,6 +44,28 @@ Camera modes: first-person of any player; overhead (follow from above, descendan
 - **Scoreboard (Tab)**: one table per team: operator icon, name, score (star), kills (target), deaths, assists, ping. Middle band: round history icons (elimination = target, time = timer, objective = diamond with tick) in the winner's colour.
 - **First-person HUD**: ammo (mag / reserve), weapon name, health, stance/lean/ADS indicators, "VIEWING DRONE/CAM" label, crosshair (hidden when scoped, zoom < 0.5).
 - **Team colours**: relative ("your team" blue, enemy orange by default); options red, orange, blue, purple, green, yellow (+ light blue, pink, white). User setting with defaults blue/orange.
+
+### Public sources (Dec 2026)
+
+A deep-research pass (Dec 2026: 18 sources, 25 claims checked by three adversarial verifiers each) found only
+prose in Ubisoft's patch notes and season pages: no layouts, colours, FOV, speeds or audio rules. What held up:
+
+| Claim                                                                                                                     | Season                      | Source                           | Confidence |
+| ------------------------------------------------------------------------------------------------------------------------- | --------------------------- | -------------------------------- | ---------- |
+| "Customize Replay HUD" panel hides HUD elements; it works in free cam (cursor fix in the Y11S4 addendum)                  | Y11S1 (Mar 2026) on         | Silent Hunt season page, addenda | high       |
+| Smoother M&K free cam; move-slow remappable to any input; camera speed and zoom options                                   | Y11S1                       | Silent Hunt season page          | high       |
+| Aim indicator in Match Replay and Spectator mode; look (line / cone, colour, default) not described                       | Y11S4 (Vital Signal)        | Vital Signal season page         | high       |
+| Match Replay resetting custom team colours on enter / exit was a bug, fixed                                               | Y11S3.1 (22 Sep 2026)       | Y11S3.1 patch notes              | high       |
+| Replay control widget modernised for mouse / keyboard and controller                                                      | Y10S3 (Sep 2025)            | High Stakes season page, MP1st   | medium     |
+| Spectators see a non-black outline on the bomb objective (black was a bug); "match spectators", may not mean Match Replay | Y11S1 addendum (3 Mar 2026) | Y11S1 patch notes addendum       | medium     |
+| All players outlined by default (historical)                                                                              | Y6S1 beta (2021)            | PC Gamer hands-on                | low        |
+
+Refuted: team colours tinting gadgets (the Y11S3.1 "C4 detonator shows as white" fix does not show it).
+
+Open, needs captures from the current game: current keybinds and speed steps; camera transitions and FOV;
+player-card, kill-feed and scoreboard layout; the aim indicator's look and default; outline / x-ray defaults;
+whether replay audio follows the free / overhead camera; replay vs live post-processing. The viewer draws no
+bomb-objective outline: add one only once a capture shows its colour in Match Replay.
 
 ## 2. Siege X visual language (verified from the live Siege X site stylesheet)
 

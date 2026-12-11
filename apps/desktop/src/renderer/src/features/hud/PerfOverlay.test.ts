@@ -17,9 +17,14 @@ const base: PerfSummary = {
   target: false,
   bound: null,
   steps: [],
+  displayHz: null,
 };
 
 describe('perfLines', () => {
+  it('adds the measured display rate to the fps line (unit 150)', () => {
+    expect(perfLines({ ...base, displayHz: 54.05 }).fps).toBe('48 fps · 20.4 ms p50 · 41.3 p99 · 54 Hz');
+  });
+
   it('formats fps, frame times, CPU / GPU, draws and the Target 60 fps state', () => {
     expect(perfLines(base)).toEqual({
       fps: '48 fps · 20.4 ms p50 · 41.3 p99',

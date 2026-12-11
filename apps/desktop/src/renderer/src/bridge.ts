@@ -15,6 +15,7 @@ import {
   type IpcEventMap,
   type IpcInvokeMap,
   type IpcResult,
+  isIpcCancelled,
   MOCK_WORLD_ID,
   mapSceneUrl,
   mergeSettings,
@@ -78,6 +79,7 @@ function createMockBridge(): R6Bridge {
       ],
     }),
     'assets:attachmentFailures': () => ({}),
+    'assets:weaponIcons': () => ({}), // unit 150: no game files in the browser preview
     'assets:cancelSelfTest': () => undefined,
     'assets:lastSelfTest': () => null,
     'sound:catalog': () => ({ items: [], total: 0 }),
@@ -110,7 +112,19 @@ export function isMockBridge(): boolean {
 }
 
 export function invoke<C extends keyof IpcInvokeMap>(channel: C, ...args: IpcArgs<C>): Promise<IpcResult<C>> {
-  return getBridge().invoke(channel, ...args);
+  return getBridge()
+    .invoke(channel, ...args)
+    .then((r: unknown) => {
+      // unit 145: main answers a cancelled request without rejecting (no handler error in its console); the
+      // caller still sees the rejection Electron used to deliver
+      if (isIpcCancelled(r)) throw ipcCancelledError(channel, r.r6Cancelled);
+      return r as IpcResult<C>;
+    });
+}
+
+/** The rejection a cancelled request used to arrive as ("Error invoking remote method …: AbortError: …"). */
+export function ipcCancelledError(channel: string, message: string): Error {
+  return new Error(`Error invoking remote method '${channel}': AbortError: ${message}`);
 }
 
 export function on<E extends IpcEvent>(event: E, cb: (payload: IpcEventMap[E]) => void): () => void {

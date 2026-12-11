@@ -5,12 +5,17 @@
  * attachment models are built and loaded (asset job `attachments`) it keeps the operator export with the
  * procedural rail optic. Unit 129: parts whose fetch failed for a reason that may pass are fetched again
  * (./retry.ts), and a broken skinned build falls back to the default-skin one.
+ *
+ * Unit 146: the attachment GLBs are held like a character's (characters/assets.ts `holdGlb`). An open of another
+ * game build releases the previous build's GLBs and reticle textures once its own weapons are composed (the
+ * holders show the new round's weapons or the operator export by then), so their GPU buffers and textures go
+ * back instead of staying until the engine is disposed.
  */
 import type { AttachmentAsset, AttachmentRef, AttachmentRole, RoundData, Vec3 } from '@r6/shared';
 import type * as THREE from 'three';
 import { invoke } from '../../bridge';
 import { assetBuildKey, assetBuildOptions } from '../../data/assetBuild';
-import { type LoadedWeapon, loadPart } from '../characters/assets';
+import { holdGlb, type LoadedWeapon, loadPart, releaseGlbs } from '../characters/assets';
 import type { WeaponKind } from '../characters/rig';
 import { recordFallback } from '../diagnostics/fallbacks';
 import { onWarmupLoading } from '../engine/warmups';
@@ -25,7 +30,7 @@ import {
   partEntry,
 } from './diagnose';
 import { loadoutUids, partKey, roundWeaponLoadouts, type WeaponLoadout, weaponKey } from './loadout';
-import { clearReticleTextures, loadReticleTexture } from './reticle';
+import { clearReticleTextures, loadReticleTexture, releaseReticleTextures } from './reticle';
 import { brokenAttachment, nothingToDraw, RETRY_MS } from './retry';
 
 export interface OpticsWeaponStats {
@@ -62,6 +67,10 @@ export interface OpticsStats {
   weapons: OpticsWeaponStats[];
   /** Unit 129: part keys whose failure may pass (fetched again `RETRY_MS` after composing, and next round). */
   retrying: number;
+  /** Unit 146: attachment GLBs held for the current build. */
+  held?: number;
+  /** Unit 146: GLB holds and reticle textures of earlier builds released so far. */
+  freed?: { glbs: number; reticles: number };
 }
 
 export class OpticsLibrary {
@@ -84,6 +93,16 @@ export class OpticsLibrary {
   /** Unit 129: failed part keys a later fetch may fix (no manifest, or the manifest or GLB didn't load). */
   private transient = new Set<string>();
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Unit 146: the GLB hold (characters/assets.ts key) of each loaded part key of `assetsBuild`. */
+  private glbs = new Map<string, string>();
+  /** Unit 146: reticle texture URLs the weapons of `assetsBuild` were composed with. */
+  private reticleUrls = new Set<string>();
+  /** Unit 146: what earlier builds held, released once this build's weapons are composed. */
+  private stale: { glbs: string[]; reticles: Set<string> } = { glbs: [], reticles: new Set() };
+  /** Unit 146: bumped by `dispose`: loads still in flight then drop their results. */
+  private life = 0;
+  /** Unit 146: GLB holds and reticle textures released on build switches (tests / stats). */
+  private freed = { glbs: 0, reticles: 0 };
 
   /** Unit 85: draw the replay's equipped weapon skins (default on); a change reloads the round's weapons. */
   setSkins(on: boolean): void {
@@ -208,6 +227,11 @@ export class OpticsLibrary {
   private async load(gen: number, retry = true): Promise<void> {
     const build = assetBuildKey();
     if (build !== this.assetsBuild) {
+      // unit 146: the previous build's models are freed once this build's weapons are composed
+      this.stale.glbs.push(...this.glbs.values());
+      for (const u of this.reticleUrls) this.stale.reticles.add(u);
+      this.glbs.clear();
+      this.reticleUrls.clear();
       this.assets.clear();
       this.failures.clear();
       this.assetsBuild = build;
@@ -235,6 +259,9 @@ export class OpticsLibrary {
 
   private async fetchAssets(keys: string[]): Promise<void> {
     const build = this.assetsBuild;
+    // unit 146: results of a build left meanwhile (or of a disposed library) are dropped, their models freed
+    const life = this.life;
+    const current = () => life === this.life && build === this.assetsBuild;
     const want = keys.filter((u) => !this.assets.has(u));
     if (want.length) {
       let refs: Record<string, AttachmentRef | null> = {};
@@ -245,10 +272,12 @@ export class OpticsLibrary {
         console.warn('[optics] ensureAttachments failed', e instanceof Error ? e.message : e);
         why = e;
       }
+      if (!current()) return;
       const unbuilt: string[] = [];
       await Promise.all(
         want.map(async (u) => {
           const ref = refs[u];
+          if (!current()) return;
           if (!ref) {
             unbuilt.push(u);
             this.transient.add(u); // unit 129
@@ -268,12 +297,24 @@ export class OpticsLibrary {
                   if (err) glbError = err;
                 })
               : undefined;
+            // unit 146: held while this build's assets keep it (a retried key replaces its earlier hold)
+            const key = part && asset.model?.url ? holdGlb(asset.model.url, ref.manifestUrl) : undefined;
+            if (!current()) {
+              if (key) releaseGlbs([key]);
+              return;
+            }
+            if (key) {
+              const held = this.glbs.get(u);
+              this.glbs.set(u, key);
+              if (held) releaseGlbs([held]);
+            }
             // unit 124: why this part draws nothing (the registry entry is written once the weapons compose)
             const f = glbError ? glbFailure(glbError, 'model') : part ? undefined : manifestFailure(asset);
             if (f) this.failures.set(u, f);
             if (asset.model?.url && !part) this.transient.add(u); // unit 129: the GLB may load next time
             this.assets.set(u, { asset, part });
           } catch (e) {
+            if (!current()) return;
             console.warn(`[optics] attachment ${u} unavailable`, e instanceof Error ? e.message : e);
             this.failures.set(u, glbFailure(e, manifest ? 'manifest' : 'model'));
             this.transient.add(u); // unit 129
@@ -281,7 +322,7 @@ export class OpticsLibrary {
           }
         }),
       );
-      if (unbuilt.length) {
+      if (unbuilt.length && current()) {
         // unit 124: ask the main process which extraction step failed for each key without a model
         let whyOf: Record<string, string> = {};
         try {
@@ -290,7 +331,7 @@ export class OpticsLibrary {
           /* an older main process: the generic reason */
         }
         const fallbackWhy = why instanceof Error ? why.message : String(why);
-        for (const u of unbuilt) this.failures.set(u, extractFailure(whyOf[u] ?? fallbackWhy));
+        if (current()) for (const u of unbuilt) this.failures.set(u, extractFailure(whyOf[u] ?? fallbackWhy));
       }
     }
   }
@@ -350,6 +391,7 @@ export class OpticsLibrary {
       }),
     );
     if (gen !== this.gen) return;
+    for (const u of textures.keys()) this.reticleUrls.add(u);
     for (const [k, w] of this.loadouts) {
       const weapon = w.parts.weapon ? this.part(w, w.parts.weapon) : undefined;
       if (!weapon) continue;
@@ -364,6 +406,19 @@ export class OpticsLibrary {
     }
     this.state = 'ready';
     if (this.enabled) this.reportFallbacks();
+    this.releaseStale();
+  }
+
+  /** Unit 146: free what earlier builds held (models no part key of this build shares, unused reticles). */
+  private releaseStale(): void {
+    const { glbs, reticles } = this.stale;
+    if (!glbs.length && !reticles.size) return;
+    for (const u of this.reticleUrls) reticles.delete(u);
+    releaseGlbs(glbs);
+    releaseReticleTextures(reticles);
+    this.freed.glbs += glbs.length;
+    this.freed.reticles += reticles.size;
+    this.stale = { glbs: [], reticles: new Set() };
   }
 
   stats(): OpticsStats {
@@ -408,10 +463,13 @@ export class OpticsLibrary {
       },
       weapons,
       retrying: this.transient.size,
+      held: this.glbs.size,
+      freed: { ...this.freed },
     };
   }
 
   dispose(): void {
+    this.life++;
     clearTimeout(this.retryTimer);
     this.gen++;
     this.offReveal?.();
@@ -420,6 +478,11 @@ export class OpticsLibrary {
     this.assets.clear();
     this.failures.clear();
     this.transient.clear();
+    // unit 146: the GLBs go back with their holds (the characters system clears its cache right after)
+    releaseGlbs([...this.glbs.values(), ...this.stale.glbs]);
+    this.glbs.clear();
+    this.reticleUrls.clear();
+    this.stale = { glbs: [], reticles: new Set() };
     clearReticleTextures();
   }
 }

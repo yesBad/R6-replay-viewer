@@ -24,6 +24,9 @@ export interface SoundVoiceInfo {
   path?: { id: number; kind: ContainerKind }[];
   /** Unit 131: game-parameter curves (loop voices; `input` set for the parameters the viewer drives). */
   rtpc?: SoundRtpc[];
+  /** Unit 148: Wwise randomizer ranges along the chain (dB / cents). */
+  gainRandDb?: [number, number];
+  pitchRandCents?: [number, number];
   /** Max distance (metres) of the voice's Wwise attenuation, when the model knows it. */
   maxDistance?: number;
 }

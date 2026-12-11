@@ -20,6 +20,8 @@ import {
   steamBuildAt,
   steamBuildForManifest,
   steamBuildForReplay,
+  steamHistoryGapAt,
+  whyNoManifests,
 } from './builds';
 
 const Y11S3_3_HOTFIX = { '359551': '531256703915714247', '377237': '5625441307329154784' };
@@ -254,5 +256,139 @@ describe('steamBuildForReplay', () => {
     expect(steamBuildForReplay({ code: 10100000, version: 'Y12S1' }).how).toBe('none');
     expect(steamBuildForReplay({ code: 10100000 }).how).toBe('none');
     expect(steamBuildForReplay({}).how).toBe('none');
+  });
+});
+
+// Unit 141: the corpus's older seasons (docs/units/141-old-builds.md).
+const Y10S4_BUILD = { '359551': '8940650768731128085', '377237': '4803266074711338548' };
+const Y11S1_BUILD = { '359551': '1467679724586919633' };
+
+describe('old seasons of the corpus (unit 141)', () => {
+  it('Y10S4 9429324 is the 2025-12-18 hotfix build, both depots, verified', () => {
+    const b = buildForCode(9429324)!;
+    expect(b).toMatchObject({ season: 'Y10S4', versions: ['Y10S4_01'], label: 'Y10S4.1', verified: true });
+    expect(manifestsForCode(9429324)).toEqual(Y10S4_BUILD);
+    expect(b.public).toEqual({ from: '2025-12-18T14:05:09Z', until: '2026-01-13T14:03:51Z' });
+    expect(b.date).toBe('2025-12-15T19:52:07Z');
+    expect(codesForManifest('359551', Y10S4_BUILD['359551'])).toEqual([9429324]);
+    expect(buildForManifest('377237', Y10S4_BUILD['377237'])?.code).toBe(9429324);
+    expect(steamBuildForManifest('359551', Y10S4_BUILD['359551'])).toMatchObject({
+      files: 783,
+      verified: true,
+    });
+    // first and last match (header starttime): inside the window, nowhere near its edges
+    for (const t of ['2026-01-03T20:43:59Z', '2026-01-06T20:55:57Z'])
+      expect(steamBuildAt(t)?.manifests).toEqual(Y10S4_BUILD);
+    expect(steamBuildForReplay({ code: 9429324, version: 'Y10S4_01' })).toMatchObject({
+      how: 'code',
+      verified: true,
+      build: { manifests: Y10S4_BUILD, season: 'Y10S4' },
+    });
+    expect(b.sources).toContain(BUILD_SOURCES.depotListings);
+  });
+
+  it('Y11S1 9636829 is the 2026-04-23 hotfix build, content depot only, verified', () => {
+    const b = buildForCode(9636829)!;
+    expect(b).toMatchObject({ season: 'Y11S1', versions: ['Y11S1_Alpha03'], verified: true });
+    // the support depot's manifest of that window is unknown (SteamDB 377237 history gap); downloads need only 359551
+    expect(manifestsForCode(9636829)).toEqual(Y11S1_BUILD);
+    expect(b.notes).toMatch(/377237 \(support\) manifest of this window is unknown/);
+    expect(b.public).toEqual({ from: '2026-04-23T13:04:15Z', until: '2026-05-05T13:04:10Z' });
+    expect(steamBuildAt('2026-04-28T15:55:08Z')?.manifests).toEqual(Y11S1_BUILD);
+    expect(steamBuildAt('2026-04-28T16:35:11Z')?.manifests).toEqual(Y11S1_BUILD);
+    expect(steamBuildForManifest('359551', Y11S1_BUILD['359551'])).toMatchObject({
+      files: 547,
+      verified: true,
+    });
+    expect(steamBuildForReplay({ code: 9636829, version: 'Y11S1_Alpha03' })).toMatchObject({
+      how: 'code',
+      verified: true,
+    });
+  });
+
+  it('Y9S3 8583286 and 8605680 have no manifests: recorded inside the 2024-03-12 … 2025-02-18 gap', () => {
+    for (const code of [8583286, 8605680]) {
+      const b = buildForCode(code)!;
+      expect(b).toMatchObject({ season: 'Y9S3', versions: ['Y9S3'], verified: false, manifests: {} });
+      expect(b.public).toBeUndefined();
+      expect(manifestsForCode(code)).toBeUndefined();
+      expect(seasonOfCode(code)).toBe('Y9S3');
+      expect(steamBuildAt(`${b.seen![0]}T22:00:00Z`)).toBeUndefined();
+      expect(steamBuildForReplay({ code, version: 'Y9S3', time: `${b.seen![0]}T22:00:00Z` }).how).toBe(
+        'none',
+      );
+      const why = whyNoManifests(code)!;
+      expect(why).toContain(`build ${code} (Y9S3) was recorded ${b.seen![0]}`);
+      expect(why).toContain('no public manifest known from 2024-03-12 to 2025-02-18');
+      expect(why).toMatch(/cannot be downloaded$/);
+    }
+    expect(buildForCode(8605680)?.seen).toEqual(['2024-11-14', '2024-11-27']); // UTC, not folder (local) dates
+    expect(whyNoManifests(8583286)).toContain('was recorded 2024-11-06,');
+    expect(classifyCode(8590000)).toMatchObject({
+      status: 'unknown',
+      before: { code: 8583286 },
+      after: { code: 8605680 },
+    });
+    expect(seasonOfCode(8590000)).toBe('Y9S3');
+  });
+
+  it('10050079 is decoded with the Y11S4 profile (note)', () => {
+    expect(buildForCode(10050079)?.notes).toContain('Y11S4 profile');
+    expect(buildForCode(10050079)?.notes).not.toContain('Y11S3 profile');
+  });
+});
+
+describe('whyNoManifests', () => {
+  it('is undefined when the catalog has the manifests', () => {
+    for (const code of [10050079, 10048442, 10030685, 9636829, 9429324, 8825661])
+      expect(whyNoManifests(code)).toBeUndefined();
+  });
+
+  it('tells a gap, the time before the history, r6-dissect-only, newer, older and unknown apart', () => {
+    // r6-dissect season codes: the launch day decides (Y9S4 launched 2024-12-04, inside the gap)
+    // r6-dissect patch codes: any gap overlapping their season (Y9S1Update3 ran after the 2024-03-12 build)
+    expect(whyNoManifests(8211379)).toMatch(
+      /^build 8211379 \(Y9S1\) ran in Y9S1, when .* from 2024-03-12 to 2025-02-18/,
+    );
+    // an unknown code between the two Y9S3 builds ran in the same gap
+    expect(whyNoManifests(8590000)).toMatch(
+      /^build 8590000 \(Y9S3\) is not in this app's build catalog; it lies between builds 8583286 and 8605680, which ran when .* from 2024-03-12 to 2025-02-18\), so its game files cannot be downloaded$/,
+    );
+    expect(whyNoManifests(8673114)).toMatch(
+      /^build 8673114 \(Y9S4\) ran in Y9S4, when .* from 2024-03-12 to 2025-02-18/,
+    );
+    expect(whyNoManifests(7601998)).toMatch(
+      /^build 7601998 \(Y8S2\) ran in Y8S2, before .* \(it starts 2023-09-26\)/,
+    );
+    expect(whyNoManifests(9158643)).toMatch(/^build 9158643 \(Y10S2\) is known only from r6-dissect/);
+    expect(whyNoManifests(7408213)).toMatch(/^build 7408213 \(Y8S1\) is known only from r6-dissect/); // no launch day
+    expect(whyNoManifests(10100000)).toMatch(
+      /newer than this app's build catalog \(newest known 10050079, checked/,
+    );
+    expect(whyNoManifests(6000000)).toMatch(/older than every build this app knows \(oldest 6884476, Y7S1\)/);
+    expect(whyNoManifests(10040000)).toBe(
+      "build 10040000 (Y11S3) is not in this app's build catalog, so its depot manifests are not known",
+    );
+    expect(whyNoManifests(9500000)).toBe(
+      "build 9500000 is not in this app's build catalog, so its depot manifests are not known",
+    );
+    expect(whyNoManifests(-1)).toMatch(/not in this app's build catalog/);
+  });
+});
+
+describe('steamHistoryGapAt', () => {
+  it('finds the gaps of the known history', () => {
+    expect(steamHistoryGapAt('2024-11-15T00:00:00Z')).toEqual({
+      from: '2024-03-12T14:43:39Z',
+      until: '2025-02-18T14:04:30Z',
+    });
+    expect(steamHistoryGapAt('2026-06-15T00:00:00Z')).toEqual({
+      from: '2026-05-05T13:04:10Z',
+      until: '2026-07-02T13:04:54Z',
+    });
+    expect(steamHistoryGapAt('2020-01-01T00:00:00Z')).toEqual({ until: '2023-09-26T14:14:45Z' });
+    expect(steamHistoryGapAt('2026-01-05T00:00:00Z')).toBeUndefined();
+    expect(steamHistoryGapAt('2027-01-01T00:00:00Z')).toBeUndefined(); // after the last build: current
+    expect(steamHistoryGapAt('nope')).toBeUndefined();
   });
 });

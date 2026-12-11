@@ -238,6 +238,21 @@ export function releaseCharacter(c: LoadedCharacter): void {
   const keys = characterGlbs.get(c);
   if (!keys) return;
   characterGlbs.delete(c);
+  releaseGlbs(keys);
+}
+
+/**
+ * Unit 146: count a GLB `loadPart(url, base)` loaded as held by its caller (weapon attachments), like a
+ * character's. Returns the key to pass to `releaseGlbs`.
+ */
+export function holdGlb(url: string, base: string): string {
+  const k = gltfKey(resolveUrl(url, base));
+  glbRefs.set(k, (glbRefs.get(k) ?? 0) + 1);
+  return k;
+}
+
+/** Drop one hold of each GLB key: a GLB with no holder left is freed (geometries, last-user textures). */
+export function releaseGlbs(keys: readonly string[]): void {
   for (const k of keys) {
     const n = (glbRefs.get(k) ?? 1) - 1;
     if (n > 0) {

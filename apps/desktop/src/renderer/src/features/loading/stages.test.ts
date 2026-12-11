@@ -414,6 +414,27 @@ describe('computeStages', () => {
       detail: 'Extracting operator models 1 / 4',
       weight: WEIGHTS.charactersExtract,
     });
+    expect(byId(extracting).characters.queued).toBeUndefined();
+    // unit 145: a job waiting in the queue is flagged (its time left comes from its expected duration)
+    const queued = computeStages(
+      input({
+        ...base,
+        jobs: {
+          'characters:1,2': job({
+            kind: 'characters',
+            key: '1,2',
+            phase: 'characters',
+            state: 'queued',
+            total: 4,
+          }),
+        },
+      }),
+    );
+    expect(byId(queued).characters).toMatchObject({
+      detail: 'Operator models queued',
+      queued: true,
+      progress: 0,
+    });
     const done = computeStages(input({ ...base, charactersReady: true }));
     expect(byId(done).characters).toMatchObject({ state: 'done', note: '3 operators' });
     expect(done.ready).toBe(true);
@@ -610,6 +631,8 @@ describe('equipment stage (unit 93)', () => {
       detail: 'Extracting gadget models 3 / 9',
       weight: WEIGHTS.equipmentExtract,
     });
+    // unit 145: the share of the extraction still to do (the stage's progress does not count it)
+    expect(byId(extracting).equipment.extractLeft).toBeCloseTo(6 / 9);
     const queued = computeStages(
       input({
         ...base,
@@ -617,7 +640,11 @@ describe('equipment stage (unit 93)', () => {
         jobs: { 'attachments:b': job({ kind: 'attachments', key: 'b', state: 'queued', phase: 'queued' }) },
       }),
     );
-    expect(byId(queued).equipment.detail).toBe('Weapon attachments queued');
+    expect(byId(queued).equipment).toMatchObject({
+      detail: 'Weapon attachments queued',
+      queued: true,
+      extractLeft: 1,
+    });
   });
 
   it('a failed equipment build is shown (degraded) but the round can still be watched', () => {

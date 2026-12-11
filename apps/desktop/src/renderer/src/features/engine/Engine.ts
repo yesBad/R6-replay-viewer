@@ -33,7 +33,7 @@ import { getSettings, setAssetBuild, updateSettings, useSettingsStore } from '..
 import type { EngineStats } from '../../test/r6test';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { loopRtpcFlagState, setLoopRtpcFlags } from '../audio/loopRtpc';
-import { deviceViewFlags } from '../camera/deviceView';
+import { applyDeviceViewExperiment, deviceViewExperimentState } from '../camera/deviceView';
 import { outlineFlags } from '../characters/character';
 import { charCullFlags } from '../characters/cull';
 import { deviceDrawFlags, deviceMergeStats, setDeviceMerge } from '../characters/deviceMerge';
@@ -43,6 +43,7 @@ import { CHAR_LOD_PX, charLodFlags, charLodQuality } from '../characters/lod';
 import { charTierFlagState, resetCharTierFlags, setCharTierFlags } from '../characters/pose';
 import { charCpuState, resetCharCpuFlags, setCharCpuFlags } from '../characters/poseSkip';
 import { rappelFlagState, resetRappelFlags, setRappelFlags } from '../characters/rappelState';
+import { animBuildFlagState, resetAnimBuildFlags, setAnimBuildFlags } from '../characters/roundLoad';
 import { vmPass } from '../characters/viewmodel';
 import { vmWarmFlags } from '../characters/vmWarm';
 import { applyRebindExperiment, rebindExperimentState } from '../destruction/rebindFlags';
@@ -50,6 +51,7 @@ import { recordFallback } from '../diagnostics/fallbacks';
 import { noteExperiment } from '../diagnostics/switches';
 import { getSceneAt, ScenePool } from '../playback/scene';
 import { onSeek, playbackClock, usePlayback } from '../playback/store';
+import { applyStaleExperiment, staleExperimentState } from '../tactical/minimapStaleFlags';
 import { overheadSwitches } from '../tactical/overheadFlags';
 import {
   ADAPTIVE_TUNING,
@@ -75,6 +77,7 @@ import {
   type EngineSystem,
   type RaycastHit,
 } from './context';
+import { type DisposeLedger, trackDisposeListeners } from './disposeLedger';
 import { AuxCull, type AuxCullStats } from './EngineAuxCull';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
@@ -135,11 +138,15 @@ import {
   GI_LOOP_DEFAULT,
   giShaderFlags,
   hookTree,
+  LIT_CLONES_DEFAULT,
   lightingShaderConfig,
   lightingUniforms,
+  litCloneCount,
+  litCloneFlags,
   programKeyCalls,
   setGiLoop,
   setLightingShaderConfig,
+  setLitClones,
 } from './lightingShader';
 import { chunkSubmitSwitch, installChunkSubmit } from './map/chunkSubmit';
 import { cullCheckHook } from './map/cullCompare';
@@ -285,6 +292,9 @@ export class Engine {
   private readonly shadowKinds = new ShadowVariants();
   /** Per-side variants of transparent double-sided materials (EngineSideVariants.ts). */
   readonly sides: SideVariants;
+  /** Unit 146: the renderer's `dispose` listeners on objects that outlive it, removed on dispose. */
+  private readonly disposeLedger: DisposeLedger;
+  private readonly applyVariants = () => this.variants.apply();
   private variantsOn = true;
   /** Hides map instances outside other views' frustums during their renders (EngineAuxCull.ts). */
   readonly aux: AuxCull;
@@ -396,6 +406,8 @@ export class Engine {
       preserveDrawingBuffer: false,
       stencil: false,
     });
+    // unit 146: before anything else wraps the renderer's methods
+    this.disposeLedger = trackDisposeListeners(renderer);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.05;
@@ -469,7 +481,8 @@ export class Engine {
         if (!this.auxOn || clipped || renderer.shadowMap.needsUpdate) this.aux.stats.skipped++;
         else aux = this.aux.apply(cam, this.ctx.map?.root);
       }
-      if (this.variantsOn) this.variants.apply();
+      // unit 146: the variants' `dispose` listeners on shared materials go with the engine
+      if (this.variantsOn) this.disposeLedger.run(this.applyVariants);
       // the hook's view → replay transform for this camera (not for the sun-bounce relight, which writes
       // N·L only and is tuned as it is)
       const v2r = lightingUniforms.r6ViewToReplay.value;
@@ -1700,7 +1713,8 @@ export class Engine {
    * ./EngineSideVariants.ts), device models merged per material (`deviceMerge`, characters/deviceMerge.ts), the
    * rappel poses, ropes and first-person eye (`rappel`, characters/rappelState.ts, unit 127), animated operators
    * at every quality preset (`charTiers`, characters/pose.ts, unit 136), the loops shaped by game parameters
-   * (`soundRtpc`, audio/loopRtpc.ts, unit 131); `reset`
+   * (`soundRtpc`, audio/loopRtpc.ts, unit 131), clones of lit materials lit too (`litClones`,
+   * ./lightingShader.ts, unit 151); `reset`
 
    * restores all. Returns the resulting state.
    */
@@ -1733,6 +1747,7 @@ export class Engine {
       Object.assign(lodTuning, LOD_TUNING);
       lightingUniforms.r6GiBounds.value = 0;
       setGiLoop(GI_LOOP_DEFAULT);
+      setLitClones(LIT_CLONES_DEFAULT); // unit 151
       setFoliagePrepass(FOLIAGE_PREPASS_DEFAULT);
       setPrepassBatch(memoryDefaults.current.prepassBatch);
       sideVariantFlags.on = true;
@@ -1763,6 +1778,7 @@ export class Engine {
       charLodFlags.px = [...CHAR_LOD_PX];
       resetCharCpuFlags();
       resetRappelFlags(); // unit 127
+      resetAnimBuildFlags(); // unit 145
       resetCharTierFlags(); // unit 136
       setWasmKernels({ reset: true }); // unit 122
       outlineFlags.merge = true;
@@ -1786,7 +1802,7 @@ export class Engine {
       applyScrubExperiment({ reset: true });
       applyRebindExperiment({ reset: true });
       applyFollowExperiment({ reset: true });
-      deviceViewFlags.model = true; // unit 128
+      applyDeviceViewExperiment({ reset: true }); // units 128, 152
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
       o = { env: true };
@@ -1830,6 +1846,7 @@ export class Engine {
     setWasmKernels(o); // unit 122: wasmKernels (./wasm/index.ts)
     setCharCpuFlags(o); // unit 103: charPoseCull, charAnimRate, boneUploadDirty (characters/poseSkip.ts)
     setRappelFlags(o); // unit 127: rappel (characters/rappelState.ts)
+    setAnimBuildFlags(o); // unit 145: animBuildLibrary (characters/roundLoad.ts)
     setCharTierFlags(o); // unit 136: charTiers (characters/pose.ts)
     setLoopRtpcFlags(o); // unit 131: soundRtpc (audio/loopRtpc.ts)
     if (typeof o.programSort === 'boolean') programSortFlags.on = o.programSort;
@@ -1858,6 +1875,8 @@ export class Engine {
     if (typeof o.gameLodOrtho === 'number') lodTuning.ortho = o.gameLodOrtho;
     if (typeof o.giBounds === 'boolean') lightingUniforms.r6GiBounds.value = o.giBounds ? 1 : 0;
     if (typeof o.giLoop === 'number' || typeof o.giLoop === 'boolean') setGiLoop(Number(o.giLoop));
+    // unit 151: clones of lit materials get the lighting hook (./lightingShader.ts `litCloneFlags`)
+    if (typeof o.litClones === 'boolean') setLitClones(o.litClones);
     if (typeof o.foliagePrepass === 'boolean') setFoliagePrepass(o.foliagePrepass ? 1 : 0);
     else if (typeof o.foliagePrepass === 'number') setFoliagePrepass(o.foliagePrepass);
     if (typeof o.prepassBatch === 'boolean') {
@@ -1908,8 +1927,10 @@ export class Engine {
     applyRebindExperiment(o);
     applyFollowExperiment(o); // unit 115: tilePace, tileRescale, tileRegions, vmCache (./followSwitches.ts)
     applyPacingExperiment(o); // unit 133: tileSettle, clipUseAuto (./pacingFlags.ts)
-    // unit 128: the device POV model (lens offsets, Black Eye / gadget camera gimbal); false = unit 25's
-    if (typeof o.deviceViews === 'boolean') deviceViewFlags.model = o.deviceViews;
+    applyStaleExperiment(o); // unit 149: tileMotion, tileBounds, tileSplit (../tactical/minimapStaleFlags.ts)
+    // unit 128: the device POV model (lens offsets, Black Eye / gadget camera gimbal); false = unit 25's.
+    // Unit 152: droneLookYaw, deviceLens, deviceHeads (../camera/deviceView.ts)
+    applyDeviceViewExperiment(o);
     if (typeof o.changeOnlyMatrices === 'boolean') {
       installChangeOnlyMatrices(o.changeOnlyMatrices);
       this.ctx.scene.updateMatrixWorld(true);
@@ -1919,6 +1940,7 @@ export class Engine {
       dynres: this.adaptive.stats(),
       minimap: { ...minimapTuning, clipUse: this.clipUseOn },
       pacing: pacingExperimentState(),
+      stale: staleExperimentState(),
       variants: this.variantsOn,
       programGate: this.gate.enabled,
       compilePace: compilePaceFlags.on,
@@ -1928,6 +1950,8 @@ export class Engine {
       gameLodOrtho: lodTuning.ortho,
       giBounds: lightingUniforms.r6GiBounds.value > 0.5,
       giLoop: giShaderFlags.loop,
+      litClones: litCloneFlags.on,
+      litCloneCopies: litCloneCount(),
       foliagePrepass: { mode: foliagePrepassFlags.mode, meshes: prepassCount() },
       prepassBatch: { on: prepassBatchFlags.on, ...depthBatchStats() },
       chunkMultiDraw,
@@ -1962,6 +1986,7 @@ export class Engine {
       charLod: { on: charLodFlags.on, px: [...charLodFlags.px] },
       ...charCpuState(),
       ...rappelFlagState(),
+      ...animBuildFlagState(),
       ...charTierFlagState(),
       ...loopRtpcFlagState(),
       wasmKernels: wasmKernelState(),
@@ -1992,7 +2017,7 @@ export class Engine {
       ...scrubExperimentState(),
       ...rebindExperimentState(),
       ...followExperimentState(),
-      deviceViews: deviceViewFlags.model,
+      ...deviceViewExperimentState(),
     };
   }
 
@@ -2050,7 +2075,7 @@ export class Engine {
   }
 
   /** e2e: replaces the overlay's measured numbers (`engine.perf({ simulate })`). */
-  private perfSim: Partial<PerfWindowSummary> | null = null;
+  private perfSim: Partial<PerfWindowSummary & { displayHz: number | null }> | null = null;
 
   /**
    * The performance overlay's numbers (unit 102): fps and frame / CPU / GPU ms over the last 2 s, the last
@@ -2070,6 +2095,8 @@ export class Engine {
       target: a.enabled,
       bound: a.currentBound,
       steps: [...a.engaged],
+      // a simulation (e2e) gives its own display rate, or none
+      displayHz: this.perfSim ? (this.perfSim.displayHz ?? null) : a.refresh.hz,
     };
   }
 
@@ -2187,6 +2214,8 @@ export class Engine {
     this.shadowWarm.dispose();
     setLightingRig(this.ctx.scene, null);
     this.ctx.renderer.dispose();
+    // unit 146: objects that outlive the engine (module-level materials, cached textures) no longer hold it
+    if (memoryFlags.releaseRendererListeners) this.disposeLedger.release();
     readyMarked = false;
     markReady('engine', false);
   }

@@ -28,6 +28,7 @@ import {
   type SubjectState,
 } from './fold';
 import { discCovers, HoleAtlas, type SurfaceFrame, surfaceFrame, type Tile } from './holes';
+import { MotionLog, WindowBuilder } from './motion';
 import type { RubbleSurface } from './rubble';
 import { ELEM_MODE, type VariantMode } from './shader';
 
@@ -137,6 +138,9 @@ export class DestructionRuntime {
   barricades: BarricadeSubject[] = [];
   /** Unit 115: the subjects the last `update` wrote (./regions.ts: the minimap tiles they touch). */
   readonly written: number[] = [];
+  /** Unit 149: per written object, where and until when its flying pieces move (./motion.ts). */
+  readonly motion = new MotionLog();
+  private windowBuilder = new WindowBuilder();
   /** Entity id → subject. */
   private entitySubject = new Map<string, number>();
   private frames = new Map<number, SurfaceFrame>();
@@ -782,6 +786,8 @@ export class DestructionRuntime {
       vis[e] = v;
       gpu.setElem(e, intact ? ELEM_MODE.rest : ELEM_MODE.hidden, o);
     }
+    const wb = this.windowBuilder;
+    wb.reset();
     obj.pieces.forEach((e, i) => {
       if (e < 0) return;
       const bt = st ? pieceBreakTime(st, i) : null;
@@ -793,13 +799,12 @@ export class DestructionRuntime {
       else {
         const motion = this.motionOf(o, e, i, bt, st as SubjectState);
         const b = this.map.elemBox;
-        gpu.setElem(e, ELEM_MODE.flying, o, {
-          tBreak: bt,
-          pivot: [b[e * 6], b[e * 6 + 1], b[e * 6 + 2]],
-          motion,
-        });
+        const pivot: Vec3 = [b[e * 6], b[e * 6 + 1], b[e * 6 + 2]];
+        gpu.setElem(e, ELEM_MODE.flying, o, { tBreak: bt, pivot, motion });
+        wb.add(pivot, [b[e * 6 + 3], b[e * 6 + 4], b[e * 6 + 5]], bt, motion);
       }
     });
+    this.motion.set(o, wb.take());
   }
 
   private syncHoles(o: number, st: SubjectState): Tile | null {

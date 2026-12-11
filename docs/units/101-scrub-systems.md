@@ -145,4 +145,6 @@ holes) passes on this branch (6.5 min).
   fpv minimap's tiles can miss content the live render shows (in spec 101: specks of the cabinet's landed pieces near
   2F, about 60 minimap pixels): a tile drawn on those frames is not drawn again, as nothing its epoch tracks changes
   later. A seek to the same time does not redraw it; a seek elsewhere and back does. Spec 101 compares the minimap as a
-  live render (`minimapTiles: false`) for that reason. The cause in the tile cache was not traced.
+  live render (`minimapTiles: false`) for that reason. The cause in the tile cache was not traced. Traced and fixed in
+  unit 149 (`docs/units/149-minimap-stale.md`, `tileMotion`): the pieces are animated on the GPU from the playback
+  time and nothing is written when they land; spec 101 now compares the minimap from its tiles.

@@ -62,7 +62,7 @@ Each pawn update `u32 class, u16 mask` is decoded as follows.
   - An optional mask-0x04 player-link trailer follows: `10 00`, `07` + 10 B, or `0f` + 14 B.
   - The header alone can be the whole block, with no flags. That means no view field changed.
   - The block is found by the magic anchor first. If that fails, a backward scan looks for a block that consumes the payload exactly.
-  - Some pawns carry an unidentified 62-byte component (`u32 0x98C11363`, mostly zeros) just before the camera block. When that component ends a mask-0x08 update, the update has no camera block at all (`cameraAbsent`). Such updates are not counted as parse failures.
+  - Some pawns carry an unidentified 62-byte component (`u32 0x98C11363`, mostly zeros) just before the camera block. When that component ends a mask-0x08 update, the update has no camera block at all (`cameraAbsent`). Such updates are not counted as parse failures. Y10S4 and Y11S1 write the component one byte shorter (61 bytes, without the leading `u8 1`; `CamLayout.preCamLength`, unit 143).
   - Full-state (spawn) records, where `mask & 0x1ff0 == 0x1ff0`, carry the view quaternion at magic+19. Only that quaternion is decoded from them.
 
 **Held state is kept per pawn**, because every field is replicated only when it changes:
@@ -181,5 +181,5 @@ None.
 - **Prone eye height is low confidence:** only 12 prone kills on the corpus.
 - **Lean meaning is uncertain.** Values 1 and 2 dominate even without visible leaning (only 15 kills at lean 0), and they correlate with ADS. The lateral offsets fit the aim data, but a renderer should keep the synthesised roll small.
 - **Full-state (spawn) camera records:** only the view quaternion is decoded. Zoom, stance and speed are taken from the next delta.
-- **Unknown camera fields:** 0x10, 0x40, 0x80, 0x100, 0x200 and 0x400 are parsed for length but not interpreted. The 62-byte `0x98C11363` pre-camera component is also not interpreted.
+- **Unknown camera fields:** 0x10, 0x40, 0x80, 0x100, 0x200 and 0x400 are parsed for length but not interpreted. The `0x98C11363` pre-camera component (62 bytes; 61 in Y10S4/Y11S1) is also not interpreted.
 - **Pre-existing lint error:** `bun run lint` reports a formatting error in `docs/units/BRIEF.md`. That file is coordinator-owned and unchanged here; my files are clean.

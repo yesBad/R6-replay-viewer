@@ -5,7 +5,8 @@
  *   fpv      what the followed player saw: smoothed eye (stance / lean / DBNO / death cam), view
  *            quaternion, ADS FOV, or the drone / camera they were looking through
  *   device   the viewed drone / camera (or their own active drone), pawn eye otherwise
- *   free     WASD + X/Z, Shift fast, wheel speed (×0.1–×16), right-drag pointer-lock mouse look
+ *   free     WASD + X up / Z or Ctrl down, Shift ×4, Alt ×0.25, wheel speed (×0.1–×16), right-drag
+ *            pointer-lock mouse look, left-drag look
  *   follow3p over-the-shoulder boom with wall collision, aiming where the player aims
  *
  * All views come from the ViewSampler (sampler.ts); every pose goes through the CameraRig (rig.ts),

@@ -15,6 +15,7 @@ import {
   judgePart,
   type PartCheck,
   rowName,
+  selectCoverageWeapons,
 } from './coverage';
 import { resolveAttachment } from './resolve';
 
@@ -321,5 +322,45 @@ describe('class-26 reticles (unit 129)', () => {
     expect(alpha(1, 16)).toBe(0); // outside, where the noisy channel is 1
     expect(alpha(31, 31)).toBe(0);
     expect(m.rgba[0]).toBe(255); // white
+  });
+});
+
+describe('selectCoverageWeapons (R6_COVERAGE_CODES, unit 141)', () => {
+  const w = (code: number, weapon: string): CoverageWeapon => ({
+    code,
+    slot: 2,
+    weapon,
+    parts: {},
+    rounds: 1,
+  });
+  const all = [w(10030685, 'a'), w(10048442, 'b'), w(9429324, 'c'), w(9636829, 'd'), w(10050079, 'e')];
+  const names = (r: { weapons: CoverageWeapon[] }) => r.weapons.map((x) => x.weapon).join('');
+
+  it('defaults to the Y11S3 codes; old codes, spaces and duplicates work', () => {
+    expect(selectCoverageWeapons(all, undefined)).toMatchObject({ codes: [10030685, 10048442] });
+    expect(names(selectCoverageWeapons(all, undefined))).toBe('ab');
+    expect(names(selectCoverageWeapons(all, '  '))).toBe('ab');
+    expect(selectCoverageWeapons(all, '9429324, 9636829 9429324')).toMatchObject({
+      codes: [9429324, 9636829],
+    });
+    expect(names(selectCoverageWeapons(all, '9429324,9636829'))).toBe('cd');
+    expect(names(selectCoverageWeapons(all, ' 9636829 '))).toBe('d');
+    expect(selectCoverageWeapons(all, 'ALL')).toMatchObject({ codes: 'all' });
+    expect(names(selectCoverageWeapons(all, 'all'))).toBe('abcde');
+  });
+
+  it('fails loudly on bad entries and on codes the file does not have', () => {
+    expect(() => selectCoverageWeapons(all, '9429324,abc')).toThrow(/not build codes: abc/);
+    expect(() => selectCoverageWeapons(all, '1.5')).toThrow(/not build codes: 1.5/);
+    expect(() => selectCoverageWeapons(all, '0')).toThrow(/not build codes: 0/);
+    expect(() => selectCoverageWeapons(all, '8605680')).toThrow(
+      'R6_COVERAGE_CODES 8605680: no weapon of build 8605680 in the parts file (it has 9429324, 9636829, 10030685, 10048442, 10050079)',
+    );
+    // a mix fails too: nothing is skipped silently
+    expect(() => selectCoverageWeapons(all, '9429324,8605680,8583286')).toThrow(
+      /no weapon of build 8605680, 8583286 in the parts file/,
+    );
+    expect(() => selectCoverageWeapons([], 'all')).toThrow(/no weapons/);
+    expect(() => selectCoverageWeapons([], undefined)).toThrow(/it has none/);
   });
 });

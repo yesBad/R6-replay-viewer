@@ -14,7 +14,19 @@ import {
   readHeader,
 } from './container';
 import { CHANNEL, PacketStream } from './PacketStream';
-import { formatSupport, identityFromKV, PROFILES, profileFor, Y11S3, Y11S4 } from './profiles';
+import {
+  FULL_LAYOUTS,
+  formatSupport,
+  fullSeasonsText,
+  identityFromKV,
+  layoutForSeason,
+  PROFILES,
+  profileFor,
+  Y9S3,
+  Y10S4,
+  Y11S3,
+  Y11S4,
+} from './profiles';
 import { buildRec, fixtureRecords } from './recFixture';
 import { UnsupportedReplayError } from './version';
 
@@ -54,7 +66,7 @@ describe('formatSupport / profileFor', () => {
     const old = profileFor({ version: 'Y9S4_Update', code: 8000000, containerVersion: 8 });
     expect(old).toMatchObject({ id: 'legacy:Y9S4', support: 'legacy', season: 'Y9S4' });
     expect(old.reason).toMatch(
-      /Y9S4_Update \(build 8000000\) predates the Y11S3 layout; read by the legacy parser/,
+      /Y9S4_Update \(build 8000000\) is not a season a full layout was measured on \(Y9S3, Y10S4, Y11S1, Y11S3\+\); read by the legacy parser/,
     );
     expect(old.constants).toBeUndefined();
     const y11s2 = profileFor({ version: 'Y11S2_Release', code: 9900000, containerVersion: 8 });
@@ -80,7 +92,68 @@ describe('formatSupport / profileFor', () => {
     expect(profileFor({ version: 'Y11S3_Alpha04', code: 10048442, containerVersion: 8 }).constants).toBe(
       Y11S3.constants,
     );
-    expect(PROFILES.map((x) => x.id)).toEqual(['Y10S4', 'Y11S3', 'Y11S4']);
+    expect(PROFILES.map((x) => x.id)).toEqual(['Y9S3', 'Y10S4', 'Y11S3', 'Y11S4']);
+  });
+
+  it('Y9S3 replays get the Y9S3 profile: the Y10S4 constants and the body players (unit 137)', () => {
+    for (const code of [8583286, 8605680]) {
+      const p = profileFor({ version: 'Y9S3', code, containerVersion: 8 });
+      expect(p).toMatchObject({ id: 'Y9S3', support: 'full', verified: true, season: 'Y9S3' });
+      expect(p.reason).toBeUndefined();
+      expect(p.profile).toBe(Y9S3);
+      expect(p.constants).toBe(Y10S4.constants);
+    }
+    expect(Y9S3.bodyPlayers).toBe(true);
+    expect(Y10S4.bodyPlayers ?? false).toBe(false);
+    expect(Object.isFrozen(Y9S3)).toBe(true);
+    const other = profileFor({ version: 'Y9S3', code: 8600000, containerVersion: 8 });
+    expect(other).toMatchObject({ id: 'Y9S3', support: 'full', verified: false });
+    expect(other.reason).toMatch(/build 8600000 was not verified \(verified: 8583286, 8605680\)/);
+    // the seasons around it were not measured: still the legacy reader
+    for (const version of ['Y9S2', 'Y9S4_Update', 'Y10S1_Release'])
+      expect(formatSupport({ version, code: 8500000, containerVersion: 8 }).support, version).toBe('legacy');
+    // a Y9S3 header on another container is not the full layout
+    expect(formatSupport({ version: 'Y9S3', code: 8605680, containerVersion: 7 }).support).toBe('legacy');
+  });
+
+  it('a version that is not a season string takes the season from the build code', () => {
+    const id = (code?: number) => formatSupport({ version: '', code, containerVersion: 8 });
+    // a measured build: its season's layout, unverified (the header is odd)
+    expect(id(8605680)).toMatchObject({ id: 'Y9S3', support: 'full', verified: false, season: undefined });
+    expect(id(8605680).reason).toMatch(
+      /version "" is not a season string; build 8605680 is a Y9S3 build \(game-data\); decoded with the Y9S3 profile/,
+    );
+    expect(id(9429324)).toMatchObject({ id: 'Y10S4', support: 'full', verified: false });
+    expect(id(9636829)).toMatchObject({ id: 'Y10S4', support: 'full' });
+    expect(id(10030685)).toMatchObject({ id: 'Y11S3', support: 'full' });
+    expect(id(10050079)).toMatchObject({ id: 'Y11S4', support: 'full' });
+    // a season without a full layout: the legacy reader (it claims codes below 9.9M)
+    const y9s4 = id(8800000);
+    expect(y9s4).toMatchObject({ id: 'legacy', support: 'legacy' });
+    expect(y9s4.reason).toMatch(/^build 8800000 \(a Y9S4 build\) is not a season a full layout/);
+    expect(formatSupport({ version: 'Release', code: 9100000, containerVersion: 8 }).support).toBe('legacy');
+    // no known season: the legacy claim by code, else the newest layout
+    expect(id(9800000)).toMatchObject({ support: 'legacy' });
+    expect(id(10060000)).toMatchObject({ id: 'Y11S4', support: 'full', verified: false });
+    expect(id(10060000).reason).toMatch(/build 10060000 has no known season; decoded with the Y11S4 profile/);
+    expect(id(undefined)).toMatchObject({ id: 'Y11S4', support: 'full', verified: false });
+    expect(id(undefined).reason).toMatch(/the header has no build code/);
+  });
+
+  it('layoutForSeason / fullSeasonsText follow FULL_LAYOUTS', () => {
+    const season = (id: string) => profileFor({ version: id, code: 1, containerVersion: 8 });
+    expect(['Y9S3', 'Y10S4', 'Y11S1', 'Y11S3', 'Y11S4', 'Y12S1'].map((v) => season(v).id)).toEqual([
+      'Y9S3',
+      'Y10S4',
+      'Y10S4',
+      'Y11S3',
+      'Y11S4',
+      'Y11S4',
+    ]);
+    expect(layoutForSeason({ raw: 'Y10S2', year: 10, season: 2, id: 'Y10S2' })).toBeUndefined();
+    expect(layoutForSeason({ raw: 'Y9S3', year: 9, season: 3, id: 'Y9S3' })?.since.id).toBe('Y9S3');
+    expect(fullSeasonsText()).toBe('Y9S3, Y10S4, Y11S1, Y11S3+');
+    expect(FULL_LAYOUTS.map((l) => l.since.id)).toEqual(PROFILES.map((p) => p.id));
   });
 
   it('the Y11S4 constants replace only the groups whose layout changed', () => {

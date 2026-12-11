@@ -16,6 +16,7 @@ import { bindGameHotkeys } from './hotkeys';
 import {
   adjacentEventTime,
   buildMarkers,
+  formatElapsed,
   isNavigable,
   MARKER_LEAD_S,
   markerJumpTime,
@@ -320,6 +321,41 @@ describe('<ControlBar/> timeline (unit 100)', () => {
     view.unmount();
     expect(usePlayback.getState().scrubbing).toBe(false);
     expect(playbackClock.getTime()).toBeCloseTo(40, 6);
+  });
+
+  it('a press on a gadget dot in its lane jumps before the deployment (unit 150); ↑ / ↓ still skip it', async () => {
+    const round = roundWithGadgets();
+    act(() => playback.load(round, { time: 60, followed: 0 }));
+    render(<ControlBar />);
+    const scrubber = screen.getByTestId('scrubber');
+    layout(scrubber);
+    const x = (t: number) => (t / round.duration) * 1000;
+    await nextFrame();
+    // hovering the lane under the track near the drone dot (30 s) shows it with the click hint
+    fireEvent.pointerMove(scrubber, { pointerId: 1, clientX: x(30.4), clientY: 20 });
+    await act(nextFrame);
+    const tip = screen.getByTestId('scrubber-tooltip');
+    expect(tip.textContent).toContain('Drone deployed');
+    expect(tip.textContent).toContain(`click: from ${formatElapsed(30 - MARKER_LEAD_S)}`);
+    // on the track itself the same x shows only the time
+    fireEvent.pointerMove(scrubber, { pointerId: 1, clientX: x(30.4), clientY: 12 });
+    await act(nextFrame);
+    expect(screen.getByTestId('scrubber-tooltip').textContent).not.toContain('Drone');
+    // press + release in the lane: a jump, not a scrub
+    fireEvent.pointerDown(scrubber, { button: 0, pointerId: 1, clientX: x(30.4), clientY: 20 });
+    expect(usePlayback.getState().scrubbing).toBe(false);
+    fireEvent.pointerUp(scrubber, { button: 0, pointerId: 1, clientX: x(30.4), clientY: 20 });
+    expect(playbackClock.getTime()).toBeCloseTo(30 - MARKER_LEAD_S, 6);
+    // a drag that starts on a dot still scrubs
+    fireEvent.pointerDown(scrubber, { button: 0, pointerId: 2, clientX: x(70.4), clientY: 20 });
+    fireEvent.pointerMove(scrubber, { pointerId: 2, clientX: x(80), clientY: 20 });
+    expect(usePlayback.getState().scrubbing).toBe(true);
+    fireEvent.pointerUp(scrubber, { button: 0, pointerId: 2, clientX: x(80), clientY: 20 });
+    expect(playbackClock.getTime()).toBeCloseTo(80, 6);
+    // the gadget lane only: nearestMarker without gadgets
+    const m = buildMarkers(round);
+    expect(nearestMarker(m, 30.4, 0.5)?.kind).toBe('gadget');
+    expect(nearestMarker(m, 30.4, 0.5, false)).toBeUndefined();
   });
 
   it('memoises the bar snapshot per (round, time) and signs the player state', () => {

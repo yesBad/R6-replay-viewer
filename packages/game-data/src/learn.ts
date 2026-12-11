@@ -9,21 +9,30 @@
  *   --plot dir  per-map PNGs: top-down + side view coloured by derived floor.
  *   --clouds    take the floor z histograms from `.fixtures/clouds/<map>.json` (corpus maps only) instead of
  *               the decoded rounds; ids and weapons still come from the full decode.
+ *   --older     print the rows of `olderLayouts.ts`: per older world id of a map (unit 140), its seasons, and
+ *               whether its feet-height peaks match the current layout's learned levels (else its own levels).
+ *
+ * Floors are learned per world id: a map's current World (`worldIds[0]`) feeds `learned.ts`, an older one
+ * (`<key>@<worldId>`) only the `--older` report. Replays the full decode cannot read (legacy formats, unit 79)
+ * count with their header only.
  *
  * Output never contains player names (they are only used in memory to attribute kill-feed rows).
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { UnsupportedReplayError } from '@r6/rec-parser';
 import type { FloorKey } from '@r6/shared';
 import { testEnv } from '@r6/shared/node';
-import { deriveFloorLevels, type FloorLevel, floorsFromLevels } from './floors';
+import { seasonOfVersion } from './builds';
+import { deriveFloorLevels, type FloorLevel, floorsFromLevels, histPeaks } from './floors';
 import { Canvas } from './learn/png';
 import { type DeepRound, listRecs, type ScannedRound, scanDeep, scanHeader, zHistogram } from './learn/scan';
 import type { LearnedMap, LearnedOperator } from './learned';
-import { LEARNED_OPERATORS } from './learned';
+import { LEARNED_MAPS, LEARNED_OPERATORS } from './learned';
 import { MAP_FLOOR_KEYS, mapByWorldId } from './maps';
 import { GAME_MODES, MATCH_TYPES } from './misc';
+import type { OlderLayout } from './olderLayouts';
 import { OPERATORS, operatorById, operatorKeyFromName, tableSide } from './operators';
 import { WEAPONS, weaponByHash, weaponCandidates } from './weapons';
 
@@ -212,6 +221,71 @@ export function learnFloors(
   return out;
 }
 
+/** Histogram key of a world id: the map key for its current World, `<key>@<worldId>` for an older one. */
+export function floorHistKey(worldId: string): string {
+  const m = mapByWorldId(worldId);
+  if (!m) return `world_${worldId}`;
+  return m.worldIds[0] === worldId ? m.key : `${m.key}@${worldId}`;
+}
+
+/** An older layout's peaks count as the current layout's when every current level is within this (m). */
+export const SAME_LEVELS_M = 0.15;
+/** Current levels below this share of samples (rarely walked: a tower, a roof) are not compared. */
+const COMPARE_MIN_SHARE = 0.01;
+
+/**
+ * Largest distance (m) from each well-used current level (not the roof) to the nearest peak of `h`; undefined
+ * when a level has no peak within 1 m (another z-origin or another building).
+ */
+export function levelDelta(h: Record<string, number>, current: readonly FloorLevel[]): number | undefined {
+  const peaks = histPeaks(h);
+  let worst = 0;
+  for (const l of current) {
+    if (l.key === 'R' || l.share < COMPARE_MIN_SHARE) continue;
+    const d = Math.min(...peaks.map((p) => Math.abs(p.z - l.z)));
+    if (!(d <= 1)) return undefined;
+    worst = Math.max(worst, d);
+  }
+  return Math.round(worst * 100) / 100;
+}
+
+/**
+ * Rows of `olderLayouts.ts` (unit 140): every older world id seen, with its seasons and round count. With tracks
+ * (`hists`, keyed by `floorHistKey`), `currentDelta` says how far its peaks lie from the current layout's learned
+ * levels; when they do not match (or the current layout has none) it gets its own `levels`.
+ */
+export function learnOlderLayouts(
+  rounds: readonly { worldId: string; version: string }[],
+  hists: Map<string, { worldId: string; rounds: number; hist: Record<string, number> }>,
+  current: Record<string, LearnedMap>,
+): Record<string, OlderLayout> {
+  const out: Record<string, OlderLayout> = {};
+  for (const r of rounds) {
+    const m = mapByWorldId(r.worldId);
+    if (!m || m.worldIds[0] === r.worldId) continue;
+    const o = out[r.worldId] ?? { mapKey: m.key, seasons: [], rounds: 0 };
+    const season = seasonOfVersion(r.version);
+    if (season && !o.seasons.includes(season)) o.seasons.push(season);
+    o.rounds++;
+    out[r.worldId] = o;
+  }
+  for (const [w, o] of Object.entries(out)) {
+    o.seasons.sort();
+    const h = hists.get(`${o.mapKey}@${w}`);
+    const samples = h ? Object.values(h.hist).reduce((s, c) => s + c, 0) : 0;
+    if (!h || samples < 5000) continue;
+    o.samples = samples;
+    const cur = current[o.mapKey];
+    const delta = cur?.levels.length ? levelDelta(h.hist, cur.levels) : undefined;
+    if (delta !== undefined) o.currentDelta = delta;
+    if (delta === undefined || delta > SAME_LEVELS_M) {
+      const levels = deriveFloorLevels(h.hist, MAP_FLOOR_KEYS[o.mapKey] ?? []);
+      if (levels.length) o.levels = levels;
+    }
+  }
+  return Object.fromEntries(Object.entries(out).sort((a, b) => a[0].localeCompare(b[0])));
+}
+
 const FLOOR_COLORS: Record<FloorKey, [number, number, number]> = {
   B2: [120, 80, 200],
   B: [180, 90, 255],
@@ -326,6 +400,12 @@ export const LEARNED_WEAPON_KILLS: Record<string, Record<string, number>> = ${ts
 
 // ── CLI ──
 
+/** A replay the full decode cannot read (legacy format): counted from its header only. Other errors throw. */
+function headerOnly(e: unknown): undefined {
+  if (e instanceof UnsupportedReplayError) return undefined;
+  throw e;
+}
+
 async function main(argv: string[]): Promise<number> {
   const has = (f: string) => argv.includes(f);
   const opt = (f: string) => {
@@ -345,10 +425,10 @@ async function main(argv: string[]): Promise<number> {
   const points = new Map<string, number[]>();
   const t0 = Date.now();
   for (const [i, f] of files.entries()) {
-    if (deep) {
-      const r = await scanDeep(f);
-
-      const key = mapByWorldId(r.worldId)?.key ?? `world_${r.worldId}`;
+    // legacy formats (Y9S3 …, unit 79) have no tracks for the full decode: header only
+    const r = deep ? await scanDeep(f).catch(headerOnly) : undefined;
+    if (r) {
+      const key = floorHistKey(r.worldId);
       const h = hists.get(key) ?? { worldId: r.worldId, rounds: 0, hist: {} };
       h.rounds++;
       zHistogram(r.z, h.hist);
@@ -364,8 +444,9 @@ async function main(argv: string[]): Promise<number> {
       console.error(`  ${i + 1}/${files.length} rounds (${((Date.now() - t0) / 1000).toFixed(0)} s)`);
   }
   if (has('--clouds')) {
-    hists.clear();
-    points.clear();
+    // the clouds hold current Worlds only: keep the older layouts' decoded histograms for --older
+    for (const k of [...hists.keys()]) if (!k.includes('@')) hists.delete(k);
+    for (const k of [...points.keys()]) if (!k.includes('@')) points.delete(k);
     const dir = path.join(env.fixturesDir, 'clouds');
     for (const f of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
       const j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
@@ -441,6 +522,12 @@ async function main(argv: string[]): Promise<number> {
     console.log(
       `  floors ${k} (${m.rounds} rounds, ${m.samples} samples): ${m.levels.map((l) => `${l.key}@${l.z} (${(l.share * 100).toFixed(1)}%)`).join('  ')}`,
     );
+
+  if (has('--older')) {
+    const older = learnOlderLayouts(rounds, hists, has('--write') ? maps : LEARNED_MAPS);
+    console.log('  older layouts (rows of olderLayouts.ts):');
+    for (const [w, o] of Object.entries(older)) console.log(`    '${w}': ${JSON.stringify(o)},`);
+  }
 
   const plotDir = opt('--plot');
   if (plotDir) {

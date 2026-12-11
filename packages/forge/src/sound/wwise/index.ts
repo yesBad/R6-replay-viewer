@@ -18,12 +18,16 @@ export {
   type BankChunk,
   bankBlob,
   checkBank,
+  type GameParamDefault,
+  type GlobalSettings,
   getObject,
   type HircIndexEntry,
   LANGUAGE_SFX,
   type ParsedBank,
   parseBank,
   parseBankOrThrow,
+  readGlobalSettings,
+  STMG_VERSION,
 } from './bank';
 export { type BankRef, type LoadBanksOptions, loadBanks, readBank, scanBankRefs } from './banks';
 export * from './hirc';

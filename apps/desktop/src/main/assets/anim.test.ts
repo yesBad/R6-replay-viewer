@@ -4,7 +4,13 @@ import path from 'node:path';
 import { ANIM_LIBRARY_VERSION } from '@r6/forge';
 import { decodeAnimClip } from '@r6/shared';
 import { afterEach, describe, expect, it } from 'vitest';
-import { type AnimLibraryDeps, AnimLibraryService, animLibraryState, readAnimLibraryHeader } from './anim';
+import {
+  type AnimLibraryDeps,
+  AnimLibraryService,
+  animLibraryState,
+  ensureRoundAnimLibrary,
+  readAnimLibraryHeader,
+} from './anim';
 import { writeMockAnimLibrary } from './animMock';
 
 const dirs: string[] = [];
@@ -202,5 +208,59 @@ describe('AnimLibraryService', () => {
     // a second write replaces the library atomically
     writeMockAnimLibrary(c);
     expect(readAnimLibraryHeader(c)?.clips.length).toBe(2);
+  });
+});
+
+describe('ensureRoundAnimLibrary (unit 145)', () => {
+  const deps = (own: Record<string, { ready: boolean; reason?: string }>, logs: string[] = []) => ({
+    calls: [] as (string | undefined)[],
+    logs,
+    async buildOf(opts?: { buildKey?: string }) {
+      if (opts?.buildKey === 'bad') return null;
+      return opts?.buildKey && opts.buildKey !== 'live' ? opts.buildKey : undefined;
+    },
+    async ensure(this: { calls: (string | undefined)[] }, key: string | undefined) {
+      this.calls.push(key);
+      return own[key ?? 'live'] ?? { ready: false, reason: 'not built' };
+    },
+    log(m: string) {
+      logs.push(m);
+    },
+  });
+
+  it('serves a round of another build its own library', async () => {
+    const d = deps({ Y9S3: { ready: true }, live: { ready: true } });
+    const r = await ensureRoundAnimLibrary({ buildKey: 'Y9S3' }, d, new Set());
+    expect(r).toEqual({ ready: true, buildKey: 'Y9S3' });
+    expect(d.calls).toEqual(['Y9S3']);
+    expect(d.logs).toEqual([]);
+  });
+
+  it("falls back to the live install's library with the reason, logged once per build and reason", async () => {
+    const logged = new Set<string>();
+    const d = deps({ Y9S3: { ready: false, reason: 'build failed: boom' }, live: { ready: true } });
+    const r = await ensureRoundAnimLibrary({ buildKey: 'Y9S3' }, d, logged);
+    expect(r).toEqual({ ready: true, fallback: 'build failed: boom' });
+    expect(d.calls).toEqual(['Y9S3', undefined]);
+    await ensureRoundAnimLibrary({ buildKey: 'Y9S3' }, d, logged);
+    expect(d.logs).toHaveLength(1);
+    expect(d.logs[0]).toMatch(
+      /build Y9S3 library unavailable \(build failed: boom\), using the live install's/,
+    );
+  });
+
+  it('live rounds and malformed keys ask for the live library only', async () => {
+    const d = deps({ live: { ready: false, reason: 'forge index not built yet' } });
+    expect(await ensureRoundAnimLibrary(undefined, d, new Set())).toEqual({
+      ready: false,
+      reason: 'forge index not built yet',
+    });
+    expect(await ensureRoundAnimLibrary({ demand: 't1' }, d, new Set())).toEqual({
+      ready: false,
+      reason: 'forge index not built yet',
+    });
+    const bad = await ensureRoundAnimLibrary({ buildKey: 'bad' }, d, new Set());
+    expect(bad.fallback).toBe('unknown game build bad');
+    expect(d.calls).toEqual([undefined, undefined, undefined]);
   });
 });

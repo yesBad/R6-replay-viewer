@@ -7,7 +7,8 @@
  *   derived — two or more operators, exactly one common weapon (after removing other derived hashes)
  *   likely  — one operator, picked by loadout + weapon-family position (hash blocks follow the season
  *             the weapon shipped in); treat as a best guess
- * Unlisted hashes resolve to undefined. Loadouts are game facts (primaries | secondaries).
+ * Hashes the kill feed does not name come from the shot stream instead (`SHOT_HASHES`, unit 143), measured on
+ * Y10S4 to Y11S4. Unlisted hashes resolve to undefined. Loadouts are game facts (primaries | secondaries).
  */
 
 export type WeaponClass =
@@ -32,6 +33,8 @@ export interface WeaponInfo {
   confidence?: 'derived' | 'likely';
   /** True for operator / universal gadgets that appear as kill "weapons". */
   gadget?: boolean;
+  /** `shots`: named from the shot stream (`SHOT_HASHES`), not from the kill feed (`LEARNED_WEAPON_KILLS`). */
+  evidence?: 'shots';
 }
 
 /** name → [class, full-auto] for every gun in the loadout table. */
@@ -462,11 +465,103 @@ const HASHES: HashRow[] = [
   ['0x1f1e397d6e', 'IMPACT GRENADE', 'likely', true],
 ];
 
+type ShotRow = [hex: string, name: string, magazine: number, shooters: Record<string, number>];
+
+/**
+ * Weapon hashes named from the held-weapon shot stream (unit 143), for hashes the kill feed above does not
+ * name. Evidence per hash, over the local Y10S4, Y11S1, Y11S3 and Y11S4 rounds (314 rounds): the largest
+ * magazine seen (chambered round included), and the shots per operator (header operator of the shooter;
+ * a few shots from a pre-round operator swap are noise). The name is the gun that fits the operators'
+ * loadouts, the magazine and the slot (2 primary, 3 secondary); the shared uids also match the curated
+ * uid hints of unit 02 (forge `weaponUids.ts`). A row needs at least 5 shots; uids whose figures fit no gun
+ * of their shooters' loadouts stay unnamed (e.g. the 100-round LMG of Rauora / Capitão, whose fire rate fits
+ * no M249 bank). All rows are `likely`. Docs: docs/units/143-old-decode-quality.md.
+ */
+export const SHOT_HASHES: readonly ShotRow[] = [
+  // primaries (slot 2)
+  ['0x100ec98ff8', 'M762', 31, { zofia: 3347 }],
+  ['0x516bce08', 'MP5K', 31, { wamai: 1403, mute: 130 }],
+  ['0x41c0a62dd2', 'DP27', 70, { tachanka: 749 }],
+  ['0xc925f3205', 'T-95 LSW', 81, { ying: 676, flores: 4 }],
+  ['0x1d9c30ee12', 'ALDA 5.56', 80, { maestro: 346, noor: 242 }],
+  ['0x31abcc78a', '9MM C1', 35, { frost: 557 }],
+  ['0x271e615d63', 'F90', 31, { gridlock: 540 }],
+  // recorded in slot 3, Blackbeard's only gun track: 20 + 1 rounds, automatic (~567 rpm), not the 7-round D-50
+  ['0x28b79886b', 'MK17 CQB', 21, { blackbeard: 486 }],
+  ['0x516bcf94', 'FMG-9', 31, { nokk: 293, denari: 162 }],
+  ['0x207e5c4cc5', 'AR-15.50', 11, { tubarao: 415, maverick: 32 }],
+  ['0x516bcca0', 'AUG A2', 31, { wamai: 388 }],
+  ['0xcf13b49af', 'ACS12', 31, { azami: 292, maestro: 69 }],
+  ['0xa5179773d', 'PDW9', 51, { osa: 189, jackal: 105 }],
+  ['0x43cc58974b', 'SC3000K', 26, { zero: 232 }],
+  ['0x91d799bba', 'MP5SD', 31, { echo: 216 }],
+  ['0x516bcdcc', 'M870', 7, { thorn: 100, bandit: 45, jager: 38 }],
+  ['0x2f2577eee7', 'CSRX 300', 6, { kali: 146 }],
+  ['0x59adceddbe', 'POF-9', 51, { sens: 131 }],
+  ['0x31abcc4be', 'CAMRS', 21, { buck: 119 }],
+  ['0x91d79a2ca', 'C7E', 31, { jackal: 114 }],
+  ['0x258d9e7414', 'AUG A3', 32, { kaid: 93 }],
+  ['0x124891e4f0', 'BOSG.12.2', 2, { vigil: 70, dokkaebi: 9 }],
+  ['0x516bcdc0', 'M1014', 8, { pulse: 78 }],
+  ['0x8fba21c6e', 'SPAS-15', 7, { caveira: 71 }],
+  ['0x91d799bde', 'SUPERNOVA', 7, { amaru: 37, echo: 20 }],
+  ['0x8fba21c80', 'M12', 31, { caveira: 53 }],
+  ['0x5a2f13bb5c', 'CAMRS', 21, { brava: 50 }],
+  ['0x516bcde4', 'SG-CQB', 7, { rook: 44 }],
+  ['0x31abcc922', 'SR-25', 21, { flores: 21, striker: 4 }],
+  ['0xc925f3226', 'SIX12', 6, { ying: 8 }],
+  ['0x31abcc90a', 'SPAS-12', 7, { valkyrie: 8 }],
+  // secondaries (slot 3)
+  [
+    '0x207e5c4d0d',
+    'SUPER SHORTY',
+    3,
+    { wamai: 397, castle: 255, sentry: 200, mozzie: 84, brava: 46, gridlock: 12 },
+  ],
+  [
+    '0x91d79a2b8',
+    'ITA12S',
+    5,
+    { melusi: 197, frost: 166, mira: 133, thunderbird: 120, thermite: 47, striker: 38, jackal: 8 },
+  ],
+  ['0x62bfaa98dc', 'GLAIVE-12', 4, { denari: 515, valkyrie: 29 }],
+  ['0x1d9c30ee36', 'KERATOS .357', 6, { bandit: 466, alibi: 21 }],
+  ['0x207e5c4e5c', 'SPSMG9', 21, { kali: 274, clash: 180 }],
+  ['0x516bcd90', 'P9', 17, { montagne: 382, twitch: 42, ace: 7, rook: 7, lion: 2 }],
+  ['0x100ec99046', 'RG15', 16, { ela: 318, zofia: 24 }],
+  ['0x516bcd9c', 'P226 MK 25', 16, { tubarao: 216, thatcher: 19 }],
+  ['0x92cb846e7', 'LUISON', 13, { caveira: 194 }],
+  ['0xc925f3289', 'Q-929', 11, { lesion: 189, ying: 4 }],
+  ['0x516bcd84', 'PMM', 9, { kapkan: 90, fuze: 74, tachanka: 11, finka: 1 }],
+  ['0x207e5c4ce9', 'P-10C', 16, { jager: 141, warden: 29 }],
+  ['0x516bcd6c', 'GSH-18', 19, { fuze: 74, kapkan: 54, finka: 9, flores: 5, rauora: 2 }],
+  ['0x91d799c0e', 'P229', 13, { goyo: 99, skopos: 11, grim: 6 }],
+  ['0x516bcd60', 'LFP586', 6, { kaid: 58, doc: 14, twitch: 11, rook: 10, lion: 6 }],
+  ['0x516bcd78', 'M45 MEUSOC', 8, { ash: 55, thermite: 9 }],
+  ['0x207e5c4cfb', '1911 TACOPS', 9, { thorn: 55, maverick: 9 }],
+  ['0x258d9e73f0', '.44 MAG SEMI-AUTO', 8, { kaid: 25, nomad: 3 }],
+  ['0x271e615d99', 'SDP 9MM', 17, { mozzie: 17, sens: 2 }],
+  ['0x91d79a2e8', 'USP40', 13, { jackal: 11 }],
+  ['0x51a4e20b19', 'GONNE-6', 1, { capitao: 7, zero: 3, iana: 1 }],
+];
+
+/**
+ * Guns the shot stream shows an operator carrying that its `LOADOUTS` entry does not list (Siege X loadout
+ * changes; the top shooter of a `SHOT_HASHES` row). Kept apart from `LOADOUTS`, which the kill-feed
+ * derivation (`weaponCandidates`) relies on.
+ */
+export const SHOT_LOADOUT_EXTRAS: Readonly<Record<string, readonly string[]>> = {
+  bandit: ['KERATOS .357'],
+  jager: ['P-10C'],
+  melusi: ['ITA12S'],
+  wamai: ['SUPER SHORTY'],
+};
+
 function toDec(hex: string): string {
   return BigInt(hex).toString();
 }
 
-export const WEAPONS: WeaponInfo[] = HASHES.map(([hex, name, confidence, gadget]) => {
+function gunInfo(hex: string, name: string, confidence: 'derived' | 'likely', gadget?: boolean): WeaponInfo {
   const t = WEAPON_TYPES[name];
   return {
     hash: toDec(hex),
@@ -476,7 +571,12 @@ export const WEAPONS: WeaponInfo[] = HASHES.map(([hex, name, confidence, gadget]
     confidence,
     gadget: gadget || undefined,
   };
-});
+}
+
+export const WEAPONS: WeaponInfo[] = [
+  ...HASHES.map(([hex, name, confidence, gadget]) => gunInfo(hex, name, confidence, gadget)),
+  ...SHOT_HASHES.map(([hex, name]) => ({ ...gunInfo(hex, name, 'likely'), evidence: 'shots' as const })),
+];
 
 /** Normalise a hash given as decimal (`"1365… "`), `0x`-hex or a bigint to the decimal U64 string. */
 export function normalizeWeaponHash(hash: string | bigint | number | undefined): string | undefined {

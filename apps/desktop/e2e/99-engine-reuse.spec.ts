@@ -15,10 +15,14 @@
  *  (d) a context lost on screen: rebuilt on a new canvas once restored, map back, frames running.
  *  (e) parity: the kept engine draws the same frames (fpv, overhead, 3P) as a new one, within the noise of
  *      a repeat.
+ *  (g) unit 146: with the setting Off, five opens leave no disposed engine (or its canvas) reachable once
+ *      collected, and the JS heap stays flat.
  * Real (R6_REAL=1, R6_99_ROUND=<.rec> or R6_SHOTS_ROUND, R6_99_SAME_MAP=<another .rec of that map>,
- *   R6_99_OTHER_MAP=<a .rec of another map>, R6_99_CACHE=<asset cache dir> or R6_SHOTS_CACHE, R6_99_VARIANTS=
- *   `off,on` by default): open times of the round, the same round again, another round of the same map, another
- *   map and the first round again, with the engine kept (`on`) and disposed on leave (`off`, as before).
+ *   R6_99_OTHER_MAP=<a .rec of another map>, R6_99_OTHER_BUILD=<a .rec of another game build>, R6_99_CACHE=
+ *   <asset cache dir> or R6_SHOTS_CACHE, R6_99_VARIANTS=`off,on` by default): open times of the round, the same
+ *   round again, another round of the same map, another map, another build and the first round again, with the
+ *   engine kept (`on`) and disposed on leave (`off`, as before); memory and the optics holds per open.
+ * R6_99_SNAPSHOT=1 writes a heap snapshot in the library after every open (g and real; never commit them).
  * Output: %TEMP%\r6-e2e\99-engine-reuse\*.json (+ canvas shots of the real opens, never committed).
  */
 import fs from 'node:fs';
@@ -48,6 +52,7 @@ interface HostState {
   mode: string;
   lastDecision: { keep: boolean; reason: string } | null;
   lastRelease: string | null;
+  disposedAlive: number;
 }
 interface LoadingHook {
   key: string | null;
@@ -103,6 +108,17 @@ async function gcHeapMb(page: Page): Promise<number | null> {
   } catch {
     return null;
   }
+}
+
+/** Unit 146: a full heap snapshot of the page (R6_99_SNAPSHOT=1; analyse offline, never commit). */
+async function heapSnapshot(page: Page, file: string): Promise<void> {
+  const cdp = await page.context().newCDPSession(page);
+  const fd = fs.openSync(file, 'w');
+  cdp.on('HeapProfiler.addHeapSnapshotChunk', (e) => fs.writeSync(fd, e.chunk));
+  await cdp.send('HeapProfiler.collectGarbage');
+  await cdp.send('HeapProfiler.takeHeapSnapshot', { reportProgress: false });
+  fs.closeSync(fd);
+  await cdp.detach();
 }
 
 /** DOM event listeners on window and document (CDP), by type. */
@@ -570,11 +586,59 @@ test('(f) re-open time with the engine kept and disposed', async () => {
   }
 });
 
+test('(g) disposed on leave: no engine of an earlier open stays reachable', async () => {
+  test.setTimeout(240_000);
+  const app = await launchApp({ mock: true });
+  const { page } = app;
+  const rows: Record<string, unknown>[] = [];
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 }).catch(() => {});
+    await waitForFeature(page, 'library');
+    // unit 146: the setting Off (dispose on leave); every open builds a new engine
+    await host(page, { mode: 'off' });
+    const plan: [string, number][] = [
+      [MATCH_A, 0],
+      [MATCH_B, 1],
+      [MATCH_A, 2],
+      [MATCH_B, 3],
+      [MATCH_A, 0],
+    ];
+    for (let i = 0; i < plan.length; i++) {
+      const [match, round] = plan[i];
+      await openFromLibrary(page, match, round);
+      expect(await canvasNonBlank(page)).toBe(true);
+      const e = await engine(page);
+      await backToLibrary(page);
+      await page.waitForTimeout(500);
+      const heapMb = await gcHeapMb(page);
+      const st = await host(page);
+      rows.push({ cycle: i + 1, match, round, heapMb, disposedAlive: st.disposedAlive, engines: st.engines });
+      if (process.env.R6_99_SNAPSHOT === '1')
+        await heapSnapshot(page, path.join(OUT, `g-lib-${i + 1}.heapsnapshot`));
+      expect(st).toMatchObject({ kept: false, engines: i + 1, lastRelease: 'setting-off' });
+      expect(e?.textures).toBeGreaterThan(0);
+    }
+    fs.writeFileSync(path.join(OUT, 'mock-disposed.json'), JSON.stringify(rows, null, 2));
+    console.log('[99] (g)', JSON.stringify(rows));
+    const r = rows as { heapMb: number | null; disposedAlive: number }[];
+    // nothing of a disposed engine (its scene, renderer, canvas) is reachable once collected
+    for (const row of r) expect(row.disposedAlive).toBe(0);
+    const last = r[r.length - 1];
+    if (last.heapMb !== null && r[1].heapMb !== null)
+      expect(last.heapMb).toBeLessThan(r[1].heapMb * 1.15 + 6);
+    expectNoConsoleErrors(app);
+  } finally {
+    await app.close();
+  }
+});
+
 // ── real data ──
 
 const REAL_ROUND = process.env.R6_99_ROUND ?? process.env.R6_SHOTS_ROUND ?? '';
 const SAME_MAP = process.env.R6_99_SAME_MAP ?? '';
 const OTHER_MAP = process.env.R6_99_OTHER_MAP ?? '';
+/** Unit 146: a round of another game build (season), opened after the other map. */
+const OTHER_BUILD = process.env.R6_99_OTHER_BUILD ?? '';
 const CACHE = process.env.R6_99_CACHE ?? process.env.R6_SHOTS_CACHE ?? '';
 const VARIANTS = (process.env.R6_99_VARIANTS ?? 'off,on').split(',').filter(Boolean);
 
@@ -604,6 +668,7 @@ test('real: re-open times with the engine kept and disposed', async () => {
   test.skip(!REAL || !REAL_ROUND || !fs.existsSync(REAL_ROUND), 'R6_REAL=1 and R6_99_ROUND / R6_SHOTS_ROUND');
   test.setTimeout(3_600_000);
   const results: Record<string, unknown>[] = [];
+  const errors: string[] = [];
   for (const variant of VARIANTS) {
     const ud = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-99-'));
     const settings: Record<string, unknown> = {
@@ -627,6 +692,9 @@ test('real: re-open times with the engine kept and disposed', async () => {
         ['same round', REAL_ROUND],
         ...(SAME_MAP && fs.existsSync(SAME_MAP) ? ([['same map', SAME_MAP]] as [string, string][]) : []),
         ...(OTHER_MAP && fs.existsSync(OTHER_MAP) ? ([['other map', OTHER_MAP]] as [string, string][]) : []),
+        ...(OTHER_BUILD && fs.existsSync(OTHER_BUILD)
+          ? ([['other build', OTHER_BUILD]] as [string, string][])
+          : []),
         ['first again', REAL_ROUND],
       ];
       for (let i = 0; i < plan.length; i++) {
@@ -642,6 +710,8 @@ test('real: re-open times with the engine kept and disposed', async () => {
             memMb: await appMemMb(app.app),
             host: await host(page),
           });
+          if (process.env.R6_99_SNAPSHOT === '1')
+            await heapSnapshot(page, path.join(OUT, `real-${variant}-lib-${i}.heapsnapshot`));
           t0 = Date.now();
           await openFile(app.app, file);
         }
@@ -662,15 +732,23 @@ test('real: re-open times with the engine kept and disposed', async () => {
           heapMb: await gcHeapMb(page),
           memMb: await appMemMb(app.app),
           host: await host(page),
+          optics: await page.evaluate(() => {
+            const o = window.__r6test?.call('optics') as
+              | { state: string; composed: number; held?: number; freed?: unknown }
+              | undefined;
+            return o ? { state: o.state, composed: o.composed, held: o.held, freed: o.freed } : undefined;
+          }),
           shot: shotFile,
         });
         console.log(`[99] ${variant} ${label}: ${ms} ms (session ${ld?.elapsedMs} ms)`);
       }
-      expectNoConsoleErrors(app);
     } finally {
+      // unit 146: the measurements are written before any console error fails the test
+      errors.push(...app.consoleErrors.map((m) => `${variant}: ${m}`));
       await app.close();
+      results.push({ variant, opens });
+      fs.writeFileSync(path.join(OUT, 'real-reopen.json'), JSON.stringify(results, null, 2));
     }
-    results.push({ variant, opens });
-    fs.writeFileSync(path.join(OUT, 'real-reopen.json'), JSON.stringify(results, null, 2));
   }
+  expect(errors, `console errors:\n${errors.join('\n')}`).toEqual([]);
 });

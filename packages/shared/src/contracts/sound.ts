@@ -53,13 +53,26 @@ export interface SoundLayer {
    * its container chain (the sound, its parents, the blend tracks it sits in). Only loop layers carry them.
    */
   rtpc?: SoundRtpc[];
+  /**
+   * Unit 148: the Wwise randomizer ranges summed along the layer's container chain: each play offsets the
+   * layer's gain by a value in [min, max] dB and its pitch by a value in [min, max] cents.
+   */
+  gainRandDb?: [number, number];
+  pitchRandCents?: [number, number];
 }
 
 /**
  * Unit 131: what drives a game parameter, when the sound map knows. A curve without an input is held at the
- * parameter's value 0 (Wwise's usual default: no obstruction, third person, no barbed wire).
+ * parameter's default (`SoundRtpc.default`, else 0: no obstruction, third person, no barbed wire).
+ * Unit 148: `view.firstPerson` is 1 while the camera looks through the sound's device (a drone's cockpit
+ * layers), else 0.
  */
-export type SoundRtpcInput = 'drone.velocity' | 'drone.rpm' | 'drone.yaxis' | 'drone.slope';
+export type SoundRtpcInput =
+  | 'drone.velocity'
+  | 'drone.rpm'
+  | 'drone.yaxis'
+  | 'drone.slope'
+  | 'view.firstPerson';
 
 /** Unit 131: one game-parameter curve on a layer. */
 export interface SoundRtpc {
@@ -76,6 +89,11 @@ export interface SoundRtpc {
   points: [number, number][];
   /** Constant interpolation (each point holds until the next). */
   step?: boolean;
+  /**
+   * Unit 148: the parameter's value until the game sets it (the Init bank's STMG `RTPCRamping` table); absent
+   * = 0. A curve without an input is evaluated here.
+   */
+  default?: number;
 }
 
 export interface SoundRecipe {
@@ -125,6 +143,7 @@ export type SoundCategory =
   | 'kill.headshot'
   | 'player.death'
   | 'player.dbno'
+  | 'player.revive'
   | 'damage.npc'
   | 'damage.player'
   | 'footstep.walk'
@@ -149,6 +168,7 @@ export type SoundCategory =
   | 'gadget.deploy'
   | 'gadget.destroy'
   | 'reload.generic'
+  | 'weapon.switch'
   | 'shot.generic'
   | 'bullet.impact'
   | 'ambience.map';
@@ -305,7 +325,10 @@ export type SoundCueKind =
   // unit 40
   | 'impact'
   | 'melee'
-  | 'destruction';
+  | 'destruction'
+  // unit 148
+  | 'weaponSwitch'
+  | 'revive';
 
 export interface SoundCue {
   t: number;

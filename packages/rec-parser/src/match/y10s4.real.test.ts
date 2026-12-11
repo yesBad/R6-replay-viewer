@@ -2,15 +2,20 @@
  * Real replays of the Y10S4 layout (R6_REAL=1, the Y10S4 and Y11S1 matches in R6_REPLAY_DIR; skipped when
  * there are none): the full decoders with the Y10S4 profile (docs/research/rec-y10s4.md). Per round: the
  * Y10S4 profile, a position and view track for every header player, exact possession records, camera blocks
- * that parse (Y10S4: no warning; Y11S1: at least 90 %, one round measured 91.9 %), and the same kills
- * (killer → victim, headshot, time) and winner as the legacy reader. Prints counts only, never names.
+ * that parse (at least 99 % of the updates that carry one, per round: docs/units/143-old-decode-quality.md),
+ * and the same kills (killer → victim, headshot, time) and winner as the legacy reader. Prints counts only,
+ * never names.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import type { KillEvent, RoundData, RoundEndEvent } from '@r6/shared';
 import { testEnv } from '@r6/shared/node';
 import { describe, expect, it } from 'vitest';
+import { decodePawns, pawnDecodeStats } from '../channels/entities';
+import { roundContext } from '../channels/entities/cli';
+import { decodePossession } from '../channels/possession';
 import { inspectHeader } from '../core/container';
+import { PacketStream } from '../core/PacketStream';
 import { parseLegacyRound } from '../legacy';
 import { parseRound } from './index';
 
@@ -50,8 +55,8 @@ const matchesOf = (season: string) =>
 
 /** Matches per season, with the lowest share of camera blocks a round may parse without failing. */
 const seasons = [
-  { season: 'Y10S4', minCamera: 98, matches: matchesOf('Y10S4') },
-  { season: 'Y11S1', minCamera: 90, matches: matchesOf('Y11S1') },
+  { season: 'Y10S4', minCamera: 99, matches: matchesOf('Y10S4') },
+  { season: 'Y11S1', minCamera: 99, matches: matchesOf('Y11S1') },
 ];
 
 const kills = (r: RoundData) =>
@@ -59,6 +64,24 @@ const kills = (r: RoundData) =>
     .filter((e): e is KillEvent => e.kind === 'kill')
     .map((e) => `${e.killer ?? '-'}>${e.victim}${e.headshot ? ' hs' : ''} @${e.t.toFixed(3)}`)
     .sort();
+/**
+ * Share (%) of the camera-flagged pawn updates whose camera block parses: the pawn decoder's own counts, on
+ * the context the CLI and calibration use (the decoder's warning only reports rounds below 98 %).
+ */
+function cameraParsedPct(bytes: Uint8Array): number {
+  const ps = PacketStream.fromBytes(bytes);
+  const ctx = roundContext(ps);
+  Object.assign(ctx.pawnToPlayer, decodePossession(ps, ctx).pawnToPlayer);
+  decodePawns(ps, ctx);
+  let flagged = 0;
+  let parsed = 0;
+  for (const s of Object.values(pawnDecodeStats(ps) ?? {})) {
+    flagged += s.camFlagged;
+    parsed += s.camParsed;
+  }
+  return flagged ? (100 * parsed) / flagged : 100;
+}
+
 const winner = (r: RoundData) => r.events.find((e): e is RoundEndEvent => e.kind === 'roundEnd')?.winnerTeam;
 
 for (const { season, minCamera, matches } of seasons)
@@ -91,10 +114,13 @@ for (const { season, minCamera, matches } of seasons)
             w.filter((x) => /did not parse exactly|no position samples|fallback|pawn trailer/.test(x)),
             name,
           ).toEqual([]);
-          for (const x of w) {
-            const cam = /camera block parsed in ([\d.]+)%/.exec(x);
-            if (cam) expect(Number(cam[1]), name).toBeGreaterThanOrEqual(minCamera);
-          }
+          expect(
+            w.filter((x) => x.includes('camera block parsed')),
+            name,
+          ).toEqual([]);
+          expect(cameraParsedPct(bytes), `${name} camera blocks parsed (%)`).toBeGreaterThanOrEqual(
+            minCamera,
+          );
 
           // kill feed and winner parity with the legacy reader
           const lg = await parseLegacyRound(bytes);

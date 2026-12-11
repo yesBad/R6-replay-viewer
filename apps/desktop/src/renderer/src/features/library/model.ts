@@ -355,7 +355,9 @@ export function roundOutcomes(m: MatchDetail): RoundOutcome[] {
 export interface Badge {
   key: string;
   label: string;
-  tone: 'yellow' | 'info' | 'slate';
+  tone: 'yellow' | 'info' | 'slate' | 'accent';
+  /** Tooltip (unit 139: the format badges explain what is missing). */
+  title?: string;
 }
 
 export function matchBadges(m: MatchSummary): Badge[] {

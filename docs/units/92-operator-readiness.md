@@ -208,6 +208,7 @@ None. Readiness does not change the image, so there is no `engine.experiment` sw
   `mapScene` 4 > `characters` 3). The stage says "Operator models queued" meanwhile.
 - **Failed loads are not retried in the build.** A hero whose models failed keeps its failure entries, and the stand-in
   is shown again on later rounds (with the note, without a hold), until the build changes or the hero is evicted.
+  Fixed in [unit 145](145-load-robustness.md): retried by a later round after 90 s, then 5 min, then no more.
 - **Library for older builds.** `assets:ensureAnimLibrary` waits for the live install's library, the one the renderer
   reads (`animLibraryUrl()`). A round of another build still triggers that build's library through `ensureCharacters`,
-  but the renderer does not read it.
+  but the renderer does not read it. Fixed in [unit 145](145-load-robustness.md).

@@ -47,7 +47,8 @@ export function perfLines(p: PerfSummary | null): Record<Line, string> {
     target = `${scale} · ${bound}${steps}`;
   }
   return {
-    fps: `${Math.round(p.fps)} fps · ${ms(p.frameP50)} ms p50 · ${ms(p.frameP99)} p99`,
+    // unit 150: the display's measured refresh rate, the ceiling of the fps figure
+    fps: `${Math.round(p.fps)} fps · ${ms(p.frameP50)} ms p50 · ${ms(p.frameP99)} p99${p.displayHz ? ` · ${Math.round(p.displayHz)} Hz` : ''}`,
     cpu: `CPU ${ms(p.cpuP50)} ms · ${gpu}`,
     draws: `${grouped(p.draws)} draws · ${tris} tris`,
     target,
