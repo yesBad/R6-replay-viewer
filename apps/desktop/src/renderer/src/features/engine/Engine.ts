@@ -75,6 +75,7 @@ import {
   type EngineSystem,
   type RaycastHit,
 } from './context';
+import { type DisposeLedger, trackDisposeListeners } from './disposeLedger';
 import { AuxCull, type AuxCullStats } from './EngineAuxCull';
 import { ClipUse, ClipWarm, type ClipWarmStats } from './EngineClipWarm';
 import { CompileLog } from './EngineCompileLog';
@@ -285,6 +286,9 @@ export class Engine {
   private readonly shadowKinds = new ShadowVariants();
   /** Per-side variants of transparent double-sided materials (EngineSideVariants.ts). */
   readonly sides: SideVariants;
+  /** Unit 146: the renderer's `dispose` listeners on objects that outlive it, removed on dispose. */
+  private readonly disposeLedger: DisposeLedger;
+  private readonly applyVariants = () => this.variants.apply();
   private variantsOn = true;
   /** Hides map instances outside other views' frustums during their renders (EngineAuxCull.ts). */
   readonly aux: AuxCull;
@@ -396,6 +400,8 @@ export class Engine {
       preserveDrawingBuffer: false,
       stencil: false,
     });
+    // unit 146: before anything else wraps the renderer's methods
+    this.disposeLedger = trackDisposeListeners(renderer);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.05;
@@ -469,7 +475,8 @@ export class Engine {
         if (!this.auxOn || clipped || renderer.shadowMap.needsUpdate) this.aux.stats.skipped++;
         else aux = this.aux.apply(cam, this.ctx.map?.root);
       }
-      if (this.variantsOn) this.variants.apply();
+      // unit 146: the variants' `dispose` listeners on shared materials go with the engine
+      if (this.variantsOn) this.disposeLedger.run(this.applyVariants);
       // the hook's view → replay transform for this camera (not for the sun-bounce relight, which writes
       // N·L only and is tuned as it is)
       const v2r = lightingUniforms.r6ViewToReplay.value;
@@ -2187,6 +2194,8 @@ export class Engine {
     this.shadowWarm.dispose();
     setLightingRig(this.ctx.scene, null);
     this.ctx.renderer.dispose();
+    // unit 146: objects that outlive the engine (module-level materials, cached textures) no longer hold it
+    if (memoryFlags.releaseRendererListeners) this.disposeLedger.release();
     readyMarked = false;
     markReady('engine', false);
   }

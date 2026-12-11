@@ -10,6 +10,7 @@
  */
 import type { MapTexture, MapTextureMip } from '@r6/shared';
 import * as THREE from 'three';
+import { untracked } from '../disposeLedger';
 import { tagTexture } from '../memoryStats';
 import { type BcFormat, bcLevelBytes, decodeBcLevel, isBcFormat } from './bcDecode';
 
@@ -225,8 +226,11 @@ export function releaseAfterUpload(tex: THREE.Texture): void {
     if (tex.mipmaps?.length) tex.mipmaps = [];
     const img = tex.image as { data?: unknown } | undefined;
     if (img && 'data' in img) img.data = null;
-    tex.addEventListener('dispose', () => {
-      tex.version = 0;
-    });
+    // the texture's own (unit 146: kept when the engine that uploaded it goes, ../disposeLedger.ts)
+    untracked(() =>
+      tex.addEventListener('dispose', () => {
+        tex.version = 0;
+      }),
+    );
   };
 }
