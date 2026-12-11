@@ -13,25 +13,25 @@ Y11S1). The 2026 research found no current source for any of them, and its verif
 1–5 / 6–0 (0–3): only the Year 6 articles list them. Keep them as our defaults, but confirm each against the
 in-game controls menu before calling it parity.
 
-| Key              | Action                                                                                  |
-| ---------------- | --------------------------------------------------------------------------------------- |
-| Space            | Play / pause                                                                            |
-| U                | Round select                                                                            |
-| L                | Rewind 5 s                                                                              |
-| K                | Cycle speed 0.5x → 1x → 1.5x → 2x                                                       |
-| Q / E            | Previous / next player                                                                  |
-| 1–5 / 6–0        | Follow blue / orange player                                                             |
-| C                | Toggle overhead ↔ first-person                                                          |
-| R                | Show / hide control bar                                                                 |
-| PgUp / PgDn      | Zoom                                                                                    |
-| H                | Hide HUD                                                                                |
-| Tab              | Scoreboard (hold)                                                                       |
+| Key              | Action                                                                                                 |
+| ---------------- | ------------------------------------------------------------------------------------------------------ |
+| Space            | Play / pause                                                                                           |
+| U                | Round select                                                                                           |
+| L                | Rewind 5 s                                                                                             |
+| K                | Cycle speed 0.5x → 1x → 1.5x → 2x                                                                      |
+| Q / E            | Previous / next player                                                                                 |
+| 1–5 / 6–0        | Follow blue / orange player                                                                            |
+| C                | Toggle overhead ↔ first-person                                                                         |
+| R                | Show / hide control bar                                                                                |
+| PgUp / PgDn      | Zoom                                                                                                   |
+| H                | Hide HUD                                                                                               |
+| Tab              | Scoreboard (hold)                                                                                      |
 | ours: F          | Free cam (WASD + mouse, X up, Z or Ctrl down, Shift ×4, Alt or Caps Lock move slow ×0.25, wheel speed) |
-| ours: T          | Third-person follow                                                                     |
-| ours: V          | View the device the player is watching (drone / camera)                                 |
-| ours: [ / ] / \\ | Floor down / up / auto (overhead)                                                       |
-| ours: ← / →      | Seek −5 / +5 s                                                                          |
-| ours: Esc        | Back to library / release pointer                                                       |
+| ours: T          | Third-person follow                                                                                    |
+| ours: V          | View the device the player is watching (drone / camera)                                                |
+| ours: [ / ] / \\ | Floor down / up / auto (overhead)                                                                      |
+| ours: ← / →      | Seek −5 / +5 s                                                                                         |
+| ours: Esc        | Back to library / release pointer                                                                      |
 
 Camera modes: first-person of any player; overhead (follow from above, descendant of the 2015 "Tactical View"); free cam; drone & security-camera feeds of the followed player.
 
