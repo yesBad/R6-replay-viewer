@@ -10,6 +10,12 @@
  *  - `deadLayer`: a layer muted by a parameter the viewer holds at 0 (third person, no barbed wire), never
  *    started at all.
  * Pure: no WebAudio. `loopRtpcFlags.on` is the `engine.experiment({ soundRtpc })` switch.
+ *
+ * Unit 148 (docs/units/148-sound-gaps.md): a curve without an input sits at its parameter's game default
+ * (`SoundRtpc.default`, from the Init bank) instead of 0; `view.firstPerson` is a per-voice input (1 while the
+ * camera looks through the loop's drone: its cockpit layers play and the third-person ones never start); and
+ * `variation` draws each play's Wwise randomizer offset (gain dB / pitch cents), seeded by the cue so a seek
+ * replays the same values (`engine.experiment({ soundVariation })`).
  */
 import {
   type DeviceTrack,
@@ -20,22 +26,27 @@ import {
   type Vec3,
 } from '@r6/shared';
 
-/** `engine.experiment({ soundRtpc })` (default on). `epoch` changes on every set, so the audio engine rebuilds its cues. */
-export const loopRtpcFlags = { on: true, epoch: 0 };
+/**
+ * `engine.experiment({ soundRtpc })` (default on). `epoch` changes on every set, so the audio engine rebuilds its
+ * cues. Unit 148: `variation` is `engine.experiment({ soundVariation })` (default on; read at each voice start).
+ */
+export const loopRtpcFlags = { on: true, epoch: 0, variation: true };
 
 export function setLoopRtpcFlags(o: Record<string, unknown>): void {
   if (o.reset) {
     if (!loopRtpcFlags.on) loopRtpcFlags.epoch++;
     loopRtpcFlags.on = true;
+    loopRtpcFlags.variation = true;
   }
   if (typeof o.soundRtpc === 'boolean' && o.soundRtpc !== loopRtpcFlags.on) {
     loopRtpcFlags.on = o.soundRtpc;
     loopRtpcFlags.epoch++;
   }
+  if (typeof o.soundVariation === 'boolean') loopRtpcFlags.variation = o.soundVariation;
 }
 
 export function loopRtpcFlagState(): Record<string, unknown> {
-  return { soundRtpc: loopRtpcFlags.on };
+  return { soundRtpc: loopRtpcFlags.on, soundVariation: loopRtpcFlags.variation };
 }
 
 /**
@@ -115,15 +126,25 @@ export interface LayerShape {
   hpf: number;
 }
 
-/** A layer's shape for the given inputs (a parameter without an input is held at 0). */
-export function shapeLayer(curves: readonly SoundRtpc[], inputs: RtpcInputs, out?: LayerShape): LayerShape {
+/** A curve's parameter value: its input when given, else the parameter's game default (unit 148), else 0. */
+export function rtpcValue(c: SoundRtpc, inputs: Readonly<RtpcInputs> | undefined): number {
+  const v = c.input ? inputs?.[c.input] : undefined;
+  return v ?? c.default ?? 0;
+}
+
+/** A layer's shape for the given inputs (a parameter without an input is held at its default). */
+export function shapeLayer(
+  curves: readonly SoundRtpc[],
+  inputs: Readonly<RtpcInputs>,
+  out?: LayerShape,
+): LayerShape {
   const s = out ?? { gain: 1, cents: 0, lpf: 0, hpf: 0 };
   s.gain = 1;
   s.cents = 0;
   s.lpf = 0;
   s.hpf = 0;
   for (const c of curves) {
-    const x = c.input ? (inputs[c.input] ?? 0) : 0;
+    const x = rtpcValue(c, inputs);
     const y = evalCurve(c.points, x, c.step);
     if (c.param === 'volume' || c.param === 'blend') s.gain *= Math.max(0, y);
     else if (c.param === 'pitch') s.cents += y;
@@ -133,27 +154,88 @@ export function shapeLayer(curves: readonly SoundRtpc[], inputs: RtpcInputs, out
   return s;
 }
 
-/** Silent whatever the driven inputs do: a parameter held at 0 mutes it (−80 dB or less). */
-export function deadLayer(curves: readonly SoundRtpc[] | undefined): boolean {
+/** Inputs fixed for a voice's life (a change restarts the loop): the first-person view (unit 148). */
+function staticInput(input: SoundRtpcInput | undefined): boolean {
+  return input === undefined || input === 'view.firstPerson';
+}
+
+const THIRD_PERSON: RtpcInputs = { 'view.firstPerson': 0 };
+const FIRST_PERSON: RtpcInputs = { 'view.firstPerson': 1 };
+
+/** The static inputs of a voice: first person (1) or not (0). */
+export function viewInputs(firstPerson: boolean): Readonly<RtpcInputs> {
+  return firstPerson ? FIRST_PERSON : THIRD_PERSON;
+}
+
+/**
+ * Silent whatever the driven inputs do: a parameter held at its default, or the voice's view (third person
+ * unless `firstPerson`), mutes it (−80 dB or less).
+ */
+export function deadLayer(curves: readonly SoundRtpc[] | undefined, firstPerson = false): boolean {
   if (!curves?.length) return false;
+  const inputs = viewInputs(firstPerson);
   let g = 1;
   for (const c of curves)
-    if (!c.input && (c.param === 'volume' || c.param === 'blend'))
-      g *= Math.max(0, evalCurve(c.points, 0, c.step));
+    if (staticInput(c.input) && (c.param === 'volume' || c.param === 'blend'))
+      g *= Math.max(0, evalCurve(c.points, rtpcValue(c, inputs), c.step));
   return g <= 1e-4;
 }
 
-/** The layers a loop plays (with `soundRtpc`: without the dead ones); one-shots play them all. */
-export function liveLayers(layers: readonly SoundLayer[], loop: boolean): readonly SoundLayer[] {
+/**
+ * The layers a loop plays (with `soundRtpc`: without the dead ones, for the voice's view); one-shots play them
+ * all.
+ */
+export function liveLayers(
+  layers: readonly SoundLayer[],
+  loop: boolean,
+  firstPerson = false,
+): readonly SoundLayer[] {
   return loop && loopRtpcFlags.on && layers.some((l) => l.rtpc)
-    ? layers.filter((l) => !deadLayer(l.rtpc))
+    ? layers.filter((l) => !deadLayer(l.rtpc, firstPerson))
     : layers;
 }
 
-/** The layer has curves that move with an input the viewer drives. */
+/** The layer has curves that move with an input the viewer drives while it plays. */
 export function drivenLayer(curves: readonly SoundRtpc[] | undefined): boolean {
-  return !!curves?.some((c) => c.input !== undefined);
+  return !!curves?.some((c) => !staticInput(c.input));
 }
+
+/** The layers have a curve on the first-person view: the loop restarts when the camera enters or leaves its device. */
+export function viewLayers(layers: readonly SoundLayer[]): boolean {
+  for (const l of layers) if (l.rtpc?.some((c) => c.input === 'view.firstPerson')) return true;
+  return false;
+}
+
+/** 32-bit mix of two integers (deterministic, well spread). */
+function mix32(a: number, b: number): number {
+  let h = Math.imul(a ^ 0x2c1b3c6d, 0x297a2d39) ^ Math.imul(b + 0x7f4a7c15, 0x9e3779b1);
+  h ^= h >>> 15;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  return h >>> 0;
+}
+
+/**
+ * Unit 148: one play's randomizer offset in [lo, hi] (Wwise draws a uniform value per play and node; the
+ * sound map sums the chain's ranges), seeded by the cue and the layer (and a salt per property), so the same
+ * cue always draws the same offset. 0 without a range or with `soundVariation` off.
+ */
+export function variation(
+  range: readonly [number, number] | undefined,
+  cue: number,
+  layer: number,
+  salt: number,
+): number {
+  if (!range || !loopRtpcFlags.variation) return 0;
+  const [lo, hi] = range;
+  if (!(hi > lo)) return Number.isFinite(lo) ? lo : 0;
+  const u = mix32(mix32(cue, layer), salt) / 4294967296;
+  return lo + (hi - lo) * u;
+}
+
+/** Salts of `variation` per property. */
+export const VARIATION_GAIN = 0x67;
+export const VARIATION_PITCH = 0x70;
 
 /** Wwise LPF (0..100) → cutoff Hz (as the sound map's `lpfToHz`); ≤ 0 = open. */
 export function lpfHz(v: number): number {

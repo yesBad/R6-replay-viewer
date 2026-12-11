@@ -28,6 +28,7 @@ const CATEGORY_SET: Record<SoundCategory, true> = {
   'kill.headshot': true,
   'player.death': true,
   'player.dbno': true,
+  'player.revive': true,
   'damage.npc': true,
   'damage.player': true,
   'footstep.walk': true,
@@ -52,6 +53,7 @@ const CATEGORY_SET: Record<SoundCategory, true> = {
   'gadget.deploy': true,
   'gadget.destroy': true,
   'reload.generic': true,
+  'weapon.switch': true,
   'shot.generic': true,
   'bullet.impact': true,
   'ambience.map': true,
@@ -74,7 +76,7 @@ export const FAMILIES: Family[] = [
   {
     id: 'kill',
     label: 'Kills & deaths',
-    categories: ['kill.confirm', 'kill.headshot', 'player.death', 'player.dbno'],
+    categories: ['kill.confirm', 'kill.headshot', 'player.death', 'player.dbno', 'player.revive'],
   },
   { id: 'damage', label: 'Damage', categories: ['damage.npc', 'damage.player'] },
   {
@@ -108,6 +110,7 @@ export const FAMILIES: Family[] = [
   { id: 'gadget', label: 'Gadgets', categories: ['gadget.throw', 'gadget.deploy', 'gadget.destroy'] },
   { id: 'weapon', label: 'Weapons', categories: ['shot.generic'] },
   { id: 'reload', label: 'Reloads', categories: ['reload.generic'] },
+  { id: 'switch', label: 'Weapon switch', categories: ['weapon.switch'] },
   { id: 'impact', label: 'Impacts', categories: ['bullet.impact'] },
   { id: 'ambience', label: 'Ambience', categories: ['ambience.map'] },
 ];

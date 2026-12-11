@@ -30,6 +30,7 @@ import {
   DESTRUCTION_NAMED_RULES,
   FALLBACKS,
   isDestructionCategory,
+  NAMED_RULE_CONFIDENCE,
   NAMED_RULES,
   RULE_BANKS,
   WEAPON_DEFAULTS,
@@ -793,7 +794,7 @@ export async function buildSoundMapFrom(
       const hit = b.events.get(fnv1Lower(name));
       if (!hit) continue;
       const ev = hit.event.name ? hit : { ...hit, event: { ...hit.event, name } };
-      b.categoryRecipe(cat, ev, 'named', 'high');
+      b.categoryRecipe(cat, ev, 'named', NAMED_RULE_CONFIDENCE[cat] ?? 'high');
     }
   }
   for (const cat of DESTRUCTION_CATEGORIES) {

@@ -25,6 +25,7 @@ export const ALL_CATEGORIES: SoundCategory[] = [
   'kill.headshot',
   'player.death',
   'player.dbno',
+  'player.revive',
   'damage.npc',
   'damage.player',
   'footstep.walk',
@@ -49,6 +50,7 @@ export const ALL_CATEGORIES: SoundCategory[] = [
   'gadget.deploy',
   'gadget.destroy',
   'reload.generic',
+  'weapon.switch',
   'shot.generic',
   'bullet.impact',
   'ambience.map',
@@ -153,6 +155,7 @@ export const CATEGORY_DEFAULTS: Record<SoundCategory, CategoryDefaults> = {
   'kill.headshot': { bus: 'ui', priority: 86, spatial: false },
   'player.death': { bus: 'ui', priority: 70, spatial: false },
   'player.dbno': { bus: 'voice', priority: 70, spatial: true, attenuation: CURVES.foley },
+  'player.revive': { bus: 'foley', priority: 55, spatial: true, attenuation: CURVES.foley },
   'damage.npc': { bus: 'foley', priority: 50, spatial: true, attenuation: CURVES.foley },
   'damage.player': { bus: 'foley', priority: 60, spatial: false },
   'footstep.walk': {
@@ -207,6 +210,7 @@ export const CATEGORY_DEFAULTS: Record<SoundCategory, CategoryDefaults> = {
   'gadget.deploy': { bus: 'gadgets', priority: 40, spatial: true, attenuation: CURVES.gadget },
   'gadget.destroy': { bus: 'gadgets', priority: 50, spatial: true, attenuation: CURVES.gadget },
   'reload.generic': { bus: 'weapons', priority: 45, spatial: true, attenuation: CURVES.foley },
+  'weapon.switch': { bus: 'foley', priority: 34, spatial: true, attenuation: CURVES.foley },
   'shot.generic': { bus: 'weapons', priority: 70, spatial: true, attenuation: CURVES.gunshot },
   'bullet.impact': { bus: 'weapons', priority: 35, spatial: true, attenuation: CURVES.impact },
   'ambience.map': { bus: 'ambience', priority: 5, spatial: false, adjust: { loop: true, gainDb: -6 } },
@@ -245,6 +249,12 @@ export const NAMED_RULES: Partial<Record<SoundCategory, string[]>> = {
   'round.loss': ['Play_S_Menu_MTX_Ranked_Report_Rank_Down_Shorter', 'Play_S_Menu_MF_AAR_RenownNegative'],
   'kill.confirm': ['Play_S_Menu_MF_PlayerDeath'],
   'player.death': ['Play_S_Menu_MF_PlayerDeath'],
+  // unit 148: the stim's hit (`BNK_G_StimPistol`): the revive animation is a stim injection; the only named
+  // revive sound in the banks
+  'player.revive': ['Play_S_G_StimPistol_Hit'],
+  // unit 148: the shared equip foley (`BNK_Global_Foley_Gadget`); the weapon handling bank
+  // (`BNK_Global_Foley_Weapon`, 22 events) is unnamed
+  'weapon.switch': ['Play_F_G_Common_Equip'],
   'damage.npc': ['Play_S_Damage_NPC'],
   'damage.player': ['Play_S_Damage_Player'],
   'drone.engine': ['Play_S_G_GDrone_Engine'],
@@ -281,6 +291,14 @@ export const NAMED_RULES: Partial<Record<SoundCategory, string[]>> = {
   ],
 };
 
+/**
+ * Unit 148: named rules that stand in for an event the banks do not name (rule `named`, confidence medium).
+ */
+export const NAMED_RULE_CONFIDENCE: Partial<Record<SoundCategory, 'medium' | 'low'>> = {
+  'player.revive': 'medium',
+  'weapon.switch': 'medium',
+};
+
 /** Banks the rules read (besides weapon banks); named by FNV-1 so no wwnames list is required. */
 export const RULE_BANKS = {
   bootstrap: 'BNK_Global_Bootstrap',
@@ -299,6 +317,8 @@ export const RULE_BANKS = {
   thermite: 'BNK_G_ThermiteCharge',
   hardBreacher: 'BNK_G_SecondaryHardBreacher',
   grenadeImpact: 'BNK_G_Grenade_Impact',
+  // unit 148: the revive's stim hit
+  stim: 'BNK_G_StimPistol',
 } as const;
 
 /**
@@ -312,6 +332,17 @@ export const GAME_PARAM_INPUTS: Readonly<Record<string, SoundRtpcInput>> = {
   GP_S_G_GDrone_Yaxis: 'drone.yaxis',
   GP_S_G_GDrone_Slope: 'drone.slope',
 };
+
+/**
+ * Unit 148: unnamed game parameters the viewer drives, by id. 686111808 (0..1) is the first-person switch of
+ * the drone engine (cockpit layers above 0.5, third-person layers below) and of the gadget foley banks.
+ */
+export const GAME_PARAM_ID_INPUTS: Readonly<Record<number, SoundRtpcInput>> = {
+  686111808: 'view.firstPerson',
+};
+
+/** Unit 148: the Init bank (FNV-1 of `Init`): its STMG chunk holds every game parameter's default value. */
+export const INIT_BANK_ID = 1355168291;
 
 /** Ambience bank names of the current install (`BNK_A_<suffix>`), so they are named without wwnames. */
 export const AMBIENCE_BANKS = [
@@ -413,6 +444,8 @@ export const FALLBACKS: Record<SoundCategory, SoundCategory[]> = {
   'kill.headshot': ['kill.confirm', 'player.death'],
   'player.death': ['kill.confirm', 'damage.player'],
   'player.dbno': ['damage.player', 'player.death', 'damage.npc'],
+  // unit 148: no stand-in: an equip or deploy sound at a downed player would read as something else
+  'player.revive': [],
   'damage.npc': ['damage.player', 'bullet.impact'],
   'damage.player': ['damage.npc', 'bullet.impact'],
   'footstep.walk': ['footstep.run', 'footstep.crouch'],
@@ -437,6 +470,7 @@ export const FALLBACKS: Record<SoundCategory, SoundCategory[]> = {
   'gadget.deploy': ['gadget.throw', 'reload.generic'],
   'gadget.destroy': ['explosion.generic', 'bullet.impact'],
   'reload.generic': ['gadget.deploy'],
+  'weapon.switch': ['reload.generic', 'gadget.deploy'],
   'shot.generic': [],
   'bullet.impact': ['damage.npc', 'footstep.land'],
   'ambience.map': [],

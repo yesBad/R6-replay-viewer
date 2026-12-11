@@ -52,6 +52,8 @@ export interface CueTuning {
   /** At most this many impact cues start in any `impactWindow` seconds, round-wide. */
   impactMaxPerWindow: number;
   impactWindow: number;
+  /** Unit 148: one player's weapon switches closer than this (s) play one switch cue. */
+  switchMinGap: number;
 }
 
 export const DEFAULT_CUE_TUNING: Readonly<CueTuning> = {
@@ -81,6 +83,7 @@ export const DEFAULT_CUE_TUNING: Readonly<CueTuning> = {
   impactMergeRadius: 1.5,
   impactMaxPerWindow: 4,
   impactWindow: 0.1,
+  switchMinGap: 0.25,
 };
 
 /** Weapon identity passed to `CueOptions.isSilenced`. */
@@ -110,6 +113,8 @@ export interface CueOptions {
   footsteps?: boolean;
   /** Map ambience loop (`ambience.map`) for the whole round as a loopStart/loopStop pair (default false). */
   ambience?: boolean;
+  /** Weapon switch and revive cues (unit 148; default true). */
+  actions?: boolean;
   /** Impacts, destruction, melee and barricade cues (unit 40; default true). */
   destruction?: boolean;
   /**

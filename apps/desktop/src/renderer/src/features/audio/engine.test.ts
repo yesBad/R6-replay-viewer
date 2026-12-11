@@ -1017,6 +1017,67 @@ describe('AudioEngine · deferred round build (unit 111)', () => {
   });
 });
 
+describe('AudioEngine · randomizer per play (unit 148)', () => {
+  const rand = customMap([
+    {
+      id: 'test.rand',
+      variants: [
+        [
+          {
+            mediaId: 900005,
+            kind: 'pcm',
+            gainDb: 0,
+            pitchCents: 0,
+            delayMs: 0,
+            loop: false,
+            gainRandDb: [-6, 0],
+            pitchRandCents: [-100, 100],
+          },
+        ],
+      ],
+    },
+  ]);
+  const cues = Array.from({ length: 8 }, (_, k) => ui(1 + k * 0.05, 'test.rand'));
+  async function play() {
+    const h = harness({ cues, map: rand });
+    await h.warm();
+    // a source's layer gain, read while it is connected (an ended source is disconnected)
+    const gains = new Map<FakeBufferSource, number>();
+    const look = () => {
+      for (const x of started(h.ctx)) {
+        const g = [...x.outputs][0] as FakeGain | undefined;
+        if (g && !gains.has(x)) gains.set(x, g.gain.value);
+      }
+    };
+    h.pump({ time: 0.9 });
+    look();
+    await h.run(800, 20, look);
+    return started(h.ctx).map((x) => ({ cents: x.detune.value, gain: gains.get(x) }));
+  }
+  afterEach(() => setLoopRtpcFlags({ reset: true }));
+
+  it('offsets each play by the recipe ranges, the same on every run (seek-stable)', async () => {
+    const a = await play();
+    expect(a).toHaveLength(8);
+    for (const x of a) {
+      expect(x.cents).toBeGreaterThanOrEqual(-100);
+      expect(x.cents).toBeLessThanOrEqual(100);
+      expect(x.gain).toBeGreaterThanOrEqual(0.5);
+      expect(x.gain).toBeLessThanOrEqual(1);
+    }
+    expect(new Set(a.map((x) => Math.round(x.cents))).size).toBeGreaterThan(4);
+    expect(await play()).toEqual(a);
+  });
+
+  it('soundVariation off: every play at the static gain and pitch', async () => {
+    setLoopRtpcFlags({ soundVariation: false });
+    for (const x of await play()) {
+      expect(x.cents).toBe(0);
+      expect(x.gain).toBe(1);
+    }
+  });
+});
+
 describe('AudioEngine · loops shaped by game parameters (unit 131)', () => {
   /** A drone parked until 12 s, driving at 3 m/s until 20 s, parked again until 30 s. */
   function droneRound(): RoundData {
@@ -1138,6 +1199,73 @@ describe('AudioEngine · loops shaped by game parameters (unit 131)', () => {
     for (const x of s) expect(gainOf(x)).toBeCloseTo(1, 6);
     await h.run(6000, 40);
     for (const x of s) expect(gainOf(x)).toBeCloseTo(1, 6);
+  });
+
+  it('unit 148: the device view on the drone restarts its motor with the cockpit layer, and back', async () => {
+    const fp = (lo: number, hi: number): SoundRtpc => ({
+      gp: 686111808,
+      input: 'view.firstPerson',
+      param: 'volume',
+      points: [
+        [0, lo],
+        [0.5, lo],
+        [0.51, hi],
+        [1, hi],
+      ],
+    });
+    const map = customMap([
+      {
+        id: 'test.motor',
+        bus: 'gadgets',
+        variants: [[layer(900012, [fp(1, 0)]), layer(900013, [fp(0, 1)])]],
+      },
+    ]);
+    const h = harness({ cues, map });
+    h.eng.setRound(droneRound());
+    await h.warm();
+    h.pump({ time: 10.1 });
+    expect(byLength(h.ctx, 2)).toHaveLength(1); // third person: the outside layer
+    expect(byLength(h.ctx, 0.9)).toHaveLength(0);
+    // another device in view: nothing restarts
+    await h.run(200, 40, () => Object.assign(h.frame, { cameraMode: 'device', viewDevice: 'other' }));
+    expect(started(h.ctx)).toHaveLength(1);
+    // the camera looks through this drone: the cockpit layer starts, the outside one stops
+    await h.run(800, 40, () => Object.assign(h.frame, { viewDevice: 'dX' }));
+    const [cockpit] = byLength(h.ctx, 0.9);
+    expect(cockpit).toBeTruthy();
+    expect(gainOf(cockpit)).toBeCloseTo(1, 6);
+    expect(byLength(h.ctx, 2)[0].stopAt).toBeDefined();
+    expect(byLength(h.ctx, 2)).toHaveLength(1);
+    // back to the player's eyes: the outside layer again
+    await h.run(800, 40, () => Object.assign(h.frame, { cameraMode: 'fpv', viewDevice: undefined }));
+    expect(cockpit.stopAt).toBeDefined();
+    expect(byLength(h.ctx, 2)).toHaveLength(2);
+    expect(byLength(h.ctx, 0.9)).toHaveLength(1);
+  });
+
+  it('unit 148: a loop without a driven curve starts at its curves for the game defaults', async () => {
+    const amb: SoundRtpc = {
+      gp: 4061653853,
+      param: 'volume',
+      default: 50,
+      points: [
+        [0, 1],
+        [100, 0],
+      ],
+    };
+    const map = customMap([{ id: 'test.motor', bus: 'gadgets', variants: [[layer(900012, [amb])]] }]);
+    const h = harness({ cues, map });
+    h.eng.setRound(droneRound());
+    await h.warm();
+    h.pump({ time: 10.1 });
+    const [s] = byLength(h.ctx, 2);
+    expect(gainOf(s)).toBeCloseTo(0.5, 6); // the curve at the default 50
+    setLoopRtpcFlags({ soundRtpc: false });
+    const off = harness({ cues, map });
+    off.eng.setRound(droneRound());
+    await off.warm();
+    off.pump({ time: 10.1 });
+    expect(gainOf(byLength(off.ctx, 2)[0])).toBeCloseTo(1, 6);
   });
 
   it('rebuilds its cues when the switch changes', () => {

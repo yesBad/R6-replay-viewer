@@ -11,8 +11,13 @@ import {
   loopRtpcFlags,
   lpfHz,
   lpfValue,
+  rtpcValue,
   setLoopRtpcFlags,
   shapeLayer,
+  VARIATION_GAIN,
+  VARIATION_PITCH,
+  variation,
+  viewLayers,
 } from './loopRtpc';
 
 /** A drone track sampled at 30 Hz from `pos(t)` over [t0, t1]. */
@@ -154,6 +159,56 @@ describe('loopRtpc curves (unit 131)', () => {
     setLoopRtpcFlags({ reset: true });
   });
 
+  it('unit 148: in its device view a loop plays the cockpit layers and drops the third-person ones', () => {
+    const fp = (lo: number, hi: number): SoundRtpc => ({
+      gp: 686111808,
+      input: 'view.firstPerson',
+      param: 'volume',
+      points: [
+        [0, lo],
+        [0.5, lo],
+        [0.51, hi],
+        [1, hi],
+      ],
+    });
+    const layers: SoundLayer[] = [
+      { mediaId: 1, kind: 'vorbis', gainDb: 0, pitchCents: 0, delayMs: 0, loop: true, rtpc: [fp(0, 1)] },
+      { mediaId: 2, kind: 'vorbis', gainDb: 0, pitchCents: 0, delayMs: 0, loop: true, rtpc: [fp(1, 0)] },
+      { mediaId: 3, kind: 'vorbis', gainDb: 0, pitchCents: 0, delayMs: 0, loop: true },
+    ];
+    expect(liveLayers(layers, true).map((l) => l.mediaId)).toEqual([2, 3]);
+    expect(liveLayers(layers, true, true).map((l) => l.mediaId)).toEqual([1, 3]);
+    expect(deadLayer(layers[0].rtpc, true)).toBe(false);
+    // the view is fixed for a voice's life: not a driven input
+    expect(drivenLayer(layers[0].rtpc)).toBe(false);
+    expect(viewLayers(layers)).toBe(true);
+    expect(viewLayers([layers[2]])).toBe(false);
+    expect(shapeLayer([fp(0, 1)], { 'view.firstPerson': 1 }).gain).toBe(1);
+    expect(shapeLayer([fp(0, 1)], {}).gain).toBe(0);
+  });
+
+  it('unit 148: a parameter without an input sits at its game default', () => {
+    const occl: SoundRtpc = {
+      gp: 1124325299,
+      param: 'volume',
+      default: 50,
+      points: [
+        [0, 1],
+        [100, 0],
+      ],
+    };
+    expect(rtpcValue(occl, {})).toBe(50);
+    expect(rtpcValue({ ...occl, default: undefined }, {})).toBe(0);
+    expect(shapeLayer([occl], {}).gain).toBeCloseTo(0.5, 6);
+    // the default mutes it: dead; at 0 it would not be
+    expect(deadLayer([{ ...occl, default: 100 }])).toBe(true);
+    expect(deadLayer([{ ...occl, default: undefined }])).toBe(false);
+    // a driven input wins over the default
+    const vel: SoundRtpc = { ...occl, input: 'drone.velocity' };
+    expect(rtpcValue(vel, { 'drone.velocity': 20 })).toBe(20);
+    expect(rtpcValue(vel, {})).toBe(50);
+  });
+
   it('maps Wwise filter values to cut-offs and back', () => {
     expect(lpfHz(0)).toBe(20000);
     expect(lpfHz(10)).toBeCloseTo(10000, 6);
@@ -192,11 +247,50 @@ describe('droneInputs (unit 131)', () => {
   });
 });
 
+describe('variation (unit 148)', () => {
+  it('draws a deterministic offset in the range per cue, layer and property', () => {
+    const r: [number, number] = [-75, 75];
+    const a = variation(r, 10, 0, VARIATION_PITCH);
+    expect(a).toBe(variation(r, 10, 0, VARIATION_PITCH));
+    expect(a).toBeGreaterThanOrEqual(-75);
+    expect(a).toBeLessThanOrEqual(75);
+    expect(variation(undefined, 10, 0, VARIATION_PITCH)).toBe(0);
+    expect(variation([-3, -3], 10, 0, VARIATION_GAIN)).toBe(-3);
+    // spread: 2,000 cues cover the range evenly (mean ≈ 0, both ends reached)
+    let sum = 0;
+    let lo = 0;
+    let hi = 0;
+    const seen = new Set<number>();
+    for (let i = 0; i < 2000; i++) {
+      const v = variation(r, i, 0, VARIATION_PITCH);
+      sum += v;
+      lo = Math.min(lo, v);
+      hi = Math.max(hi, v);
+      seen.add(Math.round(v));
+    }
+    expect(Math.abs(sum / 2000)).toBeLessThan(5);
+    expect(lo).toBeLessThan(-70);
+    expect(hi).toBeGreaterThan(70);
+    expect(seen.size).toBeGreaterThan(140);
+    // layers and properties draw independently
+    expect(variation(r, 10, 1, VARIATION_PITCH)).not.toBe(a);
+    expect(variation(r, 10, 0, VARIATION_GAIN)).not.toBe(a);
+  });
+
+  it('is 0 with soundVariation off, back on with reset', () => {
+    setLoopRtpcFlags({ soundVariation: false });
+    expect(variation([-6, 0], 3, 0, VARIATION_GAIN)).toBe(0);
+    expect(loopRtpcFlagState().soundVariation).toBe(false);
+    setLoopRtpcFlags({ reset: true });
+    expect(loopRtpcFlags.variation).toBe(true);
+  });
+});
+
 describe('soundRtpc switch', () => {
   it('sets, reports and resets, moving the epoch on every change', () => {
     const e0 = loopRtpcFlags.epoch;
     setLoopRtpcFlags({ soundRtpc: false });
-    expect(loopRtpcFlagState()).toEqual({ soundRtpc: false });
+    expect(loopRtpcFlagState()).toEqual({ soundRtpc: false, soundVariation: true });
     expect(loopRtpcFlags.epoch).toBe(e0 + 1);
     setLoopRtpcFlags({ soundRtpc: false });
     expect(loopRtpcFlags.epoch).toBe(e0 + 1);

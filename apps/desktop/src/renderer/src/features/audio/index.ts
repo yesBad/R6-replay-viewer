@@ -43,6 +43,9 @@ function frameFrom(ctx: EngineContext, frame: AudioFrame | null): AudioFrame {
   f.snapshot = ctx.snapshot;
   f.cameraMode = ctx.cameraMode;
   f.followed = ctx.followed;
+  // unit 148: the device the camera looks through (a drone's cockpit layers)
+  const view = ctx.view;
+  f.viewDevice = ctx.cameraMode === 'device' && view?.mode === 'device' ? view.viewing : undefined;
   f.floors = ctx.map?.manifest.floors;
   f.hold = audioHold();
   return f;

@@ -21,7 +21,7 @@ import type {
   SoundTags,
   SoundVoiceInfo,
 } from './provider';
-import { GAME_PARAM_INPUTS } from './rules';
+import { GAME_PARAM_ID_INPUTS, GAME_PARAM_INPUTS, INIT_BANK_ID } from './rules';
 
 /** Tag overrides written by main for `sound:saveTags` (relative to the asset cache dir). */
 export const SOUND_TAGS_FILE = path.join('sound', 'tags.json');
@@ -47,17 +47,29 @@ export function lpfToHz(v: number | undefined): number | undefined {
   return Math.max(20, Math.round(20000 * 2 ** (-Math.min(100, v) / 10)));
 }
 
-const GP_INPUTS = new Map<number, SoundRtpcInput>(
-  Object.entries(GAME_PARAM_INPUTS).map(([name, input]) => [fnv1Lower(name), input]),
-);
+const GP_INPUTS = new Map<number, SoundRtpcInput>([
+  ...Object.entries(GAME_PARAM_INPUTS).map(([name, input]): [number, SoundRtpcInput] => [
+    fnv1Lower(name),
+    input,
+  ]),
+  ...Object.entries(GAME_PARAM_ID_INPUTS).map(([id, input]): [number, SoundRtpcInput] => [Number(id), input]),
+]);
 
-/** Unit 131: a voice's game-parameter curves for the sound map, naming the ones the viewer drives. */
-export function rtpcWithInputs(curves: readonly wwise.WwiseRtpc[]): SoundRtpc[] {
+/**
+ * Unit 131: a voice's game-parameter curves for the sound map, naming the ones the viewer drives. Unit 148:
+ * `defaults` (game parameter id → value, the Init bank's STMG table) sets each curve's non-zero default.
+ */
+export function rtpcWithInputs(
+  curves: readonly wwise.WwiseRtpc[],
+  defaults?: ReadonlyMap<number, number>,
+): SoundRtpc[] {
   return curves.map((c) => {
     const out: SoundRtpc = { gp: c.gp, param: c.param, points: c.points.map((p) => [p[0], p[1]]) };
     const input = GP_INPUTS.get(c.gp);
     if (input) out.input = input;
     if (c.step) out.step = true;
+    const d = defaults?.get(c.gp);
+    if (d !== undefined && d !== 0 && Number.isFinite(d)) out.default = d;
     return out;
   });
 }
@@ -136,6 +148,15 @@ export function soundTagFiles(cacheDir: string, explicit?: string): string[] {
   return files;
 }
 
+/** Unit 148: a randomizer range [min, max] (dB or cents) rounded, or undefined when absent or empty. */
+export function randRange(r: unknown): [number, number] | undefined {
+  if (!Array.isArray(r) || r.length !== 2) return undefined;
+  const lo = Math.round(Math.min(r[0], r[1]) * 100) / 100;
+  const hi = Math.round(Math.max(r[0], r[1]) * 100) / 100;
+  if (!Number.isFinite(lo) || !Number.isFinite(hi) || (lo === 0 && hi === 0)) return undefined;
+  return [lo, hi];
+}
+
 /** Merges tag files (a plain record or a `{ tags }` wrapper); a later `null` clears an earlier tag. */
 export function readSoundTags(files: string[]): SoundTags {
   const out: SoundTags = {};
@@ -171,8 +192,8 @@ export type ModelVoice = WwiseVoice & {
   cacheId?: number;
   inMemSize?: number;
   hpf?: number;
-  gainRandDb?: number;
-  pitchRandCents?: number;
+  gainRandDb?: [number, number];
+  pitchRandCents?: [number, number];
   loopCount?: number;
   attenuation?: unknown;
   pluginName?: string;
@@ -257,6 +278,25 @@ export function createForgeProvider(
   const types = new Map<number, number>();
   const typeOf = (id: number): number | undefined => types.get(id);
 
+  // unit 148: game parameter defaults from the Init bank's STMG chunk (read once, on the first curve)
+  let defaults: Map<number, number> | undefined;
+  const paramDefaults = (): Map<number, number> => {
+    if (defaults) return defaults;
+    defaults = new Map();
+    const entry = bankEntries.get(INIT_BANK_ID);
+    try {
+      const res = entry ? ctx.forge.read(BigInt(entry.uid)) : undefined;
+      const blob = res ? extractBankBlob(res.payload) : undefined;
+      const bank = blob ? wwise.parseBank(blob) : undefined;
+      const gs = bank ? wwise.readGlobalSettings(bank) : undefined;
+      for (const p of gs?.params.values() ?? []) defaults.set(p.id, p.value);
+      if (!gs) ctx.log('soundmap: no Init bank STMG; game parameters default to 0');
+    } catch (e) {
+      ctx.log(`soundmap: Init bank STMG unreadable (${e instanceof Error ? e.message : String(e)})`);
+    }
+    return defaults;
+  };
+
   /** Model voice → builder voice; undefined for a plugin voice without media (mediaId 0). */
   const toVoice = (v: ModelVoice, gunfire: Map<number, string>): SoundVoiceInfo | undefined => {
     const isPlugin = v.source === 'plugin' || v.pluginId === GUNFIRE_PLUGIN_ID;
@@ -284,7 +324,11 @@ export function createForgeProvider(
       out.plugin = { id: v.pluginId ?? GUNFIRE_PLUGIN_ID, name: v.pluginName ?? gunfire.get(v.mediaId) };
     const maxDistance = attenuationMaxDistance(v.attenuation);
     if (maxDistance) out.maxDistance = maxDistance;
-    if (v.rtpc?.length) out.rtpc = rtpcWithInputs(v.rtpc);
+    if (v.rtpc?.length) out.rtpc = rtpcWithInputs(v.rtpc, paramDefaults());
+    const gr = randRange(v.gainRandDb);
+    if (gr) out.gainRandDb = gr;
+    const pr = randRange(v.pitchRandCents);
+    if (pr) out.pitchRandCents = pr;
     if (v.path?.length) {
       out.path = v.path
         .map((id) => ({ id, type: typeOf(id) }))

@@ -170,6 +170,77 @@ export function parseBankOrThrow(input: Uint8Array): ParsedBank | undefined {
   return bank;
 }
 
+/** Unit 148: the bank version whose STMG layout `readGlobalSettings` reads (the game's Init bank). */
+export const STMG_VERSION = 154;
+
+/** Unit 148: one game parameter's default and ramp from the Init bank's STMG `RTPCRamping` table. */
+export interface GameParamDefault {
+  /** Game parameter id (FNV-1 of its lower-case name). */
+  id: number;
+  /** The value the parameter holds until the game sets it. */
+  value: number;
+  /** AkTransitionRampingType: 0 none, 1 slew rate, 2 filtering over time. */
+  rampType: number;
+  rampUp: number;
+  rampDown: number;
+  /** Built-in parameter binding (0 = none; e.g. distance, azimuth, listener cone). */
+  builtIn: number;
+}
+
+/** Unit 148: the Init bank's global settings (STMG) parts the viewer reads. */
+export interface GlobalSettings {
+  volumeThreshold: number;
+  maxVoices: number;
+  stateGroups: number;
+  switchGroups: number;
+  /** Game parameter id → default (STMG `RTPCRamping`). */
+  params: Map<number, GameParamDefault>;
+}
+
+/**
+ * Unit 148: parse a bank's STMG chunk (only the Init bank has one) up to and including its game-parameter
+ * table (v154 layout: u16 0, f32 volume threshold, u16 max voices, u16 max dangerous virtual voices; state groups
+ * {u32 id, u32 default transition, u32 n, n × (u32 from, u32 to, s32 ms)}; switch groups {u32 id, u32 rtpc,
+ * u8 rtpc type, u32 n, n × (f32 x, f32 y, u32 interp)}; params {u32 id, f32 value, u32 ramp type, f32 up,
+ * f32 down, u8 built-in}). The acoustic textures after the table are not read. Undefined without an STMG
+ * chunk or for another bank version (older layouts differ: game parameters then default to 0); throws a
+ * RangeError on a truncated one.
+ */
+export function readGlobalSettings(bank: ParsedBank): GlobalSettings | undefined {
+  const c = bank.chunks.find((x) => x.tag === 'STMG');
+  if (!c || bank.version !== STMG_VERSION) return undefined;
+  const r = new BinReader(bank.bytes, c.offset, c.offset + c.size);
+  r.u16(); // v154: a u16 (0 in the game's Init bank) before the volume threshold
+  const volumeThreshold = r.f32();
+  const maxVoices = r.u16();
+  r.u16(); // max dangerous virtual voices (bank v > 126)
+  const stateGroups = r.u32();
+  for (let i = 0; i < stateGroups; i++) {
+    r.skip(8);
+    r.skip(r.u32() * 12);
+  }
+  const switchGroups = r.u32();
+  for (let i = 0; i < switchGroups; i++) {
+    r.skip(9);
+    r.skip(r.u32() * 12);
+  }
+  const n = r.u32();
+  if (n * 21 > r.remaining) throw new RangeError(`STMG: ${n} game parameters overrun the chunk`);
+  const params = new Map<number, GameParamDefault>();
+  for (let i = 0; i < n; i++) {
+    const p: GameParamDefault = {
+      id: r.u32(),
+      value: r.f32(),
+      rampType: r.u32(),
+      rampUp: r.f32(),
+      rampDown: r.f32(),
+      builtIn: r.u8(),
+    };
+    if (!params.has(p.id)) params.set(p.id, p);
+  }
+  return { volumeThreshold, maxVoices, stateGroups, switchGroups, params };
+}
+
 /** Strict parses (valid for every caller) and lenient-only parses (never handed to strict callers). */
 const strictCache = new WeakMap<WwiseBank, Map<number, HircObject>>();
 const lenientCache = new WeakMap<WwiseBank, Map<number, HircObject>>();

@@ -37,7 +37,7 @@ describe('buildSoundMapFrom (synthetic install)', async () => {
 
   it('gives every SoundCategory at least one recipe', () => {
     for (const c of ALL_CATEGORIES) expect(map.categories[c]?.length ?? 0, c).toBeGreaterThan(0);
-    expect(map.stats?.categories).toEqual({ covered: 39, total: 39, missing: [] });
+    expect(map.stats?.categories).toEqual({ covered: 41, total: 41, missing: [] });
   });
 
   it('only references recipes that exist and have playable layers', () => {

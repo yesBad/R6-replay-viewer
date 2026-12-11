@@ -31,7 +31,7 @@ test('17 soundmap: Sound Lab browses, previews and decodes mock audio', async ()
     await page.locator('[data-testid="soundlab"][data-ready="true"]').waitFor();
     const rows = page.getByTestId('recipe-row');
     expect(await rows.count()).toBeGreaterThan(30);
-    expect((await stats())?.covered).toBe(39);
+    expect((await stats())?.covered).toBe(41);
 
     // click a preview: the layer is fetched from r6snd://, decoded and started
     await rows.first().getByTestId('preview-play').click();
