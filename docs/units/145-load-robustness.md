@@ -233,6 +233,22 @@ loads, a re-open starts fresh) pass unchanged.
   Equipment stage 47.4 s), and **0** equipment programs built in 60 s of play.
 - **Spec 32 cold** (this branch's first build, `after`): passes, ready at 142 s, the overall bar monotonic. The
   time left is in "Results on two cold runs" above.
+- **Spec 32 cold, final build** (fresh cold cache; with spec 96 mock, 4 passed; ready at 143 s). The time left
+  **never went up**:
+
+  | t (s) | time left to go | shown |
+  | ----- | --------------- | ----- |
+  | 21    | 122             | 120   |
+  | 31    | 113             | 90    |
+  | 95    | 48              | 55    |
+  | 101   | 43              | 30    |
+  | 108   | 35              | 20    |
+  | 122   | 21              | 10    |
+  | 128   | 16              | 1     |
+  - It first showed within 2 % of the real time.
+  - It read 90 s from 31 s to 95 s, while the build and the operators' extraction ran.
+  - The renderer gate's last 16 s read 1 to 4 s (master: 3 s for 25 s; the first build of this branch: 1 s for
+    42 s).
 
 ## Known gaps
 
