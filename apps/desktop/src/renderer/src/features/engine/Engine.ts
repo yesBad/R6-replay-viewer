@@ -33,7 +33,7 @@ import { getSettings, setAssetBuild, updateSettings, useSettingsStore } from '..
 import type { EngineStats } from '../../test/r6test';
 import { markReady, registerTestHook } from '../../test/r6test';
 import { loopRtpcFlagState, setLoopRtpcFlags } from '../audio/loopRtpc';
-import { deviceViewFlags } from '../camera/deviceView';
+import { applyDeviceViewExperiment, deviceViewExperimentState } from '../camera/deviceView';
 import { outlineFlags } from '../characters/character';
 import { charCullFlags } from '../characters/cull';
 import { deviceDrawFlags, deviceMergeStats, setDeviceMerge } from '../characters/deviceMerge';
@@ -1788,7 +1788,7 @@ export class Engine {
       applyScrubExperiment({ reset: true });
       applyRebindExperiment({ reset: true });
       applyFollowExperiment({ reset: true });
-      deviceViewFlags.model = true; // unit 128
+      applyDeviceViewExperiment({ reset: true }); // units 128, 152
       if (this.ctx.renderer.shadowMap.enabled !== shadowsOn(this.ctx.settings))
         this.lighting.setShadows(shadowsOn(this.ctx.settings) ? q.shadowMapSize : 0);
       o = { env: true };
@@ -1911,8 +1911,9 @@ export class Engine {
     applyRebindExperiment(o);
     applyFollowExperiment(o); // unit 115: tilePace, tileRescale, tileRegions, vmCache (./followSwitches.ts)
     applyPacingExperiment(o); // unit 133: tileSettle, clipUseAuto (./pacingFlags.ts)
-    // unit 128: the device POV model (lens offsets, Black Eye / gadget camera gimbal); false = unit 25's
-    if (typeof o.deviceViews === 'boolean') deviceViewFlags.model = o.deviceViews;
+    // unit 128: the device POV model (lens offsets, Black Eye / gadget camera gimbal); false = unit 25's.
+    // Unit 152: droneLookYaw, deviceLens, deviceHeads (../camera/deviceView.ts)
+    applyDeviceViewExperiment(o);
     if (typeof o.changeOnlyMatrices === 'boolean') {
       installChangeOnlyMatrices(o.changeOnlyMatrices);
       this.ctx.scene.updateMatrixWorld(true);
@@ -1996,7 +1997,7 @@ export class Engine {
       ...scrubExperimentState(),
       ...rebindExperimentState(),
       ...followExperimentState(),
-      deviceViews: deviceViewFlags.model,
+      ...deviceViewExperimentState(),
     };
   }
 

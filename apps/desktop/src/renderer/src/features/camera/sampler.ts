@@ -17,6 +17,7 @@
  *   device drone/camera POV from the DeviceSnapshot pose + possession look angles (deviceView.ts)
  */
 import {
+  angleDelta,
   type DeviceKind,
   type DeviceSnapshot,
   type GameEvent,
@@ -51,7 +52,14 @@ import {
   sampleVec3Smooth,
   smoothstep,
 } from './curves';
-import { type DeviceViewKind, DRONE_EYE_LEGACY, devicePose, deviceViewFlags } from './deviceView';
+import {
+  type DeviceViewKind,
+  DRONE_EYE_LEGACY,
+  deviceFov,
+  deviceLens,
+  devicePose,
+  deviceViewFlags,
+} from './deviceView';
 import { zoomToFov } from './fov';
 
 /**
@@ -654,9 +662,12 @@ export class ViewSampler {
 
   /**
    * Device POV (drone / camera / Black Eye) for the player viewing `device` (unit 128, ./deviceView.ts):
-   *  - drone: drone yaw (its quaternion) × possession look pitch, eye at the drone's lens (≈ 6 cm above the floor)
+   *  - drone: drone yaw (its quaternion) + possession look yaw (unit 152) × look pitch, eye at the drone's lens
+   *    (≈ 6 cm above the floor)
    *  - map security camera: mount orientation × Rz(look yaw) × Rx(look pitch), eye in the dome below the mount
    *  - Black Eye / placed gadget camera: gravity-aligned gimbal around the device's +Z (out of the surface)
+   * The eye is on the model's own lens bone once the model is loaded (unit 152; a turret's lens turns with its
+   * head), else on the per-kind lens offsets.
    */
   sampleDevice(
     index: number,
@@ -670,6 +681,7 @@ export class ViewSampler {
     const pose = deviceViewFlags.model
       ? this.devicePoseAt(index, t, device, look)
       : this.legacyDevicePose(index, t, device, look);
+    const fov = deviceViewFlags.model ? deviceFov(this.deviceViewKind(device), opts.fovDeg) : opts.fovDeg;
     const { eye, q } = pose;
     const lift = eye[2] - device.pos[2];
     const c = this.players.get(index);
@@ -678,7 +690,7 @@ export class ViewSampler {
       playerIndex: index,
       eye,
       q,
-      fovDeg: zoomToFov(opts.fovDeg, 1),
+      fovDeg: zoomToFov(fov, 1),
       mode: 'device',
       stance: view?.t.length ? (sampleStep(view.t, view.stance, t) ?? 0) : 0,
       lean: 0,
@@ -711,6 +723,57 @@ export class ViewSampler {
   }
 
   private mapCams?: Set<U64>;
+  private assetUids?: Map<U64, U64>;
+
+  /** Drone moved further than this (m) or turned more than DRONE_PARK_TURN since a look sample: not parked. */
+  static readonly DRONE_PARK_MOVE = 0.05;
+  static readonly DRONE_PARK_TURN = (2 * Math.PI) / 180;
+
+  /**
+   * Unit 152: the drone has not moved or turned between the player's look sample held at t (within the viewing
+   * span) and t. Look samples come only while a drone is parked, so a pan from before it drove off is stale.
+   */
+  parkedSinceLook(index: number, t: number, entityId: U64): boolean {
+    const la = this.players.get(index)?.track.lookAngles;
+    if (!la?.t.length) return false;
+    const i = lowerIndex(la.t, t);
+    const span = this.players
+      .get(index)
+      ?.track.viewing?.find((s) => t >= s.start && (s.end === undefined || t < s.end));
+    // no sample of this span yet: the first one inside it is used, which is ahead of t
+    if (i < 0 || !span || la.t[i] < span.start - 1e-3) return true;
+    const tl = la.t[i];
+    const d = (this.round.devices ?? []).find(
+      (x) => x.entityId === entityId && x.spawn <= t && (x.despawn === undefined || x.despawn > t),
+    );
+    if (!d?.t.length) return true;
+    const a = Math.max(0, lowerIndex(d.t, tl));
+    const b = Math.max(0, lowerIndex(d.t, t));
+    if (a === b) return true;
+    const moved = Math.hypot(
+      d.pos[b * 3] - d.pos[a * 3],
+      d.pos[b * 3 + 1] - d.pos[a * 3 + 1],
+      d.pos[b * 3 + 2] - d.pos[a * 3 + 2],
+    );
+    if (moved > ViewSampler.DRONE_PARK_MOVE) return false;
+    if (!d.q) return true;
+    const qa: Quat = [d.q[a * 4], d.q[a * 4 + 1], d.q[a * 4 + 2], d.q[a * 4 + 3]];
+    const qb: Quat = [d.q[b * 4], d.q[b * 4 + 1], d.q[b * 4 + 2], d.q[b * 4 + 3]];
+    const turn = Math.abs(angleDelta(yawPitchFromQuat(qa).yaw, yawPitchFromQuat(qb).yaw));
+    return turn <= ViewSampler.DRONE_PARK_TURN;
+  }
+
+  /** Spawn resource uid of a device entity (the devices decoder's runtime `assetUid`), for its model's lens. */
+  deviceAssetUid(entityId: U64): U64 | undefined {
+    if (!this.assetUids) {
+      this.assetUids = new Map();
+      for (const d of this.round.devices ?? []) {
+        const uid = (d as { assetUid?: U64 }).assetUid;
+        if (uid && uid !== '0') this.assetUids.set(d.entityId, uid);
+      }
+    }
+    return this.assetUids.get(entityId);
+  }
 
   /** Entity ids of the map security cameras (the decoder's `gadget: 'security_camera'`). */
   private mapCameras(): Set<U64> {
@@ -731,13 +794,27 @@ export class ViewSampler {
   ): { eye: Vec3; q: Quat } {
     const kind = this.deviceViewKind(device);
     const dq = device.q;
+    const lens = deviceViewFlags.lens ? deviceLens(this.deviceAssetUid(device.entityId)) : undefined;
     if (kind === 'drone') {
       const own = dq ? yawPitchFromQuat(dq) : undefined;
       const fallback = this.viewQAt(index, t);
       const yaw = own?.yaw ?? look?.yaw ?? (fallback ? yawPitchFromQuat(fallback).yaw : 0);
-      return devicePose(kind, device.pos, dq, look, { yaw, pitch: look?.pitch ?? own?.pitch ?? 0 });
+      // unit 152: the look yaw pans the camera on the parked body (without a body heading it is the heading);
+      // a pan held from before the drone moved off is dropped
+      const lookYaw =
+        own && look && deviceViewFlags.droneLookYaw && this.parkedSinceLook(index, t, device.entityId)
+          ? look.yaw
+          : 0;
+      return devicePose(
+        kind,
+        device.pos,
+        dq,
+        look,
+        { yaw, pitch: look?.pitch ?? own?.pitch ?? 0, lookYaw },
+        lens,
+      );
     }
-    const pose = devicePose(kind, device.pos, dq, look);
+    const pose = devicePose(kind, device.pos, dq, look, undefined, lens);
     if (kind === 'other' && !dq) pose.q = this.viewQAt(index, t) ?? pose.q;
     return pose;
   }

@@ -2,6 +2,7 @@ import {
   angleBetween,
   createMockRound,
   MOCK_CAMERA,
+  type Quat,
   quatFromYawPitch,
   quatRotate,
   type RoundData,
@@ -10,7 +11,13 @@ import {
 } from '@r6/shared';
 import { describe, expect, it } from 'vitest';
 import { getSceneAt } from '../playback/scene';
-import { DRONE_LENS, deviceViewFlags, SECURITY_LENS } from './deviceView';
+import {
+  clearDeviceLenses,
+  DRONE_LENS,
+  deviceViewFlags,
+  registerDeviceLens,
+  SECURITY_LENS,
+} from './deviceView';
 import { deviceFor, lifeOf } from './follow';
 import { horizontalFov, viewportFov, zoomToFov } from './fov';
 import {
@@ -300,6 +307,99 @@ describe('ViewSampler — mock round', () => {
       expect(quatRotate(old.q, [0, 0, 1])[2]).toBeLessThan(-0.99);
     } finally {
       deviceViewFlags.model = true;
+    }
+  });
+
+  it('device POV: a parked drone pans by the look yaw (unit 152); off restores the body yaw', () => {
+    const r: RoundData = createMockRound(1);
+    // park the drone (look samples only come while a drone is parked)
+    const drone = r.devices.find((x) => x.entityId === String(0xf00c3000));
+    if (!drone?.q) throw new Error('mock drone');
+    for (let k = 1; k < drone.t.length; k++) {
+      for (let c = 0; c < 3; c++) drone.pos[k * 3 + c] = drone.pos[c];
+      for (let c = 0; c < 4; c++) drone.q[k * 4 + c] = drone.q[c];
+    }
+    r.tracks[0].lookAngles = {
+      t: Float32Array.from([19, 21]),
+      yaw: Float32Array.from([0.6, 0.6]),
+      pitch: Float32Array.from([-0.1, -0.1]),
+    };
+    const sm = new ViewSampler(r);
+    const snap = getSceneAt(r, 20);
+    const d = deviceFor(snap, 0, sm.viewingAt(0, 20), 'auto');
+    expect(d?.kind).toBe('drone');
+    if (!d?.q) return;
+    const body = Math.atan2(-fwd(d.q)[0], fwd(d.q)[1]);
+    const head = (q: Quat) => Math.atan2(-fwd(q)[0], fwd(q)[1]);
+    const v = sm.sampleDevice(0, 20, d, OPTS);
+    expect(
+      Math.abs(Math.atan2(Math.sin(head(v.q) - body - 0.6), Math.cos(head(v.q) - body - 0.6))),
+    ).toBeLessThan(1e-4);
+    deviceViewFlags.droneLookYaw = false;
+    try {
+      const old = sm.sampleDevice(0, 20, d, OPTS);
+      expect(Math.abs(Math.atan2(Math.sin(head(old.q) - body), Math.cos(head(old.q) - body)))).toBeLessThan(
+        1e-4,
+      );
+      expect(old.eye).toEqual(v.eye);
+    } finally {
+      deviceViewFlags.droneLookYaw = true;
+    }
+  });
+
+  it('device POV: a pan held from before the drone drove off is dropped (unit 152)', () => {
+    const r: RoundData = createMockRound(1);
+    // one look sample early in the span; the mock drone then drives around
+    r.tracks[0].lookAngles = {
+      t: Float32Array.from([6]),
+      yaw: Float32Array.from([0.6]),
+      pitch: Float32Array.from([0]),
+    };
+    const sm = new ViewSampler(r);
+    expect(sm.parkedSinceLook(0, 6.01, String(0xf00c3000))).toBe(true);
+    expect(sm.parkedSinceLook(0, 30, String(0xf00c3000))).toBe(false);
+    const d = deviceFor(getSceneAt(r, 30), 0, sm.viewingAt(0, 30), 'auto');
+    if (!d?.q) throw new Error('mock drone');
+    const v = sm.sampleDevice(0, 30, d, OPTS);
+    expect(angleBetween(fwd(v.q), fwd(quatFromYawPitch(yawPitchFromQuat(d.q).yaw, 0)))).toBeLessThan(1e-4);
+  });
+
+  it('device POV: the eye on the model lens once registered (unit 152), the kind lens before and when off', () => {
+    const r: RoundData = createMockRound(1);
+    const id = '777000222';
+    r.devices.push({
+      entityId: id,
+      kind: 'camera',
+      gadget: 'camera',
+      assetUid: '238373641466',
+      t: Float32Array.from([0]),
+      pos: Float32Array.from([5, 5, 1]),
+      q: Float32Array.from([0, 0, 0, 1]),
+      spawn: 0,
+    } as RoundData['devices'][number]);
+    r.tracks[9].viewing = [{ start: 114, end: 120, entityId: id }];
+    const sm = new ViewSampler(r);
+    const dev = {
+      entityId: id,
+      kind: 'camera' as const,
+      pos: [5, 5, 1] as Vec3,
+      q: [0, 0, 0, 1] as Quat,
+      active: true,
+    };
+    expect(sm.deviceViewKind(dev)).toBe('gadgetCamera');
+    expect(sm.deviceAssetUid(id)).toBe('238373641466');
+    expect(sm.sampleDevice(9, 116, dev, OPTS).eye).toEqual([5, 5, 1.09]);
+    registerDeviceLens('238373641466', { lens: [0, -0.078, 0.077] });
+    try {
+      const v = sm.sampleDevice(9, 116, dev, OPTS);
+      expect(v.eye[1]).toBeCloseTo(5 - 0.078, 6);
+      expect(v.eye[2]).toBeCloseTo(1.077, 6);
+      expect(v.fovDeg).toBe(OPTS.fovDeg);
+      deviceViewFlags.lens = false;
+      expect(sm.sampleDevice(9, 116, dev, OPTS).eye).toEqual([5, 5, 1.09]);
+    } finally {
+      deviceViewFlags.lens = true;
+      clearDeviceLenses();
     }
   });
 
