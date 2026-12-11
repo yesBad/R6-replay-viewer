@@ -342,6 +342,8 @@ export interface KillRowModel {
   killer?: FeedPlayer;
   victim: FeedPlayer;
   weapon?: string;
+  /** The replay's weapon hash: the uid of the game's kill-feed icon (unit 150, ./weaponIcons.ts). */
+  weaponHash?: string;
   headshot: boolean;
   teamkill: boolean;
   /** No killer or killer = victim. */
@@ -371,6 +373,7 @@ export function killFeedModel(round: RoundData, t: number, followed: number): Ki
       killer,
       victim,
       weapon: k.weaponName,
+      weaponHash: k.weaponHash,
       headshot: k.headshot,
       teamkill: k.teamkill && !!killer,
       suicide: !killer,

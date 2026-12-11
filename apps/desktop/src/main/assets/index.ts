@@ -36,6 +36,7 @@ import createOodleWorker from './oodle.worker?nodeWorker';
 import { SelfTestService } from './selftest';
 import createSelftestWorker from './selftest.worker?nodeWorker';
 import { AssetService } from './service';
+import { WeaponIconService } from './weaponIcons';
 
 export { AssetService } from './service';
 
@@ -170,6 +171,16 @@ export function registerAssets(ctx: MainContext): void {
         service: { canExtract, indexInfo },
         build: (env) => fxWorker.call('build', [env]),
         muzzles: (env, req) => fxWorker.call('muzzles', [env, req]) as never,
+        log,
+      }),
+      // unit 150: kill-feed weapon icons, decoded on demand in the fx worker
+      weaponIcons: new WeaponIconService({
+        mock: ctx.mock,
+        cacheDir,
+        buildKey: key,
+        canExtract,
+        indexFresh,
+        extract: (env, uids) => fxWorker.call('weaponIcons', [env, uids]) as never,
         log,
       }),
     };
@@ -354,6 +365,16 @@ export function registerAssets(ctx: MainContext): void {
     'assets:ensureAttachments': (uids, opts) => service.ensureAttachments(uids, opts),
     'assets:attachmentFailures': (uids, opts) => service.attachmentFailures(uids, opts), // unit 124
     'assets:fxMuzzles': (req) => live.fx.muzzles(req), // unit 59 (live install)
+    // unit 150: kill-feed weapon icons of the request's build
+    'assets:weaponIcons': async (uids, opts) => {
+      const key = await buildOf(opts);
+      if (key === null) {
+        const out: Record<string, null> = {};
+        for (const u of Array.isArray(uids) ? uids : []) if (typeof u === 'string') out[u] = null;
+        return out;
+      }
+      return libraries(key).weaponIcons.ensure(uids);
+    },
     'assets:getSoundMap': () => service.getSoundMap(),
     'assets:diagnostics': (q) => diagnostics(q),
     'assets:selfTest': async (req) => {

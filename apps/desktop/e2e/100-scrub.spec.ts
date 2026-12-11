@@ -479,3 +479,81 @@ test('real round: drag-scrub frame times, coalescer off / on interleaved', async
     fs.rmSync(ud, { recursive: true, force: true });
   }
 });
+
+test('real round: gadget dots take a click from their lane (unit 150)', async () => {
+  test.setTimeout(1_200_000);
+  test.skip(!REAL || !ROUND, 'set R6_REAL=1 and R6_SHOTS_ROUND');
+  const ud = fs.mkdtempSync(path.join(os.tmpdir(), 'r6-150-'));
+  const settings: Record<string, unknown> = {
+    ui: { firstRunCompleted: true, showIntroVideo: false },
+    assets: {
+      textureTier: 2,
+      autoExtract: true,
+      ...(process.env.R6_SHOTS_CACHE ? { cacheDir: process.env.R6_SHOTS_CACHE } : {}),
+    },
+  };
+  fs.writeFileSync(path.join(ud, 'settings.json'), JSON.stringify({ schemaVersion: 1, settings }));
+  const app = await launchApp({
+    mock: false,
+    paused: true,
+    env: { R6_OPEN_REPLAY: ROUND, R6_USER_DATA_DIR: ud },
+    timeoutMs: 180_000,
+  });
+  const { page } = app;
+  try {
+    await page.setViewportSize({ width: 1600, height: 900 }).catch(() => {});
+    await page.waitForFunction(
+      () =>
+        !!document.querySelector('[data-testid="player-screen"][data-ready="true"]') &&
+        (window.__r6test?.isReady('playback') ?? false),
+      undefined,
+      { timeout: 900_000, polling: 500 },
+    );
+    await loadingDone(page).catch(() => undefined);
+    await expect(page.getByTestId('controlbar')).toBeVisible({ timeout: 60_000 });
+    await control(page, 'pause');
+    const dur = (await pb(page)).duration ?? 1;
+    const scrubber = page.getByTestId('scrubber');
+    const box = await scrubber.boundingBox();
+    if (!box) throw new Error('no scrubber');
+    // a gadget dot with no event marker within reach (events win the snap there)
+    const dots = await page.$$eval('[data-testid="scrubber"] [data-marker]', (els) =>
+      els.map((e) => ({
+        kind: e.getAttribute('data-marker'),
+        left: Number.parseFloat((e as HTMLElement).style.left),
+      })),
+    );
+    const gadgets = dots.filter((d) => d.kind === 'gadget');
+    expect(gadgets.length).toBeGreaterThan(0);
+    const reach = (7 / box.width) * 100;
+    const free = gadgets.find(
+      (g) =>
+        !dots.some((d) => d.kind !== 'gadget' && d.kind !== 'phase' && Math.abs(d.left - g.left) <= reach),
+    );
+    test.skip(!free, 'every gadget dot has an event marker in reach');
+    const g = free as { left: number };
+    const x = box.x + (box.width * g.left) / 100;
+    const lane = box.y + box.height / 2 + 7;
+    await page.mouse.move(x, lane);
+    await expect(page.getByTestId('scrubber-tooltip')).toContainText(/deployed/i);
+    await expect(page.getByTestId('scrubber-tooltip')).toContainText(/click: from/i);
+    await page.mouse.down();
+    expect((await pb(page)).scrubbing).toBe(false);
+    await page.mouse.up();
+    const t = (g.left / 100) * dur;
+    // the jump lands 2 s before the deployment (within the dot's pixel)
+    expect(Math.abs((await pb(page)).time - Math.max(0, t - 2))).toBeLessThan(dur / box.width + 0.05);
+    // on the track itself, the same x seeks to the pointer
+    await page.mouse.move(x + 1, box.y + box.height / 2 - 2);
+    await page.mouse.down();
+    await page.mouse.up();
+    expect(Math.abs((await pb(page)).time - ((x + 1 - box.x) / box.width) * dur)).toBeLessThan(0.5);
+    expectNoConsoleErrors(app);
+  } finally {
+    await app.close();
+    // the closed app may still hold a file of its data folder for a moment (EPERM on Windows)
+    try {
+      fs.rmSync(ud, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+    } catch {}
+  }
+});

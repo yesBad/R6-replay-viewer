@@ -12,6 +12,11 @@
  *    60 fps budget or more. A display that refreshes below 60 Hz, or frames held back by something outside the
  *    engine, give no prompt (Target 60 fps could not help them).
  *  - The slow time adds up; a fast sample takes back `decay` × its time, so short recoveries do not restart it.
+ *
+ * Unit 150: the fps threshold follows the display. With a measured refresh rate (`displayHz`, the engine's
+ * `RefreshEstimate`) a sample is slow under `displayShare` × that rate when it is below `fps`: on a 54 Hz display
+ * 53 fps is the display's ceiling, not slow playback. `promptActive` is the activity rule as a pure function:
+ * only focused, visible, playing time counts.
  */
 
 export const PROMPT_TUNING = {
@@ -31,6 +36,8 @@ export const PROMPT_TUNING = {
   minFrames: 8,
   /** The window must be focused (e2e turns it off: the test window may not hold the focus). */
   focus: true,
+  /** With a measured display rate below `fps`, a sample is slow under this share of it. */
+  displayShare: 0.95,
 };
 export type PromptTuning = typeof PROMPT_TUNING;
 
@@ -43,6 +50,41 @@ export interface PromptSample {
   frames: number;
   cpuMs: number;
   gpuMs: number | null;
+  /** The display's measured refresh rate (Hz); null / omitted: unknown (the `fps` threshold). */
+  displayHz?: number | null;
+}
+
+/** What `promptActive` reads each sample. */
+export interface ActivityInput {
+  /** The engine's perf numbers are there. */
+  perf: boolean;
+  playing: boolean;
+  scrubbing: boolean;
+  ended: boolean;
+  loading: boolean;
+  visible: boolean;
+  focused: boolean;
+  /** ms since the last seek, scrub, round / view / play state change, loading change or refocus. */
+  sinceQuiet: number;
+}
+
+/** Does this sample's time count (pure)? Playing, visible and focused (unless `focus` is off), and settled. */
+export function promptActive(a: ActivityInput, t: PromptTuning = PROMPT_TUNING): boolean {
+  return (
+    a.perf &&
+    a.playing &&
+    !a.scrubbing &&
+    !a.ended &&
+    !a.loading &&
+    a.visible &&
+    (!t.focus || a.focused) &&
+    a.sinceQuiet >= t.quietMs
+  );
+}
+
+/** The fps under which a sample counts as slow: `fps`, or a share of a slower display's rate. */
+export function slowFps(displayHz: number | null | undefined, t: PromptTuning = PROMPT_TUNING): number {
+  return displayHz && displayHz > 0 ? Math.min(t.fps, displayHz * t.displayShare) : t.fps;
 }
 
 export interface PromptState {
@@ -63,7 +105,7 @@ export function initialPromptState(): PromptState {
 export function slowSample(x: PromptSample, t: PromptTuning = PROMPT_TUNING): boolean {
   if (x.frames < t.minFrames || !(x.fps > 0)) return false;
   const busy = (1000 / 60) * t.busyShare;
-  return x.fps < t.fps && (x.cpuMs >= busy || (x.gpuMs ?? 0) >= busy);
+  return x.fps < slowFps(x.displayHz, t) && (x.cpuMs >= busy || (x.gpuMs ?? 0) >= busy);
 }
 
 export function stepPrompt(s: PromptState, x: PromptSample, t: PromptTuning = PROMPT_TUNING): PromptState {

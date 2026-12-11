@@ -9,7 +9,14 @@ export {
   buildAttachments,
   resolveAttachment,
 } from './attachment';
-export { buildGuiCatalog, extractKnownIcons, type KnownIcons } from './catalog';
+export {
+  buildGuiCatalog,
+  extractKnownIcons,
+  extractWeaponIcons,
+  type KnownIcons,
+  WEAPON_ICON_DIR,
+  type WeaponIconFile,
+} from './catalog';
 export { buildCharacter } from './character';
 export * from './contracts';
 export * from './core/bytes';

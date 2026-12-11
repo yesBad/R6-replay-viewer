@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  type ActivityInput,
   initialPromptState,
   PROMPT_TUNING,
   type PromptSample,
   type PromptState,
+  promptActive,
+  slowFps,
   slowSample,
   stepPrompt,
 } from './perfPromptRule';
@@ -92,5 +95,47 @@ describe('stepPrompt', () => {
     let s = initialPromptState();
     for (let i = 0; i < 4; i++) s = stepPrompt(s, slow, t);
     expect(s.show).toBe(true);
+  });
+});
+
+describe('display rate and focus (unit 150)', () => {
+  it('a slower display lowers the fps threshold to a share of its rate', () => {
+    expect(slowFps(null)).toBe(55);
+    expect(slowFps(144)).toBe(55);
+    expect(slowFps(54)).toBeCloseTo(51.3, 5);
+    // 53 fps on a 54 Hz display is its ceiling, not slow playback, even with a busy engine
+    expect(slowSample({ ...slow, fps: 53, displayHz: 54 })).toBe(false);
+    expect(slowSample({ ...slow, fps: 53, displayHz: 60 })).toBe(true);
+    expect(slowSample({ ...slow, fps: 45, displayHz: 54 })).toBe(true);
+    // 20 s of 53 fps on a 54 Hz display never shows the banner
+    expect(run(initialPromptState(), { ...slow, fps: 53, displayHz: 54 }, 30_000).show).toBe(false);
+  });
+
+  it('counts only playing, visible, focused and settled time', () => {
+    const on: ActivityInput = {
+      perf: true,
+      playing: true,
+      scrubbing: false,
+      ended: false,
+      loading: false,
+      visible: true,
+      focused: true,
+      sinceQuiet: 5000,
+    };
+    expect(promptActive(on)).toBe(true);
+    expect(promptActive({ ...on, focused: false })).toBe(false);
+    expect(promptActive({ ...on, focused: false }, { ...T, focus: false })).toBe(true);
+    expect(promptActive({ ...on, visible: false })).toBe(false);
+    expect(promptActive({ ...on, playing: false })).toBe(false);
+    expect(promptActive({ ...on, scrubbing: true })).toBe(false);
+    expect(promptActive({ ...on, ended: true })).toBe(false);
+    expect(promptActive({ ...on, loading: true })).toBe(false);
+    expect(promptActive({ ...on, perf: false })).toBe(false);
+    expect(promptActive({ ...on, sinceQuiet: 2999 })).toBe(false);
+    // an unfocused minute adds nothing; the focused slow time still adds up to the banner
+    let st = run(initialPromptState(), { ...slow, active: promptActive({ ...on, focused: false }) }, 60_000);
+    expect(st.slowMs).toBe(0);
+    st = run(st, { ...slow, active: promptActive(on) }, 20_000);
+    expect(st.show).toBe(true);
   });
 });
