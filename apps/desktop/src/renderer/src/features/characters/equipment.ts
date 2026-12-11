@@ -832,8 +832,8 @@ function holedGadget(uid: string, style: HoleStyle): { root: THREE.Object3D; dis
 
 /**
  * The loose planks a broken barricade drops, made by the destruction layer's own `planksFromModel` from a lit
- * instance (boards in a plain clone of the model's first material, which loses the lighting hook: see the unit doc's
- * known gaps), so the warm-up builds the program the planks draw with, whatever it is. Never drawn.
+ * instance (boards in a plain clone of the model's first material: lit since unit 151's `litClones`, three's own
+ * lighting without it), so the warm-up builds the program the planks draw with, whatever it is. Never drawn.
  */
 function barricadePlanks(uid: string): { root: THREE.Object3D; dispose: () => void } | null {
   const model = readyGadgetModel(uid);

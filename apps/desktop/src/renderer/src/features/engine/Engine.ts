@@ -135,11 +135,15 @@ import {
   GI_LOOP_DEFAULT,
   giShaderFlags,
   hookTree,
+  LIT_CLONES_DEFAULT,
   lightingShaderConfig,
   lightingUniforms,
+  litCloneCount,
+  litCloneFlags,
   programKeyCalls,
   setGiLoop,
   setLightingShaderConfig,
+  setLitClones,
 } from './lightingShader';
 import { chunkSubmitSwitch, installChunkSubmit } from './map/chunkSubmit';
 import { cullCheckHook } from './map/cullCompare';
@@ -1700,7 +1704,8 @@ export class Engine {
    * ./EngineSideVariants.ts), device models merged per material (`deviceMerge`, characters/deviceMerge.ts), the
    * rappel poses, ropes and first-person eye (`rappel`, characters/rappelState.ts, unit 127), animated operators
    * at every quality preset (`charTiers`, characters/pose.ts, unit 136), the loops shaped by game parameters
-   * (`soundRtpc`, audio/loopRtpc.ts, unit 131); `reset`
+   * (`soundRtpc`, audio/loopRtpc.ts, unit 131), clones of lit materials lit too (`litClones`,
+   * ./lightingShader.ts, unit 151); `reset`
 
    * restores all. Returns the resulting state.
    */
@@ -1733,6 +1738,7 @@ export class Engine {
       Object.assign(lodTuning, LOD_TUNING);
       lightingUniforms.r6GiBounds.value = 0;
       setGiLoop(GI_LOOP_DEFAULT);
+      setLitClones(LIT_CLONES_DEFAULT); // unit 151
       setFoliagePrepass(FOLIAGE_PREPASS_DEFAULT);
       setPrepassBatch(memoryDefaults.current.prepassBatch);
       sideVariantFlags.on = true;
@@ -1858,6 +1864,8 @@ export class Engine {
     if (typeof o.gameLodOrtho === 'number') lodTuning.ortho = o.gameLodOrtho;
     if (typeof o.giBounds === 'boolean') lightingUniforms.r6GiBounds.value = o.giBounds ? 1 : 0;
     if (typeof o.giLoop === 'number' || typeof o.giLoop === 'boolean') setGiLoop(Number(o.giLoop));
+    // unit 151: clones of lit materials get the lighting hook (./lightingShader.ts `litCloneFlags`)
+    if (typeof o.litClones === 'boolean') setLitClones(o.litClones);
     if (typeof o.foliagePrepass === 'boolean') setFoliagePrepass(o.foliagePrepass ? 1 : 0);
     else if (typeof o.foliagePrepass === 'number') setFoliagePrepass(o.foliagePrepass);
     if (typeof o.prepassBatch === 'boolean') {
@@ -1928,6 +1936,8 @@ export class Engine {
       gameLodOrtho: lodTuning.ortho,
       giBounds: lightingUniforms.r6GiBounds.value > 0.5,
       giLoop: giShaderFlags.loop,
+      litClones: litCloneFlags.on,
+      litCloneCopies: litCloneCount(),
       foliagePrepass: { mode: foliagePrepassFlags.mode, meshes: prepassCount() },
       prepassBatch: { on: prepassBatchFlags.on, ...depthBatchStats() },
       chunkMultiDraw,
