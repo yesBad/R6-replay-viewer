@@ -12,6 +12,7 @@
 import * as THREE from 'three';
 import { barricades } from '../characters/devices';
 import { allocFlags } from '../engine/allocFlags';
+import { applyLightingHook, litCloneFlags } from '../engine/lightingShader';
 import type { BarricadeModel, BarricadeModelProvider, BarricadeModelRequest } from './barricades';
 
 /** How long to wait for the devices layer to know the barricade (it binds the round in the same frames). */
@@ -72,6 +73,9 @@ export function planksFromModel(
   const mat = material
     ? material.clone()
     : new THREE.MeshStandardMaterial({ color: 0x6e4f33, roughness: 0.85, metalness: 0 });
+  // unit 151: lit from the first draw (a clone of the model's hooked material carries its flag but not the hook;
+  // the lighting rig's scan would hook it a frame after its first draw, which the warm-up never compiles)
+  if (litCloneFlags.on) applyLightingHook(mat);
   const plank = new THREE.BoxGeometry(alongX ? width : thick, h * 0.86, alongX ? thick : width);
   // object frame → world (replay) frame
   world.updateWorldMatrix(true, false);

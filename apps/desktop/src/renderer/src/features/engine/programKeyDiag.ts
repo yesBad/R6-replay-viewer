@@ -45,6 +45,16 @@ export function guarded(fn: (this: THREE.Material) => string): (this: THREE.Mate
   return g;
 }
 
+/** Read `m`'s program key without counting it as a derivation (an inspection, not a program lookup: unit 151). */
+export function uncountedKey(m: THREE.Material): string {
+  depth++;
+  try {
+    return m.customProgramCacheKey();
+  } finally {
+    depth--;
+  }
+}
+
 // every material without an override of its own (the hooked ones reach it through their prevKey)
 {
   const proto = THREE.Material.prototype as THREE.Material & { [COUNTED]?: true };

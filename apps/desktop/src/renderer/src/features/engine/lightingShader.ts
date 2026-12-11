@@ -26,7 +26,7 @@
 import * as THREE from 'three';
 import { CLUSTER_LOOP, CLUSTER_PARS, clusterUniforms, VOL_BOUNDS, VOL_FETCH } from './lightingClusters';
 import { GI_GAMMA_SKIP_DEFAULT } from './lightingCostFlags';
-import { guarded } from './programKeyDiag';
+import { guarded, uncountedKey } from './programKeyDiag';
 
 /** Max volumes the shader loops over (more are dropped, coarsest last). */
 export const MAX_GI_VOLUMES = 32;
@@ -732,10 +732,80 @@ const isLit = (m: THREE.Material) =>
   (m as THREE.MeshStandardMaterial).isMeshStandardMaterial === true ||
   (m as THREE.MeshPhysicalMaterial).isMeshPhysicalMaterial === true;
 
+/**
+ * Unit 151 (`engine.experiment({ litClones })`): a clone of a hooked material gets the hook too. three's
+ * `Material.copy` copies `userData` (so `r6Lighting`) but not the hook's own `onBeforeCompile` /
+ * `customProgramCacheKey`, so with the flag alone a plain `clone()` looked hooked and kept three's lighting for
+ * good: the barricades' break planks (destruction/realBarricades.ts) and the third-person holders' copies of a
+ * held gadget (characters/character.ts, `cloneForCharacter`). On: the hook is known per instance (`hookedSet`),
+ * and a flagged material outside it is hooked unless its key already carries the lit part (a clone that copied
+ * the hook itself: `holedClone`, destruction `composePatch`). Off: the flag decides, as before.
+ */
+export const LIT_CLONES_DEFAULT = true;
+export const litCloneFlags = { on: LIT_CLONES_DEFAULT };
+
+/** Every material the hook wrapped or found carrying it (the per-instance mark; `userData` is copied by clones). */
+const hookedSet = new WeakSet<THREE.Material>();
+/** Prefix of the hook's program-key part (`cacheKey`). */
+const LIT_KEY = 'r6lit-';
+
+interface CloneHook {
+  /** The material's own `onBeforeCompile` / `customProgramCacheKey` before the hook (undefined: the prototype's). */
+  obc: THREE.Material['onBeforeCompile'] | undefined;
+  key: THREE.Material['customProgramCacheKey'] | undefined;
+  /** Its entry in `hooked` (dropped again when the hook is taken off). */
+  ref: WeakRef<THREE.Material>;
+}
+/** Flagged copies hooked because of `litClones`, with what they had before (switching it off restores them). */
+const cloneHooks = new Set<WeakRef<THREE.Material>>();
+const cloneHookPrev = new WeakMap<THREE.Material, CloneHook>();
+/** Flagged copies the hook passed over while `litClones` was off (switching it on hooks them). */
+const cloneSkipped = new Set<WeakRef<THREE.Material>>();
+const skippedSeen = new WeakSet<THREE.Material>();
+
+/** Drop collected entries once a set has doubled since the last sweep (no stats call needed in play). */
+const sweepAt = new WeakMap<Set<WeakRef<THREE.Material>>, number>();
+function addRef(set: Set<WeakRef<THREE.Material>>, ref: WeakRef<THREE.Material>): void {
+  set.add(ref);
+  if (set.size < (sweepAt.get(set) ?? 256)) return;
+  for (const r of [...set]) if (!r.deref()) set.delete(r);
+  sweepAt.set(set, Math.max(256, set.size * 2));
+}
+
+/** A material flagged `r6Lighting` whose own key already carries the hook's part (it copied the hook itself). */
+function carriesHook(m: THREE.Material): boolean {
+  if (!Object.hasOwn(m, 'customProgramCacheKey')) return false;
+  try {
+    return uncountedKey(m).includes(LIT_KEY);
+  } catch {
+    return false;
+  }
+}
+
 /** The global hook: idempotent; returns false for materials it does not handle. */
 export function applyLightingHook(material: THREE.Material): boolean {
   if (!isLit(material)) return false;
-  if (material.userData.r6Lighting) return true;
+  if (hookedSet.has(material)) return true;
+  let clone = false;
+  if (material.userData.r6Lighting) {
+    if (carriesHook(material)) {
+      hookedSet.add(material); // asked once per material
+      return true;
+    }
+    // a plain clone of a hooked material: flagged, never hooked (unit 151)
+    if (!litCloneFlags.on) {
+      if (!skippedSeen.has(material)) {
+        skippedSeen.add(material);
+        addRef(cloneSkipped, new WeakRef(material));
+      }
+      return true;
+    }
+    clone = true;
+  }
+  const own = {
+    obc: Object.hasOwn(material, 'onBeforeCompile') ? material.onBeforeCompile : undefined,
+    key: Object.hasOwn(material, 'customProgramCacheKey') ? material.customProgramCacheKey : undefined,
+  };
   const prev = material.onBeforeCompile;
   const prevKey = material.customProgramCacheKey;
   material.onBeforeCompile = function (this: THREE.Material, shader, renderer) {
@@ -748,8 +818,62 @@ export function applyLightingHook(material: THREE.Material): boolean {
   });
   material.userData.r6Lighting = true;
   material.needsUpdate = true; // a material compiled before the hook gets its hooked program
-  hooked.add(new WeakRef(material));
+  const ref = new WeakRef(material);
+  hooked.add(ref);
+  hookedSet.add(material);
+  if (clone) {
+    skippedSeen.delete(material);
+    cloneHookPrev.set(material, { ...own, ref });
+    addRef(cloneHooks, new WeakRef(material));
+  }
   return true;
+}
+
+/**
+ * Switch `litClones`. On: hooks the flagged copies the hook passed over while it was off (the lighting rig's
+ * scan visits an object once; copies not seen yet are hooked when they are). Off: the copies it hooked get back
+ * what they had (and recompile once). Returns how many changed.
+ */
+export function setLitClones(on: boolean): number {
+  if (on === litCloneFlags.on) return 0;
+  litCloneFlags.on = on;
+  let n = 0;
+  if (on) {
+    for (const ref of [...cloneSkipped]) {
+      cloneSkipped.delete(ref);
+      const m = ref.deref();
+      if (m && !hookedSet.has(m) && applyLightingHook(m)) n++;
+    }
+    return n;
+  }
+  for (const ref of [...cloneHooks]) {
+    cloneHooks.delete(ref);
+    const m = ref.deref();
+    const was = m && cloneHookPrev.get(m);
+    if (!m || !was) continue;
+    if (was.obc) m.onBeforeCompile = was.obc;
+    else delete (m as Partial<THREE.Material>).onBeforeCompile;
+    if (was.key) m.customProgramCacheKey = was.key;
+    else delete (m as Partial<THREE.Material>).customProgramCacheKey;
+    hooked.delete(was.ref);
+    cloneHookPrev.delete(m);
+    hookedSet.delete(m);
+    skippedSeen.add(m);
+    addRef(cloneSkipped, new WeakRef(m));
+    m.needsUpdate = true;
+    n++;
+  }
+  return n;
+}
+
+/** Live copies hooked because of `litClones` (stats, tests). */
+export function litCloneCount(): number {
+  let n = 0;
+  for (const r of [...cloneHooks]) {
+    if (r.deref()) n++;
+    else cloneHooks.delete(r);
+  }
+  return n;
 }
 
 /** Hook every lit material under `root` (meshes' material arrays included). Returns how many. */
